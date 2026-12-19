@@ -1,0 +1,7 @@
+* text=auto
+*.pdf binary
+*.ttf binary
+*.pfb binary
+*.icc binary
+*.png binary
+*.sha256 text eol=lf

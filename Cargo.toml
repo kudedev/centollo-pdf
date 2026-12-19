@@ -1,0 +1,21 @@
+[package]
+name = "centollo-pdf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Motor de lectura y rasterización de PDF en CPU"
+license = "MIT"
+repository = "https://github.com/kudedev/centollo-pdf"
+publish = false
+
+[dependencies]
+hayro = { path = "vendor/hayro" }
+image = { version = "0.25", default-features = false }
+self_cell = "1"
+serde_json = "1"
+thiserror = "2"
+
+[workspace]
+members = ["vendor/hayro", "vendor/hayro-font", "vendor/hayro-interpret", "vendor/hayro-syntax", "vendor/vello_cpu", "vendor/scan-inflate"]
+default-members = ["."]
+resolver = "3"

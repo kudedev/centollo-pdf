@@ -1,0 +1,19 @@
+[package]
+name = "scan-inflate"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+# zlib's documented C API (9.1). libz-rs-sys 0.6.10 requires zlib-rs
+# ^0.6.10, without an exact version.
+[dependencies]
+libz-rs-sys = { version = "0.6", default-features = false, features = ["std", "rust-allocator"] }
+
+# Tests and examples compress with the stable API.
+[dev-dependencies]
+zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator"] }
+
+# cargo-fuzz compiles with --cfg fuzzing, which scales the size thresholds.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
