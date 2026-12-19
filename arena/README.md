@@ -17,26 +17,40 @@ La apertura, el dibujo, el tiempo total de proceso y el pico de memoria correspo
 
 | PDF | Página | Abrir (s) | Dibujar (s) | Total (s) | RSS (MiB) | Control (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fractal | 1 | 0,001 | 0,273 | 0,279 | 41 | 0,286 |
-| Gigapixel | 1 | 2,281 | 2,102 | 4,513 | 2788 | 4,510 |
-| Abismo | 1 | 0,108 | 2,642 | 2,799 | 1594 | 2,673 |
-| Malla | 1 | 0,082 | 0,885 | 0,989 | 335 | 1,103 |
-| Infinito | 1 | 0,354 | 0,096 | 0,473 | 422 | 0,464 |
-| Babel | 1 | 0,002 | 0,043 | 0,048 | 39 | 0,040 |
-| Oráculo | 1 | 0,002 | 0,163 | 0,169 | 39 | 0,171 |
-| Firmamento | 1 | 0,006 | 0,555 | 0,566 | 39 | 0,486 |
-| Enigma | 1 | 0,003 | 6,774 | 6,782 | 51 | 6,486 |
-| Guiones | 1 | 0,003 | 0,058 | 0,065 | 39 | 0,045 |
-| Ovillo | 1 | 0,009 | 0,601 | 0,615 | 122 | 0,573 |
-| Cebolla | 1 | 0,016 | 2,398 | 2,420 | 102 | 2,430 |
-| Infinito | 982335 | 0,316 | 0,543 | 0,900 | 675 | 0,943 |
-| Infinito | 999999 | 0,322 | 0,507 | 0,861 | 669 | 0,886 |
-| Babel | 2 | 0,002 | 0,111 | 0,117 | 39 | 0,101 |
-| **Suma** | | **3,507** | **17,752** | **21,596** | | **21,197** |
+| Fractal | 1 | 0,002 | 0,271 | 0,277 | 41 | 0,273 |
+| Gigapixel | 1 | 0,739 | 2,006 | 2,981 | 2784 | 4,464 |
+| Abismo | 1 | 0,030 | 2,475 | 2,566 | 1590 | 2,622 |
+| Malla | 1 | 0,121 | 0,830 | 0,975 | 334 | 0,851 |
+| Infinito | 1 | 0,218 | 0,096 | 0,341 | 116 | 0,476 |
+| Babel | 1 | 0,001 | 0,034 | 0,038 | 40 | 0,041 |
+| Oráculo | 1 | 0,001 | 0,139 | 0,143 | 40 | 0,130 |
+| Firmamento | 1 | 0,001 | 0,467 | 0,472 | 40 | 0,475 |
+| Enigma | 1 | 0,002 | 6,295 | 6,301 | 52 | 6,041 |
+| Guiones | 1 | 0,001 | 0,041 | 0,045 | 40 | 0,054 |
+| Ovillo | 1 | 0,008 | 0,612 | 0,626 | 121 | 0,593 |
+| Cebolla | 1 | 0,015 | 2,325 | 2,347 | 102 | 2,339 |
+| Infinito | 982335 | 0,196 | 0,519 | 0,773 | 442 | 0,752 |
+| Infinito | 999999 | 0,189 | 0,485 | 0,734 | 447 | 0,728 |
+| Babel | 2 | 0,001 | 0,089 | 0,094 | 40 | 0,094 |
+| **Suma** | | **1,526** | **16,685** | **18,713** | | **19,933** |
 
 - Intel Core i9-14900K, 123,2 GiB de RAM, Linux 7.0.0-48-generic, Rust 1.97.0 en modo `release`. Python 3.14.4, NumPy 2.5.5 y Pillow 12.1.1.
 - Un proceso por sesión, lado mayor de 1000 px, 300 s y 24 GiB de límite por proceso. El tiempo total incluye la escritura de la imagen y la terminación. El tiempo de dibujo excluye la escritura del PPM.
 - [medir.py](medir.py) usa las sesiones, los límites y la hoja de comparación del orquestador original. En Linux convierte los KiB de `wait4` a bytes y vigila la memoria residente y la paginada del proceso mediante `/proc`. El motor trabaja con hilos dentro de ese proceso.
+
+## Memoria de documentos grandes
+
+Las [24 muestras individuales](memoria.csv) comparan la versión base `dc27528` con la versión optimizada en el mismo equipo Linux. Cada celda es la mediana de cuatro procesos independientes por versión y página. El orden se alternó en cada pareja, con la semilla 860008013, sin vaciar la caché del sistema. El tiempo total se midió con GNU time, con resolución de 0,01 s. Los PPM de cada pareja coincidieron byte por byte.
+
+| Documento y página | RSS base (MiB) | RSS actual (MiB) | Apertura base (s) | Apertura actual (s) | Total base (s) | Total actual (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Infinito, 1 | 422,60 | 116,15 | 0,207 | 0,186 | 0,320 | 0,305 |
+| Infinito, 999999 | 676,05 | 444,35 | 0,205 | 0,182 | 0,760 | 0,720 |
+| Gigapixel, 1 | 2787,15 | 2784,40 | 0,945 | 0,820 | 3,080 | 3,055 |
+
+El RSS refleja la memoria residente del proceso. En Linux, parte de la memoria de la copia sellada puede quedar fuera de esa cuenta. En Gigapixel, dibujar la portada recorre prácticamente toda la imagen comprimida y el pico apenas cambia. Las mediciones por parejas son independientes de las sesiones completas de la tabla anterior.
+
+Los tiempos de macOS deben medirse en cada arquitectura. En GitHub Actions, abre **Centollo en macOS**, selecciona **Run workflow** y activa la opción de PDF Arena. Los artefactos `arena-macos-arm64` y `arena-macos-x86_64` contienen los datos de cada ejecución, las huellas, la hoja de comparación y los errores por canal.
 
 ## Reproducir la medición
 

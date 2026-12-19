@@ -12,12 +12,41 @@ use vello_cpu::{Pixmap, peniko::ImageQuality};
 const SIDE: usize = 3072;
 const THRESHOLD: u64 = 64 * 1024 * 1024;
 
-#[derive(Default)]
 pub(super) struct ScanCache {
     pub(super) failed: bool,
     index: ScanIndex,
     overview: Option<Window>,
     detail: Vec<Window>,
+    detail_limit: usize,
+}
+
+const WINDOW_BYTES: usize = SIDE * SIDE * 4;
+
+impl Default for ScanCache {
+    fn default() -> Self {
+        Self {
+            failed: false,
+            index: ScanIndex::default(),
+            overview: None,
+            detail: Vec::new(),
+            detail_limit: 3 * WINDOW_BYTES,
+        }
+    }
+}
+
+impl ScanCache {
+    pub(super) fn resize(&mut self, mib: usize) {
+        // Always allow one full window, regardless of the host's hint.
+        self.detail_limit = mib.clamp(36, 108) * 1024 * 1024;
+        trim(&mut self.detail, self.detail_limit);
+    }
+}
+
+fn trim(windows: &mut Vec<Window>, limit: usize) {
+    // At most six windows, ordered from least to most recently used.
+    while windows.len() > 6 || windows.iter().map(Window::bytes).sum::<usize>() > limit {
+        windows.remove(0);
+    }
 }
 
 // Keep at most 192 independent zlib states (under 10 MiB). Offsets are
@@ -165,6 +194,7 @@ impl Renderer<'_> {
         let ScanCache {
             overview,
             detail: windows,
+            detail_limit,
             index,
             ..
         } = &mut *cache;
@@ -240,15 +270,8 @@ impl Renderer<'_> {
                 }
             };
             if detail {
-                // Three full windows or a mix of up to six levels, plus
-                // the overview. At most 144 MiB of retained RGBA pixels.
-                while windows.len() >= 6
-                    || windows.iter().map(Window::bytes).sum::<usize>() + win.bytes()
-                        > 3 * SIDE * SIDE * 4
-                {
-                    windows.remove(0);
-                }
                 windows.push(win);
+                trim(windows, *detail_limit);
                 windows.last().unwrap()
             } else {
                 overview.insert(win)
@@ -438,14 +461,11 @@ fn detail_bands(
 
 fn write_line(out: &mut [u8], sums: &[u16], step: usize, c: usize, lines: usize) {
     for (dest, group) in out.chunks_exact_mut(4).zip(sums.chunks(step * c)) {
-        let mut channels = [0u32; 3];
-        for pixel in group.chunks_exact(c) {
-            channels[0] += u32::from(pixel[0]);
-            if c == 3 {
-                channels[1] += u32::from(pixel[1]);
-                channels[2] += u32::from(pixel[2]);
-            }
-        }
+        let channels = if c == 3 {
+            scan_inflate::rgb_totals(group.as_chunks::<3>().0)
+        } else {
+            [group.iter().map(|&v| u32::from(v)).sum(), 0, 0]
+        };
         let count = (group.len() / c * lines) as u32;
         let [r, g, b] = channels.map(|v| ((v + count / 2) / count) as u8);
         dest[0] = r;
@@ -527,4 +547,46 @@ fn parallel_overview(
             Some(())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smaller_budget_evicts_oldest_windows() {
+        let mut cache = ScanCache::default();
+        let pixels = Arc::new(Pixmap::new(2048, 2048));
+        for key in 0..4 {
+            cache.detail.push(Window {
+                key,
+                region: Region {
+                    x: 0,
+                    y: 0,
+                    w: 2048,
+                    h: 2048,
+                    step: 1,
+                },
+                pixels: pixels.clone(),
+            });
+        }
+        cache.resize(72);
+        assert_eq!(cache.detail.len(), 4);
+        cache.resize(36);
+        assert_eq!(
+            cache.detail.iter().map(|w| w.key).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        cache.resize(0);
+        assert_eq!(cache.detail_limit, WINDOW_BYTES);
+    }
+
+    #[test]
+    fn reduction_keeps_partial_rgb_and_gray_groups() {
+        let mut out = [0; 8];
+        write_line(&mut out, &[9, 12, 15, 3, 6, 9, 0, 3, 6], 2, 3, 3);
+        assert_eq!(out, [2, 3, 4, 255, 0, 1, 2, 255]);
+        write_line(&mut out, &[1, 2, 25], 2, 1, 1);
+        assert_eq!(out, [2, 2, 2, 255, 25, 25, 25, 255]);
+    }
 }

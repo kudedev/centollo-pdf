@@ -11,16 +11,22 @@
 //! println!("{} × {} px", image.width(), image.height());
 //! # Ok::<(), centollo_pdf::Error>(())
 //! ```
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
+
+#[cfg(target_os = "macos")]
+mod macos;
+mod memory;
+mod source;
 
 mod render;
 
 use hayro::hayro_interpret::parallel;
 use hayro::hayro_syntax::{
-    Catalog, LoadPdfError, Pdf,
+    Catalog, LoadPdfError, Pdf, PdfData,
     page::{Page, PageIndex},
 };
-use std::{fs::File, io::Read, path::Path};
+use std::path::Path;
 
 pub use image::RgbImage;
 pub use render::{MAX_SIDE, Renderer};
@@ -67,25 +73,16 @@ enum Pages {
     Sparse(Indexed),
 }
 
-/// Documento en memoria, con recorrido diferido de los árboles de páginas grandes.
+/// Documento de solo lectura, con recorrido diferido de los árboles de páginas grandes.
 pub struct Document {
     pages: Pages,
 }
 
 impl Document {
-    /// Lee una instantánea completa del archivo. El descriptor se cierra al terminar.
+    /// Abre una instantánea privada. En macOS con APFS, los documentos grandes
+    /// pueden leerse bajo demanda sin mantener una copia completa en RAM.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file = File::open(path)?;
-        let size = file.metadata()?.len();
-        if size > MAX_FILE || size > isize::MAX as u64 {
-            return Err(Error::TooLarge);
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size as usize)
-            .map_err(|_| Error::TooLarge)?;
-        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-        Self::from_bytes(bytes)
+        Self::from_data(source::read(path.as_ref())?)
     }
 
     /// Abre un PDF ya cargado en memoria y toma posesión de sus bytes.
@@ -93,8 +90,12 @@ impl Document {
         if bytes.len() as u64 > MAX_FILE {
             return Err(Error::TooLarge);
         }
+        Self::from_data(bytes.into())
+    }
+
+    fn from_data(data: PdfData) -> Result<Self, Error> {
         parallel::prepare(24);
-        let catalog = Catalog::open(bytes, "")?;
+        let catalog = Catalog::open(data, "")?;
         let pages = match Indexed::try_new_or_recover(catalog, |c| {
             c.index(INDEX_FROM, MAX_PAGES)
                 .map_err(Some)?

@@ -7,10 +7,30 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vello_cpu::{Pixmap, peniko::ImageQuality};
 
-#[derive(Default)]
 pub(super) struct FormCache {
     images: FxHashMap<(u128, u16, u16), Arc<Pixmap>>,
     pixels: usize,
+    max_pixels: usize,
+}
+
+impl Default for FormCache {
+    fn default() -> Self {
+        Self {
+            images: FxHashMap::default(),
+            pixels: 0,
+            max_pixels: 4 * 1024 * 1024,
+        }
+    }
+}
+
+impl FormCache {
+    pub(super) fn resize(&mut self, mib: usize) {
+        self.max_pixels = mib.clamp(1, 16) * 1024 * 1024 / 4;
+        if self.pixels > self.max_pixels {
+            self.images.clear();
+            self.pixels = 0;
+        }
+    }
 }
 
 impl Renderer<'_> {
@@ -48,7 +68,7 @@ impl Renderer<'_> {
                 let img = Arc::new(pixmap);
                 let mut cache = self.global.forms.borrow_mut();
                 let size = usize::from(width) * usize::from(height);
-                if cache.pixels + size <= 4 * 1024 * 1024 && cache.images.len() < 1024 {
+                if cache.pixels + size <= cache.max_pixels && cache.images.len() < 1024 {
                     cache.pixels += size;
                     cache.images.insert(key, img.clone());
                 }

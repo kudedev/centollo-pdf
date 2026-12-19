@@ -1,0 +1,80 @@
+name: Centollo en macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      arena:
+        description: Ejecutar también las 15 sesiones de PDF Arena
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  motor:
+    name: macOS ${{ matrix.cpu }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            cpu: arm64
+          - runner: macos-15-intel
+            cpu: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Comprobar arquitectura y compilar
+        run: |
+          test "$(uname -m)" = "${{ matrix.cpu }}"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc +stable -Vv
+          cargo +stable build --release --locked
+          file target/release/centollo-arena
+
+      - name: Probar biblioteca, adaptador y dependencias
+        run: cargo +stable test --workspace --locked --release
+
+      - name: Medir un archivo de 2816 MiB con contenido más allá de 2 GiB
+        env:
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: /usr/bin/time -l
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER: /usr/bin/time -l
+        run: |
+          cargo +stable test --release --locked --test large_document -- --ignored --nocapture
+
+      - name: Descargar la revisión de PDF Arena y generar los documentos
+        if: github.event_name == 'workflow_dispatch' && inputs.arena
+        run: |
+          git clone --quiet https://github.com/devruso-php-caca/pdf-arena.git "$RUNNER_TEMP/arena"
+          git -C "$RUNNER_TEMP/arena" checkout --detach c2ac7fd0cbca998127f2110a9062e82a2e797dc8
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python -m pip install numpy pillow
+          python "$RUNNER_TEMP/arena/generar.py" todos --semilla 860008013
+          python "$RUNNER_TEMP/arena/medir/referencia.py"
+
+      - name: Medir tiempos, memoria y diferencias de imagen
+        if: github.event_name == 'workflow_dispatch' && inputs.arena
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" arena/medir.py --arena "$RUNNER_TEMP/arena"
+
+      - name: Conservar resultados de Arena
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.arena
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arena-macos-${{ matrix.cpu }}
+          if-no-files-found: warn
+          path: |
+            arena/run/*.jsonl
+            arena/run/*.png
+            arena/run/*.csv
+            arena/run/*.sha256
+            arena/run/medidas/*.log

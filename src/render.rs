@@ -17,6 +17,7 @@ pub struct Renderer<'a> {
     document: &'a Document,
     cache: RenderCache<'a>,
     pixels: Pixmap,
+    monitor: crate::memory::Monitor,
 }
 
 impl<'a> Renderer<'a> {
@@ -25,6 +26,7 @@ impl<'a> Renderer<'a> {
             document,
             cache: RenderCache::for_tiles(),
             pixels: Pixmap::new(0, 0),
+            monitor: Default::default(),
         }
     }
 
@@ -42,6 +44,7 @@ impl<'a> Renderer<'a> {
         }
         let [w, h] = size.map(|n| ((n * zoom).round() as u32).clamp(1, side));
         let page = self.document.page(number)?;
+        self.monitor.refresh(&self.cache);
         let mut image = RgbImage::from_pixel(w, h, Rgb([255; 3]));
         // Cuatro niveles por octava. Para las reducciones basta una textura
         // de página completa. Al ampliar, se usa una tesela cada vez.
@@ -88,6 +91,7 @@ impl<'a> Renderer<'a> {
         {
             return Err(Error::Size);
         }
+        self.monitor.refresh(&self.cache);
         self.draw(
             self.document.page(number)?,
             scale,

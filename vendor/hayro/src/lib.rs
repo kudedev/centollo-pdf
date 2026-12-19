@@ -252,6 +252,16 @@ impl<'a> RenderCache<'a> {
         }
     }
 
+    /// Bound persistent scan detail and isolated form pixels in MiB.
+    /// The one scan overview (up to 36 MiB) and transient drawing buffers
+    /// are independent of these limits. Reductions take effect immediately.
+    pub fn set_raster_budget(&self, detail_mib: usize, forms_mib: usize) {
+        self.scans.borrow_mut().resize(detail_mib);
+        if let Some(forms) = &self.forms {
+            forms.borrow_mut().resize(forms_mib);
+        }
+    }
+
     /// Create a new render cache.
     pub fn new() -> Self {
         Self {

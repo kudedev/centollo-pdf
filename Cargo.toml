@@ -15,6 +15,18 @@ self_cell = "1"
 serde_json = "1"
 thiserror = "2"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+memmap2 = "0.9.12"
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+mach2 = "0.8.1"
+tempfile = "3.27"
+
+[dev-dependencies]
+tempfile = "3.27"
+
 [workspace]
 members = ["vendor/hayro", "vendor/hayro-font", "vendor/hayro-interpret", "vendor/hayro-syntax", "vendor/vello_cpu", "vendor/scan-inflate"]
 default-members = ["."]

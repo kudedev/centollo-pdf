@@ -8,3 +8,6 @@ pub use segments::{Part, append_stream, parallel};
 mod c_api;
 pub use c_api::Decoder;
 use c_api::{Flush as InflateFlush, adler32, adler32_combine};
+
+mod samples;
+pub use samples::rgb_totals;
