@@ -32,6 +32,18 @@ En el resto de las imágenes se mantienen los lotes de hasta 21 segmentos cuando
 
 Los rellenos vectoriales opacos con cuatro muestras se pueden resolver por filas. La primera reserva de píxeles cubre una imagen final, con espacio temporal para las subfilas de cada trabajador. El presupuesto se comprueba para la superficie completa. Si la página necesita composición, el búfer se amplía al materializar las muestras. Se conserva el orden de las marcas y se vuelve a la superficie completa cuando hace falta componer, integrar recortes sucesivos o superar el presupuesto de intervalos. La reducción final usa la misma media entera en ambos casos.
 
+## Flujos de dibujo e índices grandes
+
+Las series de segmentos poligonales y curvas cúbicas se dividen en fragmentos de análisis dentro de una ventana de hasta 1 MiB. Se usan como máximo diez trabajadores del cupo disponible. Los fragmentos deben terminar en operadores completos y pasar la validación antes de modificar el trazado. El hilo de dibujo conserva el orden de los operadores, los límites del trazado y la composición.
+
+Los grupos de texto independientes pueden compartir la resolución de una fuente y el búfer para cadenas. Se admiten rótulos simples con `Tf`, `Td` o `Tm` y una cadena en `Tj` o `TJ`. Las cadenas con escapes, la extracción, el texto de tipo 3 y los cambios de composición requieren el intérprete general. Los glifos diminutos siguen usando su avance aunque el área pintada quede por debajo del umbral de redondeo de un canal opaco.
+
+Para funciones de sombreado de tipo 4, el compilador reconoce series completas de pares de polinomios que alternan dos registros enteros. El evaluador SIMD conserva los restos con signo hasta la última operación. Solo se usa cuando se demuestran los límites de los operandos y de los resultados intermedios. Si la función contiene pasos incompatibles o el rango es demasiado amplio, se usa el evaluador anterior.
+
+Las tablas completas de referencias cruzadas con anchos de columna `[1 4 2]` o `[1 6 2]` se leen por filas de tamaño fijo. Se conservan las comprobaciones de tipo, generación y posición. El lector general sigue resolviendo las tablas parciales y las revisiones incrementales.
+
+El índice compacto de páginas reparte los flujos de objetos entre los trabajadores a medida que quedan disponibles. Los posibles marcadores se dejan para la resolución ordinaria si más adelante se solicitan como páginas. Cuando varias ramas sucesivas tienen una hoja como primer hijo y conservan los mismos atributos, el lector recorre la cadena sin apilar y retirar cada pareja. Comprueba los objetos visitados y se detiene al llegar a la página solicitada o al cambiar la estructura. Los saltos lejanos aún pueden exigir examinar todos los flujos de objetos.
+
 ## Reutilización entre páginas
 
 Un renderizador puede reutilizar los rellenos opacos de un formulario vectorial en páginas distintas del mismo documento. La clave incluye la referencia PDF, la transformación, el color inicial, el tamaño de superficie y el recorte rectangular. Se reproducen las marcas en orden sobre el fondo actual. El texto, los trazos, las máscaras, las tintas externas y los formularios anidados se interpretan normalmente. La caché necesita cuatro muestras verticales y una superficie apta para el dibujo diferido.

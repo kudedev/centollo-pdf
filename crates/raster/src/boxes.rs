@@ -111,7 +111,9 @@ impl Canvas {
                     let outer_x = overlap(x - rx, r + rx, i as f64);
                     let inner_x = overlap(x + rx, r - rx, i as f64);
                     let alpha = outer_y * outer_x - inner_x * inner_y;
-                    if alpha <= 0. {
+                    // El recorte solo reduce la cobertura. Con canales de
+                    // ocho bits, ni un contraste de 255 cambia el redondeo.
+                    if alpha < 0.00195 {
                         continue;
                     }
                     for row in j * self.samples..(j + 1) * self.samples {

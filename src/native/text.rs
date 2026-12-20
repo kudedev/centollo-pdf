@@ -414,6 +414,8 @@ impl Fonts {
         let [a, b, c, d, ..] = mat.0;
         let tiny = a.hypot(b).max(c.hypot(d)) < 0.7;
         self.path.clear();
+        let coverage = (a * d - b * c).abs();
+        let threshold = canvas.speck_threshold();
         for item in items {
             if let Value::Num(value) = item {
                 if vertical {
@@ -486,11 +488,10 @@ impl Fonts {
                     }
                     if visible && t.mode % 4 != 3 && !g.outline.0.is_empty() {
                         if tiny && t.mode == 0 {
-                            canvas.speck(
-                                transform.map(g.center),
-                                g.area * (a * d - b * c).abs(),
-                                color,
-                            );
+                            let area = g.area * coverage;
+                            if threshold == 0. || area >= threshold {
+                                canvas.speck(transform.map(g.center), area, color);
+                            }
                         } else {
                             g.outline.append(&mut self.path, transform)?
                         }

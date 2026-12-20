@@ -47,8 +47,111 @@ enum Instr {
 pub(in crate::native) struct Batch {
     code: Vec<(usize, Instr)>,
     narrow: bool,
+    #[cfg(feature = "simd")]
+    polynomials: Option<PolynomialPairs>,
     result: Vec<Source>,
     end: usize,
+}
+// Programa de dos registros que alterna polinomios con el mismo módulo.
+// No se aplica a prefijos parciales ni a temporales observables. Se guarda
+// el par de constantes de cada paso y se evitan las cargas de instrucciones.
+#[cfg(feature = "simd")]
+struct PolynomialPairs {
+    regs: [usize; 2],
+    pairs: Vec<[f32; 2]>,
+    divisor: f32,
+}
+#[cfg(feature = "simd")]
+impl PolynomialPairs {
+    fn compile(code: &[(usize, Instr)], domain: &[[f64; 2]]) -> Option<Self> {
+        let &(a, Instr::Polynomial(b, _, _, _, m)) = code.first()? else {
+            return None;
+        };
+        if !(16..=4095).contains(&m)
+            || domain.iter().any(|d| d[1] > m as f64)
+            || a == b
+            || !code.len().is_multiple_of(2)
+        {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(code.len() / 2);
+        for pair in code.as_chunks::<2>().0 {
+            let mut k = [0.; 2];
+            for (i, &(dst, ins)) in pair.iter().enumerate() {
+                let Instr::Polynomial(x, y, z, c, d) = ins else {
+                    return None;
+                };
+                let (u, v) = if i == 0 { (a, b) } else { (b, a) };
+                if m * m + 2 * m + c >= (1 << 24)
+                    || dst != u
+                    || x != v
+                    || y != v
+                    || z != u
+                    || m != d
+                {
+                    return None;
+                }
+                k[i] = c as f32;
+            }
+            pairs.push(k);
+        }
+        Some(Self {
+            regs: [a, b],
+            pairs,
+            divisor: m as f32,
+        })
+    }
+    #[inline(always)]
+    fn eval<S: fearless_simd::Simd>(
+        &self,
+        level: S,
+        regs: &mut [[fearless_simd::f32x8<S>; LANES / 8]; REGISTERS],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        use fearless_simd::{f32x8, prelude::*};
+        let [a, b] = self.regs;
+        let d = f32x8::splat(level, self.divisor);
+        let inv = f32x8::splat(level, self.divisor.recip());
+        // Usamos restos con signo durante la evaluación. Su cuadrado y su
+        // suma dan el mismo resto al normalizar los dos registros al final.
+        // La cota m² + 2m + c < 2²⁴ mantiene exactos v, q*m y la resta.
+        // Como m >= 16, |v/m| < 2²⁰. Al sumar 1,5·2²³ la separación de
+        // f32 es uno. El error combinado del recíproco y el producto es
+        // inferior a 1/4. Tras redondear, el error de q es menor que uno
+        // incluso sin FMA. Por inducción el resto cumple |v-q*m| < m.
+        const BIAS: f32 = 12_582_912.;
+        let bias = f32x8::splat(level, BIAS);
+        let next = |x: f32x8<S>, y: f32x8<S>, c: f32| {
+            let v = y.mul_add(y, x + c);
+            let q = v.mul_add(inv, bias) - bias;
+            q.mul_add(-d, v)
+        };
+        const N: usize = 8;
+        const { assert!(LANES.is_multiple_of(8 * N)) };
+        for base in (0..LANES / 8).step_by(N) {
+            let mut x: [_; N] = regs[a][base..base + N].try_into().unwrap();
+            let mut y: [_; N] = regs[b][base..base + N].try_into().unwrap();
+            for batch in self.pairs.chunks(2048) {
+                if stop() {
+                    return Err(Error::Cancelled);
+                }
+                for &[u, v] in batch {
+                    for i in 0..N {
+                        x[i] = next(x[i], y[i], u)
+                    }
+                    for i in 0..N {
+                        y[i] = next(y[i], x[i], v)
+                    }
+                }
+            }
+            for r in x.iter_mut().chain(y.iter_mut()) {
+                *r = r.simd_lt(0.).select(*r + d, *r)
+            }
+            regs[a][base..base + N].copy_from_slice(&x);
+            regs[b][base..base + N].copy_from_slice(&y);
+        }
+        Ok(())
+    }
 }
 // Contraer productos y sumas de funciones de sombreado. Un temporal
 // puede omitirse únicamente si no lo vuelve a leer ninguna instrucción.
@@ -208,6 +311,12 @@ impl Batch {
         }
         contract(&mut code, &stack);
         Some(Self {
+            #[cfg(feature = "simd")]
+            polynomials: if narrow {
+                PolynomialPairs::compile(&code, domain)
+            } else {
+                None
+            },
             code,
             narrow,
             result: stack,
@@ -266,7 +375,13 @@ impl Batch {
                 *dst = f32x8::from_slice(level, &samples.map(|v| v as f32));
             }
         }
-        for (pc, &(dst, ref op)) in self.code.iter().enumerate() {
+        let instructions = if let Some(polynomials) = &self.polynomials {
+            polynomials.eval(level, &mut regs, stop)?;
+            &[][..]
+        } else {
+            &self.code[..]
+        };
+        for (pc, &(dst, ref op)) in instructions.iter().enumerate() {
             if pc % 4096 == 0 && stop() {
                 return Err(Error::Cancelled);
             }
@@ -394,6 +509,51 @@ mod tests {
         ];
         contract(&mut code, &[Register(2, 10)]);
         assert_eq!(code.len(), 4);
+    }
+    #[cfg(feature = "simd")]
+    #[test]
+    fn polynomial_pairs_check_bounds_tails_and_cancellation() {
+        for modulus in [17, 127, 773, 2047, 4091, 4094] {
+            let code = (0..116)
+                .map(|i| {
+                    format!(
+                        "dup dup mul {} add 3 -1 roll add {modulus} mod ",
+                        (17 * i + 5) % modulus
+                    )
+                })
+                .collect::<String>();
+            let src = format!("{{ cvi exch cvi exch {code} }}");
+            let p = Program::parse(src.as_bytes()).unwrap();
+            let b = Batch::compile(&p, &[[0., modulus as f64]; 2]).unwrap();
+            assert!(b.polynomials.is_some());
+            let mut out = [[0.; 4]; LANES];
+            for count in [1, 7, 64, LANES - 1, LANES] {
+                let input = (0..count)
+                    .map(|i| {
+                        [
+                            (i * 113 % (modulus + 1)) as f64,
+                            (modulus - i * 207 % modulus) as f64,
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                b.run(&p, &input, &mut out[..count], 2, &|| false).unwrap();
+                for (xy, sample) in input.iter().zip(out.iter()) {
+                    let mut expected = [0.; 2];
+                    p.run(xy, &mut expected).unwrap();
+                    assert_eq!(sample[..2], expected);
+                }
+            }
+            assert!(matches!(
+                b.run(&p, &[[0.; 2]], &mut out[..1], 2, &|| true),
+                Err(Error::Cancelled)
+            ));
+            let pairs = &b.code;
+            assert!(PolynomialPairs::compile(pairs, &[[0., modulus as f64 + 1.]; 2]).is_none());
+            assert!(PolynomialPairs::compile(&pairs[..pairs.len() - 1], &[[0., 1.]; 2]).is_none());
+            let mut mixed = pairs.clone();
+            mixed[3].1 = Instr::Add(0, 1);
+            assert!(PolynomialPairs::compile(&mixed, &[[0., 1.]; 2]).is_none());
+        }
     }
     #[test]
     fn equals_scalar() {

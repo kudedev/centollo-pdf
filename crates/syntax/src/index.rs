@@ -293,6 +293,43 @@ impl Index {
         if raw.len() != expected {
             return Err(Invalid("longitud de tabla"));
         }
+        // Tablas completas con generación de dos bytes. Leer los campos
+        // contiguos una sola vez. Las actualizaciones parciales conservan
+        // la precedencia de las entradas procesadas anteriormente.
+        if self.entries.is_empty()
+            && pairs.as_slice() == [0, size]
+            && matches!(widths, [1, 6, 2] | [1, 4, 2])
+        {
+            self.entries
+                .try_reserve_exact(size)
+                .map_err(|_| Limit("referencias"))?;
+            let mut append = |kind: u8, both: u64| -> Result<()> {
+                let pos = both >> 16;
+                self.entries.push(Slot::new(match kind {
+                    0 => Entry::Free,
+                    1 => Entry::Plain(
+                        usize::try_from(pos).map_err(|_| Invalid("posición"))?,
+                        both as u16,
+                    ),
+                    2 => Entry::Packed(
+                        u32::try_from(pos).map_err(|_| Invalid("ObjStm"))?,
+                        u32::from(both as u16),
+                    ),
+                    _ => return Err(Unsupported("tipo de referencia")),
+                })?);
+                Ok(())
+            };
+            if stride == 9 {
+                for &[kind, a, b, c, d, e, f, g, h] in raw.as_chunks::<9>().0 {
+                    append(kind, u64::from_be_bytes([a, b, c, d, e, f, g, h]))?;
+                }
+            } else {
+                for &[kind, a, b, c, d, e, f] in raw.as_chunks::<7>().0 {
+                    append(kind, u64::from_be_bytes([0, 0, a, b, c, d, e, f]))?;
+                }
+            }
+            return Ok(obj);
+        }
         let mut bytes = raw.chunks_exact(stride);
         for pair in pairs.chunks_exact(2) {
             let end = pair[0]

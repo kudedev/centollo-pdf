@@ -1637,3 +1637,148 @@ fn logical_arabic_and_cjk_actual_text_keep_selection_ranges() {
         assert!(text.selection(found[0].clone()).next().is_some());
     }
 }
+#[test]
+fn polygon_streams_keep_order_limits_and_fallback() {
+    // Caben varios grupos paralelos, con un token partido en el segundo flujo.
+    let mut body = "0.01 w 0.1 0.3 0.2 RG ".to_owned();
+    for _ in 0..9000 {
+        body.push_str("0.5 0.5 m 1 0.5 l 1 1 l 0.5 1 l h 3 2 0.25 0.25 re ");
+    }
+    body.push_str("S % h no es un operador\n 1 0 0 rg 7 3 1 1 re f ");
+    // Controles implícitos y explícitos. El primer operador tras un
+    // corte puede necesitar el punto final del segmento anterior.
+    for _ in 0..4800 {
+        body.push_str("2 2 m 2 2 3 2 3 2 c 3 3 3 3 v 2 3 2 3 y h ");
+    }
+    body.push('S');
+    let (a, b) = body.as_bytes().split_at(217_103);
+    let bytes = scene(&[a, b], true);
+    let render = |threads, operations| {
+        let doc = Document::from_bytes_with(
+            bytes.clone(),
+            Options {
+                threads,
+                operations,
+                cache_bytes: 0,
+                ..Default::default()
+            },
+        )?;
+        let mut r = doc.renderer();
+        Ok::<_, Error>((r.render(1, 63)?, r.stats().operations))
+    };
+    let single = render(1, 200_000).unwrap();
+    assert_eq!(single, render(8, 200_000).unwrap());
+    assert!(matches!(render(8, single.1 - 1), Err(Error::Limit(_))));
+}
+
+#[cfg(feature = "fonts")]
+#[test]
+fn label_runs_keep_text_state_and_escaped_content() {
+    let source = |name: &str| {
+        let mut text = format!("BT /{name} 2 Tf 2 0 Td (A) Tj ET\n");
+        for _ in 0..3400 {
+            text.push_str(&format!("BT /{name} 0.02 Tf 2 1 Td (ax) Tj ET BT/{name} 1 Tf .02 0 0 .02 0 1 Tm [(ab)]TJ ET\n"));
+        }
+        text.push_str(
+            "BT /F 1 Tf 3 1 Td (a\\(b\\)) Tj ET BT /G 2 Tf 5 0 Td [(y)] TJ ET BT (z) Tj ET ",
+        );
+        let (a, b) = text.as_bytes().split_at(240_003);
+        pdf(&[
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 16 8]>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/Resources<</Font<</F 4 0 R/G 5 0 R>>>>/Contents [6 0 R 7 0 R]>>".to_vec(),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec(),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Courier>>".to_vec(),
+            stream("",a),stream("",b),
+        ])
+    };
+    let render = |name, threads, operations| {
+        let doc = Document::from_bytes_with(
+            source(name),
+            Options {
+                threads,
+                operations,
+                cache_bytes: 0,
+                ..Default::default()
+            },
+        )?;
+        let mut r = doc.renderer();
+        Ok::<_, Error>((r.render(1, 60)?, r.stats().operations))
+    };
+    // Los nombres con escape usan siempre el intérprete general.
+    let ordinary = render("#46", 1, 100_000).unwrap();
+    assert_eq!(ordinary, render("F", 8, 100_000).unwrap());
+    assert_eq!(ordinary, render("F", 1, 100_000).unwrap());
+    assert!(matches!(render("F", 8, 4500), Err(Error::Limit(_))));
+}
+
+#[test]
+fn compressed_chain_checks_cycles_and_inherited_values() {
+    use std::io::Write;
+    fn chain(repeat: bool, width: usize) -> Vec<u8> {
+        let pages = 4200;
+        let mut header = String::new();
+        let mut content = String::new();
+        for i in 0..pages {
+            let branch = 2 + 2 * i;
+            let leaf = branch + 1;
+            let next = if repeat && i == 4100 { 6 } else { branch + 2 };
+            let kids = if i + 1 == pages {
+                format!("{leaf} 0 R")
+            } else {
+                format!("{leaf} 0 R {next} 0 R")
+            };
+            let extra = match i {
+                0 => "/MediaBox [0 0 30 80]",
+                4040 => "/Rotate 90",
+                4170 => "/Title (optional) /MediaBox [0 0 20 70]",
+                _ => "",
+            };
+            header.push_str(&format!("{branch} {} ", content.len()));
+            content.push_str(&format!(
+                "<</Type/Pages/Count {}/Kids[{kids}]{extra}>>\n",
+                pages - i
+            ));
+            header.push_str(&format!("{leaf} {} ", content.len()));
+            content.push_str(&format!("<</Type/Page/Parent {branch} 0 R>>\n"));
+        }
+        let block = 2 + 2 * pages;
+        let table = block + 1;
+        let mut doc = b"%PDF-1.7\n".to_vec();
+        let catalog = doc.len();
+        writeln!(doc, "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj").unwrap();
+        let start = doc.len();
+        writeln!(doc,"{block} 0 obj\n<</Type/ObjStm/N {}/First {}/Length {}>>\nstream\n{header}{content}\nendstream\nendobj",2*pages,header.len(),content.len()+header.len()).unwrap();
+        let pos = doc.len();
+        writeln!(
+            doc,
+            "{table} 0 obj\n<</Type/XRef/Size {}/Root 1 0 R/W [1 {width} 2]/Length {}>>\nstream",
+            table + 1,
+            (table + 1) * (width + 3)
+        )
+        .unwrap();
+        let mut entry = |kind: u8, p: usize, g: u16| {
+            doc.push(kind);
+            doc.extend(&(p as u64).to_be_bytes()[8 - width..]);
+            doc.extend(g.to_be_bytes());
+        };
+        entry(0, 0, 65535);
+        entry(1, catalog, 0);
+        for n in 0..2 * pages {
+            entry(2, block, n as u16)
+        }
+        entry(1, start, 0);
+        entry(1, pos, 0);
+        writeln!(doc, "\nendstream\nendobj\nstartxref\n{pos}\n%%EOF").unwrap();
+        doc
+    }
+    for width in [4, 5, 6] {
+        let doc = Document::from_bytes(chain(false, width)).unwrap();
+        assert_eq!(doc.page_size(4130).unwrap(), [80., 30.]);
+        assert_eq!(doc.page_size(12).unwrap(), [30., 80.]);
+        assert_eq!(doc.page_size(4200).unwrap(), [70., 20.]);
+        let bad = Document::from_bytes(chain(true, width)).unwrap();
+        assert!(bad.page_size(4200).is_err());
+        assert!(bad.page_size(1).is_err());
+    }
+}

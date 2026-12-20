@@ -570,6 +570,15 @@ impl Canvas {
         }
         Ok(())
     }
+    /// Área por debajo de la cual `speck` no puede tocar píxeles ni
+    /// cambiar el estado de una superficie ya materializada.
+    pub fn speck_threshold(&self) -> f64 {
+        if self.pending.is_none() && self.runs.is_none() && !self.flat && self.simple() {
+            0.00195
+        } else {
+            0.
+        }
+    }
     /// Depositar tinta de una forma cuya caja es menor que un píxel.
     pub fn speck(&mut self, [x, y]: Point, area: f64, ink: Ink) {
         if x < 0. || y < 0. || x >= self.width as f64 || y >= self.height as f64 || area <= 0. {

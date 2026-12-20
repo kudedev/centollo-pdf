@@ -1,5 +1,46 @@
 # Centollo PDF 1.0.0 en Linux
 
+## Abismo, Enigma e Infinito
+
+[Resumen](lectura-1.0/prioridades/resumen.csv) · [Sesiones](lectura-1.0/prioridades/sesiones.csv) · [Diferencias](lectura-1.0/prioridades/cambios.csv) · [Rondas](lectura-1.0/prioridades/tandas.csv) · [Latencias](lectura-1.0/prioridades/latencias.csv) · [Funciones](lectura-1.0/prioridades/funciones.csv) · [Huellas](lectura-1.0/prioridades/huellas.txt)
+
+La versión portátil tarda **7,3230 s** frente a los **8,6655 s** del commit `775d4ef`. La duración del proceso baja un 15,49 %, el dibujo un 17,91 % y el tiempo de CPU un 19,79 %. De las 15 sesiones, mejora en 8 por tiempo total y en 9 por tiempo de dibujo. Las seis tandas individuales quedan entre 7,242 y 7,422 s. El perfil local para el i9-14900K tarda 7,1125 s.
+
+| Medida | Commit `775d4ef` | Portátil | Local para i9-14900K |
+| --- | ---: | ---: | ---: |
+| Proceso completo | 8,6655 s | 7,3230 s | 7,1125 s |
+| Dibujo | 7,287 s | 5,981 s | 5,785 s |
+| CPU | 94,761 s | 76,008 s | 74,041 s |
+| Máximo RSS | 147,1 MiB | 146,4 MiB | 146,3 MiB |
+| Fidelidad | 99,36 % | 99,36 % | 99,36 % |
+| Conformidad | 33/33 | 33/33 | 33/33 |
+| Desplazamiento | 2,705 ms | 2,835 ms | 2,635 ms |
+| Zoom a 4.000 px | 26,560 ms | 26,990 ms | 25,715 ms |
+| Interactividad | 84,15 % | 86,05 % | 87,27 % |
+
+| Dibujo | Commit | Portátil | Local | Ahorro portátil |
+| --- | ---: | ---: | ---: | ---: |
+| Abismo | 1,305 s | 0,894 s | 0,863 s | 31,52 % |
+| Enigma | 1,146 s | 0,521 s | 0,533 s | 54,50 % |
+| Infinito · 1 | 0,117 s | 0,118 s | 0,109 s | -0,28 % |
+| Infinito · 982.335 | 0,437 s | 0,291 s | 0,288 s | 33,22 % |
+| Infinito · 999.999 | 0,415 s | 0,267 s | 0,268 s | 35,81 % |
+
+El tiempo de dibujo de Infinito incluye la localización de la página después de abrir el archivo. En la página 999.999 el proceso completo baja de 597,5 a 438,0 ms. La CPU de Abismo sube de 2,451 a 2,498 s. En el recorrido de interactividad el zoom a 4.000 px sube de 26,560 a 26,990 ms en la versión portátil. La mayor mejora se aprecia al mostrar la página gigante, que pasa de 1.310,35 a 888,31 ms. La instantánea sellada de Gigapixel sigue necesitando unos 2,5 GiB de memoria del sistema adicionales al RSS del proceso.
+
+Se repitieron los seis órdenes de los tres ejecutables de Centollo 1.0.0 con PDF Arena `e1f43df`, semilla `836952754`, en Linux x86-64 sobre el mismo Intel Core i9-14900K y Rust 1.97.0. Las columnas internas `v2`, `base` y `nuevo` identifican el commit `775d4ef`, la nueva compilación portátil y la compilación local con PGO, ThinLTO y CPU nativa. El entrenamiento usó las mismas familias de escenas, semilla `612009284` y una imagen adicional de 12.000 × 12.000 píxeles. Se mantuvo el perfil PGO del primer candidato durante la mejora posterior de las curvas. El total suma las medianas de cada sesión. El máximo RSS corresponde al mayor valor observado.
+
+Los tres binarios producen imágenes idénticas en las 15 sesiones y los recorridos de interactividad. La fidelidad usa las ocho referencias independientes de Arena. Se comprobaron también [otros tamaños](lectura-1.0/prioridades/tamanos.csv) y [otra semilla](lectura-1.0/prioridades/semilla.csv) entre el commit y la nueva compilación portátil. Los cambios se explican en la [guía de rendimiento](../docs/rendimiento.md#flujos-de-dibujo-e-índices-grandes).
+
+Los dos avisos del umbral del 5 % corresponden a la página 2 de Babel con zoom. En Arena, el dibujo subió de 77,983 a 86,975 ms y el proceso de 76,5 a 84,5 ms. La diferencia no se reprodujo al aislar esa página. En 48 pares con orden alterno, las medianas de dibujo fueron 62,930 y 62,705 ms. La versión portátil ganó 23 pares y la mediana de las diferencias por pareja fue de +0,083 ms. En 16 pares de Ovillo el dibujo bajó de 400,997 a 371,548 ms. Abismo alcanzó 920,433 ms en seis pares adicionales, por lo que su margen frente al objetivo de 900 ms sigue siendo pequeño.
+
+[Avisos de regresión](lectura-1.0/prioridades/alertas.txt) · [Comprobaciones por parejas](lectura-1.0/prioridades/pares.csv)
+
+```sh
+csv=arena/lectura-1.0/prioridades/sesiones.csv
+python3 -B checks/regressions.py "$csv" "$csv" --before 775d4ef --after Portátil
+```
+
 ## Imágenes grandes y navegación
 
 [Resumen](lectura-1.0/flujo/resumen.csv) · [Sesiones](lectura-1.0/flujo/sesiones.csv) · [Cambios de dibujo](lectura-1.0/flujo/cambios.csv) · [Tandas](lectura-1.0/flujo/tandas.csv) · [Latencias](lectura-1.0/flujo/latencias.csv) · [Funciones](lectura-1.0/flujo/funciones.csv) · [Huellas](lectura-1.0/flujo/huellas.txt)

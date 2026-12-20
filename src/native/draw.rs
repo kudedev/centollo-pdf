@@ -2,9 +2,12 @@ mod annotations;
 mod colors;
 pub(super) mod forms;
 mod geometry;
+#[cfg(feature = "fonts")]
+mod labels;
 mod layers;
 pub(super) mod list;
 mod patterns;
+mod segments;
 #[cfg(feature = "fonts")]
 mod type3;
 use super::{Document, Error, Result, Stats, filters, images, pages::Page};
@@ -277,6 +280,7 @@ impl Draw<'_> {
     ) -> Result<usize> {
         let mut cur = Cursor::new(bytes);
         let mut after_fill = false;
+        let mut attempt_lines = 0;
         let mut attempt = 0;
         loop {
             if after_fill
@@ -372,7 +376,21 @@ impl Draw<'_> {
                     self.operator(word, args, res)?;
                 }
                 after_fill = matches!(word, b"f" | b"F");
-                args.clear()
+                args.clear();
+                if matches!(word, b"h" | b"re")
+                    && cur.rest().len() >= 192 << 10
+                    && cur.pos >= attempt_lines
+                {
+                    let read = self.segments(cur.rest())?;
+                    cur.pos += read;
+                    if read == 0 {
+                        attempt_lines = cur.pos + (128 << 10)
+                    }
+                }
+                #[cfg(feature = "fonts")]
+                if word == b"ET" && cur.rest().len() >= 4096 {
+                    cur.pos += self.labels(cur.rest(), res)?;
+                }
             }
         }
     }

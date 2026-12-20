@@ -66,6 +66,41 @@ impl Tree {
             compact: None,
         }
     }
+    // Consumir una secuencia de ramas binarias con hoja inicial y
+    // atributos constantes. Cada hijo se comprueba antes de seguir.
+    fn chain(&mut self, doc: &Document, n: usize) -> Result<()> {
+        let Some(map) = &self.compact else {
+            return Ok(());
+        };
+        let todo = self.todo.len();
+        let Some((id, inherited)) = self.todo.last_mut() else {
+            return Ok(());
+        };
+        if id.1 != 0 {
+            return Ok(());
+        }
+        let capacity = map.nodes.len();
+        while self.leaves.len() < n {
+            let Some(&[first, second]) = map.nodes.get(id.0 as usize) else {
+                break;
+            };
+            if second & (PAIR | ATTRS) != PAIR
+                || !matches!(map.nodes.get(first as usize), Some([_, u32::MAX]))
+            {
+                break;
+            }
+            if todo + self.seen.count + 2 > doc.0.options.objects {
+                return Err(Invalid("hijos de páginas").into());
+            }
+            let child = Id(first, 0);
+            if !self.seen.insert(*id, capacity) || !self.seen.insert(child, capacity) {
+                return Err(Invalid("árbol de páginas").into());
+            }
+            *id = Id(second ^ PAIR, 0);
+            self.leaves.push((child, inherited.clone()));
+        }
+        Ok(())
+    }
     fn advance(&mut self, doc: &Document) -> Result<()> {
         let (id, mut inherited) = self.todo.pop().ok_or(Invalid("recuento de páginas"))?;
         if !self.seen.insert(id, doc.0.index.capacity()) {
@@ -166,6 +201,13 @@ impl Tree {
             self.compact = Some(Compact::build(doc)?)
         }
         while self.leaves.len() < n {
+            if let Err(e) = self.chain(doc, n) {
+                self.failed = true;
+                return Err(e);
+            }
+            if self.leaves.len() == n {
+                break;
+            }
             if let Err(e) = self.advance(doc) {
                 self.failed = true;
                 return Err(e);
@@ -334,6 +376,10 @@ fn links(mut c: centollo_syntax::Cursor<'_>) -> Option<[u32; 2]> {
             b"Count" => {
                 number(&mut c)?;
             }
+            // No construir el diccionario de un posible marcador aquí.
+            // Una referencia desde el árbol siempre pasa por doc.object
+            // si no tiene una entrada en el índice compacto.
+            b"Title" | b"Prev" | b"Next" | b"Dest" => return Some([0, 0]),
             _ => return None,
         }
     }
@@ -366,14 +412,17 @@ impl Compact {
         let lock = Mutex::new(&mut map);
         let quota = crate::workers::Workers::reserve(doc.0.options.threads.clamp(1, 20));
         let tasks = quota.0;
+        // Los flujos pueden contener cantidades de objetos muy distintas.
+        // Cada trabajador pide otro bloque cuando acaba el suyo.
+        let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| -> Result<()> {
             let mut workers = vec![];
-            let scan = |chunk: &[u32]| -> Result<()> {
+            let scan = || -> Result<()> {
                 let mut nodes = Vec::new();
                 let mut scratch = vec![0; 64 << 10];
                 let mut children = Vec::new();
                 let mut attrs = std::collections::HashMap::new();
-                for &block in chunk {
+                while let Some(&block) = blocks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     nodes.clear();
                     children.clear();
                     attrs.clear();
@@ -383,8 +432,10 @@ impl Compact {
                                 &mut scratch,
                                 |out, offset| doc.0.bytes.read_exact_at(out, offset),
                                 |id, mut cursor| {
-                                    if let Some([a,b])=links(cursor){
-                                        nodes.push((id,a,b));
+                                    if let Some([a,b])=links(cursor) {
+                                        if b!=0 {
+                                            nodes.push((id,a,b));
+                                        }
                                         return;
                                     }
                                     let Ok(value)=cursor.value() else{return};
@@ -460,12 +511,10 @@ impl Compact {
                 }
                 Ok(())
             };
-            let mut chunks = blocks.chunks(blocks.len().div_ceil(tasks));
-            let head = chunks.next().ok_or(Error::Render)?;
-            for chunk in chunks {
-                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || scan(chunk))?);
+            for _ in 1..tasks.min(blocks.len()) {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, scan)?);
             }
-            scan(head)?;
+            scan()?;
             for w in workers {
                 w.join().map_err(|_| Error::Render)??
             }
