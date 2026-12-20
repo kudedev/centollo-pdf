@@ -2,8 +2,9 @@
 //!
 //! The decoder relies only on zlib's documented C API, as exported by
 //! libz-rs-sys, so any compatible zlib-rs 0.6 release can be used.
+mod pipeline;
 mod segments;
-pub use segments::{Part, append_stream, dense_at, parallel, parallel_at};
+pub use segments::{Part, append_stream, dense_at, parallel, parallel_at, pipeline_at};
 
 mod c_api;
 pub use c_api::Decoder;

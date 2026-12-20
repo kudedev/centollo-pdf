@@ -1,6 +1,6 @@
 # Centollo PDF en PDF Arena
 
-[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
+[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/flujo/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
 
 ## Motor nativo
 

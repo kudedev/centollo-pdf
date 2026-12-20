@@ -362,9 +362,13 @@ impl Canvas {
         {
             return Err(Limit);
         }
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(n).map_err(|_| Limit)?;
         let runs = Runs::new(width, height, samples, limit - n * 3);
+        // En modo diferido se resuelven todas las subfilas de una línea
+        // en el mismo espacio temporal. La salida solo necesita una copia.
+        // Si hay composición, materialize amplía al tamaño ya presupuestado.
+        let mut pixels = Vec::new();
+        let initial = if runs.is_some() { width * height } else { n };
+        pixels.try_reserve_exact(initial).map_err(|_| Limit)?;
         if runs.is_none() {
             pixels.resize(n, [255; 3]);
         }

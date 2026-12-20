@@ -267,6 +267,21 @@ impl Canvas {
 mod tests {
     use super::*;
     #[test]
+    fn deferred_storage_grows_only_when_subrows_are_needed() {
+        let (w, h) = (700, 301);
+        let mut canvas = Canvas::new(w, h, 4, 16 << 20).unwrap();
+        assert!(canvas.runs.is_some());
+        assert!(canvas.pixels.capacity() >= w * h && canvas.pixels.capacity() < w * h * 4);
+        canvas.paint_interval(0, [0., 1.], [0, 0, 0]);
+        canvas.materialize();
+        assert_eq!(canvas.pixels.len(), w * h * 4);
+        assert_eq!(canvas.pixels[0], [0; 3]);
+        assert_eq!(canvas.pixels[w], [255; 3]);
+        assert_eq!(canvas.finish()[0], [191; 3]);
+        assert!(Canvas::new(w, h, 4, w * h * 12 - 1).is_err());
+    }
+
+    #[test]
     fn bands_match_eager_rows_with_odd_width_clips_and_fallback() {
         let draw = |budget, threads, mode| {
             let mut canvas = Canvas::new(709, 573, 4, budget).unwrap();

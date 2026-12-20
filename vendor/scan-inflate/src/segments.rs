@@ -215,6 +215,12 @@ impl Part {
             *p = i as u8;
         }
         let count = self.decode(data, &history)?;
+        // Both histories produce exactly the same number of symbols.
+        // Leave enough slack for the decoder to finish the boundary read.
+        let need = (count + 512).min(self.bytes.len());
+        if self.other.len() < need {
+            self.other.resize(need, 0);
+        }
         std::mem::swap(&mut self.bytes, &mut self.other);
         for (i, p) in history.iter_mut().enumerate() {
             *p = 1 + (i >> 8) as u8;
@@ -224,7 +230,7 @@ impl Part {
         std::mem::swap(&mut self.bytes, &mut self.other);
         (count == second).then_some(count)
     }
-    fn repair(&mut self) {
+    pub(super) fn repair(&mut self) {
         if self.start != 16 {
             patch(
                 &mut self.bytes[..self.len - WINDOW],
@@ -259,7 +265,15 @@ pub fn parallel(
     run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
     mut consume: impl FnMut(usize, &[Part]) -> Option<()>,
 ) -> Option<Vec<(usize, Decoder)>> {
-    decode_batches(data, expected, true, threads, None, run, &mut consume)
+    decode_batches(
+        data,
+        expected,
+        true,
+        threads,
+        None,
+        Some(&run),
+        &mut consume,
+    )
 }
 
 /// Decode a large content stream with unknown uncompressed length. The
@@ -279,16 +293,24 @@ pub fn append_stream(
     // Cover the full fivefold estimate even at the 128 MiB input cap.
     let limit = estimate.max(512 * MIB);
     output.try_reserve_exact(estimate).ok()?;
-    let result = decode_batches(data, estimate, false, threads, None, run, |_, parts| {
-        for p in parts {
-            if output.len() - saved + p.len > limit {
-                return None;
+    let result = decode_batches(
+        data,
+        estimate,
+        false,
+        threads,
+        None,
+        Some(&run),
+        |_, parts| {
+            for p in parts {
+                if output.len() - saved + p.len > limit {
+                    return None;
+                }
+                output.try_reserve(p.len).ok()?;
+                output.extend_from_slice(p.bytes());
             }
-            output.try_reserve(p.len).ok()?;
-            output.extend_from_slice(p.bytes());
-        }
-        Some(())
-    });
+            Some(())
+        },
+    );
     if result.is_none() {
         output.truncate(saved);
         output.shrink_to_fit();
@@ -311,7 +333,15 @@ pub fn parallel_at(
     run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
     consume: impl FnMut(usize, &[Part]) -> Option<()>,
 ) -> Option<Vec<(usize, Decoder)>> {
-    decode_batches(data, expected, true, threads, Some(read_at), run, consume)
+    decode_batches(
+        data,
+        expected,
+        true,
+        threads,
+        Some(read_at),
+        Some(&run),
+        consume,
+    )
 }
 
 /// Read a dense Flate stream of unknown decoded length from an immutable
@@ -335,7 +365,7 @@ pub fn dense_at(
         false,
         threads,
         Some(read_at),
-        run,
+        Some(&run),
         |_, parts| {
             for p in parts {
                 let end = output.len().checked_add(p.len)?;
@@ -354,13 +384,27 @@ pub fn dense_at(
     Some(output)
 }
 
+/// As in parallel_at, but uses its own scoped workers (including the
+/// caller in the thread budget). Output is provisional until the trailer
+/// passes. Consume one part at a time without spawning further workers.
+pub fn pipeline_at(
+    data: &[u8],
+    expected: usize,
+    threads: usize,
+    read_at: ReadAt<'_>,
+    consume: impl FnMut(usize, &[Part]) -> Option<()>,
+) -> Option<Vec<(usize, Decoder)>> {
+    decode_batches(data, expected, true, threads, Some(read_at), None, consume)
+}
+
+type Runner<'a> = &'a dyn Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync));
 fn decode_batches(
     data: &[u8],
     expected: usize,
     exact: bool,
     threads: usize,
     read_at: Option<ReadAt<'_>>,
-    run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
+    run: Option<Runner<'_>>,
     mut consume: impl FnMut(usize, &[Part]) -> Option<()>,
 ) -> Option<Vec<(usize, Decoder)>> {
     // Short, size-checked streams (e.g. dense cross-reference tables)
@@ -369,7 +413,13 @@ fn decode_batches(
     let small = dense || exact && expected <= 64 * MIB;
     let per_lane = if small { 2 * MIB } else { 24 * MIB };
     let lanes = threads
-        .min(if dense { 16 } else { 21 })
+        .min(if dense {
+            16
+        } else if run.is_none() {
+            22
+        } else {
+            21
+        })
         .min(expected.div_ceil(per_lane).max(4));
     // Scale down large image buffers as more lanes share the working
     // set. Keep enough data per segment to stay within the 5120 limit.
@@ -409,11 +459,13 @@ fn decode_batches(
     }
     let mut parts = Vec::with_capacity(lanes);
     for _ in 0..lanes {
-        let buffer = || {
+        let buffer = |primary| {
             let span = 2 * target + if exact && !small { 128 * KIB } else { 0 };
             let mut buf = Vec::new();
             buf.try_reserve_exact(span).ok()?;
-            buf.resize(span, 0);
+            if primary {
+                buf.resize(span, 0);
+            }
             Some(buf)
         };
         let mut history = vec![0; 65536];
@@ -421,8 +473,8 @@ fn decode_batches(
             *x = i as u8;
         }
         parts.push(Part {
-            bytes: buffer()?,
-            other: buffer()?,
+            bytes: buffer(true)?,
+            other: buffer(false)?,
             history,
             ..Default::default()
         });
@@ -435,41 +487,38 @@ fn decode_batches(
     let mut next = interval;
     let mut points = Vec::new();
     let offset = |index: usize| (data.len() as u64 * index as u64 / count as u64) as usize;
-    for first in (0..count).step_by(lanes) {
-        let n = lanes.min(count - first);
-        let batch = &mut parts[..n];
-        // A lane can inflate immediately after its own read. Require exact
-        // adjacency in absolute bit positions, including between batches.
-        run(batch, &|i, p| {
-            let at = first + i;
-            let mut window = std::mem::take(&mut p.window);
-            p.len = p
-                .expand_range(
-                    data,
-                    offset(at)..offset(at + 1),
-                    read_at,
-                    &mut window,
-                    (64 << 20) / lanes,
-                )
-                .unwrap_or(0);
-            p.window = window;
-        });
-        for part in batch.iter_mut() {
-            if part.len < WINDOW || bit != part.start {
-                return None;
-            }
-            bit = part.end;
-            part.history[256..256 + WINDOW].copy_from_slice(&prev);
-            if part.start != 16 {
-                patch(
-                    &mut part.bytes[part.len - WINDOW..part.len],
-                    &part.other[part.len - WINDOW..part.len],
-                    &part.history,
-                );
-            }
-            prev.copy_from_slice(&part.bytes[part.len - WINDOW..part.len]);
+    let expand = |at: usize, p: &mut Part| {
+        let mut window = std::mem::take(&mut p.window);
+        p.len = p
+            .expand_range(
+                data,
+                offset(at)..offset(at + 1),
+                read_at,
+                &mut window,
+                (64 << 20) / lanes,
+            )
+            .unwrap_or(0);
+        p.window = window;
+    };
+    // These two operations are ordered in both scheduling strategies.
+    let mut connect = |part: &mut Part| {
+        if part.len < WINDOW || bit != part.start {
+            return None;
         }
-        run(batch, &|_, p| p.repair());
+        bit = part.end;
+        part.history[256..256 + WINDOW].copy_from_slice(&prev);
+        if part.start != 16 {
+            patch(
+                &mut part.bytes[part.len - WINDOW..part.len],
+                &part.other[part.len - WINDOW..part.len],
+                &part.history,
+            );
+        }
+        prev.copy_from_slice(&part.bytes[part.len - WINDOW..part.len]);
+
+        Some(())
+    };
+    let mut emit = |batch: &[Part]| {
         let base = done;
         for part in batch.iter() {
             let end = done.checked_add(part.len)?;
@@ -486,7 +535,21 @@ fn decode_batches(
             }
             done = end;
         }
-        consume(base, batch)?;
+
+        consume(base, batch)
+    };
+    if let Some(run) = run {
+        for first in (0..count).step_by(lanes) {
+            let batch = &mut parts[..lanes.min(count - first)];
+            run(batch, &|i, p| expand(first + i, p));
+            for p in batch.iter_mut() {
+                connect(p)?;
+            }
+            run(batch, &|_, p| p.repair());
+            emit(batch)?;
+        }
+    } else {
+        super::pipeline::run(parts, count, threads, expand, connect, emit)?;
     }
     ((!exact || done == expected) && checksum.to_be_bytes() == data[data.len() - 4..])
         .then_some(points)
@@ -641,7 +704,37 @@ mod tests {
             .is_none()
         );
         assert_eq!(other.len(), points.len());
-        let points = points.into_iter().chain(other);
+        let read = |offset: usize, dst: &mut [u8]| {
+            dst.copy_from_slice(&encoded[offset..offset + dst.len()]);
+            Some(())
+        };
+        let mut cursor = 0;
+        let piped = pipeline_at(encoded, input.len(), 4, &read, |base, parts| {
+            assert_eq!(parts.len(), 1);
+            assert_eq!(base, cursor);
+            cursor += parts[0].len;
+            assert!(parts[0].bytes() == &input[base..cursor]);
+            Some(())
+        })
+        .expect("ordered pipeline");
+        assert_eq!(cursor, input.len());
+        assert_eq!(piped.len(), points.len());
+        let mut delivered = 0;
+        assert!(
+            pipeline_at(encoded, input.len(), 4, &read, |_, _| {
+                delivered += 1;
+                (delivered < 3).then_some(())
+            })
+            .is_none()
+        );
+        assert_eq!(delivered, 3);
+        assert!(
+            pipeline_at(encoded, input.len(), 4, &|_, _| None, |_, _| panic!(
+                "missing read"
+            ))
+            .is_none()
+        );
+        let points = points.into_iter().chain(other).chain(piped);
         for (base, decoder) in points {
             let mut out = vec![0; 65537.min(input.len() - base)];
             let (n, _) = decoder
@@ -669,6 +762,19 @@ mod tests {
         assert!(content[saved..] == input);
         content.truncate(saved);
         *encoded.last_mut().unwrap() ^= 1;
+        assert!(
+            pipeline_at(
+                encoded,
+                input.len(),
+                4,
+                &|offset, dst| {
+                    dst.copy_from_slice(&encoded[offset..offset + dst.len()]);
+                    Some(())
+                },
+                |_, _| Some(())
+            )
+            .is_none()
+        );
         assert!(append_stream(&mut content, encoded, 4, serial).is_none());
         assert_eq!(content, b"previous stream ");
         assert!(parallel(encoded, input.len(), 4, serial, |_, _| Some(())).is_none());

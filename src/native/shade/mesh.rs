@@ -65,12 +65,19 @@ impl<'a> Target<'a> {
         let [i, j] = c.p;
         let w = self.width;
         let h = self.height;
-        let l = ((x.min(u).min(i) - 0.5).ceil() as usize).min(w);
+        // El centro de la primera muestra está en k + 0,5. Al acotar
+        // antes del incremento evitamos desbordamientos incluso fuera de la vista.
+        let first = |v: f64, limit: usize| {
+            let at = v - 0.5;
+            let col = (at as usize).min(limit);
+            col + usize::from(col < limit && at > col as f64)
+        };
+        let l = first(x.min(u).min(i), w);
         let r = ((x.max(u).max(i) + 0.5) as usize).min(w);
         if l >= r {
             return Ok(());
         }
-        let t = ((y.min(v).min(j) - 0.5).ceil() as usize).min(h);
+        let t = first(y.min(v).min(j), h);
         let bottom = ((y.max(v).max(j) + 0.5) as usize).min(h);
         if t >= bottom {
             return Ok(());
@@ -265,6 +272,40 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipped_bounds_include_centres_on_and_around_half_pixels() {
+        let coords = [
+            -4.,
+            -0.5,
+            0.,
+            0.5f64.next_down(),
+            0.5,
+            0.5f64.next_up(),
+            1.5,
+            2.1,
+            3.5,
+            4.,
+            5.,
+        ];
+        let vertex = |x, y| Vertex {
+            p: [x, y],
+            c: [255.; 3],
+        };
+        for x in coords {
+            for y in coords {
+                let mut out = [[0; 4]; 16];
+                let budget = AtomicU64::new(1024);
+                let mut target = Target::new(&mut out, 4, &budget);
+                target
+                    .triangle([vertex(x, y), vertex(5., y), vertex(x, 5.)])
+                    .unwrap();
+                let width = 4 - ((x - 0.5).ceil() as usize).min(4);
+                let height = 4 - ((y - 0.5).ceil() as usize).min(4);
+                assert_eq!(target.work, (width * height) as u64);
+            }
+        }
+    }
+
     #[test]
     fn folded_grid_preserves_order_and_checks_cancel() {
         let n = 512;

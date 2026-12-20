@@ -35,7 +35,10 @@ pub(super) fn preview(
     if threads < 4 || encoded.len() > expected {
         return None;
     }
-    let mut rows = Rows::new([w, h, tw, th], threads)?;
+    // Las imágenes de gran tamaño mantienen la expansión y la reparación
+    // en curso mientras el llamador reduce una sola franja, en orden.
+    let pipeline = expected >= 256 << 20 && threads >= 8 && matches!(input, Input::Object(_));
+    let mut rows = Rows::new([w, h, tw, th], if pipeline { 1 } else { threads })?;
     let emit = |offset: usize, parts: &[Part]| {
         if cancelled() {
             return None;
@@ -48,30 +51,29 @@ pub(super) fn preview(
         rows.push(offset, data)
     };
     #[cfg(all(feature = "mapped", any(target_os = "linux", target_os = "macos")))]
-    if let crate::source::Bytes::Mapped(_, file) = &*doc.0.bytes
-        && let Input::Object(range) = input
+    let mapped = matches!(&*doc.0.bytes, crate::source::Bytes::Mapped(..));
+    #[cfg(not(all(feature = "mapped", any(target_os = "linux", target_os = "macos"))))]
+    let mapped = false;
+    let points = if let Input::Object(range) = input
+        && (pipeline || mapped)
     {
-        use std::os::unix::fs::FileExt;
-        let points = scan_inflate::parallel_at(
-            encoded,
-            expected,
-            threads,
-            &|offset, buf| {
-                if cancelled() {
-                    return None;
-                }
-                file.read_exact_at(buf, (range.start + offset) as u64).ok()
-            },
-            filters::run,
-            emit,
-        )?;
-        if rows.next != th {
-            return None;
+        let read = |offset: usize, buf: &mut [u8]| {
+            if cancelled() {
+                return None;
+            }
+            doc.0
+                .bytes
+                .read_exact_at(buf, (range.start + offset) as u64)
+                .ok()
+        };
+        if pipeline {
+            scan_inflate::pipeline_at(encoded, expected, threads, &read, emit)
+        } else {
+            scan_inflate::parallel_at(encoded, expected, threads, &read, filters::run, emit)
         }
-        cache.save_scan(input, [w, h], points, opts.cache_bytes / 3);
-        return Some(rows.image);
-    }
-    let points = scan_inflate::parallel(encoded, expected, threads, filters::run, emit)?;
+    } else {
+        scan_inflate::parallel(encoded, expected, threads, filters::run, emit)
+    }?;
     if rows.next != th {
         return None;
     }
