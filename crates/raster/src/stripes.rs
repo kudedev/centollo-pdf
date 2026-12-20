@@ -118,7 +118,12 @@ impl Canvas {
                     unreachable!()
                 };
                 let active = &mut edge[..high - low];
-                active.fill([0.; 2]);
+                // Ambas cadenas monótonas escriben en todas las subfilas
+                // entre sus extremos. Solo hay que limpiar la parte exterior.
+                let lo = first_sample(p.points[0][1] * s as f64).clamp(low, high);
+                let hi = first_sample(p.points[p.turn - 1][1] * s as f64).clamp(low, high);
+                active[..lo - low].fill([0.; 2]);
+                active[hi - low..].fill([0.; 2]);
                 p.edges(active, low, first, s);
                 let mut next = low;
                 let top = low;
@@ -200,10 +205,16 @@ impl Canvas {
                 let (r, t) = stripes.next().unwrap();
                 let draw = &draw;
                 let starts = &starts;
+                let mut jobs = Vec::new();
                 for (j, (r, t)) in stripes.enumerate() {
-                    scope.spawn(move || draw(y + (j + 1) * step, r, t, starts, None));
+                    jobs.push(scope.spawn(move || draw(y + (j + 1) * step, r, t, starts, None)));
                 }
                 draw(y, r, t, starts, None);
+                for job in jobs {
+                    if let Err(e) = job.join() {
+                        std::panic::resume_unwind(e);
+                    }
+                }
             });
         }
         ink = layers.last().unwrap().ink;

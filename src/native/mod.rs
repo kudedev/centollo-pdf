@@ -16,7 +16,9 @@ pub use interactive::{Annotation, Bookmark, Destination, PageRef};
 mod optional;
 pub use optional::{Layer, LayerId};
 mod pages;
+mod repair;
 mod shade;
+mod shared;
 mod tiles;
 pub use tiles::{Direction, Request, Tile, Viewport};
 #[cfg(feature = "fonts")]
@@ -138,8 +140,24 @@ struct Inner {
     groups: std::sync::OnceLock<optional::Groups>,
 }
 #[derive(Clone)]
-pub struct Document(Arc<Inner>, Arc<std::collections::BTreeMap<Id, bool>>);
+pub struct Document(
+    Arc<Inner>,
+    Arc<std::collections::BTreeMap<Id, bool>>,
+    Arc<shared::Shared>,
+);
 impl Document {
+    /// Abre una instantánea compartida sin copiarla. El propietario debe
+    /// devolver siempre los mismos bytes durante la vida del documento.
+    pub fn from_snapshot(
+        source: impl AsRef<[u8]> + Send + Sync + 'static,
+        options: Options,
+    ) -> Result<Self> {
+        if source.as_ref().len() as u64 > options.file_bytes.min(MAX_FILE) {
+            return Err(Error::TooLarge);
+        }
+        Self::load(Arc::new(Bytes::Shared(Box::new(source))), options)
+    }
+
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::from_bytes_with(bytes, Options::default())
     }
@@ -159,7 +177,43 @@ impl Document {
         )
     }
     fn load(bytes: Arc<Bytes>, options: Options) -> Result<Self> {
-        let index = Index::open(&bytes, filters::decode, options.objects)?;
+        let index = Index::open_with(
+            &bytes,
+            filters::decode,
+            options.objects,
+            |d, src, limit, _expected| {
+                #[cfg(feature = "flate")]
+                if _expected >= 16 << 20
+                    && _expected <= options.surface_bytes / 2
+                    && options.threads >= 4
+                    && filters::flate_only(d)
+                    && d.opt("F").is_none()
+                {
+                    let quota = crate::workers::Workers::reserve(
+                        options.threads.min(options.surface_bytes / (6 << 20)),
+                    );
+                    let mut out = Vec::new();
+                    if out.try_reserve_exact(_expected).is_ok()
+                        && scan_inflate::parallel(
+                            src,
+                            _expected,
+                            quota.0,
+                            filters::run,
+                            |_, parts| {
+                                for part in parts {
+                                    out.extend_from_slice(part.bytes())
+                                }
+                                Some(())
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Ok(out);
+                    }
+                }
+                filters::decode(d, src, limit)
+            },
+        )?;
         let root = index.get(&bytes, index.root)?;
         let root = root.value.dict()?.req("Pages")?.id()?;
         let tree = index.get(&bytes, root)?;
@@ -178,6 +232,7 @@ impl Document {
                 tree: Mutex::new(pages::Tree::new(root, count)),
                 groups: Default::default(),
             }),
+            Default::default(),
             Default::default(),
         ))
     }
@@ -356,6 +411,8 @@ pub struct Region {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub cache_hits: u64,
+    /// Imágenes reutilizadas de otra caché de la misma revisión.
+    pub shared_hits: u64,
     pub layer_hits: u64,
     pub culled: u64,
     pub image_hits: u64,
@@ -479,6 +536,21 @@ impl Renderer {
             return Ok(hit.1);
         }
         let doc = &self.session.document;
+        let capacity = doc.0.options.pixel_capacity();
+        let ticket = if region.width as u64 * region.height as u64 <= (capacity / 3) as u64
+            && capacity > 0
+        {
+            match doc.2.acquire(key, &cancelled)? {
+                shared::Access::Hit(image) => {
+                    self.stats.shared_hits += 1;
+                    self.remember(key, &image, capacity);
+                    return Ok(image);
+                }
+                shared::Access::Draw(ticket) => Some(ticket),
+            }
+        } else {
+            None
+        };
         let page = doc.page(n)?;
         let Region {
             x,
@@ -504,7 +576,8 @@ impl Renderer {
             options.samples,
             options.surface_bytes,
         )?;
-        let workers = crate::workers::Workers::reserve(threads);
+        let workers =
+            crate::workers::Workers::reserve_until(threads, &cancelled).ok_or(Error::Cancelled)?;
         if cancelled() {
             return Err(Error::Cancelled);
         }
@@ -552,8 +625,14 @@ impl Renderer {
         self.stats.operations += stats.operations;
         self.stats.calculations += stats.calculations;
         self.stats.bytes_decoded += stats.bytes_decoded;
+        if let Some(ticket) = ticket {
+            ticket.publish(&image);
+        }
+        self.remember(key, &image, capacity);
+        Ok(image)
+    }
+    fn remember(&mut self, key: Key, image: &RgbImage, capacity: usize) {
         let cost = image.data.len() * 3;
-        let capacity = options.pixel_capacity();
         if cost <= capacity {
             while self.used > capacity - cost || self.cache.len() >= 1024 {
                 if let Some((_, img)) = self.cache.pop_back() {
@@ -565,6 +644,5 @@ impl Renderer {
             self.cache.push_front((key, image.clone()));
             self.used += cost
         }
-        Ok(image)
     }
 }

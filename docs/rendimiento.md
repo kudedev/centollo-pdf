@@ -1,6 +1,6 @@
 # Rendimiento y memoria
 
-[Inicio](../README.md) · [Guía de la API](API.md) · [Formatos y límites](formatos.md) · [Resultados de PDF Arena](../arena/motor-nativo.md)
+[Inicio](../README.md) · [Guía de la API](API.md) · [Formatos y límites](formatos.md) · [Resultados de PDF Arena](../arena/lectura-1.0.md)
 
 ## Apertura y límites de memoria
 
@@ -9,6 +9,12 @@
 `Options::default()` admite hasta 2.816 MiB, un millón de páginas, seis millones de objetos y 4.096 px de lado de salida por superficie. Establece hasta 32 puestos de trabajo según el equipo, cuatro muestras verticales y 32 MiB para las cachés principales de cada renderizador. El control de admisión comparte hasta 32 puestos por proceso. El límite de 256 MiB por superficie y el recuento de bytes descomprimidos son controles parciales. Todavía falta una contabilidad única para todas las reservas de las sesiones concurrentes.
 
 ## Precarga y caché
+
+Cada renderizador mantiene su caché local. Cuando dos renderizadores de la misma revisión y configuración de capas piden la misma página, escala y región, uno dibuja y el otro puede reutilizar la superficie. El índice común conserva hasta 1.024 referencias débiles y los trabajos pendientes. Los píxeles dejan de ocupar memoria cuando desaparece su último propietario. `Stats::shared_hits` cuenta estas reutilizaciones y `cache_hits` las locales.
+
+`renderer.prefetch_motion(&request, velocidad)` anticipa una tesela para unos 120 ms de movimiento vertical en píxeles por segundo. Un valor positivo avanza y uno negativo retrocede. La predicción se limita a tres filas y respeta el presupuesto de la vista. Es síncrona y está pensada para un trabajador ocioso. La cancelación es cooperativa. Al esperar otra imagen o un puesto de trabajo se revisa la generación cada 4 ms como máximo entre esperas, además de las notificaciones de finalización.
+
+Los presupuestos de caché y de superficie son locales. La memoria ocupada por el archivo, los índices, las vistas simultáneas y las imágenes que retiene el consumidor se debe considerar por separado. El máximo de RSS de una prueba no constituye un límite de memoria para otras entradas.
 
 En un momento de inactividad se puede llamar a `renderer.prefetch_neighbor(&request, Direction::Forward)` o usar `Direction::Backward`. Es una operación síncrona y opcional. Anticipa como máximo una tesela cuando queda espacio para sus píxeles. `trim_cache(bytes)` reduce las cachés del renderizador, incluidas las imágenes y los puntos de reanudación. Los búferes clonados por el consumidor y el índice compartido del documento tienen vidas independientes.
 
@@ -20,7 +26,7 @@ Durante el dibujo de teselas, las vistas activas del proceso se reparten los tra
 
 La preparación de trazados largos usa hasta doce trabajadores para interpretar grupos independientes. Al admitir un grupo se validan todos sus operadores y el recorte de entrada. Los rellenos se aplican en orden. Una cadena de recortes monótonos sobre fondos opacos se procesa por franjas, conservando el inicio del barrido y la sucesión de colores. Si el grupo no cumple estas condiciones se vuelve al intérprete secuencial. El contador `stats().geometry_batches` indica cuántos lotes se han utilizado.
 
-En la primera reducción de imágenes RGB grandes, la descompresión paralela admite hasta 24 segmentos según la superficie y los trabajadores disponibles. Si las fronteras de los bloques o los tamaños no son válidos, el lector vuelve a la descompresión secuencial. Los índices de documentos con muchos objetos comprimidos pueden guardar pares de hijos y atributos directos de ramas dispersas. El recorrido sigue el orden de referencias del PDF y comprueba los ciclos.
+En la primera reducción de imágenes RGB grandes, la descompresión paralela admite hasta 21 segmentos según la superficie y los trabajadores disponibles. Si las fronteras de los bloques o los tamaños no son válidos, el lector vuelve a la descompresión secuencial. Los índices de documentos con muchos objetos comprimidos pueden guardar pares de hijos y atributos directos de ramas dispersas. El recorrido sigue el orden de referencias del PDF y comprueba los ciclos.
 
 Los rellenos vectoriales opacos con cuatro muestras se pueden resolver por filas. Se conserva el orden de las marcas y se vuelve a la superficie completa cuando hace falta componer, integrar recortes sucesivos o superar el presupuesto de intervalos. La reducción final usa la misma media entera en ambos casos.
 

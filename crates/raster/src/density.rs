@@ -48,12 +48,28 @@ impl Sliver {
         let steps = (delta * 6.).ceil().max(1.) as usize;
         let dt = (steps as f64).recip();
         let k = self.area.abs() * 2. * dt;
-        for i in 0..steps {
+        let [a, b] = self.to;
+        if x.max(a) < 0. || x.min(a) >= w as f64 || y.max(b) < 0. || y.min(b) >= h as f64 {
+            return Ok(());
+        }
+        // El límite de longitud garantiza que el número de pasos cabe
+        // en u32. Para segmentos interiores no se recorta cada muestra.
+        if x.min(a) >= 1. && x.max(a) < w as f64 - 1. && y.min(b) >= 1. && y.max(b) < h as f64 - 1.
+        {
+            for i in 0..steps as u32 {
+                let t = (f64::from(i) + 0.5) * dt;
+                let u = (x + dx * t) as u32;
+                let v = (y + dy * t) as u32;
+                dst[v as usize * w + u as usize] += (k * (1. - t)) as f32;
+            }
+            return Ok(());
+        }
+        for i in 0..steps as u32 {
             let t = (i as f64 + 0.5) * dt;
             let u = x + dx * t;
             let v = y + dy * t;
             if u >= 0. && v >= 0. && u < w as f64 && v < h as f64 {
-                dst[v as usize * w + u as usize] += (k * (1. - t)) as f32;
+                dst[v as u32 as usize * w + u as u32 as usize] += (k * (1. - t)) as f32;
             }
         }
         Ok(())
@@ -127,7 +143,9 @@ impl Canvas {
             let count = batch.len().div_ceil(stride);
             std::thread::scope(|scope| -> Result<()> {
                 let mut workers = Vec::new();
-                for (dst, part) in layers.iter_mut().zip(batch.chunks(stride)) {
+                let mut bands = layers.iter_mut().zip(batch.chunks(stride));
+                let (head, first) = bands.next().ok_or(Limit)?;
+                for (dst, part) in bands {
                     workers.push(
                         std::thread::Builder::new()
                             .spawn_scoped(scope, move || {
@@ -139,6 +157,10 @@ impl Canvas {
                             })
                             .map_err(|_| Limit)?,
                     );
+                }
+                head.fill(0.);
+                for tri in first {
+                    tri.add(head, w, h)?;
                 }
                 for worker in workers {
                     worker.join().map_err(|_| Limit)??

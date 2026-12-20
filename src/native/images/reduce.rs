@@ -8,18 +8,6 @@ fn add(sums: &mut [u16], bytes: &[u8]) {
         *sum += u16::from(v);
     }
 }
-fn run(parts: &mut [Part], op: &(dyn Fn(usize, &mut Part) + Sync)) {
-    std::thread::scope(|scope| {
-        let Some((head, others)) = parts.split_first_mut() else {
-            return;
-        };
-        for (i, p) in others.iter_mut().enumerate() {
-            scope.spawn(move || op(i + 1, p));
-        }
-        op(0, head);
-    });
-}
-
 pub(super) fn preview(
     doc: &Document,
     input: &Input<'_>,
@@ -74,7 +62,7 @@ pub(super) fn preview(
                 }
                 file.read_exact_at(buf, (range.start + offset) as u64).ok()
             },
-            run,
+            filters::run,
             emit,
         )?;
         if rows.next != th {
@@ -83,7 +71,7 @@ pub(super) fn preview(
         cache.save_scan(input, [w, h], points, opts.cache_bytes / 3);
         return Some(rows.image);
     }
-    let points = scan_inflate::parallel(encoded, expected, threads, run, emit)?;
+    let points = scan_inflate::parallel(encoded, expected, threads, filters::run, emit)?;
     if rows.next != th {
         return None;
     }
@@ -175,11 +163,17 @@ impl Rows {
                 .zip(self.image.data[y * tw..stop * tw].chunks_mut(tw * grain));
             let (sums, head) = work.next()?;
             let draw = &band;
+            let mut jobs = Vec::new();
             for (i, (sums, pixels)) in work.enumerate() {
                 let first = y + (i + 1) * grain;
-                scope.spawn(move || draw(first, sums, pixels));
+                jobs.push(scope.spawn(move || draw(first, sums, pixels)));
             }
             band(y, sums, head);
+            for job in jobs {
+                if let Err(e) = job.join() {
+                    std::panic::resume_unwind(e);
+                }
+            }
             Some(())
         })?;
         // Solo la última banda puede acabar en mitad de una celda.

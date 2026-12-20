@@ -182,6 +182,55 @@ impl Renderer {
         }
         request.check()
     }
+    /// Durante una pausa, anticipar una tesela a unos 120 ms de la
+    /// ventana. La velocidad se expresa en píxeles por segundo, positiva
+    /// hacia abajo. Se limita la distancia a tres filas y se conserva la vista.
+    pub fn prefetch_motion(&mut self, request: &Request, velocity: f64) -> Result<bool> {
+        if !Arc::ptr_eq(&self.session.epoch, &request.session.epoch) {
+            return Err(Error::Pdf("petición de otra sesión"));
+        }
+        request.check()?;
+        if !velocity.is_finite() {
+            return Err(Error::Size);
+        }
+        if velocity.abs() < 1. {
+            return Ok(false);
+        }
+        let view = request.view;
+        let side = u64::from(view.tile_side);
+        let distance = (velocity.abs() * 0.12 / side as f64).ceil().clamp(1., 3.) as u64;
+        let [w, h] = self.session.document.page(view.page)?.size;
+        let width = (w * view.scale).ceil() as u64;
+        let height = (h * view.scale).ceil() as u64;
+        if width == 0 || height == 0 || view.visible.x >= width || view.visible.y >= height {
+            return Ok(false);
+        }
+        let x = view.focus[0].clamp(
+            view.visible.x,
+            (view.visible.x + u64::from(view.visible.width) - 1).min(width - 1),
+        ) / side
+            * side;
+        let y = if velocity < 0. {
+            let Some(y) = (view.visible.y / side).checked_sub(distance) else {
+                return self.prefetch_neighbor(request, Direction::Backward);
+            };
+            y * side
+        } else {
+            let last = (view.visible.y + u64::from(view.visible.height) - 1) / side * side;
+            let y = last.saturating_add(distance * side);
+            if y >= height {
+                return self.prefetch_neighbor(request, Direction::Forward);
+            }
+            y
+        };
+        let part = Region {
+            x,
+            y,
+            width: side.min(width - x) as u32,
+            height: side.min(height - y) as u32,
+        };
+        self.prefetch_tile(request, view.page, part)
+    }
     /// En tiempo ocioso, anticipar como máximo una tesela vecina sin
     /// expulsar píxeles visibles. No crea hilos ni altera la generación.
     pub fn prefetch_neighbor(&mut self, request: &Request, direction: Direction) -> Result<bool> {
@@ -215,6 +264,11 @@ impl Renderer {
             width: side.min(width - x) as u32,
             height: side.min(height - y) as u32,
         };
+        self.prefetch_tile(request, page, part)
+    }
+    fn prefetch_tile(&mut self, request: &Request, page: usize, part: Region) -> Result<bool> {
+        let doc = &self.session.document;
+        let view = request.view;
         let capacity = doc.0.options.pixel_capacity();
         let cost = 3 * part.width as usize * part.height as usize;
         if self.used + cost > capacity

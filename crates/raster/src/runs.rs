@@ -29,7 +29,13 @@ impl Runs {
     pub(super) fn push(&mut self, i: usize, span: Span, color: Color) -> bool {
         let row = &mut self.rows[i];
         if row.len() == row.capacity() {
-            let count = row.len().max(4);
+            // En filas con varias figuras, evitar dos reasignaciones
+            // por subfila. Si hay poco presupuesto, mantener lotes pequeños.
+            let count = row.len().max(if self.remaining >= 16 * size_of::<Run>() {
+                16
+            } else {
+                4
+            });
             let cost = count * size_of::<Run>();
             if self.remaining < cost || row.try_reserve_exact(count).is_err() {
                 return false;
@@ -58,7 +64,7 @@ impl Runs {
         threads: usize,
     ) -> Vec<Color> {
         pixels.resize(w * h, [255; 3]);
-        let jobs = threads.clamp(1, 8).min((w * h / 200000).max(1));
+        let jobs = threads.clamp(1, 8).min((w * h / 85000).max(1));
         let height = h.div_ceil(jobs);
         let draw = |y0: usize, out: &mut [Color]| {
             let mut line = vec![[255; 3]; 4 * w];
@@ -87,10 +93,16 @@ impl Runs {
             let mut bands = pixels.chunks_mut(w * height);
             let first = bands.next().unwrap();
             let f = &draw;
+            let mut jobs = Vec::new();
             for (i, band) in bands.enumerate() {
-                scope.spawn(move || f((i + 1) * height, band));
+                jobs.push(scope.spawn(move || f((i + 1) * height, band)));
             }
             f(0, first);
+            for job in jobs {
+                if let Err(e) = job.join() {
+                    std::panic::resume_unwind(e);
+                }
+            }
         });
         pixels
     }

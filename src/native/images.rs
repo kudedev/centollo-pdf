@@ -531,40 +531,16 @@ fn visit_image(
         && filters::flate_only(d)
         && range.len() >= 8 << 20
     {
-        // Leer el descriptor privado por ventanas deja intacta la instantánea
-        // y evita incorporar el flujo entero al conjunto de páginas residentes.
-        let mut decoder = scan_inflate::Decoder::new().ok_or(Error::Limit("Flate"))?;
-        let mut input = vec![0; 1 << 20];
-        let mut out = vec![0; 256 << 10];
-        let (mut offset, mut available, mut cursor, mut remaining) = (range.start, 0, 0, len);
-        loop {
-            if cursor == available && offset < range.end {
-                available = input.len().min(range.end - offset);
-                doc.read_at(offset as u64, &mut input[..available])?;
-                offset += available;
-                cursor = 0;
-            }
-            let (used, n, end) = decoder
-                .read_window(&input[cursor..available], &mut out)
-                .ok_or(Error::Pdf("Flate"))?;
-            cursor += used;
-            remaining = remaining
-                .checked_sub(n)
-                .ok_or(Error::Pdf("longitud de imagen"))?;
-            if n > 0 {
-                emit(&out[..n])?
-            }
-            if end {
-                return if remaining == 0 {
-                    Ok(())
-                } else {
-                    Err(Error::Pdf("imagen incompleta"))
-                };
-            }
-            if n == 0 && used == 0 {
-                return Err(Error::Pdf("fin de flujo"));
-            }
-        }
+        let mut remaining = len;
+        filters::window(doc, range.clone(), len, |part| {
+            remaining -= part.len();
+            emit(part)
+        })?;
+        return if remaining == 0 {
+            Ok(())
+        } else {
+            Err(Error::Pdf("imagen incompleta"))
+        };
     }
     let limit = if d.opt("DecodeParms").is_some() {
         len.saturating_mul(2).min(doc.0.options.surface_bytes)

@@ -648,11 +648,17 @@ impl Canvas {
             let mut it = pixels.chunks_mut(stride);
             let first = it.next().unwrap();
             let head = a.as_mut().and_then(Iterator::next);
+            let mut jobs = Vec::new();
             for (index, chunk) in it.enumerate() {
                 let aux = a.as_mut().and_then(Iterator::next);
-                scope.spawn(move || paint((index + 1) * stride / width, chunk, aux));
+                jobs.push(scope.spawn(move || paint((index + 1) * stride / width, chunk, aux)));
             }
             paint(0, first, head);
+            for job in jobs {
+                if let Err(e) = job.join() {
+                    std::panic::resume_unwind(e);
+                }
+            }
         });
     }
     fn integrate(&mut self) -> Result<()> {

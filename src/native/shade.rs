@@ -171,7 +171,44 @@ fn stream(doc: &Document, v: &Value, d: &Dict, stats: &mut Stats) -> Result<Vec<
         .object(v.id()?)?
         .stream
         .ok_or(Error::Pdf("flujo de sombreado"))?;
-    let data = filters::decode(d, &doc.0.bytes[range], left as usize)?;
+    let encoded = &doc.0.bytes[range.clone()];
+    #[cfg(not(feature = "flate"))]
+    let decoded: Option<Vec<u8>> = None;
+    #[cfg(feature = "flate")]
+    let decoded = if filters::flate_only(d) && d.opt("F").is_none() {
+        // Hasta 2 MiB de salida y 1 MiB de entrada por trabajador.
+        let workers = stats.max_workers.min(opts.surface_bytes / (6 << 20));
+        let budget = (left as usize).min(opts.surface_bytes / 2);
+        scan_inflate::dense_at(
+            encoded,
+            budget,
+            workers,
+            &|pos, buf| {
+                doc.0
+                    .bytes
+                    .read_exact_at(buf, (range.start + pos) as u64)
+                    .ok()
+            },
+            filters::run,
+        )
+    } else {
+        None
+    };
+    let data = match decoded {
+        Some(bytes) => bytes,
+        #[cfg(feature = "flate")]
+        None if encoded.len() >= 4 << 20 && filters::flate_only(d) && d.opt("F").is_none() => {
+            let mut out = Vec::new();
+            filters::window(doc, range, left as usize, |part| {
+                out.try_reserve(part.len())
+                    .map_err(|_| centollo_syntax::Error::Limit("sombreado"))?;
+                out.extend_from_slice(part);
+                Ok(())
+            })?;
+            out
+        }
+        None => filters::decode(d, encoded, left as usize)?,
+    };
     stats.bytes_decoded += data.len() as u64;
     Ok(data)
 }
@@ -340,67 +377,63 @@ pub(super) fn raster(
     let work = &work;
     let func = &func;
     let shape = &shape;
-    std::thread::scope(|scope| -> Result<()> {
-        let mut jobs = vec![];
-        for _ in 0..jobs_count {
-            jobs.push(
-                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
-                    loop {
-                        let item = work.lock().map_err(|_| Error::Render)?.next();
-                        let Some((i, pixels)) = item else {
-                            return Ok(());
-                        };
-                        if let (Some(batch), Curve::Code(p, _)) = (batch, &func.curve) {
-                            let mut points = [[0.; 2]; LANES];
-                            let mut result = [[0.; 4]; LANES];
-                            for (block, chunk) in pixels.chunks_mut(LANES).enumerate() {
-                                let mut valid = [false; LANES];
-                                for k in 0..chunk.len() {
-                                    let j = block * LANES + k;
-                                    let q = inv.map([
-                                        (j % w) as f64 + 0.5,
-                                        (i * rows + j / w) as f64 + 0.5,
-                                    ]);
-                                    if let Some(mut pt) = shape.at(q) {
-                                        for (v, &[l, r]) in pt.iter_mut().zip(&func.domain) {
-                                            *v = v.clamp(l, r)
-                                        }
-                                        points[k] = pt;
-                                        valid[k] = true;
-                                    }
-                                }
-                                batch.run(
-                                    p,
-                                    &points[..chunk.len()],
-                                    &mut result[..chunk.len()],
-                                    channels,
-                                    stop,
-                                )?;
-                                for (k, c) in chunk.iter_mut().enumerate() {
-                                    if valid[k] {
-                                        for (v, &[l, r]) in result[k].iter_mut().zip(&func.range) {
-                                            *v = v.clamp(l, r)
-                                        }
-                                        *c = rgb(result[k], channels)
-                                    }
-                                }
+    let run = move || -> Result<()> {
+        loop {
+            let item = work.lock().map_err(|_| Error::Render)?.next();
+            let Some((i, pixels)) = item else {
+                return Ok(());
+            };
+            if let (Some(batch), Curve::Code(p, _)) = (batch, &func.curve) {
+                let mut points = [[0.; 2]; LANES];
+                let mut result = [[0.; 4]; LANES];
+                for (block, chunk) in pixels.chunks_mut(LANES).enumerate() {
+                    let mut valid = [false; LANES];
+                    for k in 0..chunk.len() {
+                        let j = block * LANES + k;
+                        let q = inv.map([(j % w) as f64 + 0.5, (i * rows + j / w) as f64 + 0.5]);
+                        if let Some(mut pt) = shape.at(q) {
+                            for (v, &[l, r]) in pt.iter_mut().zip(&func.domain) {
+                                *v = v.clamp(l, r)
                             }
-                            continue;
-                        }
-                        for (j, pixel) in pixels.iter_mut().enumerate() {
-                            if j % 256 == 0 && stop() {
-                                return Err(Error::Cancelled);
-                            }
-                            let p =
-                                inv.map([(j % w) as f64 + 0.5, (i * rows + j / w) as f64 + 0.5]);
-                            if let Some(args) = shape.at(p) {
-                                *pixel = func.sample(args)?
-                            }
+                            points[k] = pt;
+                            valid[k] = true;
                         }
                     }
-                })?,
-            )
+                    batch.run(
+                        p,
+                        &points[..chunk.len()],
+                        &mut result[..chunk.len()],
+                        channels,
+                        stop,
+                    )?;
+                    for (k, c) in chunk.iter_mut().enumerate() {
+                        if valid[k] {
+                            for (v, &[l, r]) in result[k].iter_mut().zip(&func.range) {
+                                *v = v.clamp(l, r)
+                            }
+                            *c = rgb(result[k], channels)
+                        }
+                    }
+                }
+                continue;
+            }
+            for (j, pixel) in pixels.iter_mut().enumerate() {
+                if j % 256 == 0 && stop() {
+                    return Err(Error::Cancelled);
+                }
+                let p = inv.map([(j % w) as f64 + 0.5, (i * rows + j / w) as f64 + 0.5]);
+                if let Some(args) = shape.at(p) {
+                    *pixel = func.sample(args)?
+                }
+            }
         }
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let mut jobs = vec![];
+        for _ in 1..jobs_count {
+            jobs.push(std::thread::Builder::new().spawn_scoped(scope, run)?);
+        }
+        run()?;
         for job in jobs {
             job.join().map_err(|_| Error::Render)??
         }

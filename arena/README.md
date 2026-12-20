@@ -1,8 +1,12 @@
 # Centollo PDF en PDF Arena
 
-[Resultados del motor nativo](motor-nativo.md) · [Sesiones](nativo/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
+[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
 
 ## Motor nativo
+
+La [medición de 1.0.0](lectura-1.0.md) compara los tres binarios en la misma máquina. Conservamos también la [medición nativa anterior](motor-nativo.md).
+
+### Medición anterior
 
 En Linux x86-64, las 15 sesiones de [PDF Arena e1f43df](https://github.com/devruso-php-caca/pdf-arena/tree/e1f43dff9cd781d5fe7a87b93b43c2d73a4a7dce) dieron una suma de medianas de **10,019 s** de proceso para Centollo nativo y **11,123 s** para la versión publicada 0.2.0. El [informe](motor-nativo.md) detalla las seis rondas, el equipo, la memoria y las limitaciones. Se midieron estas revisiones antes del cambio de numeración a 1.0.0.
 

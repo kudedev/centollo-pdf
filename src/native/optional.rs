@@ -37,6 +37,7 @@ impl Document {
             return Err(Error::Pdf("grupo de otra revisión"));
         }
         let mut view = self.clone();
+        view.2 = Default::default();
         std::sync::Arc::make_mut(&mut view.1).insert(layer.0, visible);
         Ok(view)
     }

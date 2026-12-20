@@ -295,8 +295,10 @@ impl Batch {
                         approx
                     };
                     apply!(i, {
-                        let v = regs[x][i] * regs[y][i] + k as f32 + regs[z][i];
-                        let a = v - (v * inv).floor() * d;
+                        // El análisis de rango demuestra que estos productos
+                        // y sumas son enteros exactos incluso sin FMA.
+                        let v = regs[x][i].mul_add(regs[y][i], regs[z][i]) + k as f32;
+                        let a = (v * inv).floor().mul_add(f32x8::splat(level, -d), v);
                         a.simd_ge(d).select(a - d, a)
                     })
                 }

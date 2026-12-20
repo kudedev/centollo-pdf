@@ -314,6 +314,46 @@ pub fn parallel_at(
     decode_batches(data, expected, true, threads, Some(read_at), run, consume)
 }
 
+/// Read a dense Flate stream of unknown decoded length from an immutable
+/// snapshot. No output escapes if the size, boundaries or trailer fail.
+pub fn dense_at(
+    data: &[u8],
+    limit: usize,
+    threads: usize,
+    read_at: ReadAt<'_>,
+    run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
+) -> Option<Vec<u8>> {
+    if !(16 * MIB..=128 * MIB).contains(&data.len()) || threads < 4 {
+        return None;
+    }
+    let estimate = (data.len() + data.len() / 4).min(limit);
+    let mut output = Vec::new();
+    output.try_reserve_exact(estimate).ok()?;
+    decode_batches(
+        data,
+        estimate,
+        false,
+        threads,
+        Some(read_at),
+        run,
+        |_, parts| {
+            for p in parts {
+                let end = output.len().checked_add(p.len)?;
+                if end > limit {
+                    return None;
+                }
+                if end > output.capacity() {
+                    let cap = end.max(output.capacity().saturating_mul(2)).min(limit);
+                    output.try_reserve_exact(cap - output.len()).ok()?;
+                }
+                output.extend_from_slice(p.bytes());
+            }
+            Some(())
+        },
+    )?;
+    Some(output)
+}
+
 fn decode_batches(
     data: &[u8],
     expected: usize,
@@ -325,16 +365,19 @@ fn decode_batches(
 ) -> Option<Vec<(usize, Decoder)>> {
     // Short, size-checked streams (e.g. dense cross-reference tables)
     // need finer partitions to use the pool without image-sized buffers.
-    let small = exact && expected <= 64 * MIB;
+    let dense = !exact && read_at.is_some();
+    let small = dense || exact && expected <= 64 * MIB;
     let per_lane = if small { 2 * MIB } else { 24 * MIB };
-    let lanes = threads.min(24).min(expected.div_ceil(per_lane).max(4));
+    let lanes = threads
+        .min(if dense { 16 } else { 21 })
+        .min(expected.div_ceil(per_lane).max(4));
     // Scale down large image buffers as more lanes share the working
-    // set. Keep enough data per segment to stay within the 4096 limit.
+    // set. Keep enough data per segment to stay within the 5120 limit.
     let target = if small {
         TARGET / 4
     } else if exact && lanes > 12 {
         (TARGET * 12 / lanes)
-            .max(expected.div_ceil(4096))
+            .max(expected.div_ceil(5120))
             .min(TARGET)
     } else {
         TARGET
@@ -356,18 +399,21 @@ fn decode_batches(
     // geometry. Use smaller compressed spans to handle varying ratios.
     let count = if exact {
         expected.div_ceil(target)
+    } else if dense {
+        data.len().div_ceil(320 * KIB)
     } else {
         data.len().div_ceil(176 * KIB)
     };
-    if count > 4096 || (exact && data.len() / count < target / 8) {
+    if count > 5120 || (exact && data.len() / count < target / 8) {
         return None;
     }
     let mut parts = Vec::with_capacity(lanes);
     for _ in 0..lanes {
         let buffer = || {
+            let span = 2 * target + if exact && !small { 128 * KIB } else { 0 };
             let mut buf = Vec::new();
-            buf.try_reserve_exact(2 * target).ok()?;
-            buf.resize(2 * target, 0);
+            buf.try_reserve_exact(span).ok()?;
+            buf.resize(span, 0);
             Some(buf)
         };
         let mut history = vec![0; 65536];

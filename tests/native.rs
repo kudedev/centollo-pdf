@@ -33,6 +33,44 @@ fn partition_invariance_and_known_pixels() {
     }
 }
 #[test]
+fn shared_surfaces_follow_document_lifetime_and_isolate_revisions() {
+    let doc = Document::from_bytes(scene(&[PAINT], false)).unwrap();
+    let barrier = std::sync::Barrier::new(8);
+    let results = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut r = doc.renderer();
+                    barrier.wait();
+                    let image = r.render(1, 768).unwrap();
+                    (r.stats(), image)
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().map(|(stats, _)| stats.draws).sum::<u64>(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .map(|(stats, _)| stats.shared_hits)
+            .sum::<u64>(),
+        7
+    );
+    let mut other = Document::from_bytes(scene(&[PAINT], false))
+        .unwrap()
+        .renderer();
+    assert_eq!(other.render(1, 768).unwrap(), results[0].1);
+    assert_eq!(other.stats().shared_hits, 0);
+    drop(results);
+    let mut r = doc.renderer();
+    r.render(1, 768).unwrap();
+    assert_eq!(r.stats().draws, 1);
+}
+
+#[test]
 fn shared_handles_scoped_caches_and_stride() {
     fn shared<T: Send + Sync + 'static>() {}
     shared::<Document>();
@@ -958,6 +996,11 @@ fn directional_prefetch_and_budget_pressure() {
             tile_side: 256,
         };
         let first = s.request(view).unwrap();
+        assert!(!r.prefetch_motion(&first, 0.).unwrap());
+        assert!(!r.prefetch_motion(&first, -150.).unwrap());
+        assert_eq!(r.prefetch_motion(&first, 150.).unwrap(), capacity != 0);
+        assert!(!r.prefetch_motion(&first, 150.).unwrap());
+        r.clear();
         assert!(!r.prefetch_neighbor(&first, Direction::Backward).unwrap());
         assert_eq!(
             r.prefetch_neighbor(&first, Direction::Forward).unwrap(),
@@ -965,6 +1008,10 @@ fn directional_prefetch_and_budget_pressure() {
         );
         assert!(!r.prefetch_neighbor(&first, Direction::Forward).unwrap());
         let next = s.request(Viewport { page: 2, ..view }).unwrap();
+        assert!(matches!(
+            r.prefetch_motion(&first, 150.),
+            Err(Error::Cancelled)
+        ));
         assert!(matches!(
             r.prefetch_neighbor(&first, Direction::Forward),
             Err(Error::Cancelled)
@@ -1544,4 +1591,49 @@ fn streamed_geometry_matches_serial_including_mixed_content_and_budget() {
         assert!(sb.geometry_batches > 0);
     }
     assert!(matches!(render(8, sa.operations - 5), Err(Error::Limit(_))));
+}
+#[test]
+fn repair_only_accepts_small_unambiguous_table_displacements() {
+    let original = scene(&[PAINT], false);
+    let at = original
+        .windows(9)
+        .rposition(|w| w == b"startxref")
+        .unwrap();
+    let xref = original.windows(4).position(|w| w == b"xref").unwrap();
+    let damaged = |delta: usize| {
+        let mut bytes = original[..at].to_vec();
+        bytes.extend(format!("startxref\n{}\n%%EOF\n", xref + delta).bytes());
+        bytes
+    };
+    assert!(Document::from_bytes(damaged(3)).is_err());
+    let corrected = Document::from_misaligned_xref(damaged(3), Options::default()).unwrap();
+    assert_eq!(
+        corrected.renderer().render(1, 16).unwrap(),
+        Document::from_bytes(original.clone())
+            .unwrap()
+            .renderer()
+            .render(1, 16)
+            .unwrap()
+    );
+    assert!(Document::from_misaligned_xref(damaged(65), Options::default()).is_err());
+    let mut extra = damaged(1);
+    extra.extend_from_slice(b"startxref\n0\n%%EOF\n");
+    assert!(Document::from_misaligned_xref(extra, Options::default()).is_err());
+    assert!(Document::from_misaligned_xref(original, Options::default()).is_err());
+}
+
+#[cfg(feature = "fonts")]
+#[test]
+fn logical_arabic_and_cjk_actual_text_keep_selection_ranges() {
+    let d=resources("/Font << /F 5 0 R >>",b"BT /F 4 Tf 1 2 Td /Span << /ActualText <FEFF063306440627064500204E2D6587> >> BDC (A) Tj EMC ET",&[
+        b"<< /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()
+    ]);
+    let text = d.reading_page(1).unwrap();
+    assert_eq!(text.content.trim(), "سلام 中文");
+    for word in ["سلام", "中文"] {
+        let found = text.find(word);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&text.content[found[0].clone()], word);
+        assert!(text.selection(found[0].clone()).next().is_some());
+    }
 }

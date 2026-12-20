@@ -36,10 +36,12 @@ struct Target<'a> {
     height: usize,
     budget: &'a AtomicU64,
     work: u64,
+    touched: std::ops::Range<usize>,
 }
 impl<'a> Target<'a> {
     fn new(out: &'a mut [[u8; 4]], width: usize, budget: &'a AtomicU64) -> Self {
         Self {
+            touched: out.len()..0,
             height: out.len() / width,
             width,
             out,
@@ -73,6 +75,8 @@ impl<'a> Target<'a> {
         if t >= bottom {
             return Ok(());
         }
+        self.touched.start = self.touched.start.min(t * w);
+        self.touched.end = self.touched.end.max(bottom * w);
         self.work += ((r - l) * (bottom - t)) as u64;
         if self.work >= 65536 {
             self.account()?
@@ -232,18 +236,23 @@ pub(super) fn draw(
             parts.push(
                 std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
                     let mut local = vec![[0; 4]; len];
-                    Target::new(&mut local, w, budget).grid(map, n, data, stop)?;
-                    Ok(local)
+                    let mut target = Target::new(&mut local, w, budget);
+                    target.grid(map, n, data, stop)?;
+                    let touched = target.touched;
+                    Ok((local, touched))
                 })?,
             );
         }
         Target::new(out, w, budget).grid(map, n, &bytes[..(rows + 1) * stride], stop)?;
         for part in parts {
-            let layer = part.join().map_err(|_| Error::Render)??;
+            let (layer, touched) = part.join().map_err(|_| Error::Render)??;
             if stop() {
                 return Err(Error::Cancelled);
             }
-            for (dst, src) in out.iter_mut().zip(layer.iter()) {
+            if touched.is_empty() {
+                continue;
+            }
+            for (dst, src) in out[touched.clone()].iter_mut().zip(layer[touched].iter()) {
                 if src[3] != 0 {
                     *dst = *src
                 }

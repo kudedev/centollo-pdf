@@ -4,6 +4,7 @@ use crate::{Error, MAX_FILE};
 use std::sync::Arc;
 pub(crate) enum Bytes {
     Owned(Vec<u8>),
+    Shared(Box<dyn AsRef<[u8]> + Send + Sync>),
     #[cfg(all(feature = "mapped", any(target_os = "macos", target_os = "linux")))]
     Mapped(memmap2::Mmap, File),
 }
@@ -14,8 +15,8 @@ impl Bytes {
             .filter(|&n| n <= self.len() as u64)
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         match self {
-            Self::Owned(bytes) => {
-                out.copy_from_slice(&bytes[offset as usize..end as usize]);
+            Self::Owned(_) | Self::Shared(_) => {
+                out.copy_from_slice(&self.as_ref()[offset as usize..end as usize]);
                 Ok(())
             }
             #[cfg(all(feature = "mapped", any(target_os = "linux", target_os = "macos")))]
@@ -30,6 +31,7 @@ impl AsRef<[u8]> for Bytes {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Owned(v) => v,
+            Self::Shared(v) => (**v).as_ref(),
             #[cfg(all(feature = "mapped", any(target_os = "macos", target_os = "linux")))]
             Self::Mapped(v, _) => v,
         }
@@ -156,6 +158,17 @@ fn sealed_map(source: &File, size: u64, threads: usize) -> io::Result<(memmap2::
 #[cfg(all(feature = "mapped", target_os = "linux"))]
 fn copy_range(source: &File, copy: &File, mut offset: u64, end: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
+    let mut dest = offset;
+    while offset < end {
+        let n = (end - offset).min(16 << 20) as usize;
+        match rustix::fs::copy_file_range(source, Some(&mut offset), copy, Some(&mut dest), n) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    if offset == end {
+        return Ok(());
+    }
     let mut buf = vec![0; 512 * 1024];
     while offset < end {
         let len = buf.len().min((end - offset) as usize);

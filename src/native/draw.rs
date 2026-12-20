@@ -203,7 +203,7 @@ impl Draw<'_> {
         let mut args = Vec::new();
         for id in streams {
             let obj = self.doc.object(*id)?;
-            let bytes = &self.doc.0.bytes[obj.stream.ok_or(Error::Pdf("contenido"))?];
+            let range = obj.stream.ok_or(Error::Pdf("contenido"))?;
             let max = self
                 .doc
                 .0
@@ -211,11 +211,20 @@ impl Draw<'_> {
                 .decoded_bytes
                 .saturating_sub(self.stats.bytes_decoded);
             let mut failed = None;
+            let dict = obj.value.dict()?;
+            let workers = self.canvas.workers();
+            let maximum = self.stats.max_workers;
+            let pipeline = filters::pipelined(dict, range.len(), workers);
+            if pipeline {
+                self.canvas.set_threads(workers - 1);
+                self.stats.max_workers = maximum.saturating_sub(1).max(1);
+            }
             let result = filters::content(
-                obj.value.dict()?,
-                bytes,
+                dict,
+                self.doc,
+                range,
                 usize::try_from(max).unwrap_or(usize::MAX),
-                self.canvas.workers(),
+                workers,
                 |part| {
                     if (self.cancelled)() {
                         failed = Some(Error::Cancelled);
@@ -238,6 +247,10 @@ impl Draw<'_> {
                     }
                 },
             );
+            if pipeline {
+                self.canvas.set_threads(workers);
+                self.stats.max_workers = maximum;
+            }
             if let Some(e) = failed {
                 return Err(e);
             }

@@ -239,6 +239,8 @@ impl Draw<'_> {
         }
         let cell = Arc::new(Cell {
             bounds,
+            columns: Grid::new(&x, l, a),
+            rows: Grid::new(&y, t, b),
             x,
             y,
             contents,
@@ -255,7 +257,61 @@ enum Paint {
     Flat(Color),
     Nested(Arc<Cell>),
 }
+// En patrones de cortes enteros pequeños, precalcular la región
+// correspondiente a cada unidad. El índice es exacto para los límites
+// semiabiertos y conserva el cálculo general para cualquier otra rejilla.
+struct Grid {
+    start: i32,
+    slots: Vec<u16>,
+    reciprocal: f64,
+}
+impl Grid {
+    fn new(cuts: &[f64], lo: f64, hi: f64) -> Self {
+        let start = lo as i32;
+        let mut slots = vec![];
+        if lo == start as f64
+            && hi == hi as i32 as f64
+            && hi - lo <= 512.
+            && cuts.iter().all(|v| v.fract() == 0.)
+        {
+            for at in start..hi as i32 {
+                slots.push(cuts.partition_point(|&v| v <= at as f64) as u16);
+            }
+        }
+        Self {
+            start,
+            slots,
+            reciprocal: (hi - lo).recip(),
+        }
+    }
+    #[inline]
+    fn index(&self, cuts: &[f64], p: f64) -> usize {
+        if !self.slots.is_empty() && p.is_finite() {
+            let n = p as i32;
+            let position = (n as i64) - (p < f64::from(n)) as i64 - i64::from(self.start);
+            if let Some(&v) = self.slots.get(position as usize) {
+                return v as usize;
+            }
+        }
+        cuts.partition_point(|&v| v <= p).min(cuts.len() - 1)
+    }
+    #[inline]
+    fn wrap(&self, delta: f64, period: f64) -> f64 {
+        // El producto entre el período entero y el cociente truncado es
+        // exacto. Si el cociente redondea al lado opuesto, usar el original.
+        if !self.slots.is_empty() {
+            let quotient = (delta * self.reciprocal) as i32;
+            let r = delta - f64::from(quotient) * period;
+            if r.abs() < period && (r == 0. || (r < 0.) == (delta < 0.)) {
+                return if r < 0. { period + r } else { r };
+            }
+        }
+        delta.rem_euclid(period)
+    }
+}
 struct Cell {
+    columns: Grid,
+    rows: Grid,
     bounds: Box2,
     x: Vec<f64>,
     y: Vec<f64>,
@@ -267,10 +323,7 @@ struct Cell {
 }
 impl Cell {
     fn indices(&self, [x, y]: Point) -> [usize; 2] {
-        [
-            self.x.partition_point(|&v| v <= x).min(self.x.len() - 1),
-            self.y.partition_point(|&v| v <= y).min(self.y.len() - 1),
-        ]
+        [self.columns.index(&self.x, x), self.rows.index(&self.y, y)]
     }
     fn sample(&self, mut p: Point, mut scale: f64) -> Color {
         let mut node = self;
@@ -283,8 +336,8 @@ impl Cell {
             let [x, y, a, b] = node.bounds;
             if !contains(node.bounds, p) {
                 p = [
-                    x + (p[0] - x).rem_euclid(a - x),
-                    y + (p[1] - y).rem_euclid(b - y),
+                    x + node.columns.wrap(p[0] - x, a - x),
+                    y + node.rows.wrap(p[1] - y, b - y),
                 ]
             }
             let [i, j] = node.indices(p);
@@ -292,6 +345,32 @@ impl Cell {
                 Paint::Flat(c) => return *c,
                 Paint::Nested(c) => node = c,
             }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn small_grid_preserves_half_open_edges_and_negative_remainders() {
+        for cuts in [vec![-9., 0., 6., 11.], vec![-9., 0.125, 6., 11.]] {
+            let g = Grid::new(&cuts, -12., 11.);
+            for k in -1000..=1000 {
+                for p in [
+                    k as f64,
+                    (k as f64).next_up(),
+                    (k as f64).next_down(),
+                    k as f64 / 31.,
+                ] {
+                    assert_eq!(g.wrap(p, 23.), p.rem_euclid(23.));
+                    let expected = cuts.partition_point(|&v| v <= p).min(cuts.len() - 1);
+                    assert_eq!(g.index(&cuts, p), expected);
+                }
+            }
+        }
+        let g = Grid::new(&[100.], 0., 100.);
+        for p in [-1e28, 1e28, 0.3, f64::MAX, -f64::MAX] {
+            assert_eq!(g.wrap(p, 100.), p.rem_euclid(100.));
         }
     }
 }

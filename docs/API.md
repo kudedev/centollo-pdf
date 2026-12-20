@@ -102,6 +102,12 @@ fn main() -> Result<(), Error> {
 
 Los identificadores corresponden a la revisión que los emitió. La vista interpreta `OCG`, `BaseState`, `ON`, `OFF` y los cuatro criterios de pertenencia de `OCMD`. Una capa oculta conserva los avances del texto pero se excluye de la búsqueda y el dibujo. La consulta de anotaciones devuelve la visibilidad efectiva. La API no admite expresiones `VE`, selección automática por intención de uso ni grupos de exclusión mutua.
 
+## Abrir una instantánea y corregir un desplazamiento
+
+Si el programa ya tiene los bytes, `Document::from_snapshot(origen, opciones)` conserva el propietario sin copiar todo el archivo. Acepta, por ejemplo, un `Arc<[u8]>`. La fuente debe devolver los mismos bytes durante toda la vida del documento. Clonar el documento comparte su índice. Abrir la misma ruta dos veces crea dos revisiones distintas.
+
+Para una tabla clásica que apunta unos bytes antes o después del inicio real, `Document::from_misaligned_xref(bytes, opciones)` permite corregir explícitamente el número de `startxref` en la copia recibida. Admite una desviación de hasta 64 bytes, una única revisión y un único candidato en el intervalo. Las comprobaciones habituales del lector siguen activas. La instantánea expuesta por `read_at` contiene la corrección. El archivo original permanece intacto.
+
 ## Zoom y cancelación
 
 ```rust

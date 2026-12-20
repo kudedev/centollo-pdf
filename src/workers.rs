@@ -36,15 +36,26 @@ impl Drop for ActiveView {
 pub(crate) struct Workers(pub usize);
 impl Workers {
     pub fn reserve(request: usize) -> Self {
+        Self::reserve_until(request, &|| false).expect("reserva sin cancelación")
+    }
+    pub fn reserve_until(request: usize, stop: &dyn Fn() -> bool) -> Option<Self> {
         let capacity = maximum();
-        let mut active = FREE
-            .wait_while(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()), |used| {
-                *used == capacity
-            })
-            .unwrap_or_else(|e| e.into_inner());
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        while *active == capacity {
+            if stop() {
+                return None;
+            }
+            active = FREE
+                .wait_timeout(active, std::time::Duration::from_millis(4))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        if stop() {
+            return None;
+        }
         let count = request.clamp(1, capacity - *active);
         *active += count;
-        Self(count)
+        Some(Self(count))
     }
 }
 impl Drop for Workers {

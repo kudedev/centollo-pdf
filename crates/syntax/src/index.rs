@@ -128,6 +128,18 @@ fn stream(cur: &mut Cursor<'_>, len: usize) -> Result<Range<usize>> {
 
 impl Index {
     pub fn open(data: &[u8], decode: Decode, limit: usize) -> Result<Self> {
+        Self::open_with(data, decode, limit, |d, src, limit, _| {
+            decode(d, src, limit)
+        })
+    }
+    /// El decodificador de tablas conoce la longitud de salida declarada
+    /// por W e Index. La longitud y cada entrada se vuelven a validar aquí.
+    pub fn open_with(
+        data: &[u8],
+        decode: Decode,
+        limit: usize,
+        xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
         if !data
             .get(..data.len().min(1024))
             .unwrap_or_default()
@@ -188,14 +200,14 @@ impl Index {
                 let trailer = cur.value()?;
                 if let Some(hybrid) = trailer.dict()?.opt("XRefStm") {
                     let mut extra = at(data, hybrid.uint()?)?;
-                    me.xref_stream(&mut extra, limit)?;
+                    me.xref_stream(&mut extra, limit, &xref)?;
                 }
                 for (i, e) in entries {
                     me.put(i, e, limit)?
                 }
                 trailer
             } else {
-                me.xref_stream(&mut cur, limit)?
+                me.xref_stream(&mut cur, limit, &xref)?
             };
             let t = trailer.dict()?;
             if t.opt("Encrypt").is_some() {
@@ -231,7 +243,12 @@ impl Index {
         }
         Ok(())
     }
-    fn xref_stream(&mut self, cur: &mut Cursor<'_>, limit: usize) -> Result<Value> {
+    fn xref_stream(
+        &mut self,
+        cur: &mut Cursor<'_>,
+        limit: usize,
+        decode: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+    ) -> Result<Value> {
         header(cur)?;
         let obj = cur.value()?;
         let d = obj.dict()?;
@@ -264,23 +281,41 @@ impl Index {
         }
         cur.expect(b"stream")?;
         let range = stream(cur, d.req("Length")?.uint()?)?;
-        let raw = (self.decode)(d, &cur.buf[range], limit.saturating_mul(24).min(128 << 20))?;
-        let mut bytes = raw.into_iter();
+        let maximum = limit.saturating_mul(24).min(128 << 20);
+        let stride = widths.iter().sum::<usize>();
+        let expected = pairs
+            .chunks_exact(2)
+            .try_fold(0usize, |sum, pair| sum.checked_add(pair[1]))
+            .and_then(|n| n.checked_mul(stride))
+            .filter(|&n| n <= maximum)
+            .ok_or(Limit("longitud de tabla"))?;
+        let raw = decode(d, &cur.buf[range], maximum, expected)?;
+        if raw.len() != expected {
+            return Err(Invalid("longitud de tabla"));
+        }
+        let mut bytes = raw.chunks_exact(stride);
         for pair in pairs.chunks_exact(2) {
             let end = pair[0]
                 .checked_add(pair[1])
                 .filter(|&v| v <= size)
                 .ok_or(Invalid("Index"))?;
             for i in pair[0]..end {
-                let mut v = [0u64; 3];
-                for (j, &width) in widths.iter().enumerate() {
-                    for _ in 0..width {
-                        v[j] = (v[j] << 8) | u64::from(bytes.next().ok_or(Incomplete)?)
-                    }
-                }
-                if widths[0] == 0 {
-                    v[0] = 1
-                }
+                let row = bytes.next().ok_or(Incomplete)?;
+                let (kind, rest) = row.split_at(widths[0]);
+                let (a, b) = rest.split_at(widths[1]);
+                let field =
+                    |part: &[u8]| part.iter().fold(0u64, |acc, &v| (acc << 8) | u64::from(v));
+                // Las dos últimas columnas suelen caber en una sola carga.
+                let (first, second) = if let Ok(word) = <&[u8; 8]>::try_from(rest)
+                    && widths[2] < 8
+                {
+                    let combined = u64::from_be_bytes(*word);
+                    let shift = widths[2] * 8;
+                    (combined >> shift, combined & ((1u64 << shift) - 1))
+                } else {
+                    (field(a), field(b))
+                };
+                let v = [if kind.is_empty() { 1 } else { field(kind) }, first, second];
                 let ent = match v[0] {
                     0 => Entry::Free,
                     1 => Entry::Plain(

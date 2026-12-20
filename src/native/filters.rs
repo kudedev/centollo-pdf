@@ -1,6 +1,28 @@
 use centollo_syntax::{Dict, Error::*, Keys, Result, Value, space};
 use std::borrow::Cow;
 
+#[cfg(feature = "flate")]
+use scan_inflate::Part;
+
+#[cfg(feature = "flate")]
+pub(super) fn run(parts: &mut [Part], op: &(dyn Fn(usize, &mut Part) + Sync)) {
+    std::thread::scope(|scope| {
+        let Some((head, others)) = parts.split_first_mut() else {
+            return;
+        };
+        let mut jobs = Vec::new();
+        for (i, p) in others.iter_mut().enumerate() {
+            jobs.push(scope.spawn(move || op(i + 1, p)));
+        }
+        op(0, head);
+        for job in jobs {
+            if let Err(e) = job.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+    });
+}
+
 pub fn decode(d: &Dict, source: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     visit(d, source, limit, |part| {
@@ -335,35 +357,91 @@ fn predict(data: &mut Vec<u8>, p: &Dict) -> Result<()> {
     data.truncate(dst);
     Ok(())
 }
+#[cfg(feature = "flate")]
+pub(super) fn window(
+    doc: &super::Document,
+    range: std::ops::Range<usize>,
+    limit: usize,
+    mut consume: impl FnMut(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    const BLOCK: usize = 1 << 20;
+    let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
+    let mut input = vec![0; BLOCK];
+    let mut remaining = limit;
+    let (mut offset, mut cursor, mut available) = (range.start, 0, 0);
+    let mut chunk = vec![0; BLOCK];
+    let mut filled = 0;
+    loop {
+        if cursor == available && offset < range.end {
+            available = input.len().min(range.end - offset);
+            doc.0
+                .bytes
+                .read_exact_at(&mut input[..available], offset as u64)
+                .map_err(|_| Incomplete)?;
+            offset += available;
+            cursor = 0;
+        }
+        let (used, n, end) = decoder
+            .read_window(&input[cursor..available], &mut chunk[filled..])
+            .ok_or(Invalid("Flate"))?;
+        remaining = remaining
+            .checked_sub(n)
+            .ok_or(Limit("bytes decodificados"))?;
+        cursor += used;
+        filled += n;
+        if filled == BLOCK || end {
+            chunk.truncate(filled);
+            if filled > 0 {
+                consume(&mut chunk)?;
+            }
+            if end {
+                return Ok(());
+            }
+            chunk.resize(BLOCK, 0);
+            filled = 0;
+        } else if used == 0 && n == 0 {
+            return Err(Incomplete);
+        }
+    }
+}
+pub(super) fn pipelined(d: &Dict, len: usize, workers: usize) -> bool {
+    cfg!(feature = "flate")
+        && len >= 4 << 20
+        && workers >= 4
+        && flate_only(d)
+        && d.opt("F").is_none()
+}
 /// Desacoplar la expansión de flujos largos del barrido de geometría.
 /// La cola tiene capacidad fija y el productor se detiene al cancelar.
 pub(super) fn content(
     d: &Dict,
-    source: &[u8],
+    doc: &super::Document,
+    range: std::ops::Range<usize>,
     limit: usize,
     workers: usize,
-    mut emit: impl FnMut(&[u8]) -> Result<()>,
+    emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    if source.len() < 4 << 20 || workers < 4 || !flate_only(d) || d.opt("F").is_some() {
+    let source = &doc.0.bytes[range.clone()];
+    if !pipelined(d, source.len(), workers) {
+        #[cfg(feature = "flate")]
+        if source.len() >= 4 << 20 && flate_only(d) && d.opt("F").is_none() {
+            let mut emit = emit;
+            return window(doc, range, limit, |part| emit(part));
+        }
         return visit(d, source, limit, emit);
     }
+    #[cfg(not(feature = "flate"))]
+    return visit(d, source, limit, emit);
+    #[cfg(feature = "flate")]
     std::thread::scope(|scope| {
-        const BLOCK: usize = 1 << 20;
+        let mut emit = emit;
+        // El productor entrega el propio bloque de salida del decodificador.
+        // Las lecturas posicionales evitan incorporar todo el PDF al RSS.
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let producer = scope.spawn(move || {
-            let mut chunk = Vec::with_capacity(BLOCK);
-            visit(d, source, limit, |part| {
-                chunk.extend_from_slice(part);
-                if chunk.len() >= BLOCK {
-                    tx.send(std::mem::replace(&mut chunk, Vec::with_capacity(BLOCK)))
-                        .map_err(|_| Incomplete)?;
-                }
-                Ok(())
-            })?;
-            if !chunk.is_empty() {
-                tx.send(chunk).map_err(|_| Incomplete)?;
-            }
-            Ok(())
+            window(doc, range, limit, |chunk| {
+                tx.send(std::mem::take(chunk)).map_err(|_| Incomplete)
+            })
         });
         for part in rx {
             emit(&part)?;

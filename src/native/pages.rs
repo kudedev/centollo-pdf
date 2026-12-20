@@ -368,18 +368,16 @@ impl Compact {
         let tasks = quota.0;
         std::thread::scope(|scope| -> Result<()> {
             let mut workers = vec![];
-            for chunk in blocks.chunks(blocks.len().div_ceil(tasks)) {
-                let (lock, total) = (&lock, &total);
-                workers.push(std::thread::Builder::new().spawn_scoped(
-                    scope,
-                    move || -> Result<()> {
-                        let mut nodes = Vec::new();
-                        let mut scratch = vec![0; 64 << 10];
-                        let mut children = Vec::new();let mut attrs=std::collections::HashMap::new();
-                        for &block in chunk {
-                            nodes.clear();
-                            children.clear();attrs.clear();
-                            let result = index.visit_block_at(
+            let scan = |chunk: &[u32]| -> Result<()> {
+                let mut nodes = Vec::new();
+                let mut scratch = vec![0; 64 << 10];
+                let mut children = Vec::new();
+                let mut attrs = std::collections::HashMap::new();
+                for &block in chunk {
+                    nodes.clear();
+                    children.clear();
+                    attrs.clear();
+                    let result = index.visit_block_at(
                                 &doc.0.bytes,
                                 block,
                                 &mut scratch,
@@ -429,34 +427,45 @@ impl Compact {
                                     }
                                 },
                             );
-                            // Un bloque ajeno al árbol puede usar un filtro opcional.
-                            // Si se necesita más tarde, la resolución normal lo valida.
-                            let Ok(bytes) = result else { continue };
-                            if total.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64
-                                > doc.0.options.decoded_bytes
-                            {
-                                return Err(Error::Limit("índice"));
-                            }
-                            let mut out = lock.lock().map_err(|_| Error::Render)?;
-                            let base = out.kids.len();
-                            if base + children.len() > doc.0.options.objects {
-                                return Err(Error::Limit("índice de páginas"));
-                            }
-                            out.kids.extend_from_slice(&children);
-                            for &(id, start, len) in &nodes {
-                                if len&PAIR!=0 {out.nodes[id.0 as usize]=[start,len];continue;}
-                                let flag=if let Some(d)=attrs.remove(&id.0) {
-                                    if out.inherited.len()>=2048 {continue;}
-                                    out.inherited.insert(id.0,d);
-                                    ATTRS
-                                }else{0};
-                                out.nodes[id.0 as usize] = [base as u32 + start, len|flag]
-                            }
+                    // Un bloque ajeno al árbol puede usar un filtro opcional.
+                    // Si se necesita más tarde, la resolución normal lo valida.
+                    let Ok(bytes) = result else { continue };
+                    if total.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64
+                        > doc.0.options.decoded_bytes
+                    {
+                        return Err(Error::Limit("índice"));
+                    }
+                    let mut out = lock.lock().map_err(|_| Error::Render)?;
+                    let base = out.kids.len();
+                    if base + children.len() > doc.0.options.objects {
+                        return Err(Error::Limit("índice de páginas"));
+                    }
+                    out.kids.extend_from_slice(&children);
+                    for &(id, start, len) in &nodes {
+                        if len & PAIR != 0 {
+                            out.nodes[id.0 as usize] = [start, len];
+                            continue;
                         }
-                        Ok(())
-                    },
-                )?);
+                        let flag = if let Some(d) = attrs.remove(&id.0) {
+                            if out.inherited.len() >= 2048 {
+                                continue;
+                            }
+                            out.inherited.insert(id.0, d);
+                            ATTRS
+                        } else {
+                            0
+                        };
+                        out.nodes[id.0 as usize] = [base as u32 + start, len | flag]
+                    }
+                }
+                Ok(())
+            };
+            let mut chunks = blocks.chunks(blocks.len().div_ceil(tasks));
+            let head = chunks.next().ok_or(Error::Render)?;
+            for chunk in chunks {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || scan(chunk))?);
             }
+            scan(head)?;
             for w in workers {
                 w.join().map_err(|_| Error::Render)??
             }

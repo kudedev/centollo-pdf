@@ -8,7 +8,7 @@ Centollo lee y rasteriza PDF sobre un fondo blanco. Cada imagen de salida contie
 
 | Área | Funciona en las pruebas | Límites conocidos |
 | --- | --- | --- |
-| Estructura | Tablas clásicas, flujos de referencias, `Prev`, `ObjStm`, herencia e índice progresivo | Sin recuperación general de archivos dañados. `Encrypt` da `Unsupported` |
+| Estructura | Tablas clásicas, flujos de referencias, `Prev`, `ObjStm`, herencia e índice progresivo | La recuperación manual solo corrige desviaciones pequeñas de `startxref` con una única tabla clásica. `Encrypt` da `Unsupported` |
 | Dibujo | Curvas, rellenos, trazos, guiones, recortes y formularios. Lista acotada para reutilizar instrucciones a distintas escalas | La lista se descarta al superar su presupuesto o encontrar una imagen en línea. El índice de cajas cubre rellenos simples y las imágenes se descartan por sus esquinas. Los trazos y grupos aún se recorren. Los trazados extremadamente densos usan estimaciones de cobertura |
 | Imágenes | Flate por ventanas, ASCIIHex, ASCII85, LZW, RunLength, predictores, paletas, máscaras, transparencia y reducción | Hay variantes de predictores, imágenes en línea y combinaciones de filtros pendientes. JBIG2 requiere más muestras |
 | Texto | TrueType, Type 1, CFF, Type 3, CID `Identity-H` y `Identity-V` con `W2` y `DW2`, `ToUnicode`, `ActualText`, relleno, trazo, recorte y lectura por posición | Quedan variantes de Type 3, mapas CJK, escritura vertical y diseños complejos. La sustitución por Noto Sans cambia métricas y apariencia |

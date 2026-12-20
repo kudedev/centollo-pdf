@@ -10,7 +10,7 @@ El lector de objetos, el intérprete gráfico y el rasterizador se implementan e
 
 La versión **1.0.0** está en preparación. El motor nativo devuelve imágenes de tipo `centollo_pdf::RgbImage`. Las comparativas con la versión publicada 0.2.0 identifican cada ejecutable por su huella.
 
-[Última comparativa con 0.2.0](arena/motor-nativo.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
+[Comparativa de 1.0.0 con 0.2.0](arena/lectura-1.0.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
 
 ## Compilar y probar
 
@@ -32,7 +32,7 @@ El comando crea `prueba_p1.ppm` de 773 × 1000 píxeles. La salida estándar con
 ## Características
 
 - **Navegación.** Índice progresivo, enlaces, marcadores y lectura de páginas con herencia de recursos y rotación.
-- **Zoom.** Regiones y teselas con vista previa, precarga opcional, cancelación y cachés por renderizador.
+- **Zoom.** Regiones y teselas con vista previa, precarga según la dirección y la velocidad, cancelación y reutilización de píxeles entre vistas de la misma revisión.
 - **Vectores.** Curvas, rellenos y recortes por franjas. Los trabajadores preparan lotes independientes y el motor conserva el orden de pintura.
 - **Imágenes.** Reducción progresiva de imágenes RGB grandes y puntos de reanudación en flujos Flate admitidos. Los códecs se eligen al compilar.
 - **Texto.** Extracción por posición u orden de lectura, búsqueda y selección. Para esta parte se requiere la opción `fonts`.
