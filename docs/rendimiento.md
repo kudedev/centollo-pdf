@@ -1,0 +1,45 @@
+# Rendimiento y memoria
+
+[Inicio](../README.md) · [Guía de la API](API.md) · [Formatos y límites](formatos.md) · [Resultados de PDF Arena](../arena/motor-nativo.md)
+
+## Apertura y límites de memoria
+
+`Document::open` conserva una instantánea privada. `from_bytes` toma posesión del vector. Se puede consultar su tamaño con `source_len()` y leer un intervalo de esa misma revisión con `read_at(offset, &mut bytes)`. El intervalo debe caber entero. No se debe cambiar el archivo durante la apertura. Con `mapped` y a partir de 32 MiB se intenta usar un mapa privado en Linux o macOS. El camino portable conserva una copia completa. El tamaño de la instantánea, la memoria residente y las copias retenidas por los consumidores son costes diferentes.
+
+`Options::default()` admite hasta 2.816 MiB, un millón de páginas, seis millones de objetos y 4.096 px de lado de salida por superficie. Establece hasta 32 puestos de trabajo según el equipo, cuatro muestras verticales y 32 MiB para las cachés principales de cada renderizador. El control de admisión comparte hasta 32 puestos por proceso. El límite de 256 MiB por superficie y el recuento de bytes descomprimidos son controles parciales. Todavía falta una contabilidad única para todas las reservas de las sesiones concurrentes.
+
+## Precarga y caché
+
+En un momento de inactividad se puede llamar a `renderer.prefetch_neighbor(&request, Direction::Forward)` o usar `Direction::Backward`. Es una operación síncrona y opcional. Anticipa como máximo una tesela cuando queda espacio para sus píxeles. `trim_cache(bytes)` reduce las cachés del renderizador, incluidas las imágenes y los puntos de reanudación. Los búferes clonados por el consumidor y el índice compartido del documento tienen vidas independientes.
+
+La primera reducción de una imagen RGB de 8 bits con Flate puede conservar un índice una vez verificados la longitud y el flujo. Al ampliar una zona de hasta media altura se pueden descomprimir bandas a partir de esos puntos. Quedan fuera las imágenes con máscaras y las ampliaciones que necesitan interpolación bilineal. El índice ocupa como máximo la mitad del presupuesto de imágenes y sólo se conserva el último. `stats().window_hits` cuenta los dibujos con este método. `stats().culled` cuenta imágenes y rellenos omitidos por sus límites.
+
+## Paralelismo
+
+Durante el dibujo de teselas, las vistas activas del proceso se reparten los trabajadores disponibles hasta el máximo de cada documento. El motor revisa el reparto entre teselas y libera la participación de la vista al terminar o cancelar. Una vista que vuelve a estar sola puede utilizar el cupo completo. El dibujo de una página completa sigue solicitando el límite del documento.
+
+La preparación de trazados largos usa hasta doce trabajadores para interpretar grupos independientes. Al admitir un grupo se validan todos sus operadores y el recorte de entrada. Los rellenos se aplican en orden. Una cadena de recortes monótonos sobre fondos opacos se procesa por franjas, conservando el inicio del barrido y la sucesión de colores. Si el grupo no cumple estas condiciones se vuelve al intérprete secuencial. El contador `stats().geometry_batches` indica cuántos lotes se han utilizado.
+
+En la primera reducción de imágenes RGB grandes, la descompresión paralela admite hasta 24 segmentos según la superficie y los trabajadores disponibles. Si las fronteras de los bloques o los tamaños no son válidos, el lector vuelve a la descompresión secuencial. Los índices de documentos con muchos objetos comprimidos pueden guardar pares de hijos y atributos directos de ramas dispersas. El recorrido sigue el orden de referencias del PDF y comprueba los ciclos.
+
+Los rellenos vectoriales opacos con cuatro muestras se pueden resolver por filas. Se conserva el orden de las marcas y se vuelve a la superficie completa cuando hace falta componer, integrar recortes sucesivos o superar el presupuesto de intervalos. La reducción final usa la misma media entera en ambos casos.
+
+## Reutilización entre páginas
+
+Un renderizador puede reutilizar los rellenos opacos de un formulario vectorial en páginas distintas del mismo documento. La clave incluye la referencia PDF, la transformación, el color inicial, el tamaño de superficie y el recorte rectangular. Se reproducen las marcas en orden sobre el fondo actual. El texto, los trazos, las máscaras, las tintas externas y los formularios anidados se interpretan normalmente. La caché necesita cuatro muestras verticales y una superficie apta para el dibujo diferido.
+
+El máximo por renderizador es de 32 entradas y una dieciseisava parte de `cache_bytes`, con un tope de 2 MiB. Esa reserva sale del presupuesto de píxeles. `stats().form_hits` cuenta reutilizaciones y `cached_list_bytes()` suma los costes de las instrucciones y de estas marcas. `trim_cache(0)` y `clear()` descartan las entradas. Para conservarlas al cambiar de página, seguir usando el mismo renderizador.
+
+La reducción de imágenes RGB grandes reparte las filas de salida entre los trabajadores disponibles. Las sumas de celdas incompletas continúan en el siguiente lote. En la ruta con lecturas por posición, los intervalos comprimidos se pueden leer en paralelo y se comprueba que las fronteras de los bloques coincidan bit a bit antes de aceptar el resultado.
+
+## Medir la lectura y el zoom
+
+Con Rust y Python 3.11 o posterior, ejecuta desde la raíz del proyecto los siguientes comandos. El ensayo genera un documento sintético de 1.000 páginas y guarda los resultados de cada recorrido en una carpeta nueva.
+
+```sh
+cargo build --release --locked --example reading
+python3 -B checks/reading.py target/release/examples/reading target/lectura
+python3 -B checks/reading.py target/release/examples/reading target/lectura-doble --pair
+```
+
+En cada carpeta, `summary.csv` recoge la mediana y el percentil 95 de la vista previa y el detalle. `requests.csv` conserva cada solicitud. Para comparar equipos, registra también la arquitectura, la versión de Rust, la configuración de compilación y el número de CPU disponibles.

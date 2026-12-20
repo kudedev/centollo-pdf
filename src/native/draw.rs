@@ -1,0 +1,876 @@
+mod annotations;
+mod colors;
+pub(super) mod forms;
+mod geometry;
+mod layers;
+pub(super) mod list;
+mod patterns;
+#[cfg(feature = "fonts")]
+mod type3;
+use super::{Document, Error, Result, Stats, filters, images, pages::Page};
+use centollo_raster::{Canvas, Clip, Ink as Color, Matrix, Path};
+use centollo_syntax::{Cursor, Dict, Id, Keys, Value};
+use std::collections::BTreeSet;
+
+#[derive(Clone, PartialEq)]
+struct State {
+    matrix: Matrix,
+    fill: Color,
+    fill_space: Option<colors::Space>,
+    stroke_space: Option<colors::Space>,
+    overprint: layers::Overprint,
+    composite: centollo_raster::Composite,
+    stroke_opacity: f32,
+    pattern: Option<Id>,
+    stroke: Color,
+    width: f64,
+    cap: u8,
+    join: u8,
+    miter: f64,
+    dash: Vec<f64>,
+    phase: f64,
+    #[cfg(feature = "fonts")]
+    text: super::text::Text,
+}
+struct Draw<'a> {
+    doc: &'a Document,
+    canvas: &'a mut Canvas,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+    stats: &'a mut Stats,
+    state: State,
+    layers: layers::Layers,
+    images: images::Cache,
+    recording: Option<list::List>,
+    forms: forms::Forms,
+    pure_fills: bool,
+    pattern_depth: usize,
+    bx_depth: usize,
+    visibility: Vec<bool>,
+    recorded: Option<Vec<patterns::Command>>,
+    base: Matrix,
+    stack: Vec<(State, Clip)>,
+    path: Path,
+    clip: Option<bool>,
+    active: BTreeSet<Id>,
+    #[cfg(feature = "fonts")]
+    fonts: super::text::Fonts,
+    #[cfg(feature = "fonts")]
+    charproc: Option<bool>,
+}
+pub(super) fn page(
+    doc: &Document,
+    page: &Page,
+    matrix: Matrix,
+    canvas: &mut Canvas,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    stats: &mut Stats,
+    (images, list, forms): (
+        &mut images::Cache,
+        &mut Option<list::List>,
+        &mut forms::Forms,
+    ),
+) -> Result<()> {
+    let prior = canvas.save_clip();
+    let mut draw = setup(doc, matrix, canvas, cancelled, stats);
+    std::mem::swap(&mut draw.images, images);
+    std::mem::swap(&mut draw.forms, forms);
+    let result = if let Some(cached) = list.as_ref().filter(|l| l.matches(&page.contents)) {
+        cached.replay(&mut draw, &page.resources)
+    } else {
+        *list = None;
+        draw.recording =
+            list::List::new(&page.contents, (doc.0.options.cache_bytes / 8).min(1 << 20));
+        let res = draw.execute(&page.contents, &page.resources);
+        if res.is_ok() {
+            *list = draw.recording.take();
+            if let Some(l) = list {
+                l.index()
+            }
+        }
+        res
+    };
+    std::mem::swap(&mut draw.images, images);
+    std::mem::swap(&mut draw.forms, forms);
+    result?;
+    if !page.annotations.is_empty() {
+        canvas.restore_clip(prior)?;
+        canvas.set_composite(Default::default())?;
+        setup(doc, matrix, canvas, cancelled, stats).annotations(page)?
+    }
+    Ok(())
+}
+fn setup<'a>(
+    doc: &'a Document,
+    matrix: Matrix,
+    canvas: &'a mut Canvas,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+    stats: &'a mut Stats,
+) -> Draw<'a> {
+    Draw {
+        doc,
+        canvas,
+        cancelled,
+        stats,
+        layers: Default::default(),
+        images: Default::default(),
+        recording: None,
+        forms: Default::default(),
+        pure_fills: false,
+        pattern_depth: 0,
+        bx_depth: 0,
+        visibility: vec![],
+        recorded: None,
+        base: matrix,
+        state: State {
+            composite: Default::default(),
+            stroke_opacity: 1.,
+            pattern: None,
+            matrix,
+            fill: [0.; 3],
+            fill_space: None,
+            stroke_space: None,
+            overprint: Default::default(),
+            stroke: [0.; 3],
+            width: 1.,
+            cap: 0,
+            join: 0,
+            miter: 10.,
+            dash: vec![],
+            phase: 0.,
+            #[cfg(feature = "fonts")]
+            text: Default::default(),
+        },
+        path: Path::default(),
+        clip: None,
+        stack: vec![],
+        active: BTreeSet::new(),
+        #[cfg(feature = "fonts")]
+        fonts: Default::default(),
+        #[cfg(feature = "fonts")]
+        charproc: None,
+    }
+}
+#[cfg(feature = "fonts")]
+pub(super) fn extract(doc: &Document, page: &Page, reading: bool) -> Result<super::TextPage> {
+    let mut canvas = Canvas::new(1, 1, 1, 1024)?;
+    let mut stats = Stats::default();
+    let mut draw = setup(doc, page.matrix, &mut canvas, &|| false, &mut stats);
+    draw.fonts.extracted = Some(Default::default());
+    draw.execute(&page.contents, &page.resources)?;
+    let text = draw.fonts.extracted.take().ok_or(Error::Render)?;
+    if reading && !draw.fonts.vertical_text {
+        text.into_reading_order()
+    } else {
+        Ok(text)
+    }
+}
+fn channel(v: f64) -> f32 {
+    (v.clamp(0., 1.) * 255.) as f32
+}
+fn nums<const N: usize>(args: &[Value]) -> Result<[f64; N]> {
+    if args.len() != N {
+        return Err(Error::Pdf("operandos"));
+    }
+    let mut a = [0.; N];
+    for (v, n) in args.iter().zip(&mut a) {
+        *n = v.number()?
+    }
+    Ok(a)
+}
+fn only(args: &[Value]) -> Result<&Value> {
+    if let [v] = args {
+        Ok(v)
+    } else {
+        Err(Error::Pdf("operando único"))
+    }
+}
+fn color(args: &[Value]) -> Result<Color> {
+    Ok(match args.len() {
+        1 => [channel(args[0].number()?); 3],
+        3 => nums(args)?.map(channel),
+        4 => {
+            let [c, m, y, k] = nums(args)?;
+            [c, m, y].map(|v| channel(1. - (v + k).min(1.)))
+        }
+        _ => return Err(Error::Pdf("color")),
+    })
+}
+impl Draw<'_> {
+    fn execute(&mut self, streams: &[Id], resources: &Dict) -> Result<()> {
+        let level = self.visibility.len();
+        let prior = std::mem::take(&mut self.bx_depth);
+        let mut tail = Vec::new();
+        let mut args = Vec::new();
+        for id in streams {
+            let obj = self.doc.object(*id)?;
+            let bytes = &self.doc.0.bytes[obj.stream.ok_or(Error::Pdf("contenido"))?];
+            let max = self
+                .doc
+                .0
+                .options
+                .decoded_bytes
+                .saturating_sub(self.stats.bytes_decoded);
+            let mut failed = None;
+            let result = filters::content(
+                obj.value.dict()?,
+                bytes,
+                usize::try_from(max).unwrap_or(usize::MAX),
+                self.canvas.workers(),
+                |part| {
+                    if (self.cancelled)() {
+                        failed = Some(Error::Cancelled);
+                        return Err(centollo_syntax::Error::Incomplete);
+                    }
+                    self.stats.bytes_decoded += part.len() as u64;
+                    tail.extend_from_slice(part);
+                    match self.feed(&tail, &mut args, resources, false) {
+                        Ok(consumed) => {
+                            tail.drain(..consumed);
+                            if tail.len() > 1 << 20 {
+                                return Err(centollo_syntax::Error::Limit("operando"));
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            failed = Some(e);
+                            Err(centollo_syntax::Error::Incomplete)
+                        }
+                    }
+                },
+            );
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            result?;
+        }
+        self.feed(&tail, &mut args, resources, true)?;
+        if !args.is_empty()
+            || self.clip.is_some()
+            || self.bx_depth != 0
+            || self.visibility.len() != level
+        {
+            return Err(Error::Pdf("contenido incompleto"));
+        }
+        self.bx_depth = prior;
+        Ok(())
+    }
+    // Guardar el último token incompleto incluso si su prefijo ya es un número válido.
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        args: &mut Vec<Value>,
+        res: &Dict,
+        end: bool,
+    ) -> Result<usize> {
+        let mut cur = Cursor::new(bytes);
+        let mut after_fill = false;
+        let mut attempt = 0;
+        loop {
+            if after_fill
+                && cur.rest().len() >= 160 << 10
+                && cur.pos >= attempt
+                && args.is_empty()
+                && self.path.is_empty()
+                && self.recording.is_none()
+            {
+                let n = self.geometry(cur.rest())?;
+                if n > 0 {
+                    cur.pos += n;
+                    continue;
+                }
+                attempt = cur.pos + (128 << 10);
+            }
+            let start = cur.pos;
+            cur.skip();
+            let Some(&c) = cur.rest().first() else {
+                if !end && bytes[start..].contains(&b'%') {
+                    return Ok(start);
+                }
+                return Ok(bytes.len());
+            };
+            let pos = cur.pos;
+            if matches!(
+                c,
+                b'0'..=b'9' | b'+' | b'-' | b'.' | b'/' | b'(' | b'[' | b'<'
+            ) {
+                if args.len() >= 1024 {
+                    return Err(Error::Limit("operandos"));
+                }
+                if let Some(n) = cur.short_number() {
+                    args.push(Value::Num(n));
+                    continue;
+                }
+                let val = match cur.operand() {
+                    Ok(v) => v,
+                    Err(_) if !end => return Ok(pos),
+                    Err(e) => return Err(e.into()),
+                };
+                if !end && cur.rest().is_empty() {
+                    return Ok(pos);
+                }
+                args.push(val);
+            } else {
+                let word = cur.word()?;
+                if !end && cur.rest().is_empty() {
+                    return Ok(pos);
+                }
+                self.stats.operations += 1;
+                if self.stats.operations > self.doc.0.options.operations {
+                    return Err(Error::Limit("operaciones"));
+                }
+                if self.stats.operations.is_multiple_of(4096) && (self.cancelled)() {
+                    return Err(Error::Cancelled);
+                }
+                if self.active.is_empty()
+                    && let Some(l) = &mut self.recording
+                    && !l.record(word, args)?
+                {
+                    self.recording = None;
+                }
+                if self.pure_fills && !forms::independent(word, args) {
+                    self.pure_fills = false;
+                }
+                if word == b"BI" {
+                    if self.recorded.is_some() {
+                        return Err(Error::Unsupported("mosaico vectorial"));
+                    }
+                    let (dict, data) = match images::inline(&mut cur) {
+                        Ok(x) => x,
+                        Err(_) if !end => return Ok(pos),
+                        Err(e) => return Err(e),
+                    };
+                    if !end && cur.rest().is_empty() {
+                        return Ok(pos);
+                    }
+                    if !self.extracting() && self.visible() {
+                        self.canvas.set_composite(self.state.composite.clone())?;
+                        self.state.overprint.check_source()?;
+                        images::draw(
+                            self.doc,
+                            self.canvas,
+                            &dict,
+                            images::Input::Inline(data),
+                            (self.state.matrix, self.state.fill),
+                            self.cancelled,
+                            (self.stats, &mut self.images),
+                        )?;
+                    }
+                } else {
+                    self.operator(word, args, res)?;
+                }
+                after_fill = matches!(word, b"f" | b"F");
+                args.clear()
+            }
+        }
+    }
+    fn visible(&self) -> bool {
+        self.visibility.last().copied().unwrap_or(true)
+    }
+    fn operator(&mut self, op: &[u8], a: &[Value], res: &Dict) -> Result<()> {
+        #[cfg(feature = "fonts")]
+        if self.fonts.extracted.is_some()
+            && matches!(
+                op,
+                b"m" | b"l"
+                    | b"re"
+                    | b"h"
+                    | b"c"
+                    | b"v"
+                    | b"y"
+                    | b"f"
+                    | b"F"
+                    | b"f*"
+                    | b"B"
+                    | b"B*"
+                    | b"b"
+                    | b"b*"
+                    | b"n"
+                    | b"S"
+                    | b"s"
+                    | b"W"
+                    | b"W*"
+                    | b"sh"
+            )
+        {
+            return Ok(());
+        }
+        let visible = self.visible();
+        if !visible && matches!(op, b"sh" | b"Do") {
+            return Ok(());
+        }
+        if self.recorded.is_some()
+            && !matches!(
+                op,
+                b"q" | b"Q"
+                    | b"cm"
+                    | b"rg"
+                    | b"g"
+                    | b"k"
+                    | b"sc"
+                    | b"scn"
+                    | b"cs"
+                    | b"RG"
+                    | b"G"
+                    | b"K"
+                    | b"SC"
+                    | b"SCN"
+                    | b"CS"
+                    | b"re"
+                    | b"m"
+                    | b"l"
+                    | b"h"
+                    | b"w"
+                    | b"f"
+                    | b"F"
+                    | b"s"
+                    | b"S"
+            )
+        {
+            return Err(Error::Unsupported("mosaico vectorial"));
+        }
+        let m = self.state.matrix;
+        if matches!(
+            op,
+            b"Do"
+                | b"sh"
+                | b"f"
+                | b"F"
+                | b"f*"
+                | b"B"
+                | b"B*"
+                | b"b"
+                | b"b*"
+                | b"Tj"
+                | b"TJ"
+                | b"'"
+                | b"\""
+        ) {
+            self.canvas.set_composite(self.state.composite.clone())?
+        }
+        #[cfg(feature = "fonts")]
+        if self.charproc == Some(false) {
+            match op {
+                b"d0" => {
+                    nums::<2>(a)?;
+                }
+                b"d1" => {
+                    nums::<6>(a)?;
+                }
+                _ => return Err(Error::Pdf("operador inicial Type 3")),
+            }
+            self.charproc = Some(true);
+            return Ok(());
+        }
+        match op {
+            b"q" => {
+                if self.stack.len() >= 512 {
+                    return Err(Error::Limit("estado gráfico"));
+                }
+                self.stack
+                    .push((self.state.clone(), self.canvas.save_clip()))
+            }
+            b"Q" => {
+                let (s, c) = self.stack.pop().ok_or(Error::Pdf("Q sin q"))?;
+                self.state = s;
+                self.canvas.restore_clip(c)?
+            }
+            b"cm" => self.state.matrix = m.concat(Matrix(nums(a)?)),
+            b"scn" if matches!(a, [Value::Name(_)]) => {
+                let patterns = self.doc.resolve(res.req("Pattern")?)?;
+                self.state.pattern = Some(
+                    patterns
+                        .dict()?
+                        .get(a[0].name()?)
+                        .ok_or(Error::Pdf("patrón"))?
+                        .id()?,
+                );
+            }
+            b"rg" | b"g" | b"k" | b"sc" | b"scn" => {
+                if !matches!(op, b"sc" | b"scn") {
+                    self.state.fill_space = None;
+                }
+                self.state.overprint.fill_black =
+                    self.state.fill_space.is_none() && a.len() == 4 && a[3].number()? >= 1.;
+                self.state.fill = colors::paint(
+                    &self.state.fill_space,
+                    a,
+                    self.stats,
+                    self.doc.0.options.calculations,
+                )?;
+                self.state.pattern = None
+            }
+            b"RG" | b"G" | b"K" | b"SC" | b"SCN" => {
+                if !matches!(op, b"SC" | b"SCN") {
+                    self.state.stroke_space = None;
+                }
+                self.state.overprint.stroke_black =
+                    self.state.stroke_space.is_none() && a.len() == 4 && a[3].number()? >= 1.;
+                self.state.stroke = colors::paint(
+                    &self.state.stroke_space,
+                    a,
+                    self.stats,
+                    self.doc.0.options.calculations,
+                )?;
+            }
+            b"cs" | b"CS" => {
+                let key = only(a)?.name()?;
+                let (space, c) = if key == b"Pattern" && op == b"cs" {
+                    (None, [0.; 3])
+                } else {
+                    colors::select(self.doc, res, key, self.stats)?
+                };
+                if op == b"cs" {
+                    self.state.pattern = None;
+                    self.state.fill_space = space;
+                    self.state.overprint.fill_black = false;
+                    self.state.fill = c;
+                } else {
+                    self.state.stroke_space = space;
+                    self.state.overprint.stroke_black = false;
+                    self.state.stroke = c;
+                }
+            }
+            b"m" => self.path.begin(m.map(nums(a)?))?,
+            b"l" => self.path.line(m.map(nums(a)?))?,
+            b"c" => {
+                let [i, j, k, l, x, y] = nums(a)?;
+                self.path
+                    .cubic(m.map([i, j]), m.map([k, l]), m.map([x, y]))?
+            }
+            b"v" => {
+                let [i, j, x, y] = nums(a)?;
+                self.path
+                    .cubic(self.path.current()?, m.map([i, j]), m.map([x, y]))?
+            }
+            b"y" => {
+                let [i, j, x, y] = nums(a)?;
+                let p = m.map([x, y]);
+                self.path.cubic(m.map([i, j]), p, p)?
+            }
+            b"h" => self.path.close()?,
+            b"re" => self.path.rect(m, nums(a)?)?,
+            b"W" | b"W*" => self.clip = Some(op == b"W*"),
+            b"w" => self.state.width = only(a)?.number()?,
+            b"J" => {
+                self.state.cap = only(a)?
+                    .uint()?
+                    .try_into()
+                    .map_err(|_| Error::Pdf("extremos"))?
+            }
+            b"j" => {
+                self.state.join = only(a)?
+                    .uint()?
+                    .try_into()
+                    .map_err(|_| Error::Pdf("uniones"))?
+            }
+            b"M" => self.state.miter = only(a)?.number()?,
+            b"d" => {
+                let [dash, phase] = a else {
+                    return Err(Error::Pdf("guiones"));
+                };
+                let dash = dash.array()?;
+                if dash.len() > 4096 {
+                    return Err(Error::Limit("guiones"));
+                }
+                self.state.dash = dash
+                    .iter()
+                    .map(Value::number)
+                    .collect::<std::result::Result<_, _>>()?;
+                self.state.phase = phase.number()?;
+            }
+            b"n" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" => {
+                if matches!(op, b"s" | b"b" | b"b*") {
+                    self.path.close()?
+                }
+                if visible && !matches!(op, b"n" | b"S" | b"s") {
+                    self.state
+                        .overprint
+                        .check_fill(self.state.pattern.is_some())?;
+                }
+                if self.recorded.is_some() {
+                    return self.record(op);
+                }
+                if visible && !matches!(op, b"n" | b"S" | b"s") {
+                    if let Some(id) = self.state.pattern {
+                        self.pattern(id, op.ends_with(b"*"))?
+                    } else {
+                        self.canvas
+                            .fill_ink(&self.path, self.state.fill, op.ends_with(b"*"))?
+                    }
+                }
+                if visible && !matches!(op, b"n" | b"f" | b"F" | b"f*") {
+                    self.stroke()?
+                }
+                if let Some(odd) = self.clip.take() {
+                    self.canvas.clip(&self.path, odd)?
+                }
+                self.path.clear()
+            }
+            b"Do" => {
+                self.state.overprint.check_source()?;
+                let objects = self.doc.resolve(res.req("XObject")?)?;
+                let id = objects
+                    .dict()?
+                    .get(only(a)?.name()?)
+                    .ok_or(Error::Pdf("XObject"))?
+                    .id()?;
+                let object = self.doc.object(id)?;
+                let d = object.value.dict()?;
+                if !self.doc.object_visible(d)? {
+                    return Ok(());
+                }
+                match d.req("Subtype")?.name()? {
+                    #[cfg(feature = "fonts")]
+                    b"Image" if self.fonts.extracted.is_some() => {}
+                    b"Image" => images::draw(
+                        self.doc,
+                        self.canvas,
+                        d,
+                        images::Input::Object(object.stream.ok_or(Error::Pdf("imagen"))?),
+                        (m, self.state.fill),
+                        self.cancelled,
+                        (self.stats, &mut self.images),
+                    )?,
+                    b"Form" => {
+                        if d.opt("Group").is_some()
+                            && !self.extracting()
+                            && self.draw_group(id, d, res)?
+                        {
+                            return Ok(());
+                        }
+                        if self.active.len() >= 32 || !self.active.insert(id) {
+                            return Err(Error::Limit("formularios"));
+                        }
+                        let nested = if let Some(v) = d.opt("Resources") {
+                            Some(self.doc.resolve(v)?)
+                        } else {
+                            None
+                        };
+                        let res = if let Some(v) = &nested {
+                            v.dict()?
+                        } else {
+                            res
+                        };
+                        let saved = self.state.clone();
+                        let stack = std::mem::take(&mut self.stack);
+                        let path = std::mem::take(&mut self.path);
+                        let clip = self.clip.take();
+                        let prev = self.canvas.save_clip();
+                        if let Some(v) = d.opt("Matrix") {
+                            self.state.matrix = m.concat(Matrix(v.numbers()?))
+                        }
+                        let [x, y, a, b] = d.req("BBox")?.numbers()?;
+                        self.path.rect(self.state.matrix, [x, y, a - x, b - y])?;
+                        self.canvas.clip(&self.path, false)?;
+                        self.path.clear();
+                        let parent = self.base;
+                        self.base = self.state.matrix;
+                        self.form(id, res)?;
+                        self.base = parent;
+                        self.canvas.restore_clip(prev)?;
+                        self.path = path;
+                        self.clip = clip;
+                        self.stack = stack;
+                        self.state = saved;
+                        self.active.remove(&id);
+                    }
+                    _ => return Err(Error::Unsupported("XObject")),
+                }
+            }
+            b"ri" | b"i" | b"MP" | b"DP" => {}
+            b"BDC" | b"BMC" => {
+                let name = a.first().ok_or(Error::Pdf("marca de contenido"))?.name()?;
+                if self.visibility.len() >= 256 {
+                    return Err(Error::Limit("marcas de contenido"));
+                }
+                let enabled = if name == b"OC" && visible {
+                    let property = a.get(1).ok_or(Error::Pdf("propiedad de capa"))?;
+                    if let Value::Name(key) = property {
+                        let props = self.doc.resolve(res.req("Properties")?)?;
+                        self.doc.property_visible(
+                            props
+                                .dict()?
+                                .get(key)
+                                .ok_or(Error::Pdf("propiedad de capa"))?,
+                        )?
+                    } else {
+                        self.doc.property_visible(property)?
+                    }
+                } else {
+                    visible
+                };
+                self.visibility.push(enabled);
+                #[cfg(feature = "fonts")]
+                if self.extracting() {
+                    if self.fonts.marked.len() >= 256 {
+                        return Err(Error::Limit("marcas de contenido"));
+                    }
+                    let named;
+                    let props = match a.get(1) {
+                        Some(Value::Dict(d)) => Some(d),
+                        Some(Value::Name(key)) if enabled && name != b"OC" => {
+                            let dict = self.doc.resolve(res.req("Properties")?)?;
+                            named = self.doc.resolve(
+                                dict.dict()?
+                                    .get(key)
+                                    .ok_or(Error::Pdf("propiedades de texto"))?,
+                            )?;
+                            Some(named.dict()?)
+                        }
+                        _ => None,
+                    };
+                    let replacement = props
+                        .and_then(|d| d.opt("ActualText"))
+                        .map(|v| super::interactive::string(&self.doc.resolve(v)?))
+                        .transpose()?
+                        .map(super::text::Replacement::new);
+                    self.fonts.marked.push(replacement)
+                }
+            }
+            b"EMC" => {
+                #[cfg(feature = "fonts")]
+                if self.extracting() {
+                    self.fonts.marked.pop().ok_or(Error::Pdf("EMC"))?;
+                }
+                self.visibility.pop().ok_or(Error::Pdf("EMC"))?;
+            }
+            #[cfg(not(feature = "fonts"))]
+            b"BT" | b"ET" => return Err(Error::Unsupported("texto")),
+            #[cfg(feature = "fonts")]
+            b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"Tj" | b"TJ" | b"T*" | b"Tw"
+            | b"Tc" | b"Ts" | b"Tz" | b"Tr" | b"TL" | b"'" | b"\"" => {
+                let t = &mut self.state.text;
+                match op {
+                    b"BT" => {
+                        t.line = Matrix::default();
+                        t.cursor = t.line
+                    }
+                    b"ET" => {
+                        self.fonts.end(self.canvas)?;
+                        if visible && let Some(s) = &mut self.fonts.extracted {
+                            s.content.push('\n')
+                        }
+                    }
+                    b"Tf" => {
+                        let [font, size] = a else {
+                            return Err(Error::Pdf("Tf"));
+                        };
+                        t.size = size.number()?;
+                        t.font = Some(self.fonts.select(self.doc, res, font.name()?)?);
+                    }
+                    b"Td" | b"TD" => {
+                        let [x, y] = nums(a)?;
+                        if op == b"TD" {
+                            t.lead = -y
+                        }
+                        t.next(x, y)
+                    }
+                    b"Tm" => {
+                        t.line = Matrix(nums(a)?);
+                        t.cursor = t.line
+                    }
+                    b"T*" => t.next(0., -t.lead),
+                    b"Tw" => t.word = only(a)?.number()?,
+                    b"Tc" => t.spacing = only(a)?.number()?,
+                    b"Ts" => t.rise = only(a)?.number()?,
+                    b"Tz" => t.horizontal = only(a)?.number()? / 100.,
+                    b"Tr" => t.mode = only(a)?.uint()?,
+                    b"TL" => t.lead = only(a)?.number()?,
+                    _ => {
+                        if op == b"'" || op == b"\"" {
+                            t.next(0., -t.lead)
+                        }
+                        let value = if op == b"\"" {
+                            let [word, spacing, value] = a else {
+                                return Err(Error::Pdf("espaciado"));
+                            };
+                            t.word = word.number()?;
+                            t.spacing = spacing.number()?;
+                            value
+                        } else {
+                            only(a)?
+                        };
+                        if visible && t.mode.is_multiple_of(2) {
+                            self.state
+                                .overprint
+                                .check_fill(self.state.pattern.is_some())?;
+                        }
+                        if let Some(font) =
+                            t.font.and_then(|id| self.fonts.programs.get(&id)).cloned()
+                        {
+                            return self.show_programs(&font, value, res);
+                        }
+                        self.fonts
+                            .show(t, value, m, self.state.fill, self.canvas, visible)?;
+                        if visible && (t.mode % 4 == 1 || t.mode % 4 == 2) {
+                            let mut glyphs = self.fonts.take_path();
+                            std::mem::swap(&mut self.path, &mut glyphs);
+                            self.stroke()?;
+                            self.path = glyphs;
+                        }
+                    }
+                }
+            }
+            b"sh" => {
+                self.state.overprint.check_source()?;
+                let objects = self.doc.resolve(res.req("Shading")?)?;
+                let v = objects
+                    .dict()?
+                    .get(only(a)?.name()?)
+                    .ok_or(Error::Pdf("sombreado"))?;
+                self.paint_shading(v, m)?
+            }
+            b"gs" if self.extracting() => {}
+            b"gs" => self.external(res, only(a)?.name()?)?,
+            b"BX" => self.bx_depth += 1,
+            b"EX" => {
+                self.bx_depth = self
+                    .bx_depth
+                    .checked_sub(1)
+                    .ok_or(Error::Pdf("EX sin BX"))?
+            }
+            _ if self.bx_depth != 0 => {}
+            _ => return Err(Error::Unsupported("operador de contenido")),
+        }
+        Ok(())
+    }
+    fn extracting(&self) -> bool {
+        #[cfg(feature = "fonts")]
+        {
+            self.fonts.extracted.is_some()
+        }
+        #[cfg(not(feature = "fonts"))]
+        {
+            false
+        }
+    }
+    fn paint_shading(&mut self, v: &Value, m: Matrix) -> Result<()> {
+        let dim = self.canvas.dimensions();
+        let px = super::shade::raster(self.doc, v, m, dim, self.stats, self.cancelled)?;
+        self.canvas
+            .shade(|[x, y]| Some(px[y as usize * dim.0 + x as usize]));
+        Ok(())
+    }
+    fn stroke(&mut self) -> Result<()> {
+        self.state.overprint.check_stroke()?;
+        self.canvas.set_composite(centollo_raster::Composite {
+            opacity: self.state.stroke_opacity,
+            ..self.state.composite.clone()
+        })?;
+        let s = &self.state;
+        self.canvas.stroke(
+            &self.path,
+            s.stroke,
+            &centollo_raster::Stroke {
+                matrix: s.matrix,
+                width: s.width,
+                cap: s.cap,
+                join: s.join,
+                miter: s.miter,
+                dash: &s.dash,
+                phase: s.phase,
+            },
+        )?;
+        Ok(())
+    }
+}

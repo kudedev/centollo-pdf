@@ -24,7 +24,7 @@ fn write_ppm(prefix: &OsStr, page: usize, pixels: &RgbImage) -> io::Result<()> {
     let mut out = File::create(name)?;
     let (w, h) = pixels.dimensions();
     write!(out, "P6\n{w} {h}\n255\n")?;
-    out.write_all(pixels.as_raw())
+    out.write_all(pixels.as_raw().as_ref())
 }
 
 fn run(path: &OsStr, side: u32, prefix: &OsStr, pages: &[usize]) -> io::Result<ExitCode> {

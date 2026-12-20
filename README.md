@@ -2,15 +2,21 @@
 
 Motor de lectura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos.
 
-**Versión 0.2.0** · [Licencia MIT](LICENSE) · [Pruebas de PDF Arena](arena/README.md) · [Componentes y licencias](vendor/README.md)
+[API](docs/API.md) · [Formatos y límites](docs/formatos.md) · [Rendimiento](docs/rendimiento.md) · [PDF Arena](arena/README.md) · [Licencia MIT](LICENSE)
+
+## Motor nativo
+
+El lector de objetos, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
+
+La versión **1.0.0** está en preparación. El motor nativo devuelve imágenes de tipo `centollo_pdf::RgbImage`. Las comparativas con la versión publicada 0.2.0 identifican cada ejecutable por su huella.
+
+[Última comparativa con 0.2.0](arena/motor-nativo.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
 
 ## Compilar y probar
 
-Se necesita Rust 1.95 o posterior con Cargo y un enlazador para la plataforma. La primera compilación descarga las dependencias de crates.io.
+Se necesita Rust 1.95 o posterior con Cargo y un enlazador para la plataforma. La primera compilación descarga las dependencias de crates.io. Ejecuta los comandos en la raíz de esta revisión.
 
 ```sh
-git clone https://github.com/kudedev/centollo-pdf.git
-cd centollo-pdf
 cargo build --release --locked
 cargo test --release --locked --workspace
 ```
@@ -25,13 +31,11 @@ El comando crea `prueba_p1.ppm` de 773 × 1000 píxeles. La salida estándar con
 
 ## Características
 
-- **Lectura desde archivo o memoria.** Consulta el número de páginas y sus dimensiones tras aplicar el recorte y la rotación.
-- **Documentos extensos.** En árboles compatibles a partir de 4096 páginas se resuelven las hojas a medida que se solicitan. Volver a una hoja ya visitada aprovecha el índice.
-- **Zoom por regiones.** `render_region` dibuja el rectángulo solicitado a la escala elegida. Para páginas completas ampliadas se usan teselas de 512 × 512 píxeles con margen para el filtrado.
-- **Caché por documento.** Un mismo `Renderer` reutiliza recursos de dibujo entre llamadas, incluidas fuentes, imágenes y formas.
-- **Imágenes y vectores.** Descompresión por franjas de grandes imágenes Flate compatibles, selección de trazados visibles y trabajo paralelo en CPU con hasta 24 hilos.
-
-El motor utiliza versiones adaptadas de [Hayro y Vello CPU](vendor/README.md). Cargo resuelve esas versiones por rutas relativas dentro del repositorio.
+- **Navegación.** Índice progresivo, enlaces, marcadores y lectura de páginas con herencia de recursos y rotación.
+- **Zoom.** Regiones y teselas con vista previa, precarga opcional, cancelación y cachés por renderizador.
+- **Vectores.** Curvas, rellenos y recortes por franjas. Los trabajadores preparan lotes independientes y el motor conserva el orden de pintura.
+- **Imágenes.** Reducción progresiva de imágenes RGB grandes y puntos de reanudación en flujos Flate admitidos. Los códecs se eligen al compilar.
+- **Texto.** Extracción por posición u orden de lectura, búsqueda y selección. Para esta parte se requiere la opción `fonts`.
 
 ## Usar como biblioteca
 
@@ -61,33 +65,24 @@ fn main() -> Result<(), centollo_pdf::Error> {
 
 La primera página es la **1**. `render` ajusta el lado mayor y conserva las proporciones. `render_region` recibe una escala en píxeles por punto PDF y un rectángulo `[x, y, ancho, alto]` en píxeles desde la esquina superior izquierda de la página escalada. `as_raw()` da acceso a los bytes RGB de cada imagen. Para abrir datos ya disponibles en memoria puedes usar `Document::from_bytes(Vec<u8>)`.
 
-## Rendimiento en PDF Arena
+## Pruebas y distribución
 
-En Linux con un Intel Core i9-14900K, Centollo completó **15 de 15 sesiones con cada una de dos semillas**. Cada sesión arranca un proceso y genera una imagen de 1000 píxeles de lado mayor.
+Las [pruebas de PDF Arena](arena/README.md) documentan la revisión, las entradas, los tiempos y la memoria. Los informes antiguos corresponden a su propia revisión. Para verificar también los consumidores externos y preparar un archivo reproducible de fuentes se requiere Python 3.11 o posterior.
 
-| Semilla | Sesiones completas | Suma de tiempos de proceso | Pico de memoria RSS |
-| --- | ---: | ---: | ---: |
-| [860008013](arena/860008013/resultados.jsonl) | 15/15 | 18,713 s | 2784,0 MiB |
-| [1375641](arena/1375641/resultados.jsonl) | 15/15 | 19,933 s | 2784,7 MiB |
+```sh
+python3 -B checks/local.py
+python3 -B checks/source.py --worktree centollo-pdf.tar.gz
+```
 
-Son mediciones locales. Arena ofrece referencias matemáticas para 8 de las 15 imágenes. Se aprecian diferencias de tono en *Ovillo* y de detalle en *Babel*. Consulta los [tiempos por prueba, las diferencias visuales y los pasos para reproducir la medición](arena/README.md).
-
-[![Referencias de PDF Arena arriba y renderizados de centollo-pdf debajo](arena/860008013/hoja.png)](arena/860008013/hoja.png)
+En un clon limpio se puede omitir `--worktree`. Usa un nombre nuevo para el archivo de salida. El [inventario de licencias](vendor/licencias-independiente.csv) se regenera con `python3 -B checks/licenses.py`.
 
 ## Archivos grandes y memoria
 
-`Document::open` conserva una versión privada del PDF. Si el original se modifica o se elimina después de abrirlo, el documento en uso conserva su contenido.
+La apertura toma una instantánea del archivo. Desde 32 MiB se intenta usar un mapa privado en Linux y macOS. El tamaño de la instantánea forma parte del coste del sistema y puede superar la memoria residente del proceso. En Linux se usa una copia sellada en memoria y en macOS se intenta un clon privado sobre APFS. En las demás plataformas se reserva un vector con el documento completo.
 
-- **macOS**. A partir de 32 MiB se intenta crear un [clon de copia en escritura](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2) en un directorio temporal privado. En un mismo volumen APFS, el clon comparte los bloques con el original. Tras quitar el enlace temporal, el motor mapea el clon en modo de solo lectura y el sistema carga las partes que se consultan.
-- **Linux**. A partir de 32 MiB se reutiliza una fuente inmutable compatible o se copia el archivo completo a memoria compartida sellada (`memfd`). La copia cuenta para el consumo del sistema. El proceso incorpora páginas a su memoria residente al consultarlas.
-- **Ruta portable**. Para archivos pequeños, en otras plataformas o si falla el mapa privado, se usa una copia completa en memoria. Esto incluye, por ejemplo, un PDF de una unidad externa que APFS no pueda clonar en el volumen temporal.
-- **Zoom e imágenes**. Cada renderizador adapta las cachés de detalle de escaneos y de formularios a la memoria estimada disponible. La vista general, las fuentes, los índices y los búferes de trabajo se contabilizan aparte. En Apple Silicon se emplea NEON para reducir grupos de ocho píxeles RGB con sumas enteras.
+### Pruebas de capacidad
 
-En la [prueba de memoria](arena/README.md#memoria-de-documentos-grandes) de Linux, la mediana del pico residente al abrir y dibujar la portada de un millón de páginas bajó de 423 a 116 MiB. Si la página requiere leer todos los datos de una imagen gigante, el pico puede seguir siendo similar al tamaño del PDF.
-
-### Comprobar macOS
-
-El [flujo de GitHub Actions](.github/workflows/macos.yml) compila y ejecuta las pruebas en Apple Silicon e Intel con cada cambio en `main` y en las solicitudes de incorporación. La ejecución manual permite activar las 15 sesiones de PDF Arena y descargar los resultados de cada arquitectura.
+El flujo de GitHub Actions `macos.yml` compila y ejecuta las pruebas en Apple Silicon e Intel con cada cambio en `main` y en las solicitudes de incorporación. La ejecución manual permite activar las 15 sesiones de PDF Arena y descargar los resultados de cada arquitectura.
 
 La prueba de capacidad crea un archivo disperso de 2816 MiB, abre contenido situado más allá de los 2 GiB y comprueba la página y el zoom después de truncar el original. Fuera de APFS puede consumir varios GiB. Para repetirla por separado ejecuta el siguiente comando.
 

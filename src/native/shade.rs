@@ -1,0 +1,410 @@
+use super::{Document, Error, Result, Stats, calc::Program, filters};
+use centollo_raster::{Matrix, Point};
+use centollo_syntax::{Dict, Keys, Value};
+use std::sync::Arc;
+pub(super) type Pixels = Arc<Vec<[u8; 4]>>;
+
+mod functions;
+mod mesh;
+enum Curve {
+    Table(functions::Table),
+    Segments(functions::Segments),
+    Power {
+        first: [f64; 4],
+        last: [f64; 4],
+        exponent: f64,
+    },
+    Code(Program, Option<super::calc::repeat::Repeated>),
+}
+pub(super) struct Function {
+    domain: Vec<[f64; 2]>,
+    range: Vec<[f64; 2]>,
+    curve: Curve,
+}
+fn intervals(v: &Value, count: usize) -> Result<Vec<[f64; 2]>> {
+    let a = v.array()?;
+    if a.len() != count * 2 {
+        return Err(Error::Pdf("dimensiones de función"));
+    }
+    a.chunks_exact(2)
+        .map(|p| {
+            let [l, r] = [p[0].number()?, p[1].number()?];
+            if l > r {
+                return Err(Error::Pdf("intervalo de función"));
+            }
+            Ok([l, r])
+        })
+        .collect()
+}
+impl Function {
+    pub(super) fn load(
+        doc: &Document,
+        v: &Value,
+        inputs: usize,
+        outputs: usize,
+        stats: &mut Stats,
+    ) -> Result<Self> {
+        Self::load_at(doc, v, inputs, outputs, stats, 0, &mut 256)
+    }
+    fn load_at(
+        doc: &Document,
+        v: &Value,
+        inputs: usize,
+        outputs: usize,
+        stats: &mut Stats,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Result<Self> {
+        if depth > 16 || *remaining == 0 {
+            return Err(Error::Limit("funciones anidadas"));
+        }
+        *remaining -= 1;
+        let value = doc.resolve(v)?;
+        let d = value.dict()?;
+        let domain = intervals(d.req("Domain")?, inputs)?;
+        let range = if let Some(r) = d.opt("Range") {
+            intervals(r, outputs)?
+        } else {
+            vec![[0., 1.]; outputs]
+        };
+        let curve = match d.req("FunctionType")?.uint()? {
+            0 if d.opt("Range").is_some() => {
+                Curve::Table(functions::Table::load(doc, v, d, inputs, &range, stats)?)
+            }
+            3 if inputs == 1 => Curve::Segments(functions::Segments::load(
+                doc, d, domain[0], outputs, stats, depth, remaining,
+            )?),
+            2 if inputs == 1 => {
+                let colors = |key: &str, val: f64| -> Result<[f64; 4]> {
+                    let mut c = [val; 4];
+                    if let Some(v) = d.opt(key) {
+                        let a = v.array()?;
+                        if a.len() != outputs {
+                            return Err(Error::Pdf("color de función"));
+                        }
+                        for (p, n) in c.iter_mut().zip(a) {
+                            *p = n.number()?
+                        }
+                    }
+                    Ok(c)
+                };
+                Curve::Power {
+                    first: colors("C0", 0.)?,
+                    last: colors("C1", 1.)?,
+                    exponent: d.req("N")?.number()?,
+                }
+            }
+            4 => {
+                let data = stream(doc, v, d, stats)?;
+                let p = Program::parse(&data)?;
+                let repeated = super::calc::repeat::Repeated::compile(&p, inputs);
+                Curve::Code(p, repeated)
+            }
+            _ => return Err(Error::Unsupported("tipo de función")),
+        };
+        Ok(Self {
+            domain,
+            range,
+            curve,
+        })
+    }
+    pub(super) fn cost(&self) -> usize {
+        match &self.curve {
+            Curve::Code(p, _) => p.len(),
+            Curve::Table(_) => self.range.len() * 4,
+            Curve::Segments(s) => s.cost(),
+            _ => 1,
+        }
+    }
+    pub(super) fn sample(&self, args: Point) -> Result<[u8; 4]> {
+        Ok(rgb(self.eval(args)?, self.range.len()))
+    }
+    fn eval(&self, mut args: Point) -> Result<[f64; 4]> {
+        for (x, &[a, b]) in args.iter_mut().zip(&self.domain) {
+            *x = x.clamp(a, b)
+        }
+        let mut c = [0.; 4];
+        match &self.curve {
+            Curve::Segments(s) => c = s.eval(args[0])?,
+            Curve::Table(t) => t.eval(args, &self.domain, &mut c),
+            Curve::Power {
+                first,
+                last,
+                exponent,
+            } => {
+                let t = args[0].powf(*exponent);
+                for i in 0..4 {
+                    c[i] = first[i] + t * (last[i] - first[i])
+                }
+            }
+            Curve::Code(program, Some(b)) => b.run(
+                program,
+                &args[..self.domain.len()],
+                &mut c[..self.range.len()],
+            )?,
+            Curve::Code(program, None) => {
+                program.run(&args[..self.domain.len()], &mut c[..self.range.len()])?
+            }
+        }
+        for (v, &[l, r]) in c.iter_mut().zip(&self.range) {
+            *v = v.clamp(l, r)
+        }
+        Ok(c)
+    }
+}
+fn rgb([r, g, b, k]: [f64; 4], channels: usize) -> [u8; 4] {
+    let [r, g, b] = match channels {
+        1 => [r; 3],
+        3 => [r, g, b],
+        _ => [r, g, b].map(|v| 1. - (v + k)),
+    }
+    .map(|v| (v * 255.).round() as u8);
+    [r, g, b, 255]
+}
+fn stream(doc: &Document, v: &Value, d: &Dict, stats: &mut Stats) -> Result<Vec<u8>> {
+    let opts = &doc.0.options;
+    let left = opts
+        .decoded_bytes
+        .saturating_sub(stats.bytes_decoded)
+        .min(opts.surface_bytes as u64);
+    let range = doc
+        .object(v.id()?)?
+        .stream
+        .ok_or(Error::Pdf("flujo de sombreado"))?;
+    let data = filters::decode(d, &doc.0.bytes[range], left as usize)?;
+    stats.bytes_decoded += data.len() as u64;
+    Ok(data)
+}
+enum Shape {
+    Plane([f64; 4]),
+    Gradient {
+        coords: [f64; 6],
+        extend: [bool; 2],
+        domain: [f64; 2],
+        radial: bool,
+    },
+}
+impl Shape {
+    fn at(&self, [x, y]: Point) -> Option<Point> {
+        match *self {
+            Self::Plane([l, r, b, t]) => (l <= x && x <= r && b <= y && y <= t).then_some([x, y]),
+            Self::Gradient {
+                coords: [a, b, r, c, d, s],
+                extend,
+                domain,
+                radial,
+            } => {
+                let (x, y, dx, dy, dr) = (x - a, y - b, c - a, d - b, s - r);
+                let valid = |t: f64| {
+                    t.is_finite()
+                        && (t >= 0. || extend[0])
+                        && (t <= 1. || extend[1])
+                        && r + t * dr >= 0.
+                };
+                let aa = dx * dx + dy * dy - dr * dr;
+                let dot = x * dx + y * dy + r * dr;
+                let t = if radial {
+                    let cc = x * x + y * y - r * r;
+                    if aa.abs() < 1e-14 {
+                        cc / (2. * dot)
+                    } else {
+                        let det = dot * dot - aa * cc;
+                        if det < 0. {
+                            return None;
+                        }
+                        let k = det.sqrt().copysign(aa);
+                        let v = (dot + k) / aa;
+                        if valid(v) { v } else { (dot - k) / aa }
+                    }
+                } else {
+                    dot / aa
+                };
+                if !valid(t) {
+                    return None;
+                }
+                Some([domain[0] + t.clamp(0., 1.) * (domain[1] - domain[0]), 0.])
+            }
+        }
+    }
+}
+pub(super) fn raster(
+    doc: &Document,
+    v: &Value,
+    m: Matrix,
+    (w, h): (usize, usize),
+    stats: &mut Stats,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Pixels> {
+    let value = doc.resolve(v)?;
+    let d = value.dict()?;
+    let ty = d.req("ShadingType")?.uint()?;
+    let channels = match d.req("ColorSpace")?.name()? {
+        b"DeviceGray" => 1,
+        b"DeviceRGB" => 3,
+        b"DeviceCMYK" => 4,
+        _ => return Err(Error::Unsupported("color de sombreado")),
+    };
+    if d.opt("BBox").is_some() {
+        return Err(Error::Unsupported("BBox de sombreado"));
+    }
+    let opts = &doc.0.options;
+    if w * h > opts.surface_bytes / 4 {
+        return Err(Error::Limit("sombreado"));
+    }
+    let mut output = vec![[0; 4]; w * h];
+    if matches!(ty, 4..=7) {
+        if channels != 3 || d.opt("Function").is_some() {
+            return Err(Error::Unsupported("color de malla"));
+        }
+        let bytes = stream(doc, v, d, stats)?;
+        mesh::draw(
+            &mut output,
+            w,
+            d,
+            m,
+            &bytes,
+            (stats.max_workers, opts.surface_bytes),
+            stop,
+        )?;
+        return Ok(Arc::new(output));
+    }
+    let mut matrix = m;
+    let shape = match ty {
+        1 => {
+            if let Some(mat) = d.opt("Matrix") {
+                matrix = m.concat(Matrix(mat.numbers()?))
+            }
+            Shape::Plane(
+                d.opt("Domain")
+                    .map(Value::numbers)
+                    .transpose()?
+                    .unwrap_or([0., 1., 0., 1.]),
+            )
+        }
+        2 | 3 => {
+            let coords = if ty == 2 {
+                let [a, b, c, e] = d.req("Coords")?.numbers()?;
+                [a, b, 0., c, e, 0.]
+            } else {
+                d.req("Coords")?.numbers()?
+            };
+            let extend = if let Some(v) = d.opt("Extend") {
+                let [Value::Bool(a), Value::Bool(b)] = v.array()? else {
+                    return Err(Error::Pdf("Extend"));
+                };
+                [*a, *b]
+            } else {
+                [false; 2]
+            };
+            Shape::Gradient {
+                coords,
+                extend,
+                radial: ty == 3,
+                domain: d
+                    .opt("Domain")
+                    .map(Value::numbers)
+                    .transpose()?
+                    .unwrap_or([0., 1.]),
+            }
+        }
+        _ => return Err(Error::Unsupported("tipo de sombreado")),
+    };
+    let inv = matrix.inverse().ok_or(Error::Pdf("matriz de sombreado"))?;
+    let func = Function::load(
+        doc,
+        d.req("Function")?,
+        if ty == 1 { 2 } else { 1 },
+        channels,
+        stats,
+    )?;
+    let cost = func.cost();
+    stats.calculations = stats
+        .calculations
+        .saturating_add((cost as u64).saturating_mul((w * h) as u64));
+    if stats.calculations > opts.calculations {
+        return Err(Error::Limit("cálculos de sombreado"));
+    }
+    use super::calc::lanes::{Batch, LANES};
+    let batch = if let Curve::Code(p, _) = &func.curve {
+        Batch::compile(p, &func.domain)
+    } else {
+        None
+    };
+    let batch = &batch;
+    // Las funciones con ramas pueden costar mucho más en el centro.
+    // Repartir bandas pequeñas en orden de demanda sin compartir píxeles.
+    let jobs_count = stats.max_workers.clamp(1, 32).min(h);
+    let factor = if cost >= 256 && jobs_count > 1 { 12 } else { 1 };
+    let rows = h.div_ceil(jobs_count * factor);
+    let work = std::sync::Mutex::new(output.chunks_mut(w * rows).enumerate());
+    let work = &work;
+    let func = &func;
+    let shape = &shape;
+    std::thread::scope(|scope| -> Result<()> {
+        let mut jobs = vec![];
+        for _ in 0..jobs_count {
+            jobs.push(
+                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
+                    loop {
+                        let item = work.lock().map_err(|_| Error::Render)?.next();
+                        let Some((i, pixels)) = item else {
+                            return Ok(());
+                        };
+                        if let (Some(batch), Curve::Code(p, _)) = (batch, &func.curve) {
+                            let mut points = [[0.; 2]; LANES];
+                            let mut result = [[0.; 4]; LANES];
+                            for (block, chunk) in pixels.chunks_mut(LANES).enumerate() {
+                                let mut valid = [false; LANES];
+                                for k in 0..chunk.len() {
+                                    let j = block * LANES + k;
+                                    let q = inv.map([
+                                        (j % w) as f64 + 0.5,
+                                        (i * rows + j / w) as f64 + 0.5,
+                                    ]);
+                                    if let Some(mut pt) = shape.at(q) {
+                                        for (v, &[l, r]) in pt.iter_mut().zip(&func.domain) {
+                                            *v = v.clamp(l, r)
+                                        }
+                                        points[k] = pt;
+                                        valid[k] = true;
+                                    }
+                                }
+                                batch.run(
+                                    p,
+                                    &points[..chunk.len()],
+                                    &mut result[..chunk.len()],
+                                    channels,
+                                    stop,
+                                )?;
+                                for (k, c) in chunk.iter_mut().enumerate() {
+                                    if valid[k] {
+                                        for (v, &[l, r]) in result[k].iter_mut().zip(&func.range) {
+                                            *v = v.clamp(l, r)
+                                        }
+                                        *c = rgb(result[k], channels)
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        for (j, pixel) in pixels.iter_mut().enumerate() {
+                            if j % 256 == 0 && stop() {
+                                return Err(Error::Cancelled);
+                            }
+                            let p =
+                                inv.map([(j % w) as f64 + 0.5, (i * rows + j / w) as f64 + 0.5]);
+                            if let Some(args) = shape.at(p) {
+                                *pixel = func.sample(args)?
+                            }
+                        }
+                    }
+                })?,
+            )
+        }
+        for job in jobs {
+            job.join().map_err(|_| Error::Render)??
+        }
+        Ok(())
+    })?;
+    Ok(Arc::new(output))
+}

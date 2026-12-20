@@ -1,0 +1,6 @@
+case,tile,count,preview_p50_ms,preview_p95_ms,detail_p50_ms,detail_p95_ms,tile_hits,image_hits
+paired_adjacent,512,3998,4.605,4.918,4.605,4.918,48,20016
+paired_jump,512,200,4.856,5.881,4.856,5.881,0,1000
+paired_zoom,512,800,0.003,3.563,6.888,9.878,0,7000
+cancel,512,200,0.0,0.0,0.0,0.0,0,0
+replacement,512,200,7.026,7.741,7.026,7.741,0,1800

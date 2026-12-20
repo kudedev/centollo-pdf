@@ -1,0 +1,258 @@
+//! Acumula primero columnas RGB de hasta 128 filas. El único redondeo
+//! se hace al cerrar cada celda de salida, igual que en el camino escalar.
+use super::*;
+use scan_inflate::{Part, rgb_totals};
+
+fn add(sums: &mut [u16], bytes: &[u8]) {
+    for (sum, &v) in sums.iter_mut().zip(bytes) {
+        *sum += u16::from(v);
+    }
+}
+fn run(parts: &mut [Part], op: &(dyn Fn(usize, &mut Part) + Sync)) {
+    std::thread::scope(|scope| {
+        let Some((head, others)) = parts.split_first_mut() else {
+            return;
+        };
+        for (i, p) in others.iter_mut().enumerate() {
+            scope.spawn(move || op(i + 1, p));
+        }
+        op(0, head);
+    });
+}
+
+pub(super) fn preview(
+    doc: &Document,
+    input: &Input<'_>,
+    [w, h, tw, th]: [usize; 4],
+    cancelled: &(dyn Fn() -> bool + Sync),
+    workers: usize,
+    cache: &mut Cache,
+) -> Option<Image> {
+    let opts = &doc.0.options;
+    let expected = (w * 3).checked_mul(h)?;
+    let stride = w * 3;
+    let encoded = input.data(doc);
+    if expected < 64 << 20
+        || tw > w / 2
+        || th > h / 2
+        || w.div_ceil(tw) > 128
+        || h.div_ceil(th) > 128
+    {
+        return None;
+    }
+    let overhead = tw * th * 4 + stride * 2 + (12 << 20);
+    let threads = workers
+        .min(24)
+        .min(opts.surface_bytes.saturating_sub(overhead) / (10 << 20));
+    if threads < 4 || encoded.len() > expected {
+        return None;
+    }
+    let mut rows = Rows::new([w, h, tw, th], threads)?;
+    let emit = |offset: usize, parts: &[Part]| {
+        if cancelled() {
+            return None;
+        }
+        let mut data = [&[][..]; 24];
+        let data = data.get_mut(..parts.len())?;
+        for (dst, part) in data.iter_mut().zip(parts) {
+            *dst = part.bytes();
+        }
+        rows.push(offset, data)
+    };
+    #[cfg(all(feature = "mapped", any(target_os = "linux", target_os = "macos")))]
+    if let crate::source::Bytes::Mapped(_, file) = &*doc.0.bytes
+        && let Input::Object(range) = input
+    {
+        use std::os::unix::fs::FileExt;
+        let points = scan_inflate::parallel_at(
+            encoded,
+            expected,
+            threads,
+            &|offset, buf| {
+                if cancelled() {
+                    return None;
+                }
+                file.read_exact_at(buf, (range.start + offset) as u64).ok()
+            },
+            run,
+            emit,
+        )?;
+        if rows.next != th {
+            return None;
+        }
+        cache.save_scan(input, [w, h], points, opts.cache_bytes / 3);
+        return Some(rows.image);
+    }
+    let points = scan_inflate::parallel(encoded, expected, threads, run, emit)?;
+    if rows.next != th {
+        return None;
+    }
+    cache.save_scan(input, [w, h], points, opts.cache_bytes / 3);
+    Some(rows.image)
+}
+
+// El estado entre dos lotes contiene únicamente la suma de las filas
+// que todavía no completan un píxel vertical de destino.
+struct Rows {
+    height: usize,
+    stride: usize,
+    scratch: Vec<u16>,
+    image: Image,
+    next: usize,
+    offset: usize,
+}
+impl Rows {
+    fn new([w, h, tw, th]: [usize; 4], threads: usize) -> Option<Self> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(tw * th).ok()?;
+        data.resize(tw * th, [0; 4]);
+        let stride = w * 3;
+        let lanes = threads.min(6).min(1 + (4 << 20) / (stride * 2));
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(stride * lanes).ok()?;
+        scratch.resize(stride * lanes, 0);
+        Some(Self {
+            height: h,
+            stride,
+            scratch,
+            image: Image { w: tw, h: th, data },
+            next: 0,
+            offset: 0,
+        })
+    }
+
+    fn push(&mut self, offset: usize, parts: &[&[u8]]) -> Option<()> {
+        let stride = self.stride;
+        let tw = self.image.w;
+        let th = self.image.h;
+        let rows = self.height;
+        let row_at = |i: usize| (i as u64 * rows as u64 / th as u64) as usize;
+        let end = parts
+            .iter()
+            .try_fold(offset, |a, b| a.checked_add(b.len()))?;
+        if self.offset != offset || end > rows * stride || end == offset {
+            return None;
+        }
+        let y = self.next;
+        let mut stop = y;
+        while stop < th && row_at(stop) * stride < end {
+            stop += 1;
+        }
+        let partial = row_at(stop) * stride > end;
+        let lanes = self.scratch.len() / stride;
+        let grain = (stop - y).div_ceil(lanes);
+        let last = (stop - y - 1) / grain;
+        let band = |first: usize, sums: &mut [u16], dest: &mut [[u8; 4]]| {
+            let mut start = offset.max(row_at(first) * stride);
+            let mut pos = offset;
+            let mut part = 0;
+            for (i, pixels) in dest.chunks_exact_mut(tw).enumerate() {
+                let top = row_at(first + i);
+                let bottom = row_at(first + i + 1);
+                let limit = end.min(bottom * stride);
+                while start < limit {
+                    let bytes = parts[part];
+                    if pos + bytes.len() <= start {
+                        pos += bytes.len();
+                        part += 1;
+                        continue;
+                    }
+                    let count = (pos + bytes.len()).min(limit) - start;
+                    let data = &bytes[start - pos..start - pos + count];
+                    accumulate(sums, start % stride, data);
+                    start += count;
+                }
+                if limit < bottom * stride {
+                    break;
+                }
+                finish_row(sums, pixels, bottom - top);
+            }
+        };
+        std::thread::scope(|scope| {
+            let mut work = self
+                .scratch
+                .chunks_exact_mut(stride)
+                .zip(self.image.data[y * tw..stop * tw].chunks_mut(tw * grain));
+            let (sums, head) = work.next()?;
+            let draw = &band;
+            for (i, (sums, pixels)) in work.enumerate() {
+                let first = y + (i + 1) * grain;
+                scope.spawn(move || draw(first, sums, pixels));
+            }
+            band(y, sums, head);
+            Some(())
+        })?;
+        // Solo la última banda puede acabar en mitad de una celda.
+        // La primera la continuará cuando llegue el siguiente lote.
+        if partial && last > 0 {
+            let (head, rest) = self.scratch.split_at_mut(stride * last);
+            head[..stride].swap_with_slice(&mut rest[..stride]);
+        }
+        self.next = stop - usize::from(partial);
+        self.offset = end;
+        Some(())
+    }
+}
+fn accumulate(sums: &mut [u16], mut cursor: usize, bytes: &[u8]) {
+    let stride = sums.len();
+    for chunk in bytes.chunks(stride) {
+        let n = chunk.len().min(stride - cursor);
+        add(&mut sums[cursor..cursor + n], &chunk[..n]);
+        add(&mut sums[..chunk.len() - n], &chunk[n..]);
+        cursor += chunk.len();
+        if cursor >= stride {
+            cursor -= stride;
+        }
+    }
+}
+fn finish_row(sums: &mut [u16], pixels: &mut [[u8; 4]], height: usize) {
+    let mut x0 = 0;
+    let cols = sums.as_chunks::<3>().0;
+    let tw = pixels.len();
+    for (x, pixel) in pixels.iter_mut().enumerate() {
+        let x1 = ((x + 1) as u64 * cols.len() as u64 / tw as u64) as usize;
+        let count = ((x1 - x0) * height) as u32;
+        let [r, g, b] = rgb_totals(&cols[x0..x1]).map(|v| ((v + count / 2) / count) as u8);
+        *pixel = [r, g, b, 255];
+        x0 = x1;
+    }
+    sums.fill(0);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reduction_carries_partial_rgb_and_partial_rows_across_batches() {
+        let [w, h, tw, th] = [113usize, 101, 17, 13];
+        let raw: Vec<u8> = (0..3 * w * h).map(|i| (i * 37 + i / 47) as u8).collect();
+        let mut reference = Vec::new();
+        for y in 0..th {
+            for x in 0..tw {
+                let mut sums = [0u32; 3];
+                let mut count = 0;
+                for r in y * h / th..(y + 1) * h / th {
+                    for c in x * w / tw..(x + 1) * w / tw {
+                        for k in 0..3 {
+                            sums[k] += u32::from(raw[3 * (r * w + c) + k]);
+                        }
+                        count += 1;
+                    }
+                }
+                let [r, g, b] = sums.map(|v| ((v + count / 2) / count) as u8);
+                reference.push([r, g, b, 255]);
+            }
+        }
+        for workers in [1, 2, 6] {
+            for size in [179, 3 * w, 7001, 11333, raw.len()] {
+                let mut rows = Rows::new([w, h, tw, th], workers).unwrap();
+                for (n, batch) in raw.chunks(size).enumerate() {
+                    let pieces: Vec<_> = batch.chunks(137).collect();
+                    rows.push(n * size, &pieces).unwrap();
+                }
+                assert_eq!(rows.next, th);
+                assert_eq!(rows.image.data, reference);
+                assert!(rows.push(raw.len(), &[&[0]]).is_none());
+            }
+        }
+    }
+}

@@ -1,0 +1,570 @@
+//! Ruta independiente. Un documento conserva una revisión y admite sesiones
+//! simultáneas. Las capacidades pendientes devuelven un error explícito.
+mod calc;
+#[cfg(any(
+    feature = "jpeg",
+    feature = "jpeg2000",
+    feature = "ccitt",
+    feature = "jbig2"
+))]
+mod codecs;
+mod draw;
+mod filters;
+mod images;
+mod interactive;
+pub use interactive::{Annotation, Bookmark, Destination, PageRef};
+mod optional;
+pub use optional::{Layer, LayerId};
+mod pages;
+mod shade;
+mod tiles;
+pub use tiles::{Direction, Request, Tile, Viewport};
+#[cfg(feature = "fonts")]
+mod text;
+use crate::{
+    MAX_FILE, MAX_PAGES, MAX_SIDE,
+    source::{self, Bytes},
+};
+use centollo_raster::{Canvas, Failure, Matrix};
+use centollo_syntax::{Error as Syntax, Id, Index, Keys, Object, Value};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use std::{fmt, io, path::Path};
+#[cfg(feature = "fonts")]
+pub use text::{TextPage, TextSpan};
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Pdf(&'static str),
+    Unsupported(&'static str),
+    Limit(&'static str),
+    Page(usize),
+    TooLarge,
+    Size,
+    Cancelled,
+    Render,
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => e.fmt(f),
+            Self::Pdf(s) => write!(f, "PDF incorrecto ({s})"),
+            Self::Unsupported(s) => write!(f, "Capacidad pendiente ({s})"),
+            Self::Limit(s) => write!(f, "Presupuesto agotado ({s})"),
+            Self::Page(n) => write!(f, "Página inexistente ({n})"),
+            Self::TooLarge => f.write_str("Archivo demasiado grande"),
+            Self::Size => f.write_str("Dimensiones o región no válidas"),
+            Self::Cancelled => f.write_str("Operación cancelada"),
+            Self::Render => f.write_str("No se pudo dibujar la página"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<Syntax> for Error {
+    fn from(v: Syntax) -> Self {
+        match v {
+            Syntax::Invalid(s) => Self::Pdf(s),
+            Syntax::Unsupported(s) => Self::Unsupported(s),
+            Syntax::Limit(s) => Self::Limit(s),
+            Syntax::Incomplete => Self::Pdf("datos incompletos"),
+        }
+    }
+}
+impl From<Failure> for Error {
+    fn from(v: Failure) -> Self {
+        match v {
+            Failure::Limit => Self::Limit("rasterizado"),
+            Failure::Geometry => Self::Pdf("geometría"),
+            Failure::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub file_bytes: u64,
+    pub pages: usize,
+    pub objects: usize,
+    pub decoded_bytes: u64,
+    pub surface_bytes: usize,
+    pub operations: u64,
+    pub calculations: u64,
+    pub cache_bytes: usize,
+    pub samples: usize,
+    pub threads: usize,
+}
+impl Options {
+    fn form_capacity(&self) -> usize {
+        (self.cache_bytes / 16).min(2 << 20)
+    }
+    fn pixel_capacity(&self) -> usize {
+        self.cache_bytes
+            - self.cache_bytes / 3
+            - (self.cache_bytes / 8).min(1 << 20)
+            - self.form_capacity()
+    }
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            file_bytes: MAX_FILE,
+            pages: MAX_PAGES,
+            objects: 6_000_000,
+            decoded_bytes: 10 << 30,
+            surface_bytes: 256 << 20,
+            operations: 80_000_000,
+            calculations: 1_500_000_000_000,
+            cache_bytes: 32 << 20,
+            samples: 4,
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(32)),
+        }
+    }
+}
+struct Inner {
+    bytes: Arc<Bytes>,
+    index: Index,
+    options: Options,
+    count: usize,
+    tree: Mutex<pages::Tree>,
+    groups: std::sync::OnceLock<optional::Groups>,
+}
+#[derive(Clone)]
+pub struct Document(Arc<Inner>, Arc<std::collections::BTreeMap<Id, bool>>);
+impl Document {
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes_with(bytes, Options::default())
+    }
+    pub fn from_bytes_with(bytes: Vec<u8>, options: Options) -> Result<Self> {
+        if bytes.len() as u64 > options.file_bytes.min(MAX_FILE) {
+            return Err(Error::TooLarge);
+        }
+        Self::load(Arc::new(Bytes::Owned(bytes)), options)
+    }
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, Options::default())
+    }
+    pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        Self::load(
+            source::read_with(path.as_ref(), options.file_bytes, options.threads)?,
+            options,
+        )
+    }
+    fn load(bytes: Arc<Bytes>, options: Options) -> Result<Self> {
+        let index = Index::open(&bytes, filters::decode, options.objects)?;
+        let root = index.get(&bytes, index.root)?;
+        let root = root.value.dict()?.req("Pages")?.id()?;
+        let tree = index.get(&bytes, root)?;
+        let count = index
+            .resolve(&bytes, tree.value.dict()?.req("Count")?.clone())?
+            .uint()?;
+        if count == 0 || count > options.pages.min(MAX_PAGES) {
+            return Err(Error::Limit("páginas"));
+        }
+        Ok(Self(
+            Arc::new(Inner {
+                bytes,
+                index,
+                options,
+                count,
+                tree: Mutex::new(pages::Tree::new(root, count)),
+                groups: Default::default(),
+            }),
+            Default::default(),
+        ))
+    }
+    fn object(&self, id: Id) -> Result<Object> {
+        Ok(self.0.index.get(&self.0.bytes, id)?)
+    }
+    fn resolve(&self, v: &Value) -> Result<Value> {
+        Ok(self.0.index.resolve(&self.0.bytes, v.clone())?)
+    }
+    fn page(&self, n: usize) -> Result<pages::Page> {
+        self.0.tree.lock().map_err(|_| Error::Render)?.page(self, n)
+    }
+    /// Texto de fuentes simples y CID, en orden de contenido y sin reconstruir el diseño.
+    #[cfg(feature = "fonts")]
+    pub fn text(&self, n: usize) -> Result<String> {
+        Ok(self.text_page(n)?.content)
+    }
+    #[cfg(feature = "fonts")]
+    pub fn text_page(&self, n: usize) -> Result<TextPage> {
+        draw::extract(self, &self.page(n)?, false)
+    }
+    /// Reconstruye líneas y espacios a partir de las posiciones en la página.
+    /// Conserva los cuadriláteros para búsqueda y selección. Para obtener el
+    /// orden original del flujo, utilice `text_page`.
+    #[cfg(feature = "fonts")]
+    pub fn reading_page(&self, n: usize) -> Result<TextPage> {
+        draw::extract(self, &self.page(n)?, true)
+    }
+    /// Tamaño de la revisión abierta. Se mantiene al modificar o borrar el original.
+    pub fn source_len(&self) -> u64 {
+        self.0.bytes.len() as u64
+    }
+    /// Copia exactamente el intervalo pedido de la revisión inmutable.
+    pub fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        Ok(self.0.bytes.read_exact_at(out, offset)?)
+    }
+    pub fn page_count(&self) -> usize {
+        self.0.count
+    }
+    /// Coordenadas sin redondear en puntos de la página visible.
+    pub fn geometry(&self, n: usize) -> Result<Geometry> {
+        let page = self.page(n)?;
+        Ok(Geometry {
+            size: page.size,
+            matrix: page.matrix,
+        })
+    }
+    pub fn page_size(&self, n: usize) -> Result<[f32; 2]> {
+        Ok(self.page(n)?.size.map(|x| x as f32))
+    }
+    pub fn renderer(&self) -> Renderer {
+        self.session().renderer()
+    }
+    pub fn session(&self) -> Session {
+        Session {
+            document: self.clone(),
+            epoch: Arc::default(),
+            current: Arc::default(),
+        }
+    }
+}
+/// Conversión entre coordenadas PDF y la página recortada y rotada.
+/// El origen de la vista está en la esquina superior izquierda.
+#[derive(Clone, Copy, Debug)]
+pub struct Geometry {
+    pub size: [f64; 2],
+    matrix: Matrix,
+}
+impl Geometry {
+    pub fn to_view(&self, point: [f64; 2]) -> [f64; 2] {
+        self.matrix.map(point)
+    }
+    pub fn to_pdf(&self, point: [f64; 2]) -> Result<[f64; 2]> {
+        Ok(self.matrix.inverse().ok_or(Error::Size)?.map(point))
+    }
+}
+/// El cambio de generación invalida solicitudes ya iniciadas, sin envenenar la sesión.
+#[derive(Clone)]
+pub struct Session {
+    document: Document,
+    epoch: Arc<AtomicU64>,
+    current: Arc<Mutex<Option<(Viewport, u64)>>>,
+}
+impl Session {
+    pub fn cancel(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    pub fn renderer(&self) -> Renderer {
+        Renderer {
+            session: self.clone(),
+            cache: Default::default(),
+            used: 0,
+            images: Default::default(),
+            list: None,
+            forms: Default::default(),
+            stats: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb(pub [u8; 3]);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbImage {
+    width: u32,
+    height: u32,
+    data: Arc<Box<[Rgb]>>,
+}
+impl RgbImage {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    pub fn as_raw(&self) -> Vec<u8> {
+        self.data.iter().flat_map(|pixel| pixel.0).collect()
+    }
+    pub fn enumerate_pixels(&self) -> impl Iterator<Item = (u32, u32, &Rgb)> {
+        self.data
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i as u32 % self.width, i as u32 / self.width, p))
+    }
+    /// Copia sobre filas RGB o RGBA opacas, sin escribir en el margen.
+    pub fn write_to(&self, out: &mut [u8], stride: usize, format: Format) -> Result<()> {
+        let n = match format {
+            Format::Rgb => 3,
+            Format::Rgba => 4,
+        };
+        let row = self.width as usize * n;
+        let size = stride
+            .checked_mul(self.height as usize - 1)
+            .and_then(|v| v.checked_add(row))
+            .ok_or(Error::Size)?;
+        if stride < row || size > out.len() {
+            return Err(Error::Size);
+        }
+        for (src, dst) in self
+            .data
+            .chunks_exact(self.width as usize)
+            .zip(out.chunks_mut(stride))
+        {
+            for (p, d) in src.iter().zip(dst.chunks_exact_mut(n)) {
+                d[..3].copy_from_slice(&p.0);
+                if n == 4 {
+                    d[3] = 255
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl std::ops::Index<(u32, u32)> for RgbImage {
+    type Output = Rgb;
+    fn index(&self, (x, y): (u32, u32)) -> &Rgb {
+        assert!(x < self.width && y < self.height);
+        &self.data[(y * self.width + x) as usize]
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Format {
+    Rgb,
+    Rgba,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub x: u64,
+    pub y: u64,
+    pub width: u32,
+    pub height: u32,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub cache_hits: u64,
+    pub layer_hits: u64,
+    pub culled: u64,
+    pub image_hits: u64,
+    pub window_hits: u64,
+    pub list_hits: u64,
+    pub form_hits: u64,
+    /// Lotes de geometría validados y aplicados en orden.
+    pub geometry_batches: u64,
+    pub max_workers: usize,
+    pub draws: u64,
+    pub operations: u64,
+    pub calculations: u64,
+    pub bytes_decoded: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    page: usize,
+    scale: u64,
+    region: Region,
+}
+pub struct Renderer {
+    session: Session,
+    cache: std::collections::VecDeque<(Key, RgbImage)>,
+    used: usize,
+    images: images::Cache,
+    list: Option<draw::list::List>,
+    forms: draw::forms::Forms,
+    stats: Stats,
+}
+impl Renderer {
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+    pub fn cached_list_bytes(&self) -> usize {
+        self.forms.bytes + self.list.as_ref().map_or(0, draw::list::List::bytes)
+    }
+    pub fn clear(&mut self) {
+        self.list = None;
+        self.forms = Default::default();
+        self.cache.clear();
+        self.images = Default::default();
+        self.used = 0
+    }
+    pub fn render(&mut self, page: usize, side: u32) -> Result<RgbImage> {
+        if !(1..=MAX_SIDE).contains(&side) {
+            return Err(Error::Size);
+        }
+        let [w, h] = self.session.document.page(page)?.size;
+        let scale = side as f64 / w.max(h);
+        let dim = |v: f64| ((v * scale).round() as u32).clamp(1, side);
+        self.region(
+            page,
+            scale,
+            Region {
+                x: 0,
+                y: 0,
+                width: dim(w),
+                height: dim(h),
+            },
+        )
+    }
+    pub fn render_region(
+        &mut self,
+        page: usize,
+        scale: f32,
+        [x, y, width, height]: [u32; 4],
+    ) -> Result<RgbImage> {
+        // Si el cliente calculó el zoom de página en f32, recuperar la
+        // razón exacta antes de proyectar los límites de las teselas.
+        let [w, h] = self.session.document.page(page)?.size;
+        let longest = w.max(h);
+        let side = (longest * f64::from(scale)).round();
+        let ratio = side / longest;
+        let exact = if side <= MAX_SIDE as f64 && ratio as f32 == scale {
+            ratio
+        } else {
+            f64::from(scale)
+        };
+        self.region(
+            page,
+            exact,
+            Region {
+                x: x.into(),
+                y: y.into(),
+                width,
+                height,
+            },
+        )
+    }
+    pub fn region(&mut self, n: usize, scale: f64, region: Region) -> Result<RgbImage> {
+        let epoch = self.session.epoch.load(Ordering::Acquire);
+        self.at_generation(
+            n,
+            scale,
+            region,
+            epoch,
+            self.session.document.0.options.threads,
+        )
+    }
+    fn at_generation(
+        &mut self,
+        n: usize,
+        scale: f64,
+        region: Region,
+        epoch: u64,
+        threads: usize,
+    ) -> Result<RgbImage> {
+        let cancelled = || self.session.epoch.load(Ordering::Acquire) != epoch;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let key = Key {
+            page: n,
+            scale: scale.to_bits(),
+            region,
+        };
+        if let Some(i) = self.cache.iter().position(|(k, _)| *k == key) {
+            let hit = self.cache.remove(i).ok_or(Error::Render)?;
+            self.cache.push_front(hit.clone());
+            self.stats.cache_hits += 1;
+            return Ok(hit.1);
+        }
+        let doc = &self.session.document;
+        let page = doc.page(n)?;
+        let Region {
+            x,
+            y,
+            width,
+            height,
+        } = region;
+        let [w, h] = page.size;
+        if !scale.is_finite()
+            || scale <= 0.
+            || scale > 65536.
+            || x as f64 >= w * scale
+            || y as f64 >= h * scale
+            || !(1..=MAX_SIDE).contains(&width)
+            || !(1..=MAX_SIDE).contains(&height)
+        {
+            return Err(Error::Size);
+        }
+        let options = &doc.0.options;
+        let mut canvas = Canvas::new(
+            width as usize,
+            height as usize,
+            options.samples,
+            options.surface_bytes,
+        )?;
+        let workers = crate::workers::Workers::reserve(threads);
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        canvas.set_threads(workers.0);
+        let mut border = centollo_raster::Path::default();
+        let tile = Matrix([scale, 0., 0., scale, -(x as f64), -(y as f64)]);
+        border.rect(tile, [0., 0., w, h])?;
+        canvas.clip(&border, false)?;
+        let mut stats = Stats {
+            max_workers: workers.0,
+            ..Stats::default()
+        };
+        draw::page(
+            doc,
+            &page,
+            tile.concat(page.matrix),
+            &mut canvas,
+            &cancelled,
+            &mut stats,
+            (&mut self.images, &mut self.list, &mut self.forms),
+        )?;
+        let data = canvas
+            .finish()
+            .into_iter()
+            .map(Rgb)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let image = RgbImage {
+            width,
+            height,
+            data: Arc::new(data),
+        };
+        self.stats.draws += 1;
+        self.stats.max_workers = self.stats.max_workers.max(workers.0);
+        self.stats.layer_hits += stats.layer_hits;
+        self.stats.culled += stats.culled;
+        self.stats.image_hits += stats.image_hits;
+        self.stats.window_hits += stats.window_hits;
+        self.stats.list_hits += stats.list_hits;
+        self.stats.form_hits += stats.form_hits;
+        self.stats.geometry_batches += stats.geometry_batches;
+        self.stats.operations += stats.operations;
+        self.stats.calculations += stats.calculations;
+        self.stats.bytes_decoded += stats.bytes_decoded;
+        let cost = image.data.len() * 3;
+        let capacity = options.pixel_capacity();
+        if cost <= capacity {
+            while self.used > capacity - cost || self.cache.len() >= 1024 {
+                if let Some((_, img)) = self.cache.pop_back() {
+                    self.used -= img.data.len() * 3
+                } else {
+                    break;
+                }
+            }
+            self.cache.push_front((key, image.clone()));
+            self.used += cost
+        }
+        Ok(image)
+    }
+}

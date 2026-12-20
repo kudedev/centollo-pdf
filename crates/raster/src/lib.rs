@@ -1,0 +1,913 @@
+//! Rasterizador en coordenadas locales de la superficie, sin tipos PDF.
+#![forbid(unsafe_code)]
+mod batch;
+mod blend;
+mod stripes;
+pub use batch::{GeometryBatch, Projection};
+mod blit;
+pub use blend::{Blend, Composite};
+mod boxes;
+mod density;
+mod monotone;
+mod runs;
+pub use runs::{Fills, RunStart};
+use runs::{Runs, mean};
+mod stroke;
+use std::sync::Arc;
+pub use stroke::Stroke;
+pub type Point = [f64; 2];
+pub type Color = [u8; 3];
+pub type Ink = [f32; 3];
+fn rounded(c: Ink) -> Color {
+    c.map(|v| v.round() as u8)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Matrix(pub [f64; 6]);
+impl Default for Matrix {
+    fn default() -> Self {
+        Self([1., 0., 0., 1., 0., 0.])
+    }
+}
+impl Matrix {
+    pub fn map(self, [x, y]: Point) -> Point {
+        let [a, b, c, d, e, f] = self.0;
+        [a * x + c * y + e, b * x + d * y + f]
+    }
+    pub fn concat(self, other: Self) -> Self {
+        let [a, b, c, d, _, _] = self.0;
+        let [u, v, w, x, y, z] = other.0;
+        let [e, f] = self.map([y, z]);
+        Self([
+            a * u + c * v,
+            b * u + d * v,
+            a * w + c * x,
+            b * w + d * x,
+            e,
+            f,
+        ])
+    }
+    /// Las transformaciones singulares o con determinante fuera del rango
+    /// de f64 no admiten muestreo inverso.
+    pub fn inverse(self) -> Option<Self> {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        if !det.is_finite() || det == 0. {
+            return None;
+        }
+        let m = Self([
+            d / det,
+            -b / det,
+            -c / det,
+            a / det,
+            (c * f - d * e) / det,
+            (b * e - a * f) / det,
+        ]);
+        m.0.iter().all(|n| n.is_finite()).then_some(m)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Limit,
+    Geometry,
+    Cancelled,
+}
+pub type Result<T> = std::result::Result<T, Failure>;
+use Failure::*;
+
+#[derive(Default, Clone)]
+pub struct Path {
+    points: Vec<Point>,
+    starts: Vec<usize>,
+    boxes: Vec<[f64; 4]>,
+    mixed: bool,
+}
+impl Path {
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.boxes.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.boxes.clear();
+        self.mixed = false;
+        self.points.clear();
+        self.starts.clear();
+    }
+    pub fn current(&self) -> Result<Point> {
+        self.points.last().copied().ok_or(Geometry)
+    }
+    pub fn contours(&self) -> impl Iterator<Item = &[Point]> {
+        self.starts.iter().enumerate().map(|(i, &s)| {
+            &self.points[s..self.starts.get(i + 1).copied().unwrap_or(self.points.len())]
+        })
+    }
+    pub fn begin(&mut self, p: Point) -> Result<()> {
+        if self.starts.len() == 4096 && !self.mixed {
+            self.compact()?
+        }
+        if self.starts.len() >= 1_500_000 {
+            return Err(Limit);
+        }
+        let start = self.points.len();
+        self.push(p)?;
+        self.starts.push(start);
+        Ok(())
+    }
+    fn push(&mut self, p: Point) -> Result<()> {
+        if !p.iter().all(|v| v.is_finite() && v.abs() < 1e24) {
+            return Err(Geometry);
+        }
+        if self.points.len() >= 4_000_000 {
+            return Err(Limit);
+        }
+        self.points.push(p);
+        Ok(())
+    }
+    pub fn line(&mut self, p: Point) -> Result<()> {
+        self.current()?;
+        self.push(p)
+    }
+    pub fn close(&mut self) -> Result<()> {
+        if let Some(&start) = self.starts.last()
+            && self.points[start] != self.current()?
+        {
+            self.push(self.points[start])?
+        }
+        Ok(())
+    }
+    pub fn rect(&mut self, m: Matrix, [x, y, w, h]: [f64; 4]) -> Result<()> {
+        self.begin(m.map([x, y]))?;
+        for p in [[x + w, y], [x + w, y + h], [x, y + h], [x, y]] {
+            self.push(m.map(p))?
+        }
+        Ok(())
+    }
+    pub fn quad(&mut self, c: Point, z: Point) -> Result<()> {
+        let f = |[x, y]: Point| [(x + 2. * c[0]) / 3., (y + 2. * c[1]) / 3.];
+        self.cubic(f(self.current()?), f(z), z)
+    }
+    pub fn cubic(&mut self, b: Point, c: Point, d: Point) -> Result<()> {
+        let a = self.current()?;
+        if (a == b || b == d) && (c == a || c == d) && !(b == d && c == a) {
+            return self.push(d);
+        }
+        self.flatten(a, b, c, d, 0)
+    }
+    fn flatten(&mut self, a: Point, b: Point, c: Point, d: Point, depth: u8) -> Result<()> {
+        fn mid(a: Point, b: Point) -> Point {
+            [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+        }
+        let error = |u: Point, v: Point, w: Point| {
+            (u[0] - 2. * v[0] + w[0])
+                .abs()
+                .max((u[1] - 2. * v[1] + w[1]).abs())
+        };
+        let left = error(a, b, c);
+        let right = error(b, c, d);
+        let bound = left.max(right);
+        if bound <= 0.009 {
+            return self.push(d);
+        }
+        if depth >= 24 {
+            return Err(Limit);
+        }
+        let (ab, bc, cd) = (mid(a, b), mid(b, c), mid(c, d));
+        let (abc, bcd) = (mid(ab, bc), mid(bc, cd));
+        let p = mid(abc, bcd);
+        // Al partir por la mitad, las segundas diferencias son combinaciones
+        // convexas de las anteriores divididas por cuatro. Reservar margen
+        // de redondeo y mantener el camino recursivo en coordenadas grandes.
+        if bound < 0.1439 && [a, b, c, d].iter().flatten().all(|v| v.abs() < 1e8) {
+            if bound < 0.03599 {
+                self.push(p)?;
+                return self.push(d);
+            }
+            // Cada mitad hereda una diferencia extrema dividida por
+            // cuatro. Si ambas superan la tolerancia y sus mitades ya
+            // caben, emitir los cuatro extremos en el mismo orden.
+            if left > 0.0361 && right > 0.0361 && depth < 23 {
+                let half = |u, v, w, z| {
+                    let center = mid(v, w);
+                    mid(mid(mid(u, v), center), mid(center, mid(w, z)))
+                };
+                if self.points.len() > 4_000_000 - 4 {
+                    return Err(Limit);
+                }
+                self.points
+                    .extend_from_slice(&[half(a, ab, abc, p), p, half(p, bcd, cd, d), d]);
+                return Ok(());
+            }
+        }
+        self.flatten(a, ab, abc, p, depth + 1)?;
+        self.flatten(p, bcd, cd, d, depth + 1)
+    }
+    fn rectangle(&self) -> Option<([f64; 2], [f64; 2])> {
+        let p = &self.points;
+        if self.starts.len() != 1 || !(p.len() == 4 || (p.len() == 5 && p[4] == p[0])) {
+            return None;
+        }
+        let [x, y] = p[0];
+        let [u, v] = p[2];
+        if !(p[1] == [x, v] && p[3] == [u, y] || p[1] == [u, y] && p[3] == [x, v]) {
+            return None;
+        }
+        Some(([x.min(u), x.max(u)], [y.min(v), y.max(v)]))
+    }
+}
+type Span = [f64; 2];
+#[derive(Clone, PartialEq)]
+enum Row {
+    One(Span),
+    Many(Vec<Span>),
+}
+impl Row {
+    // Solo al componer: dos intervalos que caen en la misma columna
+    // suman coberturas. Pintarlos por separado oscurece dos veces el fondo.
+    fn covered(&self) -> impl Iterator<Item = Span> + '_ {
+        let mut it = self.spans().iter().copied().filter(|s| s[0] < s[1]);
+        let mut current = it.next();
+        std::iter::from_fn(move || {
+            loop {
+                let [a, b] = current.take()?;
+                current = it.next();
+                if let Some([c, d]) = current
+                    && b.floor() == c.floor()
+                {
+                    let split = b.floor();
+                    current = Some([c - (b - a.max(split)), d]);
+                    if a < split {
+                        return Some([a, split]);
+                    }
+                } else {
+                    return Some([a, b]);
+                }
+            }
+        })
+    }
+    fn spans(&self) -> &[Span] {
+        match self {
+            Self::One(s) => std::slice::from_ref(s),
+            Self::Many(s) => s,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Clip(Arc<Vec<Row>>, std::ops::Range<usize>, bool);
+
+#[derive(Default)]
+struct Crossings {
+    first: [(f64, i32); 2],
+    len: usize,
+    extra: Vec<(f64, i32)>,
+}
+impl Crossings {
+    fn push(&mut self, x: f64, sign: i32) {
+        if self.len < 2 {
+            self.first[self.len] = (x, sign)
+        } else {
+            if self.len == 2 {
+                self.extra.extend_from_slice(&self.first)
+            }
+            self.extra.push((x, sign))
+        }
+        self.len += 1;
+    }
+    #[inline]
+    fn intersect(&mut self, row: &Row, odd: bool) -> Row {
+        self.intersect_in(row, odd, &mut Vec::new())
+    }
+    fn intersect_in(&mut self, row: &Row, odd: bool, spans: &mut Vec<Span>) -> Row {
+        let len = std::mem::take(&mut self.len);
+        if len == 0 {
+            return Row::One([0.; 2]);
+        }
+        if len == 2
+            && let Row::One([l, r]) = *row
+        {
+            let a = self.first[0].0;
+            let b = self.first[1].0;
+            return Row::One([l.max(a.min(b)), r.min(a.max(b))]);
+        }
+        let edges = if len <= 2 {
+            &mut self.first[..len]
+        } else {
+            &mut self.extra[..]
+        };
+        edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut winding, mut start, mut index) = (0i32, 0f64, 0usize);
+        spans.clear();
+        let clip = row.spans();
+        for &(x, n) in edges.iter() {
+            let before = winding;
+            winding = if odd { winding ^ 1 } else { winding + n };
+            if before == 0 {
+                start = x
+            }
+            if winding == 0 && start < x {
+                while index < clip.len() && clip[index][1] <= start {
+                    index += 1
+                }
+                for &[lo, hi] in &clip[index..] {
+                    if lo >= x {
+                        break;
+                    }
+                    let a = start.max(lo);
+                    let b = x.min(hi);
+                    if a < b {
+                        spans.push([a, b])
+                    }
+                }
+            }
+        }
+        self.extra.clear();
+        match spans.as_slice() {
+            [] => Row::One([0.; 2]),
+            [s] => Row::One(*s),
+            _ => Row::Many(std::mem::take(spans)),
+        }
+    }
+}
+
+/// Cobertura horizontal continua, con varias muestras verticales por píxel.
+pub struct Canvas {
+    threads: usize,
+    width: usize,
+    height: usize,
+    samples: usize,
+    pixels: Vec<Color>,
+    flat: bool,
+    runs: Option<Runs>,
+    alpha: Option<Vec<u8>>,
+    composite: Composite,
+    clip: Clip,
+    rows: Vec<Crossings>,
+    edges: Vec<Span>,
+    pending: Option<Ink>,
+    active: std::ops::Range<usize>,
+    integrated: Vec<Ink>,
+    limit: usize,
+}
+impl Canvas {
+    pub fn new(width: usize, height: usize, samples: usize, limit: usize) -> Result<Self> {
+        let n = width
+            .checked_mul(height)
+            .and_then(|v| v.checked_mul(samples))
+            .ok_or(Limit)?;
+        if width == 0
+            || height == 0
+            || samples == 0
+            || samples > 64
+            || n > limit / 3
+            || height > 16384
+            || width > 16384
+        {
+            return Err(Limit);
+        }
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(n).map_err(|_| Limit)?;
+        let runs = Runs::new(width, height, samples, limit - n * 3);
+        if runs.is_none() {
+            pixels.resize(n, [255; 3]);
+        }
+        Ok(Self {
+            threads: 1,
+            width,
+            height,
+            samples,
+            pixels,
+            flat: false,
+            runs,
+            alpha: None,
+            composite: Default::default(),
+            clip: Clip(
+                Arc::new(vec![Row::One([0., width as f64]); height * samples]),
+                0..height * samples,
+                true,
+            ),
+            edges: vec![],
+            rows: (0..height * samples)
+                .map(|_| Crossings::default())
+                .collect(),
+            pending: None,
+            active: 0..0,
+            integrated: Vec::new(),
+            limit,
+        })
+    }
+    pub fn set_threads(&mut self, n: usize) {
+        self.threads = n.clamp(1, 32)
+    }
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    /// Descarte conservador con margen de un píxel para los bordes.
+    pub fn outside(&self, m: Matrix, [x, y, r, b]: [f64; 4]) -> bool {
+        let corners = [[x, y], [x, b], [r, y], [r, b]].map(|p| m.map(p));
+        if !corners
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && v.abs() < 1e24)
+        {
+            return false;
+        }
+        let (w, h) = (self.width as f64, self.height as f64);
+        corners.iter().all(|p| p[0] < -1.)
+            || corners.iter().all(|p| p[0] > w + 1.)
+            || corners.iter().all(|p| p[1] < -1.)
+            || corners.iter().all(|p| p[1] > h + 1.)
+    }
+    pub fn clip_is_empty(&self) -> bool {
+        self.clip
+            .0
+            .iter()
+            .all(|row| row.spans().iter().all(|&[l, r]| l >= r))
+    }
+    pub fn save_clip(&mut self) -> Clip {
+        if self.pending.is_some() {
+            self.commit_background();
+        }
+        self.clip.clone()
+    }
+    pub fn restore_clip(&mut self, clip: Clip) -> Result<()> {
+        if clip.0.len() != self.rows.len() {
+            return Err(Geometry);
+        }
+        if self.pending.is_some() {
+            self.commit_background();
+        }
+        self.clip = clip;
+        Ok(())
+    }
+    fn crossings(&mut self, path: &Path) -> Result<()> {
+        self.crossings_at(path, self.samples)
+    }
+    fn crossings_at(&mut self, path: &Path, samples: usize) -> Result<()> {
+        self.active = batch::scan(
+            path,
+            samples,
+            self.samples,
+            self.height,
+            &self.clip.1,
+            &mut self.rows,
+        )?;
+        Ok(())
+    }
+    pub fn clip(&mut self, path: &Path, odd: bool) -> Result<()> {
+        if let Some(color) = self.pending
+            && self.clip_band(path, color)?
+        {
+            return Ok(());
+        }
+        self.crossings(path)?;
+        if self.pending.is_some() {
+            self.integrate()?
+        } else if self.runs.is_none() {
+            self.flush()
+        }
+        let rows = Arc::make_mut(&mut self.clip.0);
+        // Cada recorte solo reduce la banda de filas visibles. Guardar la
+        // banda con el clip permite recuperarla también al restaurar Q.
+        let mut band = self.clip.1.clone();
+        let indices = band.clone();
+        for (i, (old, events)) in rows[indices.clone()]
+            .iter_mut()
+            .zip(&mut self.rows[indices])
+            .enumerate()
+        {
+            let i = i + self.clip.1.start;
+            let new = events.intersect(old, odd);
+            self.clip.2 &= matches!(new, Row::One(_));
+            if matches!(new,Row::One([a,b]) if a>=b) {
+                if i == band.start {
+                    band.start += 1
+                }
+            } else {
+                band.end = i + 1;
+            }
+            if *old == new {
+                continue;
+            }
+            if let Some(col) = self.pending {
+                // El siguiente relleno opaco solo puede sustituir el interior.
+                // Consolidar los intervalos que salen del recorte acumulado.
+                let pixels = &self.pixels[i * self.width..(i + 1) * self.width];
+                let start = i / self.samples * self.width;
+                let sums = &mut self.integrated[start..start + self.width];
+                if let (Row::One([a, b]), Row::One([l, r])) = (&*old, &new) {
+                    if a < b {
+                        if l >= r {
+                            expose(sums, pixels, *a, *b, col, self.samples)
+                        } else {
+                            if l > a {
+                                expose(sums, pixels, *a, *l, col, self.samples)
+                            }
+                            if r < b {
+                                expose(sums, pixels, *r, *b, col, self.samples)
+                            }
+                        }
+                    }
+                    *old = new;
+                    continue;
+                }
+                for &[a, b] in old.spans() {
+                    let mut x = a;
+                    for &[lo, hi] in new.spans() {
+                        if hi <= x || lo >= hi {
+                            continue;
+                        }
+                        if lo >= b {
+                            break;
+                        }
+                        expose(sums, pixels, x, lo.min(b), col, self.samples);
+                        x = x.max(hi);
+                    }
+                    expose(sums, pixels, x, b, col, self.samples);
+                }
+            }
+            *old = new;
+        }
+        band.end = band.end.max(band.start);
+        self.clip.1 = band;
+        Ok(())
+    }
+    pub fn fill(&mut self, path: &Path, color: Color, odd: bool) -> Result<()> {
+        self.fill_ink(path, color.map(f32::from), odd)
+    }
+    pub fn fill_ink(&mut self, path: &Path, color: Ink, odd: bool) -> Result<()> {
+        if !self.simple() {
+            let clip = self.save_clip();
+            self.clip(path, odd)?;
+            let [r, g, b] = rounded(color);
+            self.shade(|_| Some([r, g, b, 255]));
+            return self.restore_clip(clip);
+        }
+        if path.covers(self.width, self.height) {
+            self.background(color);
+            return Ok(());
+        }
+        if self.runs.is_none() || self.pending.is_some() {
+            self.commit_background();
+        }
+        if !odd && self.density(path, color)? {
+            return Ok(());
+        }
+        let color = rounded(color);
+        self.crossings(path)?;
+        let mut spans = Vec::new();
+        for i in self.active.clone() {
+            let line = &mut self.rows[i];
+            let clip = &self.clip.0[i];
+            let row = line.intersect_in(clip, odd, &mut spans);
+            for [a, b] in row.covered() {
+                self.paint_interval(i, [a, b], color);
+            }
+            if let Row::Many(buffer) = row {
+                spans = buffer;
+            }
+        }
+        Ok(())
+    }
+    /// Depositar tinta de una forma cuya caja es menor que un píxel.
+    pub fn speck(&mut self, [x, y]: Point, area: f64, ink: Ink) {
+        if x < 0. || y < 0. || x >= self.width as f64 || y >= self.height as f64 || area <= 0. {
+            return;
+        }
+        // En una superficie opaca ningún canal puede variar media unidad.
+        // Mantener flush para conservar las transiciones de recorte diferido.
+        self.flush();
+        if self.simple() && area < 0.00195 {
+            return;
+        }
+        let col = rounded(ink);
+        for i in y as usize * self.samples..(y as usize + 1) * self.samples {
+            if self.clip.0[i].spans().iter().any(|&[a, b]| x >= a && x < b) {
+                let ix = i * self.width + x as usize;
+                self.composite.write(
+                    &mut self.pixels[ix],
+                    self.alpha.as_mut().map(|a| &mut a[ix]),
+                    i / self.samples * self.width + x as usize,
+                    col,
+                    area.min(1.) as f32,
+                );
+            }
+        }
+    }
+    pub fn shade(&mut self, color: impl Fn(Point) -> Option<[u8; 4]> + Sync) {
+        self.flush();
+        let Self {
+            pixels,
+            alpha,
+            clip,
+            width,
+            samples,
+            composite,
+            ..
+        } = self;
+        let (width, samples) = (*width, *samples);
+        let bands = self.threads.min((pixels.len() / 131072).max(1));
+        let stride = self.height.div_ceil(bands) * samples * width;
+        let paint = |base: usize, pixels: &mut [Color], mut opacity: Option<&mut [u8]>| {
+            for (offset, row) in pixels.chunks_exact_mut(width).enumerate() {
+                let j = base + offset;
+                let clip = &clip.0[j];
+                let y = (j as f64 + 0.5) / samples as f64;
+                for [l, r] in clip.covered() {
+                    if l >= r {
+                        continue;
+                    }
+                    let a = (l as usize).min(row.len());
+                    let b = (r.ceil() as usize).min(row.len());
+                    for (i, d) in row[a..b].iter_mut().enumerate() {
+                        let x = (a + i) as f64;
+                        if let Some([red, g, b, alpha]) = color([x + 0.5, y]) {
+                            let weight = ((x + 1.).min(r) - x.max(l)) * alpha as f64 / 255.;
+                            if opacity.is_none() && composite.simple() {
+                                mix(d, [red, g, b], weight)
+                            } else {
+                                composite.write(
+                                    d,
+                                    opacity
+                                        .as_deref_mut()
+                                        .map(|v| &mut v[offset * width + a + i]),
+                                    j / samples * width + a + i,
+                                    [red, g, b],
+                                    weight as f32,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if bands == 1 {
+            paint(0, pixels, alpha.as_deref_mut());
+            return;
+        }
+        let paint = &paint;
+        std::thread::scope(|scope| {
+            let mut a = alpha.as_deref_mut().map(|v| v.chunks_mut(stride));
+            let mut it = pixels.chunks_mut(stride);
+            let first = it.next().unwrap();
+            let head = a.as_mut().and_then(Iterator::next);
+            for (index, chunk) in it.enumerate() {
+                let aux = a.as_mut().and_then(Iterator::next);
+                scope.spawn(move || paint((index + 1) * stride / width, chunk, aux));
+            }
+            paint(0, first, head);
+        });
+    }
+    fn integrate(&mut self) -> Result<()> {
+        self.materialize();
+        if !self.integrated.is_empty() {
+            return Ok(());
+        }
+        let n = self.width * self.height;
+        if n * 12 + self.pixels.len() * 3 > self.limit {
+            return Err(Limit);
+        }
+        self.integrated.try_reserve_exact(n).map_err(|_| Limit)?;
+        self.integrated.resize(n, [0.; 3]);
+        for (i, p) in self.pixels.chunks_exact(self.width).enumerate() {
+            let y = i / self.samples;
+            let target = &mut self.integrated[y * self.width..(y + 1) * self.width];
+            for (dest, src) in target.iter_mut().zip(p) {
+                for k in 0..3 {
+                    dest[k] += src[k] as f32 / self.samples as f32
+                }
+            }
+        }
+        Ok(())
+    }
+    fn flush(&mut self) {
+        self.materialize();
+        self.expand();
+        if let Some(color) = self.pending.take() {
+            for (i, (p, r)) in self
+                .pixels
+                .chunks_exact_mut(self.width)
+                .zip(self.clip.0.iter())
+                .enumerate()
+            {
+                if self.integrated.is_empty() {
+                    for [a, b] in r.covered() {
+                        paint(p, a, b, rounded(color))
+                    }
+                } else {
+                    for &[a, b] in r.spans() {
+                        let start = i / self.samples * self.width;
+                        expose(
+                            &mut self.integrated[start..start + self.width],
+                            p,
+                            a,
+                            b,
+                            color,
+                            self.samples,
+                        )
+                    }
+                }
+            }
+        }
+        if !self.integrated.is_empty() {
+            for (y, colors) in self.integrated.chunks_exact(self.width).enumerate() {
+                for j in 0..self.samples {
+                    let start = (y * self.samples + j) * self.width;
+                    for (dst, src) in self.pixels[start..start + self.width]
+                        .iter_mut()
+                        .zip(colors)
+                    {
+                        *dst = rounded(*src)
+                    }
+                }
+            }
+            self.integrated.clear()
+        }
+    }
+    pub fn finish(mut self) -> Vec<Color> {
+        if self.pending.is_none()
+            && let Some(runs) = self.runs.take()
+        {
+            return runs.finish(self.pixels, self.width, self.height, self.threads);
+        }
+        if self.flat {
+            self.pixels.truncate(self.width * self.height);
+            return self.pixels;
+        }
+        self.flush();
+        if self.samples == 4 {
+            // Trabajar por canales contiguos permite vectorizar la reducción.
+            // La primera fila se resuelve en su propio lugar.
+            let stride = self.width * 3;
+            let data = self.pixels.as_flattened_mut();
+            for y in 0..self.height {
+                let (done, input) = data.split_at_mut(y * 4 * stride);
+                let (a, rest) = input.split_at_mut(stride);
+                let (b, rest) = rest.split_at(stride);
+                let (c, rest) = rest.split_at(stride);
+                let d = &rest[..stride];
+                if y == 0 {
+                    for i in 0..stride {
+                        a[i] = mean(a[i], b[i], c[i], d[i]);
+                    }
+                } else {
+                    let dst = &mut done[y * stride..(y + 1) * stride];
+                    for i in 0..stride {
+                        dst[i] = mean(a[i], b[i], c[i], d[i]);
+                    }
+                }
+            }
+            self.pixels.truncate(self.width * self.height);
+            return self.pixels;
+        }
+        let mut out = 0;
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut sums = [0usize; 3];
+                for dy in 0..self.samples {
+                    let p = self.pixels[(y * self.samples + dy) * self.width + x];
+                    for i in 0..3 {
+                        sums[i] += p[i] as usize
+                    }
+                }
+                self.pixels[out] = sums.map(|v| ((v + self.samples / 2) / self.samples) as u8);
+                out += 1;
+            }
+        }
+        self.pixels.truncate(out);
+        self.pixels
+    }
+}
+// Índice del primer centro de muestra a la derecha del borde. La
+// superficie admite como máximo 16384*64 muestras en cada dimensión.
+#[inline]
+fn first_sample(x: f64) -> usize {
+    let edge = x - 0.5;
+    let whole = edge as i32;
+    whole.max(0) as usize + usize::from(edge > whole as f64)
+}
+// Al encoger un recorte cada muestra queda expuesta una sola vez. Acumular
+// la diferencia respecto al fondo evita redondear en cada intersección.
+fn expose(acc: &mut [Ink], base: &[Color], l: f64, r: f64, ink: Ink, samples: usize) {
+    let a = first_sample(l * samples as f64);
+    let b = first_sample(r * samples as f64).min(samples * base.len());
+    if a >= b {
+        return;
+    }
+    for x in a / samples..b.div_ceil(samples) {
+        let n = b.min((x + 1) * samples) - a.max(x * samples);
+        let f = n as f32 / (samples * samples) as f32;
+        for k in 0..3 {
+            acc[x][k] += (ink[k] - base[x][k] as f32) * f
+        }
+    }
+}
+fn mix(p: &mut Color, c: Color, a: f64) {
+    if a >= 1. {
+        *p = c;
+        return;
+    }
+    // Trasladar el origen a la tesela cambia unas ulp de las intersecciones.
+    // Conservar el mismo desempate al cuantizar un canal en el punto medio.
+    let half = 0.5 + 1e-9;
+    for i in 0..3 {
+        p[i] = (p[i] as f64 + (c[i] as f64 - p[i] as f64) * a + half) as u8
+    }
+}
+fn paint(p: &mut [Color], l: f64, r: f64, c: Color) {
+    let r = r.min(p.len() as f64);
+    if l >= r {
+        return;
+    }
+    let first = l.floor() as usize;
+    let end = r.floor() as usize;
+    if first == end {
+        mix(&mut p[first], c, r - l);
+        return;
+    }
+    let start = l.ceil() as usize;
+    if start != first {
+        mix(&mut p[first], c, start as f64 - l)
+    }
+    p[start..end].fill(c);
+    if end < p.len() && r > end as f64 {
+        mix(&mut p[end], c, r - end as f64)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sample_centres_keep_exact_ties_and_limits() {
+        let cap = 16384 * 64;
+        for i in [0, 1, 7, 128, 1000, 65535, cap] {
+            let x = i as f64 + 0.5;
+            for x in [x, x.next_up(), x.next_down(), -x, 1e24, -1e24] {
+                assert_eq!(
+                    first_sample(x).min(cap),
+                    ((x - 0.5).ceil() as usize).min(cap)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_level_subdivision_preserves_every_vertex() {
+        fn split([a, b, c, d]: [Point; 4], out: &mut Vec<Point>) {
+            let err = |i: usize| {
+                (a[i] - 2. * b[i] + c[i])
+                    .abs()
+                    .max((b[i] - 2. * c[i] + d[i]).abs())
+            };
+            if err(0).max(err(1)) <= 0.009 {
+                out.push(d);
+                return;
+            }
+            let mid = |p: Point, q: Point| [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+            let u = mid(a, b);
+            let v = mid(b, c);
+            let w = mid(c, d);
+            let l = mid(u, v);
+            let r = mid(v, w);
+            let center = mid(l, r);
+            split([a, u, l, center], out);
+            split([center, r, w, d], out);
+        }
+        for radius in [0.009, 0.036, 0.144, 0.7, 3.8, 46., 800.] {
+            for origin in [0., 1.5, -4.75, 9.95e7] {
+                let pts = [
+                    [origin, 0.],
+                    [origin + radius, 0.03],
+                    [origin - radius, 0.7 * radius],
+                    [origin + 21., 17.],
+                ];
+                let [a, b, c, d] = pts;
+                let mut reference = vec![a];
+                split(pts, &mut reference);
+                let mut path = Path::default();
+                path.begin(a).unwrap();
+                path.cubic(b, c, d).unwrap();
+                assert_eq!(path.points, reference);
+            }
+        }
+    }
+    #[test]
+    fn covers_holes_and_winding() {
+        let mut path = Path::default();
+        for r in [[0., 0., 4., 4.], [1., 1., 2., 2.]] {
+            path.rect(Matrix::default(), r).unwrap()
+        }
+        for odd in [false, true] {
+            let mut c = Canvas::new(4, 4, 16, 4096).unwrap();
+            c.fill(&path, [0; 3], odd).unwrap();
+            let out = c.finish();
+            assert_eq!(
+                out.iter().filter(|&&c| c == [0; 3]).count(),
+                if odd { 12 } else { 16 }
+            );
+        }
+    }
+    #[test]
+    fn transforms() {
+        let m = Matrix([0., -2., 3., 0., -20., 80.]);
+        assert_eq!(m.inverse().unwrap().map(m.map([50., 20.])), [50., 20.]);
+        assert!(Matrix([0.; 6]).inverse().is_none());
+    }
+}

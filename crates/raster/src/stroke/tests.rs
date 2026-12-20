@@ -1,0 +1,125 @@
+use super::*;
+fn stroke(width: f64, cap: u8, join: u8) -> Stroke<'static> {
+    Stroke {
+        matrix: Matrix::default(),
+        width,
+        cap,
+        join,
+        miter: 10.,
+        dash: &[],
+        phase: 0.,
+    }
+}
+fn line(points: &[Point]) -> Path {
+    let mut path = Path::default();
+    path.begin(points[0]).unwrap();
+    for p in &points[1..] {
+        path.line(*p).unwrap();
+    }
+    path
+}
+fn draw(path: &Path, s: &Stroke<'_>) -> Vec<Color> {
+    let mut c = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+    c.stroke(path, [0.; 3], s).unwrap();
+    c.finish()
+}
+
+#[test]
+fn horizontal_ink_is_independent_of_sample_phase() {
+    for y in [4.1, 4.25, 4.5, 4.75, 5.] {
+        for cap in 0..=2 {
+            let pixels = draw(&line(&[[14., y], [2., y]]), &stroke(0.1, cap, 0));
+            for x in 3..13 {
+                let ink =
+                    (255 - pixels[4 * 16 + x][0]) as usize + (255 - pixels[5 * 16 + x][0]) as usize;
+                assert!((25..=26).contains(&ink), "{ink} y={y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn horizontal_caps_and_clip_preserve_area() {
+    for (cap, extra) in [(0, 0.), (1, std::f64::consts::FRAC_PI_4), (2, 1.)] {
+        let pixels = draw(&line(&[[2., 4.5], [10., 4.5]]), &stroke(1., cap, 0));
+        let ink: f64 = pixels.iter().map(|p| f64::from(255 - p[0]) / 255.).sum();
+        assert!((ink - 8. - extra).abs() < 0.01);
+    }
+    let mut c = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+    let mut rect = Path::default();
+    rect.rect(Matrix::default(), [5.5, 1., 2., 9.]).unwrap();
+    c.clip(&rect, false).unwrap();
+    let mut s = stroke(0.25, 0, 0);
+    s.matrix = Matrix([0., 2., -3., 0., 0., 0.]);
+    c.stroke(&line(&[[-100., 4.5], [100., 4.5]]), [0.; 3], &s)
+        .unwrap();
+    let p = c.finish();
+    assert_eq!(
+        p[4 * 16 + 4..4 * 16 + 9]
+            .iter()
+            .map(|c| c[0])
+            .collect::<Vec<_>>(),
+        [255, 192, 128, 192, 255]
+    );
+}
+
+#[test]
+fn joins_are_independent_of_caps_and_repeated_points() {
+    let plain = line(&[[2., 10.], [10., 10.], [10., 2.]]);
+    let repeated = line(&[
+        [2., 10.],
+        [2., 10.],
+        [10., 10.],
+        [10., 10.],
+        [10., 2.],
+        [10., 2.],
+    ]);
+    for cap in 0..=2 {
+        for join in 0..=2 {
+            let s = stroke(6., cap, join);
+            let pixels = draw(&plain, &s);
+            assert_eq!(pixels, draw(&repeated, &s));
+            let corner = pixels[12 * 16 + 12][0];
+            match join {
+                0 => assert_eq!(corner, 0),
+                1 => assert!((1..255).contains(&corner)),
+                _ => assert_eq!(corner, 255),
+            }
+        }
+    }
+    let mut closed = plain;
+    closed.line([2., 2.]).unwrap();
+    closed.close().unwrap();
+    for join in 0..=2 {
+        assert_eq!(
+            draw(&closed, &stroke(6., 1, join)),
+            draw(&closed, &stroke(6., 0, join))
+        );
+    }
+}
+
+#[test]
+fn discarding_offscreen_contours_preserves_crossings_and_wide_joins() {
+    let mut s = stroke(2., 0, 2);
+    s.matrix = Matrix([5., 0., 2., 1., 0., 0.]);
+    let wide = line(&[[-3., 0.], [-3., 15.]]);
+    assert!(draw(&wide, &s)[8 * 16][0] < 255);
+    let edge = line(&[[-16., 10.], [-3., 8.], [-16., 6.]]);
+    let ink = draw(&edge, &stroke(2., 0, 0));
+    assert!(ink[8 * 16][0] < 255);
+    let crossing = line(&[[-12., -12.], [30., 30.]]);
+    let mut both = crossing.clone();
+    both.begin([-20., 1.]).unwrap();
+    both.line([-21., 7.]).unwrap();
+    let s = stroke(0., 2, 1);
+    assert_eq!(draw(&crossing, &s), draw(&both, &s));
+    assert!(draw(&crossing, &s)[7 * 16 + 7][0] < 255);
+    let mut dash = stroke(1., 0, 0);
+    dash.dash = &[0., 0.];
+    assert!(
+        Canvas::new(2, 2, 4, 4096)
+            .unwrap()
+            .stroke(&wide, [0.; 3], &dash)
+            .is_err()
+    );
+}
