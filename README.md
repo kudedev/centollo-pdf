@@ -2,7 +2,7 @@
 
 Motor de lectura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos.
 
-**Versión 0.1.0** · [Licencia MIT](LICENSE) · [Pruebas de PDF Arena](arena/README.md) · [Componentes y licencias](vendor/README.md)
+**Versión 0.2.0** · [Licencia MIT](LICENSE) · [Pruebas de PDF Arena](arena/README.md) · [Componentes y licencias](vendor/README.md)
 
 ## Compilar y probar
 

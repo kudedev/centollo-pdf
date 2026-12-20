@@ -185,6 +185,28 @@ impl Visited {
     }
 }
 
+// A long jump still walks every real link. Leaves with fully validated
+// hints need only their reference and optional MediaBox until requested.
+// One inherited context covers a contiguous run of such leaves.
+#[cfg(feature = "unsafe")]
+struct PendingRun<'a> {
+    start: usize,
+    ctx: PagesContext<'a>,
+    leaves: Vec<(crate::object::ObjRef, Option<u32>)>,
+}
+
+#[cfg(feature = "unsafe")]
+impl<'a> PendingRun<'a> {
+    fn accepts(&self, index: usize, ctx: &PagesContext<'a>) -> bool {
+        let bits = |r: Rect| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits);
+        self.start + self.leaves.len() == index
+            && self.ctx.rotate == ctx.rotate
+            && Arc::ptr_eq(&self.ctx.resources, &ctx.resources)
+            && self.ctx.media_box.map(bits) == ctx.media_box.map(bits)
+            && self.ctx.crop_box.map(bits) == ctx.crop_box.map(bits)
+    }
+}
+
 // Both the editing traversal and the on-demand cursor share inheritance,
 // duplicate handling and the iterative stack for deeply nested page trees.
 struct Walk<'a> {
@@ -194,6 +216,8 @@ struct Walk<'a> {
     defer: bool,
     #[cfg(feature = "unsafe")]
     hints: Option<Hints>,
+    #[cfg(feature = "unsafe")]
+    pending: Vec<PendingRun<'a>>,
     index: usize,
 }
 impl<'a> Walk<'a> {
@@ -225,6 +249,8 @@ impl<'a> Walk<'a> {
             defer: count >= 32768,
             #[cfg(feature = "unsafe")]
             hints: None,
+            #[cfg(feature = "unsafe")]
+            pending: Vec::new(),
             index: 0,
         })
     }
@@ -232,6 +258,24 @@ impl<'a> Walk<'a> {
 impl<'a> Iterator for Walk<'a> {
     type Item = Page<'a>;
     fn next(&mut self) -> Option<Self::Item> {
+        self.advance(0)
+    }
+}
+
+impl<'a> Walk<'a> {
+    #[cfg(feature = "unsafe")]
+    fn materialize(&self, number: usize) -> Option<Page<'a>> {
+        let end = self.pending.partition_point(|run| run.start <= number);
+        let run = self.pending.get(end.checked_sub(1)?)?;
+        let &(id, size) = run.leaves.get(number - run.start)?;
+        let mut ctx = run.ctx.clone();
+        if let Some(i) = size {
+            ctx.media_box = Some(self.hints.as_ref()?.boxes[i as usize]);
+        }
+        Page::new(&Dict::empty(), &ctx, &self.reader, false, Some(id.into()))
+    }
+
+    fn advance(&mut self, _until: usize) -> Option<Page<'a>> {
         let stack = &mut self.stack;
         let reader_ctx = &self.reader;
         while let Some(frame) = stack.last_mut() {
@@ -295,6 +339,30 @@ impl<'a> Iterator for Walk<'a> {
                                 continue;
                             }
                             Hint::Leaf | Hint::Sized(_) => {
+                                // Limit run overhead on documents that change
+                                // resources at every branch. The regular page
+                                // storage remains available after the limit.
+                                if self.index < _until && self.pending.len() < 4096 {
+                                    if !self
+                                        .pending
+                                        .last()
+                                        .is_some_and(|run| run.accepts(self.index, &frame.ctx))
+                                    {
+                                        self.pending.push(PendingRun {
+                                            start: self.index,
+                                            ctx: frame.ctx.clone(),
+                                            leaves: Vec::new(),
+                                        });
+                                    }
+                                    let size = if let Hint::Sized(i) = hint {
+                                        Some(*i)
+                                    } else {
+                                        None
+                                    };
+                                    self.pending.last_mut()?.leaves.push((id, size));
+                                    self.index += 1;
+                                    continue;
+                                }
                                 let previous = frame.ctx.media_box;
                                 if let Hint::Sized(i) = hint {
                                     frame.ctx.media_box = Some(hints.boxes[*i as usize]);
@@ -368,7 +436,7 @@ impl<'a> PageIndex<'a> {
     pub(crate) fn new(xref: &'a XRef, root: &Dict<'a>, count: usize) -> Option<Self> {
         let walk = Walk::new(root, PagesContext::new(), ReaderContext::new(xref, false))?;
         let chunks = (0..count.div_ceil(CHUNK))
-            .map(|_| Default::default())
+            .map(|_| PageChunk::new())
             .collect();
         Some(Self {
             chunks,
@@ -386,6 +454,13 @@ impl<'a> PageIndex<'a> {
     pub fn resolved(&self) -> usize {
         self.walk.borrow().index
     }
+
+    fn slot(&self, number: usize) -> &core::cell::OnceCell<Page<'a>> {
+        let chunk = self.chunks[number / CHUNK]
+            .get_or_init(|| (0..CHUNK).map(|_| core::cell::OnceCell::new()).collect());
+        &chunk[number % CHUNK]
+    }
+
     /// Resolve a page and its predecessors once. Refuse a missing or surplus
     /// leaf at the boundary rather than exposing it with a wrong ordinal.
     pub fn get(&self, number: usize) -> Option<&Page<'a>> {
@@ -397,20 +472,22 @@ impl<'a> PageIndex<'a> {
             walk.accelerate();
         }
         while walk.index <= number {
-            let at = walk.index;
-            let Some(page) = walk.next() else {
+            let Some(page) = walk.advance(number) else {
                 self.invalid.set(true);
                 return None;
             };
-            let chunk = self.chunks[at / CHUNK]
-                .get_or_init(|| (0..CHUNK).map(|_| Default::default()).collect());
-            chunk[at % CHUNK].set(page).ok()?;
+            self.slot(walk.index - 1).set(page).ok()?;
             if walk.index == self.count && walk.next().is_some() {
                 self.invalid.set(true);
                 return None;
             }
         }
-        self.chunks[number / CHUNK].get()?[number % CHUNK].get()
+        let slot = self.slot(number);
+        #[cfg(feature = "unsafe")]
+        if slot.get().is_none() {
+            slot.set(walk.materialize(number)?).ok()?;
+        }
+        slot.get()
     }
 }
 
@@ -786,5 +863,57 @@ pub(crate) mod cached {
         pub(crate) fn get(&self) -> &Pages<'_> {
             &self.pages
         }
+    }
+}
+
+#[cfg(all(test, feature = "unsafe"))]
+mod pending_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_pages_keep_rotation_resources_and_local_media() {
+        let ctx = PagesContext {
+            rotate: Some(90),
+            media_box: Some(Rect::new(0., 0., 300., 200.)),
+            ..PagesContext::new()
+        };
+        let mut hints = Hints::default();
+        hints.boxes.push(Rect::new(0., 0., 50., 100.));
+        let run = PendingRun {
+            start: 17,
+            ctx: ctx.clone(),
+            leaves: vec![
+                (crate::object::ObjRef::new(9, 0), None),
+                (crate::object::ObjRef::new(42, 0), Some(0)),
+            ],
+        };
+        assert!(run.accepts(19, &ctx));
+        assert!(!run.accepts(20, &ctx));
+        assert!(!run.accepts(
+            19,
+            &PagesContext {
+                rotate: None,
+                ..ctx.clone()
+            }
+        ));
+        let walk = Walk {
+            stack: Vec::new(),
+            seen: Visited {
+                bits: Vec::new(),
+                sparse: FxHashSet::default(),
+            },
+            reader: ReaderContext::new(XRef::dummy(), false),
+            defer: true,
+            hints: Some(hints),
+            pending: vec![run],
+            index: 19,
+        };
+        assert!(walk.materialize(16).is_none());
+        assert!(walk.materialize(19).is_none());
+        let local = walk.materialize(18).unwrap();
+        assert_eq!(local.render_dimensions(), (100., 50.));
+        let inherited = walk.materialize(17).unwrap();
+        assert_eq!(inherited.render_dimensions(), (200., 300.));
+        assert!(core::ptr::eq(inherited.resources(), local.resources()));
     }
 }

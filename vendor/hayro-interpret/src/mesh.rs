@@ -77,8 +77,8 @@ fn draw_lattice(
     let n = usize::from(pattern.color_space.num_components());
     let (vertices, rows) = lattice.dimensions();
     let (width, height) = (canvas.width, canvas.height);
-    let per_layer =
-        canvas.pixels.len() * size_of::<[f32; 4]>() + 2 * vertices * size_of::<(Point, [f32; 3])>();
+    let per_layer = canvas.pixels.len() * size_of::<[f32; 4]>()
+        + 2 * vertices * size_of::<(Point, [f32; 3], [usize; 2])>();
     let threads = parallel::threads()
         .min(rows - 1)
         .min(96 * 1024 * 1024 / per_layer.max(1));
@@ -88,13 +88,24 @@ fn draw_lattice(
             |p, c| {
                 let mut values = [0.0; 3];
                 values[..n].copy_from_slice(c);
-                (transform * p, values)
+                let p = transform * p;
+                // All triangles in a regular mesh share vertices. Project
+                // each vertex onto the sample grid once, before the strip.
+                let cell = [
+                    crate::canvas::pixel_index(p.x, width),
+                    crate::canvas::pixel_index(p.y, height),
+                ];
+                (p, values, cell)
             },
             |top, bottom| {
                 for (a, b) in top.windows(2).zip(bottom.windows(2)) {
                     for [p, q, r] in [[a[0], b[0], a[1]], [b[1], b[0], a[1]]] {
                         let points = [p.0, q.0, r.0];
-                        if target.is_visible(&points) {
+                        // With half-open coverage, a triangle confined to
+                        // one gap between sample centres paints no pixels.
+                        if (p.2[0] != q.2[0] || p.2[0] != r.2[0])
+                            && (p.2[1] != q.2[1] || p.2[1] != r.2[1])
+                        {
                             target.fill_triangle(points, [p.1, q.1, r.1], &|v| {
                                 if deferred {
                                     [v[0], v[1], v[2], 1.0]

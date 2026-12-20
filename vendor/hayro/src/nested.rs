@@ -11,6 +11,7 @@ use hayro_interpret::{
     InterpreterSettings, Paint, SoftMask,
     font::GlyphRun,
     hayro_syntax::{content::ops::TypedInstruction as Op, page::Page},
+    parallel,
 };
 use kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, QuadBez, Rect};
 use vello_cpu::{Pixmap, peniko::ImageQuality};
@@ -21,34 +22,150 @@ type Run = [usize; 2];
 
 struct Fills {
     width: usize,
+    height: usize,
     bounds: Rect,
-    active: Vec<Run>,
-    crossings: Vec<Run>,
-    pixels: Vec<[u16; 4]>,
+    bands: Vec<Band>,
+    paths: Vec<PathEl>,
+    clips: Vec<(usize, [u8; 4])>,
     color: [u8; 4],
     valid: bool,
     restoring: bool,
 }
 
+struct Band {
+    width: usize,
+    origin: usize,
+    active: Vec<Run>,
+    crossings: Vec<Run>,
+    pixels: Vec<[u16; 4]>,
+    color: [u8; 4],
+    valid: bool,
+}
+
 impl Fills {
     fn new(width: usize, height: usize, bounds: Rect) -> Self {
+        Self::with_bands(width, height, bounds, parallel::threads())
+    }
+
+    fn with_bands(width: usize, height: usize, bounds: Rect, threads: usize) -> Self {
+        let rows = height.div_ceil(threads).max(64);
+        let bands = (0..height)
+            .step_by(rows)
+            .map(|origin| {
+                let n = rows.min(height - origin);
+                Band {
+                    width,
+                    origin: origin * SAMPLES,
+                    active: vec![[0, SAMPLES * width]; SAMPLES * n],
+                    crossings: vec![[EMPTY; 2]; SAMPLES * n],
+                    pixels: vec![[0; 4]; width * n],
+                    color: [0; 4],
+                    valid: true,
+                }
+            })
+            .collect();
         Self {
             width,
+            height,
             bounds,
-            active: vec![[0, SAMPLES * width]; SAMPLES * height],
-            crossings: vec![[EMPTY; 2]; SAMPLES * height],
-            pixels: vec![[0; 4]; width * height],
+            bands,
+            clips: Vec::new(),
+            paths: Vec::new(),
             color: [0; 4],
             valid: true,
             restoring: false,
         }
     }
 
+    // Keep a bounded batch of clips with the colour visible immediately
+    // before each intersection. Within a band the original order is strict.
+    fn flush(&mut self) {
+        if self.clips.is_empty() || !self.valid {
+            return;
+        }
+        parallel::for_chunks(&mut self.bands, 1, |_, part| {
+            let band = &mut part[0];
+            let mut start = 0;
+            for &(end, color) in &self.clips {
+                band.color = color;
+                band.clip(&self.paths[start..end]);
+                if !band.valid {
+                    break;
+                }
+                start = end;
+            }
+        });
+        self.valid = self.bands.iter().all(|band| band.valid);
+        self.clips.clear();
+        self.paths.clear();
+    }
+
+    fn finish(mut self) -> Option<Pixmap> {
+        self.flush();
+        if !self.valid {
+            return None;
+        }
+        let mut image = Pixmap::new(self.width as u16, self.height as u16);
+        let count = (SAMPLES * SAMPLES) as u16;
+        let dest = image.data_as_u8_slice_mut();
+        for band in &mut self.bands {
+            band.crossings.fill([EMPTY; 2]);
+            band.color = self.color;
+            band.intersect();
+            let start = band.origin / SAMPLES * self.width * 4;
+            for (v, s) in dest[start..].iter_mut().zip(band.pixels.iter().flatten()) {
+                *v = ((s + count / 2) / count) as u8;
+            }
+        }
+        image.recompute_may_have_transparency();
+        Some(image)
+    }
+}
+
+impl Band {
+    fn clip(&mut self, path: &[PathEl]) {
+        let PathEl::MoveTo(start) = path[0] else {
+            unreachable!()
+        };
+        self.crossings.fill([EMPTY; 2]);
+        let mut previous = start;
+        for el in path.iter().copied().skip(1) {
+            previous = match el {
+                PathEl::LineTo(p) => {
+                    self.edge(previous, p);
+                    p
+                }
+                PathEl::QuadTo(a, p) => {
+                    self.cubic(QuadBez::new(previous, a, p).raise(), 14);
+                    p
+                }
+                PathEl::CurveTo(a, b, p) => {
+                    self.cubic(CubicBez::new(previous, a, b, p), 14);
+                    p
+                }
+                PathEl::ClosePath => {
+                    self.edge(previous, start);
+                    start
+                }
+                PathEl::MoveTo(_) => {
+                    self.valid = false;
+                    return;
+                }
+            };
+        }
+        self.edge(previous, start);
+        self.intersect();
+    }
+
     fn edge(&mut self, mut a: Point, mut b: Point) {
         if a.y > b.y {
             std::mem::swap(&mut a, &mut b);
         }
-        let first = |y: f64| ((y * SAMPLES as f64 - 0.5).ceil() as usize).min(self.crossings.len());
+        let first = |y: f64| {
+            ((y * SAMPLES as f64 - 0.5).ceil() as usize)
+                .saturating_sub(self.origin)
+                .min(self.crossings.len())
+        };
         let start = first(a.y);
         let end = first(b.y);
         if start >= end {
@@ -58,7 +175,7 @@ impl Fills {
         let origin = a.x * SAMPLES as f64 - 0.5;
         let y0 = 0.5 - a.y * SAMPLES as f64;
         for (i, pair) in self.crossings[start..end].iter_mut().enumerate() {
-            let x = (origin + ((start + i) as f64 + y0) * slope).ceil() as usize;
+            let x = (origin + ((self.origin + start + i) as f64 + y0) * slope).ceil() as usize;
             if pair[0] == EMPTY {
                 pair[0] = x;
             } else if pair[1] == EMPTY {
@@ -74,6 +191,14 @@ impl Fills {
     // control polygon. Even a tiny reversal at a subpixel boundary could
     // otherwise introduce two spurious crossings of the same scanline.
     fn cubic(&mut self, curve: CubicBez, depth: u8) {
+        // A Bézier stays inside the convex hull of its controls. Cull
+        // before subdividing, keeping endpoint arithmetic in page space.
+        let top = self.origin as f64 / SAMPLES as f64;
+        let bottom = (self.origin + self.active.len()) as f64 / SAMPLES as f64;
+        let ys = [curve.p0.y, curve.p1.y, curve.p2.y, curve.p3.y];
+        if ys.iter().all(|&y| y <= top) || ys.iter().all(|&y| y >= bottom) {
+            return;
+        }
         let a = curve.p1 - curve.p0;
         let b = curve.p2 - curve.p1;
         let c = curve.p3 - curve.p2;
@@ -113,25 +238,6 @@ impl Fills {
             }
         }
     }
-
-    fn finish(mut self) -> Option<Pixmap> {
-        if !self.valid {
-            return None;
-        }
-        self.crossings.fill([EMPTY; 2]);
-        self.intersect();
-        let mut image = Pixmap::new(self.width as u16, (self.pixels.len() / self.width) as u16);
-        let count = (SAMPLES * SAMPLES) as u16;
-        for (v, s) in image
-            .data_as_u8_slice_mut()
-            .iter_mut()
-            .zip(self.pixels.iter().flatten())
-        {
-            *v = ((s + count / 2) / count) as u8;
-        }
-        image.recompute_may_have_transparency();
-        Some(image)
-    }
 }
 
 impl<'a> Device<'a> for Fills {
@@ -139,7 +245,7 @@ impl<'a> Device<'a> for Fills {
         if !self.valid {
             return;
         }
-        let Some(&PathEl::MoveTo(start)) = clip.path.elements().first() else {
+        let Some(PathEl::MoveTo(_)) = clip.path.elements().first() else {
             self.valid = false;
             return;
         };
@@ -151,34 +257,11 @@ impl<'a> Device<'a> for Fills {
             self.valid = false;
             return;
         }
-        self.crossings.fill([EMPTY; 2]);
-        let mut previous = start;
-        for el in clip.path.iter().skip(1) {
-            previous = match el {
-                PathEl::LineTo(p) => {
-                    self.edge(previous, p);
-                    p
-                }
-                PathEl::QuadTo(a, p) => {
-                    self.cubic(QuadBez::new(previous, a, p).raise(), 14);
-                    p
-                }
-                PathEl::CurveTo(a, b, p) => {
-                    self.cubic(CubicBez::new(previous, a, b, p), 14);
-                    p
-                }
-                PathEl::ClosePath => {
-                    self.edge(previous, start);
-                    start
-                }
-                PathEl::MoveTo(_) => {
-                    self.valid = false;
-                    return;
-                }
-            };
+        self.paths.extend_from_slice(clip.path.elements());
+        self.clips.push((self.paths.len(), self.color));
+        if self.paths.len() >= 8192 {
+            self.flush();
         }
-        self.edge(previous, start);
-        self.intersect();
     }
 
     fn draw_rect(&mut self, rect: &Rect, props: DrawProps<'a>, mode: &DrawMode) {
@@ -371,6 +454,28 @@ mod tests {
             .map(|p| usize::from(p[3]))
             .sum();
         assert!((700..900).contains(&alpha));
+    }
+
+    #[test]
+    fn splitting_curves_across_bands_preserves_global_sample_positions() {
+        let draw = |threads| {
+            let mut d = Fills::with_bands(112, 213, Rect::new(0., 0., 112., 213.), threads);
+            fill(&mut d, [12, 88, 55, 255]);
+            for i in 0..203 {
+                let center = (55.5 + (i % 5) as f64, 106.125);
+                d.push_clip_path(&ClipPath {
+                    path: kurbo::Circle::new(center, 125. - f64::from(i) * 0.43).to_path(0.01),
+                    fill: FillRule::NonZero,
+                });
+                fill(&mut d, [i as u8, 201, 60, 255]);
+                if i % 53 == 0 {
+                    d.flush();
+                }
+            }
+            d.finish().unwrap()
+        };
+        let single = draw(1);
+        assert!(single.data_as_u8_slice() == draw(4).data_as_u8_slice());
     }
 
     #[test]

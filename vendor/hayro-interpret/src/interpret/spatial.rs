@@ -203,7 +203,8 @@ impl Recorder {
                     self.path = Some((at, n));
                 }
             }
-            LineTo(_) | ClosePath(_) if self.path.is_some() => {}
+            LineTo(_) | CubicTo(_) | CubicStartTo(_) | CubicEndTo(_) | ClosePath(_)
+                if self.path.is_some() => {}
             FillPathNonZero(_) | FillPathEvenOdd(_) | FillPathNonZeroCompatibility(_) => {
                 let bbox = path.control_box();
                 if let Some(start) = self.color.take()

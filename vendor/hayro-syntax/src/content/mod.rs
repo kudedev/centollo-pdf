@@ -399,11 +399,23 @@ impl<'a> TypedIter<'a> {
 // Escaped names, unusual numbers and malformed inputs retain normal parsing.
 #[inline]
 fn geometry<'a, 'b>(reader: &mut Reader<'a>) -> Option<TypedInstruction<'b, 'a>> {
-    use ops::{ClosePath, FillPathNonZero, LineTo, MoveTo, NonStrokeColorDeviceRgb, RectPath};
+    use ops::{
+        BeginText, ClosePath, CubicEndTo, CubicStartTo, CubicTo, EndPath, EndText, FillPathNonZero,
+        LineTo, MoveTo, NextLine, NonStrokeColorDeviceRgb, RectPath, SetTextMatrix,
+    };
     let mut r = reader.clone();
     r.skip_white_spaces_and_comments();
     let result = match r.peek_byte()? {
         b'h' => TypedInstruction::ClosePath(ClosePath),
+        b'n' => TypedInstruction::EndPath(EndPath),
+        b'B' if r.peek_bytes(2) == Some(b"BT") => {
+            r.forward();
+            TypedInstruction::BeginText(BeginText)
+        }
+        b'E' if r.peek_bytes(2) == Some(b"ET") => {
+            r.forward();
+            TypedInstruction::EndText(EndText)
+        }
         b'f' => TypedInstruction::FillPathNonZero(FillPathNonZero),
         b'0'..=b'9' | b'.' | b'-' | b'+' => {
             let a = Number::read_simple(&mut r)?;
@@ -413,6 +425,10 @@ fn geometry<'a, 'b>(reader: &mut Reader<'a>) -> Option<TypedInstruction<'b, 'a>>
             match r.peek_byte()? {
                 b'l' => TypedInstruction::LineTo(LineTo(a, b)),
                 b'm' => TypedInstruction::MoveTo(MoveTo(a, b)),
+                b'T' if r.peek_bytes(2) == Some(b"Td") => {
+                    r.forward();
+                    TypedInstruction::NextLine(NextLine(a, b))
+                }
                 _ => {
                     let c = Number::read_simple(&mut r)?;
                     r.skip_white_spaces_and_comments();
@@ -422,11 +438,30 @@ fn geometry<'a, 'b>(reader: &mut Reader<'a>) -> Option<TypedInstruction<'b, 'a>>
                     } else {
                         let d = Number::read_simple(&mut r)?;
                         r.skip_white_spaces_and_comments();
-                        if r.peek_bytes(2) != Some(b"re") {
-                            return None;
+                        match r.peek_byte()? {
+                            b'r' if r.peek_bytes(2) == Some(b"re") => {
+                                r.forward();
+                                TypedInstruction::RectPath(RectPath(a, b, c, d))
+                            }
+                            b'v' => TypedInstruction::CubicStartTo(CubicStartTo(a, b, c, d)),
+                            b'y' => TypedInstruction::CubicEndTo(CubicEndTo(a, b, c, d)),
+                            _ => {
+                                let e = Number::read_simple(&mut r)?;
+                                r.skip_white_spaces_and_comments();
+                                let f = Number::read_simple(&mut r)?;
+                                r.skip_white_spaces_and_comments();
+                                match r.peek_byte()? {
+                                    b'c' => TypedInstruction::CubicTo(CubicTo(a, b, c, d, e, f)),
+                                    b'T' if r.peek_bytes(2) == Some(b"Tm") => {
+                                        r.forward();
+                                        TypedInstruction::SetTextMatrix(SetTextMatrix(
+                                            a, b, c, d, e, f,
+                                        ))
+                                    }
+                                    _ => return None,
+                                }
+                            }
                         }
-                        r.forward();
-                        TypedInstruction::RectPath(RectPath(a, b, c, d))
                     }
                 }
             }
@@ -770,4 +805,32 @@ mod macros {
     pub(crate) use op3;
     pub(crate) use op4;
     pub(crate) use op6;
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn fast_geometry_and_text_have_the_same_operands_and_boundaries() {
+        let data = b"BT 1 -2 Td 0 1 -1 0 12.5 22 Tm ET 2.5 3 m 2 3 4 5 v 6 7 8 9 y 1 2 % xyz\n 3 4 5 6 c h n";
+        let mut fast = TypedIter::new(data);
+        let mut slow = UntypedIter::new(data);
+        while let Some(instruction) = slow.next() {
+            assert_eq!(fast.next(), TypedInstruction::dispatch(&instruction));
+            assert_eq!(fast.offset(), slow.reader.offset());
+        }
+        assert!(fast.next().is_none());
+        for malformed in [
+            b"1 2 TdX".as_slice(),
+            b"1 2 3 4 y9",
+            b"1 2 3 4 5 6 cm",
+            b"BTs",
+            b"1 2 3 v",
+        ] {
+            let mut reader = Reader::new(malformed);
+            assert!(geometry(&mut reader).is_none());
+            assert_eq!(reader.offset(), 0);
+        }
+    }
 }

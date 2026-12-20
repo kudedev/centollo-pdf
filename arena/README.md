@@ -1,5 +1,22 @@
 # centollo-pdf en PDF Arena
 
+## Ronda del 20 de diciembre de 2026
+
+[PDF Arena 9253948](https://github.com/devruso-php-caca/pdf-arena/tree/9253948cd629e2c96bf3e140a1ed6550c194b578) incluye nuevas representaciones de trazados. En Linux x86-64, con un i9-14900K y Rust 1.97.0 en modo `release`, se completaron las **15 sesiones** en cada pasada a 1.000 px. La [tabla completa en CSV](mediciones-2026-12-20.csv) recoge las tres rondas por versión con la semilla publicada y una ronda por versión con la semilla de control. Cada fila incluye tiempos en segundos, RSS en MiB, huella del PPM y el error medio RGB cuando hay referencia.
+
+| Semilla | Dibujo inicial | Dibujo actualizado | Proceso inicial | Proceso actualizado |
+| --- | ---: | ---: | ---: | ---: |
+| 836952754 | 19,434 s | 9,228 s | 20,865 s | 10,436 s |
+| 612009284 | 19,779 s | 9,395 s | 21,189 s | 10,681 s |
+
+La versión inicial corresponde a [b5f715c](https://github.com/kudedev/centollo-pdf/tree/b5f715ca261912e042ddb2b2d1b2580345604845). Las series `a` usan esa revisión y las `b` usan las mejoras locales. Las cifras suman las medianas de cada sesión. El proceso incluye la apertura, escritura y salida. Las mediciones son locales y la clasificación pública se realiza en otra máquina.
+
+Las mayores ganancias proceden de reconocer segmentos rectos escritos como curvas en Ovillo, agrupar operaciones del intérprete en Enigma y repartir los recortes de Cebolla entre franjas. En Infinito, la representación compacta de hojas intermedias reduce el pico al saltar a la página 999.999 de 444 a 322 MiB. Gigapixel sigue necesitando unos 2,7 GiB. Las ocho comparaciones con referencia mejoran o igualan su error medio en las dos semillas. Persiste una diferencia visible en Ovillo, con un centro más oscuro y un error de 13,92 sobre 255.
+
+Para repetir la prueba sigue las instrucciones de generación y medición de abajo con la revisión y las semillas de esta sección. Usa una carpeta de salida nueva para cada pasada.
+
+## Histórico del 19 de diciembre de 2026
+
 Se ha ejecutado [PDF Arena en la revisión c2ac7fd](https://github.com/devruso-php-caca/pdf-arena/tree/c2ac7fd0cbca998127f2110a9062e82a2e797dc8) el 19 de diciembre de 2026. **Las dos rondas completaron las 15 sesiones** y produjeron imágenes de las dimensiones esperadas, con más de un color. Los tiempos se han medido localmente y pueden variar según el equipo y la carga.
 
 | Semilla | Medición por proceso | Comparación visual | Diferencias con las referencias | Huellas de los PPM |

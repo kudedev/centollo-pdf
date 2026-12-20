@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "centollo-pdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hayro",
  "image",
@@ -448,6 +448,7 @@ name = "hayro-interpret"
 version = "0.10.0"
 dependencies = [
  "bitflags",
+ "fearless_simd",
  "hayro-cmap",
  "hayro-font",
  "hayro-postscript",

@@ -20,7 +20,7 @@ const SCALE: usize = 16;
 const MIB: usize = 1024 * 1024 / SCALE;
 const KIB: usize = 1024 / SCALE;
 const TARGET: usize = 2 * MIB;
-const MAX_OUTPUT: usize = 2 * TARGET;
+
 const HISTORY: &[u8; WINDOW] = &[0; WINDOW];
 
 /// Reusable storage for one lane. Its results are provisional until parallel returns.
@@ -69,7 +69,7 @@ fn header(bits: u128) -> bool {
 fn locate(data: &[u8], start: usize) -> Option<usize> {
     let mut trials = 0;
     let end = start
-        .saturating_add(65536)
+        .saturating_add(131072)
         .min(data.len().saturating_sub(16));
     // First bits in wire order must be 0,0,1. Check 48 possible starts
     // per load, leaving room even for a full 19-symbol alphabet.
@@ -84,7 +84,7 @@ fn locate(data: &[u8], start: usize) -> Option<usize> {
             if header(bits >> shift) {
                 let bit = byte * 8 + shift;
                 trials += 1;
-                if trials > 256 {
+                if trials > 1024 {
                     return None;
                 }
                 if let Some(mut decoder) = Decoder::raw(data, bit, HISTORY)
@@ -207,8 +207,9 @@ pub fn append_stream(
     }
     let saved = output.len();
     let estimate = data.len() * 5;
-    let limit = 512 * MIB;
-    output.try_reserve_exact(estimate.min(limit)).ok()?;
+    // Cover the full fivefold estimate even at the 128 MiB input cap.
+    let limit = estimate.max(512 * MIB);
+    output.try_reserve_exact(estimate).ok()?;
     let result = decode_batches(data, estimate, false, threads, run, |_, parts| {
         for p in parts {
             if output.len() - saved + p.len > limit {
@@ -234,11 +235,16 @@ fn decode_batches(
     run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
     mut consume: impl FnMut(usize, &[Part]) -> Option<()>,
 ) -> Option<Vec<(usize, Decoder)>> {
-    let lanes = threads.min(24).min(expected.div_ceil(24 * MIB).max(4));
+    // Short, size-checked streams (e.g. dense cross-reference tables)
+    // need finer partitions to use the pool without image-sized buffers.
+    let small = exact && expected <= 64 * MIB;
+    let target = if small { TARGET / 4 } else { TARGET };
+    let per_lane = if small { 2 * MIB } else { 24 * MIB };
+    let lanes = threads.min(24).min(expected.div_ceil(per_lane).max(4));
     // The second pass and history repair cost more than serial decoding on
     // small pools. Keep the serial pipeline there.
     if lanes < 4
-        || expected < 64 * MIB
+        || expected < 32 * target
         || data.len() < MIB
         || data.len() > u32::MAX as usize
         || data.len().checked_mul(8).is_none()
@@ -251,19 +257,19 @@ fn decode_batches(
     // Vector streams mix short text with highly compressible repeated
     // geometry. Use smaller compressed spans to handle varying ratios.
     let count = if exact {
-        expected.div_ceil(TARGET)
+        expected.div_ceil(target)
     } else {
         data.len().div_ceil(176 * KIB)
     };
-    if count > 4096 || (exact && data.len() / count < 256 * KIB) {
+    if count > 4096 || (exact && data.len() / count < target / 8) {
         return None;
     }
     let mut parts = Vec::with_capacity(lanes);
     for _ in 0..lanes {
         let buffer = || {
             let mut buf = Vec::new();
-            buf.try_reserve_exact(MAX_OUTPUT).ok()?;
-            buf.resize(MAX_OUTPUT, 0);
+            buf.try_reserve_exact(2 * target).ok()?;
+            buf.resize(2 * target, 0);
             Some(buf)
         };
         let mut history = vec![0; 65536];
@@ -366,6 +372,33 @@ mod tests {
         for (i, part) in parts.iter_mut().enumerate() {
             op(i, part);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "large stream")]
+    fn short_exact_stream_checks_length_and_checksum() {
+        // Dense seven-byte records, with a different value in every row.
+        let input: Vec<u8> = (0..2_500_001u32)
+            .flat_map(|i| {
+                let [a, b, c, d] = (i * 37).to_be_bytes();
+                [1, a, b, c, d, 0, 0]
+            })
+            .collect();
+        let mut buffer = vec![0; zlib_rs::compress_bound(input.len())];
+        let (encoded, _) = zlib_rs::compress_slice(&mut buffer, &input, Default::default());
+        let mut out = Vec::new();
+        parallel(encoded, input.len(), 8, serial, |base, parts| {
+            assert_eq!(base, out.len());
+            for part in parts {
+                out.extend_from_slice(part.bytes());
+            }
+            Some(())
+        })
+        .expect("short exact stream");
+        assert!(out == input);
+        assert!(parallel(encoded, input.len() + 1, 8, serial, |_, _| Some(())).is_none());
+        *encoded.last_mut().unwrap() ^= 1;
+        assert!(parallel(encoded, input.len(), 8, serial, |_, _| Some(())).is_none());
     }
 
     #[test]

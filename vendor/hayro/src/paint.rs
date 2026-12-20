@@ -1,7 +1,7 @@
 // Modified for Centollo PDF. See vendor/README.md for the changes to Hayro 0.10.0.
 use crate::Renderer;
 use hayro_interpret::Paint;
-use hayro_interpret::encode::{EncodedShadingType, texture_dimensions};
+use hayro_interpret::encode::{EncodedShadingPattern, EncodedShadingType, texture_dimensions};
 use hayro_interpret::gradient::SvgGradientKind;
 use hayro_interpret::pattern::Pattern;
 use hayro_interpret::util::x_y_advances;
@@ -11,7 +11,70 @@ use vello_cpu::color::{AlphaColor, DynamicColor, Srgb};
 use vello_cpu::peniko::{ColorStop, Gradient, ImageQuality, ImageSampler};
 use vello_cpu::{Image, ImageSource, PaintType, PixelMetadata, Pixmap, peniko};
 
+// The same mesh can paint both a layer and its soft mask. Cache only the
+// uncomposited texture during this render, never the mask or blend result.
+pub(super) struct MeshTexture {
+    source: std::sync::Weak<hayro_interpret::shading::ShadingType>,
+    matrix: Affine,
+    opacity: f32,
+    bounds: Rect,
+    grid: Affine,
+    pixels: Arc<Pixmap>,
+}
+
 impl Renderer<'_> {
+    fn shading_texture(
+        &self,
+        s: &hayro_interpret::pattern::ShadingPattern,
+        encoded: &EncodedShadingPattern,
+        bbox: Rect,
+    ) -> (Arc<Pixmap>, Affine) {
+        let eligible = matches!(encoded.shading_type, EncodedShadingType::Mesh(_))
+            && s.transfer_function.is_none()
+            && s.shading.background.is_none();
+        let source = Arc::downgrade(&s.shading.shading_type);
+        if eligible
+            && let Some(cache) = self.global.last_mesh.borrow().as_ref()
+            && cache.source.ptr_eq(&source)
+            && cache.bounds == bbox
+            && cache.matrix == s.matrix
+            && cache.opacity == s.opacity
+        {
+            return (cache.pixels.clone(), cache.grid);
+        }
+        let (width, height) = texture_dimensions(bbox, 1.0);
+        let mut image = Vec::with_capacity(width as usize * height as usize);
+        let mut may_have_transparency = false;
+        let (width, height, transform) = encoded.sample_texture(bbox, 1.0, |sample| {
+            let pixel = AlphaColor::<Srgb>::new(sample).premultiply().to_rgba8();
+            may_have_transparency |= pixel.a != 255;
+            image.push(pixel);
+        });
+
+        let pixmap = Pixmap::from_parts(
+            bytemuck::cast_vec(image),
+            width as u16,
+            height as u16,
+            PixelMetadata {
+                may_have_transparency,
+                ..Default::default()
+            },
+        );
+
+        let pixels = Arc::new(pixmap);
+        if eligible && u64::from(width) * u64::from(height) <= 4 * 1024 * 1024 {
+            *self.global.last_mesh.borrow_mut() = Some(MeshTexture {
+                source,
+                matrix: s.matrix,
+                opacity: s.opacity,
+                bounds: bbox,
+                grid: transform,
+                pixels: pixels.clone(),
+            });
+        }
+        (pixels, transform)
+    }
+
     #[must_use]
     pub(super) fn set_paint(
         &mut self,
@@ -97,30 +160,10 @@ impl Renderer<'_> {
                             PaintType::Gradient(gradient)
                         } else {
                             let bbox = bbox.expand();
-                            let (width, height) = texture_dimensions(bbox, 1.0);
-                            let mut image = Vec::with_capacity(width as usize * height as usize);
-                            let mut may_have_transparency = false;
-                            let (width, height, transform) =
-                                encoded.sample_texture(bbox, 1.0, |sample| {
-                                    let pixel =
-                                        AlphaColor::<Srgb>::new(sample).premultiply().to_rgba8();
-                                    may_have_transparency |= pixel.a != 255;
-                                    image.push(pixel);
-                                });
-                            paint_transform = path_transform.inverse() * transform;
-
-                            let pixmap = Pixmap::from_parts(
-                                bytemuck::cast_vec(image),
-                                width as u16,
-                                height as u16,
-                                PixelMetadata {
-                                    may_have_transparency,
-                                    ..Default::default()
-                                },
-                            );
-
+                            let (pixels, grid) = self.shading_texture(&s, &encoded, bbox);
+                            paint_transform = path_transform.inverse() * grid;
                             let image = Image {
-                                image: ImageSource::Pixmap(Arc::new(pixmap)),
+                                image: ImageSource::Pixmap(pixels),
                                 sampler: ImageSampler {
                                     x_extend: peniko::Extend::Pad,
                                     y_extend: peniko::Extend::Pad,

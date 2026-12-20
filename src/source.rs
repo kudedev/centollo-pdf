@@ -76,7 +76,23 @@ fn sealed_map(source: &File, size: u64) -> io::Result<memmap2::Mmap> {
         "centollo-pdf",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?);
-    if io::copy(&mut source.take(size), &mut copy)? != size {
+    // Lectura posicional sobre descriptores privados. Cada tarea tiene una
+    // zona de destino disjunta. El sello solo se aplica al terminar todas.
+    use hayro::hayro_interpret::parallel;
+    parallel::prepare(24);
+    let tasks = parallel::threads()
+        .min(8)
+        .min(size.div_ceil(32 << 20) as usize);
+    if tasks > 1 {
+        copy.set_len(size)?;
+        let mut results: Vec<_> = (0..tasks).map(|_| Ok(())).collect();
+        parallel::for_chunks(&mut results, 1, |i, result| {
+            let start = size * i as u64 / tasks as u64;
+            let end = size * (i + 1) as u64 / tasks as u64;
+            result[0] = copy_range(source, &copy, start, end);
+        });
+        results.into_iter().collect::<io::Result<()>>()?;
+    } else if io::copy(&mut source.take(size), &mut copy)? != size {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     fcntl_add_seals(
@@ -84,6 +100,19 @@ fn sealed_map(source: &File, size: u64) -> io::Result<memmap2::Mmap> {
         SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
     )?;
     memmap2::Mmap::map_if_safe(&copy).map_err(io::Error::other)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_range(source: &File, copy: &File, mut offset: u64, end: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0; 512 * 1024];
+    while offset < end {
+        let len = buf.len().min((end - offset) as usize);
+        source.read_exact_at(&mut buf[..len], offset)?;
+        copy.write_all_at(&buf[..len], offset)?;
+        offset += len as u64;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -111,6 +140,25 @@ mod tests {
         original.as_file().set_len(0)?;
         original.close()?;
         assert_eq!(&mapped[MAP_FROM as usize - 3..], b"PDF");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parallel_copy_keeps_boundaries_and_partial_tail() -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        let size = 2 * MAP_FROM + 37;
+        file.as_file().set_len(size)?;
+        let positions = [0, (512 << 10) - 1, size / 2 - 1, size - 2];
+        for &pos in &positions {
+            file.seek(SeekFrom::Start(pos))?;
+            file.write_all(&[25, 81])?;
+        }
+        let view = sealed_map(file.as_file(), size)?;
+        file.as_file().set_len(0)?;
+        for pos in positions {
+            assert_eq!(&view[pos as usize..][..2], &[25, 81]);
+        }
         Ok(())
     }
 

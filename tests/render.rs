@@ -89,3 +89,17 @@ fn rejects_invalid_inputs_and_keeps_renderer_usable() {
     }
     assert_eq!(renderer.render(1, 1).unwrap().dimensions(), (1, 1));
 }
+
+#[test]
+fn single_surface_enlargement_matches_a_region_at_the_requested_scale() {
+    let doc = Document::from_bytes(example()).unwrap();
+    let mut renderer = doc.renderer();
+    for page in [1, 2] {
+        let full = renderer.render(page, 853).unwrap();
+        let (w, h) = full.dimensions();
+        let region = renderer
+            .render_region(page, 853. / 320., [0, 0, w, h])
+            .unwrap();
+        assert_eq!(full, region);
+    }
+}

@@ -43,12 +43,17 @@ impl<'a> Renderer<'a> {
             return Err(Error::Size);
         }
         let [w, h] = size.map(|n| ((n * zoom).round() as u32).clamp(1, side));
+        let preview = (((PREVIEW / longest).log2() * 4.).floor().min(0.) / 4.).exp2();
+        // Si cabe en una superficie, ampliar directamente hasta el tamaño
+        // solicitado evita repetir la interpretación y filtrar entre teselas.
+        if zoom >= preview && side <= PREVIEW as u32 {
+            return self.render_region(number, zoom, [0, 0, w, h]);
+        }
         let page = self.document.page(number)?;
         self.monitor.refresh(&self.cache);
         let mut image = RgbImage::from_pixel(w, h, Rgb([255; 3]));
         // Cuatro niveles por octava. Para las reducciones basta una textura
         // de página completa. Al ampliar, se usa una tesela cada vez.
-        let preview = (((PREVIEW / longest).log2() * 4.).floor().min(0.) / 4.).exp2();
         if zoom <= preview {
             let dims = size.map(|v| (v * preview).ceil().clamp(1., PREVIEW) as u16);
             self.draw(page, preview, [0, 0], dims)?;
@@ -158,13 +163,39 @@ fn compose(
     let bounds = |start: f32, end: f32, max: u32| {
         (start - 0.5).ceil() as u32..((end - 0.5).ceil() as u32).min(max)
     };
-    for y in bounds(top, (y0 + h - 2) as f32 * ratio, dest.height()) {
-        let v = (y as f32 + 0.5 - top) * (scale / zoom) + 0.5;
-        for x in bounds(left, (x0 + w - 2) as f32 * ratio, dest.width()) {
-            let u = (x as f32 + 0.5 - left) * (scale / zoom) + 0.5;
-            let [r, g, b, _] = interpolate_bilinear(&src, u, v).ok_or(Error::Render)?.0;
-            dest.put_pixel(x, y, Rgb([r, g, b]));
+    let xs = bounds(left, (x0 + w - 2) as f32 * ratio, dest.width());
+    let ys = bounds(top, (y0 + h - 2) as f32 * ratio, dest.height());
+    if xs.is_empty() || ys.is_empty() {
+        return Ok(());
+    }
+    // Cada franja usa las coordenadas globales originales. No se redondean
+    // los bordes de las teselas de forma independiente.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let invalid = AtomicBool::new(false);
+    let stride = dest.width() as usize * 3;
+    let rows = &mut dest.as_mut()[ys.start as usize * stride..ys.end as usize * stride];
+    let band = if xs.len() * ys.len() >= 65536 {
+        16
+    } else {
+        ys.len()
+    };
+    hayro::hayro_interpret::parallel::for_chunks(rows, stride * band, |i, block| {
+        for (j, row) in block.chunks_exact_mut(stride).enumerate() {
+            let y = ys.start as usize + i * band + j;
+            let v = (y as f32 + 0.5 - top) * (scale / zoom) + 0.5;
+            for x in xs.clone() {
+                let u = (x as f32 + 0.5 - left) * (scale / zoom) + 0.5;
+                let Some(Rgba([r, g, b, _])) = interpolate_bilinear(&src, u, v) else {
+                    invalid.store(true, Ordering::Relaxed);
+                    return;
+                };
+                let k = x as usize * 3;
+                row[k..k + 3].copy_from_slice(&[r, g, b]);
+            }
         }
+    });
+    if invalid.into_inner() {
+        return Err(Error::Render);
     }
     Ok(())
 }

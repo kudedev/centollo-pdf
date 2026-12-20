@@ -892,7 +892,26 @@ fn populate_from_xref_stream<'a>(
         {
             return None;
         }
-        let mut out = vec![0; len + 1];
+        let mut out = Vec::with_capacity(len + 1);
+        // Keep the sequential decode for unusual streams or a failed
+        // boundary/checksum. Partial output is never used as an index.
+        if scan_inflate::parallel(
+            &data,
+            len,
+            crate::parallel::threads(),
+            |batch, op| crate::parallel::for_chunks(batch, 1, |i, p| op(i, &mut p[0])),
+            |_, parts| {
+                for part in parts {
+                    out.extend_from_slice(part.bytes());
+                }
+                Some(())
+            },
+        )
+        .is_some()
+        {
+            return Some(alloc::borrow::Cow::Owned(out));
+        }
+        out.resize(len + 1, 0);
         let (bytes, status) = zlib_rs::decompress_slice(&mut out, &data, Default::default());
         if status != zlib_rs::ReturnCode::Ok || bytes.len() != len {
             return None;

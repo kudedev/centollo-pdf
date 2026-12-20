@@ -38,6 +38,9 @@ embed-fonts = ["hayro-font/embed-fonts"]
 name = "hayro_interpret"
 path = "src/lib.rs"
 
+[dependencies.fearless_simd]
+version = "1.3.0"
+
 [dependencies.bitflags]
 version = "2.10"
 

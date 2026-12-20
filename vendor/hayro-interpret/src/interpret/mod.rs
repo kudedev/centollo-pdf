@@ -381,7 +381,7 @@ fn interpret_impl<'a, 'b>(
 
                     *(context.last_point_mut()) = p3;
 
-                    context.path_mut().curve_to(p1, p2, p3);
+                    append_cubic(context.path_mut(), p1, p2, p3);
                 }
             }
             TypedInstruction::CubicStartTo(c) => {
@@ -392,7 +392,7 @@ fn interpret_impl<'a, 'b>(
 
                     *(context.last_point_mut()) = p3;
 
-                    context.path_mut().curve_to(p1, p2, p3);
+                    append_cubic(context.path_mut(), p1, p2, p3);
                 }
             }
             TypedInstruction::CubicEndTo(c) => {
@@ -402,7 +402,7 @@ fn interpret_impl<'a, 'b>(
 
                     *(context.last_point_mut()) = p3;
 
-                    context.path_mut().curve_to(p2, p3, p3);
+                    append_cubic(context.path_mut(), p2, p3, p3);
                 }
             }
             TypedInstruction::ClosePath(_) => {
@@ -746,5 +746,50 @@ fn interpret_impl<'a, 'b>(
 
     while context.num_states() > num_states {
         context.restore_state(device);
+    }
+}
+
+// A cubic with its controls at the endpoints traverses the same segment
+// monotonically. Preserve true curves and zero-length cap handling. Use the
+// actual path endpoint, since a coincident LineTo may have been nudged.
+fn append_cubic(path: &mut kurbo::BezPath, a: Point, b: Point, end: Point) {
+    use kurbo::PathEl;
+    if let Some(
+        &(PathEl::MoveTo(start)
+        | PathEl::LineTo(start)
+        | PathEl::QuadTo(_, start)
+        | PathEl::CurveTo(_, _, start)),
+    ) = path.elements().last()
+        && start != end
+        && ((a == start && (b == start || b == end)) || (a == end && b == end))
+    {
+        path.line_to(end);
+    } else {
+        path.curve_to(a, b, end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurbo::{BezPath, PathEl};
+
+    #[test]
+    fn only_reduce_cubics_with_endpoint_controls() {
+        let start = Point::new(-8., 10.);
+        let end = Point::new(4., -12.);
+        for (a, b) in [(start, start), (start, end), (end, end)] {
+            let mut path = BezPath::new();
+            path.move_to(start);
+            append_cubic(&mut path, a, b, end);
+            assert_eq!(path.elements()[1], PathEl::LineTo(end));
+        }
+        let mut path = BezPath::new();
+        path.move_to(start);
+        let control = Point::new(start.x + 0.00001, start.y);
+        append_cubic(&mut path, control, end, end);
+        append_cubic(&mut path, end, end, end);
+        assert!(matches!(path.elements()[1], PathEl::CurveTo(..)));
+        assert!(matches!(path.elements()[2], PathEl::CurveTo(..)));
     }
 }

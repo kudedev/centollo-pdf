@@ -26,13 +26,47 @@ impl Value {
     }
 }
 
-#[derive(Debug)]
+// All column values have at most 24 significant bits. For a divisor d,
+// choose 2^shift > d * EXACT and round its reciprocal upwards. The error
+// in the quotient is strictly below 1/d, so truncation is exact.
+#[derive(Clone, Copy, Debug)]
+struct Divisor {
+    value: u32,
+    factor: u32,
+    shift: u32,
+}
+
+impl Divisor {
+    fn new(value: u32) -> Self {
+        let shift = 25 + value.ilog2();
+        let factor = (1_u64 << shift).div_ceil(u64::from(value)) as u32;
+        Self {
+            value,
+            factor,
+            shift,
+        }
+    }
+
+    #[inline]
+    fn remainder(self, x: u32) -> u32 {
+        let q = (u64::from(x) * u64::from(self.factor)) >> self.shift;
+        x - (q as u32) * self.value
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Action {
     Add(usize),
     Mul(usize),
     Offset(u32),
     Scale(u32),
-    Remainder(u32, u32),
+    Remainder(Divisor),
+    ProductSum {
+        rhs: usize,
+        add: usize,
+        bias: u32,
+        divisor: Divisor,
+    },
 }
 
 #[derive(Debug)]
@@ -49,6 +83,50 @@ pub(super) struct Batch {
     end: usize,
 }
 
+// Combine arithmetic producing a single live result. The stack allocator
+// reuses registers, so each discarded destination must be dead and the
+// independent addend must still refer to the original input column.
+fn fuse(steps: &mut Vec<Step>, live: &[Value], source: usize, action: Action) -> (usize, Action) {
+    if let Action::Remainder(divisor) = action
+        && let [.., product, first, second] = steps.as_slice()
+        && let Action::Mul(rhs) = product.action
+        && source == second.dest
+        && !live.iter().any(|v| {
+            matches!(*v, Value::Column(i, _)
+            if i == product.dest || i == first.dest || i == second.dest)
+        })
+    {
+        let addend = |step: &Step, register| match step.action {
+            Action::Add(n) if step.source == register && n != register => Some(n),
+            Action::Add(n) if n == register && step.source != register => Some(step.source),
+            _ => None,
+        };
+        let operands = match (first.action, second.action) {
+            (Action::Offset(k), _) if first.source == product.dest => addend(second, first.dest)
+                .filter(|&n| n != product.dest)
+                .map(|n| (n, k)),
+            (_, Action::Offset(k)) if second.source == first.dest => {
+                addend(first, product.dest).map(|n| (n, k))
+            }
+            _ => None,
+        };
+        if let Some((add, bias)) = operands {
+            let input = product.source;
+            steps.truncate(steps.len() - 3);
+            return (
+                input,
+                Action::ProductSum {
+                    rhs,
+                    add,
+                    bias,
+                    divisor,
+                },
+            );
+        }
+    }
+    (source, action)
+}
+
 impl Batch {
     pub(super) fn compile(code: &[Op], domain: &[Interval]) -> Option<Box<Self>> {
         if code.len() < 512
@@ -62,6 +140,7 @@ impl Batch {
         let mut stack = vec![Value::Input(0), Value::Input(1)];
         let mut steps = Vec::new();
         let mut end = 0;
+        let mut arithmetic_ops = 0;
         for &op in code {
             match op {
                 Op::Number(n)
@@ -117,10 +196,9 @@ impl Batch {
                             match op {
                                 Op::Add => (Action::Offset(n), max.checked_add(n)?),
                                 Op::Mul => (Action::Scale(n), max.checked_mul(n)?),
-                                Op::Mod if n > 1 => (
-                                    Action::Remainder(n, ((1_u64 << 32) / u64::from(n)) as u32),
-                                    max.min(n - 1),
-                                ),
+                                Op::Mod if n > 1 => {
+                                    (Action::Remainder(Divisor::new(n)), max.min(n - 1))
+                                }
                                 _ => return None,
                             }
                         }
@@ -131,7 +209,8 @@ impl Batch {
                         },
                         _ => return None,
                     };
-                    if limit > EXACT || steps.len() >= 1_000_000 {
+                    arithmetic_ops += 1;
+                    if limit > EXACT || arithmetic_ops > 1_000_000 {
                         return None;
                     }
                     // Inputs can be duplicated before conversion. Keep both
@@ -141,6 +220,7 @@ impl Batch {
                             .iter()
                             .any(|v| matches!(v, Value::Column(i, _) if i == j))
                     })?;
+                    let (source, action) = fuse(&mut steps, &stack, source, action);
                     steps.push(Step {
                         source,
                         dest,
@@ -155,7 +235,7 @@ impl Batch {
             }
             end += 1;
         }
-        if steps.len() < 64
+        if arithmetic_ops < 64
             || code.len() - end > 128
             || stack.iter().any(|x| matches!(x, Value::Input(_)))
         {
@@ -184,22 +264,23 @@ impl Batch {
                 columns[0][i] = domain[0].clamp(pair[0]) as u32;
                 columns[1][i] = domain[1].clamp(pair[1]) as u32;
             }
-            for step in &self.steps {
-                let a = &columns[step.source];
-                columns[step.dest] = match step.action {
-                    Action::Add(b) => std::array::from_fn(|i| a[i] + columns[b][i]),
-                    Action::Mul(b) => std::array::from_fn(|i| a[i] * columns[b][i]),
-                    Action::Offset(k) => std::array::from_fn(|i| a[i] + k),
-                    Action::Scale(k) => std::array::from_fn(|i| a[i] * k),
-                    Action::Remainder(d, inv) => std::array::from_fn(|i| {
-                        // floor(2^32/d) underestimates the quotient by at
-                        // most one for u32 inputs, so one correction suffices.
-                        let q = ((u64::from(a[i]) * u64::from(inv)) >> 32) as u32;
-                        let r = a[i] - q * d;
-                        r.min(r.wrapping_sub(d))
-                    }),
-                };
-            }
+            fearless_simd::dispatch!(fearless_simd::Level::new(), _simd => {
+                for step in &self.steps {
+                    let a = &columns[step.source];
+                    columns[step.dest] = match step.action {
+                        Action::Add(b) => std::array::from_fn(|i| a[i] + columns[b][i]),
+                        Action::Mul(b) => std::array::from_fn(|i| a[i] * columns[b][i]),
+                        Action::Offset(k) => std::array::from_fn(|i| a[i] + k),
+                        Action::Scale(k) => std::array::from_fn(|i| a[i] * k),
+                        Action::Remainder(d) => std::array::from_fn(|i| d.remainder(a[i])),
+                        Action::ProductSum { rhs, add, bias, divisor } => {
+                            let b = &columns[rhs];
+                            let c = &columns[add];
+                            std::array::from_fn(|i| divisor.remainder(a[i] * b[i] + c[i] + bias))
+                        }
+                    };
+                }
+            });
             for (lane, pixel) in dst.chunks_exact_mut(n).enumerate() {
                 stack.len = self.results.len();
                 stack.bools[..stack.len].fill(false);
@@ -261,6 +342,63 @@ mod tests {
                 result,
                 [range[0].clamp(s.values[0]), range[1].clamp(s.values[1])]
             );
+        }
+    }
+
+    #[test]
+    fn quotient_is_exact_at_boundaries() {
+        for d in (2..=65537).chain([EXACT / 2 - 1, EXACT - 1, EXACT]) {
+            let divisor = Divisor::new(d);
+            let multiple = EXACT / d * d;
+            for x in [
+                0,
+                1,
+                d - 1,
+                d,
+                d + 1,
+                multiple - 1,
+                multiple,
+                EXACT - 1,
+                EXACT,
+            ] {
+                if x <= EXACT {
+                    assert_eq!(divisor.remainder(x), x % d, "{x} mod {d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_arithmetic_matches_scalar_with_distinct_operands() {
+        let domain = [Interval { min: 0., max: 900. }; 2];
+        for body in [
+            "2 copy mul 31 add 2 index add 701 mod exch pop ",
+            "2 copy mul 1 index exch add 19 add 733 mod exch pop ",
+        ] {
+            let code =
+                parse_procedure(format!("{{ cvi exch cvi exch {} }}", body.repeat(100)).as_bytes())
+                    .unwrap();
+            let batch = Batch::compile(&code, &domain).unwrap();
+            assert!(
+                batch
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s.action, Action::ProductSum { .. }))
+            );
+            let input: Vec<_> = (0..LANES + 7)
+                .flat_map(|i| [i as f32, 800.25 - i as f32])
+                .collect();
+            let mut output = vec![0.; input.len()];
+            batch
+                .eval(&code, &domain, &input, &domain, &mut output)
+                .unwrap();
+            for (pair, result) in input.chunks_exact(2).zip(output.chunks_exact(2)) {
+                let mut s = Stack::new();
+                s.len = 2;
+                s.values[..2].copy_from_slice(pair);
+                execute(&code, &mut s).unwrap();
+                assert_eq!(result, &s.values[..2]);
+            }
         }
     }
 

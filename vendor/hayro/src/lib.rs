@@ -82,6 +82,7 @@ pub(crate) struct GlobalState {
     scans: Rc<RefCell<scan::ScanCache>>,
     // Share local surfaces only when the caller uses fixed settings.
     forms: Rc<RefCell<forms::FormCache>>,
+    last_mesh: RefCell<Option<paint::MeshTexture>>,
     patterns: RefCell<FxHashMap<(u128, u16, u16), std::sync::Arc<Pixmap>>>,
     outline_cache: Rc<RefCell<OutlineCache>>,
     glyph_cache: Rc<RefCell<GlyphCache>>,
@@ -100,6 +101,7 @@ impl GlobalState {
             scans: cache.scans.clone(),
             forms: cache.forms.clone().unwrap_or_default(),
             patterns: RefCell::default(),
+            last_mesh: RefCell::default(),
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
             hinting_cache: cache.hinting_cache.clone(),

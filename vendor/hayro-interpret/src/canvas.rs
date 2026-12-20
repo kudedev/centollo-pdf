@@ -98,7 +98,8 @@ impl Canvas {
     }
 }
 
-fn pixel_index(coordinate: f64, len: usize) -> usize {
+#[inline]
+pub(crate) fn pixel_index(coordinate: f64, len: usize) -> usize {
     (coordinate - 0.5).ceil().clamp(0.0, len as f64) as usize
 }
 
