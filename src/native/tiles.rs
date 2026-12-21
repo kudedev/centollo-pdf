@@ -309,6 +309,9 @@ impl Renderer {
         }
         self.images
             .trim(limit.saturating_sub(self.cached_list_bytes() + self.used));
+        if limit == 0 {
+            self.cache_funds = None;
+        }
     }
     pub fn cached_image_bytes(&self) -> usize {
         self.images.bytes

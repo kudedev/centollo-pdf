@@ -44,8 +44,71 @@ impl Layer {
 #[derive(Default)]
 pub(super) struct Layers {
     cache: Vec<(Id, State, Arc<Layer>)>,
+    shading: Option<Shading>,
+    retained: Vec<super::super::budget::Reservation>,
     cost: usize,
     live: usize,
+}
+// Superficie anterior al recorte y a la composición. Dos usos del mismo
+// sombreado pueden tener máscaras y modos de mezcla diferentes.
+struct Shading {
+    id: Id,
+    matrix: Matrix,
+    size: (usize, usize),
+    pixels: Pixels,
+    _charge: Option<super::super::budget::Reservation>,
+}
+impl Draw<'_> {
+    pub(super) fn shading(&mut self, value: &Value, matrix: Matrix) -> Result<Pixels> {
+        let size = self.canvas.dimensions();
+        let id = value.id().ok();
+        if let Some(last) = &self.layers.shading
+            && Some(last.id) == id
+            && last.matrix == matrix
+            && last.size == size
+        {
+            self.stats.layer_hits += 1;
+            return Ok(last.pixels.clone());
+        }
+        if let Some(last) = self.layers.shading.take() {
+            self.layers.cost -= last.pixels.len() * 4;
+        }
+        let surface = super::super::shade::raster(
+            self.doc,
+            value,
+            matrix,
+            size,
+            self.stats,
+            self.cancelled.as_ref(),
+        )?;
+        let pixels = surface.pixels;
+        // Sólo las mallas amortizan la retención del búfer. Los degradados
+        // y funciones se consumen directamente al pintar.
+        let cost = pixels.len() * 4;
+        if surface.mesh
+            && let Some(id) = id
+            && cost
+                <= self
+                    .doc
+                    .0
+                    .options
+                    .cache_bytes
+                    .saturating_sub(self.layers.cost)
+        {
+            // La caché es prescindible si otras vistas necesitan el espacio.
+            if let Ok(charge) = self.doc.reserve(cost) {
+                self.layers.cost += cost;
+                self.layers.shading = Some(Shading {
+                    id,
+                    matrix,
+                    size,
+                    pixels: pixels.clone(),
+                    _charge: charge,
+                });
+            }
+        }
+        Ok(pixels)
+    }
 }
 fn blend(name: &[u8]) -> Result<Blend> {
     use Blend::*;
@@ -114,7 +177,7 @@ impl Draw<'_> {
                             "grupo de máscara con calado o tipo desconocido",
                         ));
                     }
-                    let (layer, inv) = self.group(id, dict, resources)?;
+                    let (layer, inv) = self.group(id, dict, resources, true)?;
                     let (w, h) = self.canvas.dimensions();
                     let mut buffer = vec![0; w * h];
                     for (i, p) in buffer.iter_mut().enumerate() {
@@ -193,11 +256,11 @@ impl Draw<'_> {
             }
             return Err(Error::Unsupported("grupo no aislado o con calado"));
         }
-        let (layer, inv) = self.group(id, d, res)?;
+        let (layer, inv) = self.group(id, d, res, false)?;
         self.canvas.shade(|p| layer.at(inv.map(p)));
         Ok(true)
     }
-    fn group(&mut self, id: Id, d: &Dict, res: &Dict) -> Result<(Arc<Layer>, Matrix)> {
+    fn group(&mut self, id: Id, d: &Dict, res: &Dict, mask: bool) -> Result<(Arc<Layer>, Matrix)> {
         let mut matrix = self.state.matrix;
         if let Some(m) = d.opt("Matrix") {
             matrix = matrix.concat(Matrix(m.numbers()?))
@@ -205,7 +268,24 @@ impl Draw<'_> {
         let [x, y, a, b] = d.req("BBox")?.numbers()?;
         let [u, v, i, j, ..] = matrix.0;
         let side = |n: f64| -> usize { (n.ceil() as usize).clamp(32, 2048).next_multiple_of(16) };
-        let size = [side(u.hypot(v) * (a - x)), side(i.hypot(j) * (b - y))];
+        // Una máscara alineada con los píxeles no necesita ampliar y
+        // volver a muestrear su superficie. La cuadrícula exacta también
+        // permite compartir el sombreado que originó la máscara.
+        let aligned = mask
+            && v == 0.
+            && i == 0.
+            && [matrix.map([x, y]), matrix.map([a, b])]
+                .into_iter()
+                .flatten()
+                .all(|v| v.fract() == 0.);
+        let dim = |n: f64| {
+            if aligned && (32.0..=2048.).contains(&n) && n.fract() == 0. {
+                n as usize
+            } else {
+                side(n)
+            }
+        };
+        let size = [dim(u.hypot(v) * (a - x)), dim(i.hypot(j) * (b - y))];
         let (layer, local) = self.layer(id, d, size, Some(res))?;
         let inv = matrix
             .inverse()
@@ -255,6 +335,7 @@ impl Draw<'_> {
         if self.active.len() >= 64 || !self.active.insert(id) {
             return Err(Error::Limit("recursión de capas"));
         }
+        let mut charge = self.doc.reserve(need)?;
         self.layers.live += need;
         let mut canvas = Canvas::isolated(w, h, samples, opts.surface_bytes)?;
         canvas.set_threads(self.stats.max_workers);
@@ -292,6 +373,10 @@ impl Draw<'_> {
         {
             self.layers.cache.push((id, state, layer.clone()));
             self.layers.cost += cost;
+            if let Some(mut hold) = charge.take() {
+                hold.reduce(cost);
+                self.layers.retained.push(hold);
+            }
         }
         Ok((layer, matrix))
     }

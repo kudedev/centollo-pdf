@@ -164,7 +164,7 @@ impl Draw<'_> {
             return Ok(0);
         };
         let matrix = self.state.matrix;
-        let cancel = self.cancelled;
+        let cancel = self.cancelled.as_ref();
         let budget = self.doc.0.options.surface_bytes.min(48 << 20) / threads;
         let size = parts.iter().map(|p| p.len()).sum();
         let run = |p: &[u8]| parse(p, matrix, &view, budget, cancel);

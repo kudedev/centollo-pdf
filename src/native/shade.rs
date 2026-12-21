@@ -95,7 +95,7 @@ impl Function {
                 }
             }
             4 => {
-                let data = stream(doc, v, d, stats)?;
+                let data = stream(doc, v, d, stats, &|| false)?;
                 let p = Program::parse(&data)?;
                 let repeated = super::calc::repeat::Repeated::compile(&p, inputs);
                 Curve::Code(p, repeated)
@@ -161,7 +161,13 @@ fn rgb([r, g, b, k]: [f64; 4], channels: usize) -> [u8; 4] {
     .map(|v| (v * 255.).round() as u8);
     [r, g, b, 255]
 }
-fn stream(doc: &Document, v: &Value, d: &Dict, stats: &mut Stats) -> Result<Vec<u8>> {
+fn stream(
+    doc: &Document,
+    v: &Value,
+    d: &Dict,
+    stats: &mut Stats,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>> {
     let opts = &doc.0.options;
     let left = opts
         .decoded_bytes
@@ -184,6 +190,9 @@ fn stream(doc: &Document, v: &Value, d: &Dict, stats: &mut Stats) -> Result<Vec<
             budget,
             workers,
             &|pos, buf| {
+                if stop() {
+                    return None;
+                }
                 doc.0
                     .bytes
                     .read_exact_at(buf, (range.start + pos) as u64)
@@ -194,17 +203,24 @@ fn stream(doc: &Document, v: &Value, d: &Dict, stats: &mut Stats) -> Result<Vec<
     } else {
         None
     };
+    if stop() {
+        return Err(Error::Cancelled);
+    }
     let data = match decoded {
         Some(bytes) => bytes,
         #[cfg(feature = "flate")]
         None if encoded.len() >= 4 << 20 && filters::flate_only(d) && d.opt("F").is_none() => {
             let mut out = Vec::new();
             filters::window(doc, range, left as usize, |part| {
+                if stop() {
+                    return Err(centollo_syntax::Error::Limit("cancelación"));
+                }
                 out.try_reserve(part.len())
                     .map_err(|_| centollo_syntax::Error::Limit("sombreado"))?;
                 out.extend_from_slice(part);
                 Ok(())
-            })?;
+            })
+            .map_err(|e| if stop() { Error::Cancelled } else { e.into() })?;
             out
         }
         None => filters::decode(d, encoded, left as usize)?,
@@ -264,6 +280,10 @@ impl Shape {
         }
     }
 }
+pub(super) struct Surface {
+    pub pixels: Pixels,
+    pub mesh: bool,
+}
 pub(super) fn raster(
     doc: &Document,
     v: &Value,
@@ -271,7 +291,7 @@ pub(super) fn raster(
     (w, h): (usize, usize),
     stats: &mut Stats,
     stop: &(dyn Fn() -> bool + Sync),
-) -> Result<Pixels> {
+) -> Result<Surface> {
     let value = doc.resolve(v)?;
     let d = value.dict()?;
     let ty = d.req("ShadingType")?.uint()?;
@@ -293,7 +313,7 @@ pub(super) fn raster(
         if channels != 3 || d.opt("Function").is_some() {
             return Err(Error::Unsupported("color de malla"));
         }
-        let bytes = stream(doc, v, d, stats)?;
+        let bytes = stream(doc, v, d, stats, stop)?;
         mesh::draw(
             &mut output,
             w,
@@ -303,7 +323,10 @@ pub(super) fn raster(
             (stats.max_workers, opts.surface_bytes),
             stop,
         )?;
-        return Ok(Arc::new(output));
+        return Ok(Surface {
+            pixels: Arc::new(output),
+            mesh: true,
+        });
     }
     let mut matrix = m;
     let shape = match ty {
@@ -439,5 +462,8 @@ pub(super) fn raster(
         }
         Ok(())
     })?;
-    Ok(Arc::new(output))
+    Ok(Surface {
+        pixels: Arc::new(output),
+        mesh: false,
+    })
 }

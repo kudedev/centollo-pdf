@@ -1782,3 +1782,126 @@ fn compressed_chain_checks_cycles_and_inherited_values() {
         assert!(bad.page_size(1).is_err());
     }
 }
+
+#[test]
+fn aligned_mask_reuses_pixels_before_blending_and_obeys_cache_limit() {
+    let mut mesh = Vec::new();
+    for y in [0u16, u16::MAX] {
+        for x in [0u16, u16::MAX] {
+            mesh.extend(x.to_be_bytes());
+            mesh.extend(y.to_be_bytes());
+            mesh.extend([(x >> 8) as u8; 3]);
+        }
+    }
+    let bytes=pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 70 35] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /ExtGState << /M 7 0 R >> /Shading << /T 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream("",b"/T sh 1 g 0 0 70 35 re f /M gs 0 g 0 0 70 35 re f"),
+        stream("/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /VerticesPerRow 2 /Decode [0 70 0 35 0 1 0 1 0 1]", &mesh),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 70 35] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << /Shading << /T 5 0 R >> >>",b"/T sh"),
+        b"<< /Type /ExtGState /SMask << /S /Luminosity /G 6 0 R >> >>".to_vec()
+    ]);
+    let draw = |cache_bytes| {
+        let doc = Document::from_bytes_with(
+            bytes.clone(),
+            Options {
+                cache_bytes,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut r = doc.renderer();
+        let image = r.render(1, 70).unwrap();
+        assert_eq!(r.stats().layer_hits, u64::from(cache_bytes > 0));
+        image
+    };
+    let cached = draw(1 << 20);
+    assert_eq!(cached, draw(0));
+    for (x, _, p) in cached.enumerate_pixels() {
+        let grey = 255. - ((x as f64 + 0.5) * 255. / 70.).round();
+        assert!(p.0.iter().all(|v| (f64::from(*v) - grey).abs() <= 1.));
+    }
+}
+
+#[test]
+fn indexed_strokes_include_thick_caps_hairlines_and_transforms() {
+    let doc=Document::from_bytes(scene(&[b"q 0.1 w 0 0 m 0 8 l S Q q 0 w 1 0 m 1 8 l S Q q 3 w 1 J 1 j 1 0 0 1 3 0 cm 7 0 m 7 8 l S Q q 0 0 1 RG 0.2 w 14 0 m 16 6 l S Q"],false)).unwrap();
+    let mut r = doc.renderer();
+    let page = r.render(1, 64).unwrap();
+    for x in (0..64).step_by(4) {
+        let tile = r.render_region(1, 4., [x, 0, 4, 32]).unwrap();
+        for (u, y, px) in tile.enumerate_pixels() {
+            assert_eq!(page[(x + u, y)], *px);
+        }
+    }
+    assert!(r.stats().culled > 0);
+    assert_ne!(page[(35, 16)].0, [255; 3]);
+}
+
+#[test]
+fn memory_budget_releases_failures_cache_and_final_clone() {
+    use centollo_pdf::native::MemoryBudget;
+    let budget = MemoryBudget::new(66 << 20);
+    let options = Options {
+        objects: 256,
+        pages: 10,
+        surface_bytes: 1 << 20,
+        cache_bytes: 1 << 19,
+        ..Default::default()
+    };
+    let bytes = scene(&[PAINT], false);
+    assert!(budget.from_bytes(vec![0; 4], options.clone()).is_err());
+    assert_eq!(budget.reserved_bytes(), 0);
+    let doc = budget.from_bytes(bytes.clone(), options.clone()).unwrap();
+    let baseline = budget.reserved_bytes();
+    assert!(matches!(
+        budget.clone().from_bytes(bytes.clone(), options.clone()),
+        Err(Error::Limit(_))
+    ));
+    assert_eq!(budget.reserved_bytes(), baseline);
+    let mut r = doc.renderer();
+    let mut other = doc.clone().renderer();
+    drop(doc);
+    assert_eq!(budget.reserved_bytes(), baseline);
+    r.render(1, 16).unwrap();
+    assert_eq!(budget.reserved_bytes(), baseline + (1 << 19));
+    assert!(matches!(
+        other.render(1, 32),
+        Err(Error::Limit("memoria compartida"))
+    ));
+    assert_eq!(budget.reserved_bytes(), baseline + (1 << 19));
+    r.trim_cache(0);
+    other.render(1, 32).unwrap();
+    other.clear();
+    assert_eq!(budget.reserved_bytes(), baseline);
+    r.render(1, 16).unwrap();
+    assert_eq!(budget.reserved_bytes(), baseline + (1 << 19));
+    drop((r, other));
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert!(budget.peak_bytes() <= 66 << 20);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+    let reopened = budget.open(file.path(), options).unwrap();
+    assert_eq!(reopened.page_count(), 1);
+    drop(reopened);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn intermediate_jump_in_large_tree_visits_only_the_required_prefix() {
+    let n = 34000;
+    let ids = (4..(n + 4))
+        .map(|i| format!("{i} 0 R "))
+        .collect::<String>();
+    let mut body = vec![
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        format!("<</Type/Pages/Count {n}/Kids[3 0 R]/MediaBox[0 0 40 20]>>").into_bytes(),
+        format!("<</Type/Pages/Count {n}/Kids[{ids}]/Rotate 90>>").into_bytes(),
+    ];
+    body.extend((0..n).map(|_| b"<</Type/Page/Parent 3 0 R>>".to_vec()));
+    let doc = Document::from_bytes(pdf(&body)).unwrap();
+    for p in [4128, 1, 4230, n, 4000] {
+        assert_eq!(doc.page_size(p).unwrap(), [20., 40.]);
+    }
+}

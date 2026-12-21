@@ -108,6 +108,27 @@ Si el programa ya tiene los bytes, `Document::from_snapshot(origen, opciones)` c
 
 Para una tabla clásica que apunta unos bytes antes o después del inicio real, `Document::from_misaligned_xref(bytes, opciones)` permite corregir explícitamente el número de `startxref` en la copia recibida. Admite una desviación de hasta 64 bytes, una única revisión y un único candidato en el intervalo. Las comprobaciones habituales del lector siguen activas. La instantánea expuesta por `read_at` contiene la corrección. El archivo original permanece intacto.
 
+## Presupuesto compartido
+
+Para limitar las reservas de varias vistas, usa el mismo `MemoryBudget` al abrir sus documentos. Clonarlo comparte la contabilidad. `Document::open` y `Document::from_bytes` siguen disponibles para aplicaciones que gestionan este límite por su cuenta.
+
+```rust
+use centollo_pdf::native::{Error, MemoryBudget, Options};
+
+fn vista() -> Result<(), Error> {
+    let pool = MemoryBudget::new(1024 * 1024 * 1024);
+    let doc = pool.open("plano.pdf", Options::default())?;
+    let mut vista = doc.renderer();
+    let imagen = vista.render(1, 1200)?;
+    vista.clear();
+    println!("{} bytes reservados, máximo {}", pool.reserved_bytes(), pool.peak_bytes());
+    drop(imagen);
+    Ok(())
+}
+```
+
+Para datos en memoria, `pool.from_bytes(datos, opciones)` toma posesión del vector. Cuando falta cuota para una reserva necesaria, la operación devuelve `Error::Limit("memoria compartida")` sin esperar a otras vistas. Se puede liberar una caché con `clear()` o `trim_cache(0)` y reintentar. El máximo registrado cuenta reservas. La [guía de memoria](rendimiento.md#apertura-y-límites-de-memoria) explica qué queda fuera.
+
 ## Zoom y cancelación
 
 ```rust
@@ -137,6 +158,8 @@ fn main() -> Result<(), Error> {
 `Document` y `Session` son compartibles entre hilos. Cada trabajador crea y conserva su propio `Renderer`. Una petición con otra página, región, escala, foco o tamaño de tesela invalida las anteriores de la misma sesión. Las vistas idénticas conservan la generación y pueden reutilizar la caché del mismo renderizador. Dos renderizadores distintos aún pueden calcular los mismos píxeles. `cancel` es cooperativo. Si el receptor usa una cola asíncrona debe volver a comprobar `is_current()` al presentar los resultados. Para dos vistas independientes se crean dos sesiones.
 
 La vista previa se entrega si una imagen anterior de la misma página cubre toda la ventana a menor resolución. Las teselas definitivas de 256, 512 o 1.024 px se ordenan desde el punto de interés. El cliente recorta las teselas al componer la ventana y ajusta la escala de la previa. `stats()` contabiliza aciertos de caché, operaciones, bytes y cupos de trabajo. `clear()` descarta píxeles, imágenes e instrucciones del renderizador.
+
+Los decodificadores de JPEG 2000, JBIG2 y CCITT comprueban la cancelación durante su trabajo. JPEG permite comprobarla alrededor de la llamada de decodificación. El tiempo de respuesta depende de la operación en curso.
 
 Consulta [precarga y caché](rendimiento.md#precarga-y-caché) para anticipar una tesela y ajustar la memoria durante la navegación.
 

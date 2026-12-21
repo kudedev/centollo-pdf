@@ -30,6 +30,31 @@ impl Mapping {
     }
 }
 
+// En una rejilla, cada vértice se reutiliza hasta seis veces. Las
+// muestras están en k + 0,5. Conservar ambos extremos al caer justo
+// en el centro para respetar el orden de las caras solapadas.
+#[derive(Clone, Copy, Default)]
+struct GridVertex {
+    value: Vertex,
+    low: [u32; 2],
+    high: [u32; 2],
+}
+impl GridVertex {
+    #[inline]
+    fn new(value: Vertex) -> Self {
+        let low = value.p.map(|x| {
+            let at = x - 0.5;
+            let col = at as i32;
+            (col.max(0) as u32) + u32::from(at > col as f64)
+        });
+        Self {
+            value,
+            low,
+            high: value.p.map(|x| (x + 0.5) as u32),
+        }
+    }
+}
+
 struct Target<'a> {
     out: &'a mut [[u8; 4]],
     width: usize,
@@ -82,6 +107,28 @@ impl<'a> Target<'a> {
         if t >= bottom {
             return Ok(());
         }
+        self.paint([a, b, c], [l, r, t, bottom])
+    }
+    #[inline]
+    fn cell(&mut self, [a, b, c]: [GridVertex; 3]) -> Result<()> {
+        let l = a.low[0].min(b.low[0]).min(c.low[0]) as usize;
+        let r = (a.high[0].max(b.high[0]).max(c.high[0]) as usize).min(self.width);
+        if l >= r {
+            return Ok(());
+        }
+        let t = a.low[1].min(b.low[1]).min(c.low[1]) as usize;
+        let bottom = (a.high[1].max(b.high[1]).max(c.high[1]) as usize).min(self.height);
+        if t >= bottom {
+            return Ok(());
+        }
+        self.paint([a.value, b.value, c.value], [l, r, t, bottom])
+    }
+    #[inline]
+    fn paint(&mut self, [a, b, c]: [Vertex; 3], [l, r, t, bottom]: [usize; 4]) -> Result<()> {
+        let [x, y] = a.p;
+        let [u, v] = b.p;
+        let [i, j] = c.p;
+        let w = self.width;
         self.touched.start = self.touched.start.min(t * w);
         self.touched.end = self.touched.end.max(bottom * w);
         self.work += ((r - l) * (bottom - t)) as u64;
@@ -112,19 +159,19 @@ impl<'a> Target<'a> {
         Ok(())
     }
     fn grid(&mut self, m: &Mapping, n: usize, bytes: &[u8], stop: &dyn Fn() -> bool) -> Result<()> {
-        let mut prev = vec![Vertex::default(); n];
+        let mut prev = vec![GridVertex::default(); n];
         let mut row = prev.clone();
         for (line, stripe) in bytes.chunks_exact(7 * n).enumerate() {
             if stop() {
                 return Err(Error::Cancelled);
             }
             for (dest, &coords) in row.iter_mut().zip(stripe.as_chunks::<7>().0) {
-                *dest = m.vertex(coords);
+                *dest = GridVertex::new(m.vertex(coords));
             }
             if line > 0 {
                 for k in 1..n {
-                    self.triangle([prev[k - 1], prev[k], row[k - 1]])?;
-                    self.triangle([prev[k], row[k], row[k - 1]])?;
+                    self.cell([prev[k - 1], prev[k], row[k - 1]])?;
+                    self.cell([prev[k], row[k], row[k - 1]])?;
                 }
             }
             std::mem::swap(&mut row, &mut prev);
@@ -214,7 +261,7 @@ pub(super) fn draw(
     }
     let stride = 7 * n;
     let pairs = bytes.len() / stride - 1;
-    let scratch = 2 * n * size_of::<Vertex>();
+    let scratch = 2 * n * size_of::<GridVertex>();
     let cost = size_of_val(out) + scratch;
     let available = limit.saturating_sub(bytes.len()) / cost;
     if available == 0 {

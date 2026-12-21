@@ -128,6 +128,46 @@ impl Draw<'_> {
             resolution = size
         }
         let taps = self.doc.0.options.samples.clamp(1, 8);
+        // En patrones alineados se repite la misma proyección de columna
+        // para todas las subfilas. Separar también las dos posibilidades
+        // de ajuste, ya que el original envuelve ambos ejes si uno sale.
+        let size = resolution * node.factor;
+        if transform.0[1] == 0.
+            && transform.0[2] == 0.
+            && node.inverse.0[1] == 0.
+            && node.inverse.0[2] == 0.
+            && size * node.period >= 2.
+            && w * taps * size_of::<Axis>() <= self.doc.0.options.cache_bytes / 8
+        {
+            let [l, t, a, b] = node.bounds;
+            let axis = |p| node.inverse.map(transform.map(p));
+            let columns: Vec<_> = (0..w * taps)
+                .map(|k| {
+                    let x = (k / taps) as f64 + ((k % taps) as f64 + 0.5) / taps as f64;
+                    Axis::new(axis([x, 0.])[0], l, a, &node.columns, &node.x)
+                })
+                .collect();
+            self.canvas.shade(|[x, y]| {
+                let row = Axis::new(axis([0., y])[1], t, b, &node.rows, &node.y);
+                let mut total = [0.; 3];
+                let start = x as usize * taps;
+                for col in &columns[start..start + taps] {
+                    let k = usize::from(!col.inside || !row.inside);
+                    let (i, u) = col.slots[k];
+                    let (j, v) = row.slots[k];
+                    let c = match &node.contents[j * node.x.len() + i] {
+                        Paint::Flat(c) => *c,
+                        Paint::Nested(child) => child.sample([u, v], size),
+                    };
+                    for i in 0..3 {
+                        total[i] += c[i]
+                    }
+                }
+                let [r, g, b] = total.map(|v| (v / taps as f32).round() as u8);
+                Some([r, g, b, 255])
+            });
+            return Ok(true);
+        }
         self.canvas.shade(|[x, y]| {
             let mut total = [0.; 3];
             for k in 0..taps {
@@ -307,6 +347,26 @@ impl Grid {
             }
         }
         delta.rem_euclid(period)
+    }
+}
+struct Axis {
+    inside: bool,
+    slots: [(usize, f64); 2],
+}
+impl Axis {
+    fn new(v: f64, lo: f64, hi: f64, grid: &Grid, cuts: &[f64]) -> Self {
+        let inside = lo <= v && v < hi;
+        let wrap = lo + grid.wrap(v - lo, hi - lo);
+        let wrapped = (grid.index(cuts, wrap), wrap);
+        let raw = if inside {
+            (grid.index(cuts, v), v)
+        } else {
+            wrapped
+        };
+        Self {
+            inside,
+            slots: [raw, wrapped],
+        }
     }
 }
 struct Cell {

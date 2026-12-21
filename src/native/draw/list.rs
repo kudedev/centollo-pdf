@@ -12,13 +12,48 @@ enum Command {
     Op(Box<[u8]>, Box<[Value]>),
 }
 
-struct Fill {
+struct Mark {
+    stroke: bool,
     start: usize,
     end: usize,
     bounds: [f64; 4],
 }
+impl Mark {
+    fn outside(&self, draw: &Draw) -> bool {
+        let s = &draw.state;
+        if !self.stroke {
+            return draw.canvas.outside(s.matrix, self.bounds);
+        }
+        if !s.dash.is_empty()
+            || s.overprint != Default::default()
+            || s.width < 0.
+            || s.join > 2
+            || s.cap > 2
+        {
+            return false;
+        }
+        // Un remate cuadrado llega hasta sqrt(2) radios y la unión en
+        // inglete hasta el límite activo. Para líneas finas el radio es
+        // medio píxel en la superficie, independiente de la escala.
+        let factor = if s.join == 0 {
+            s.miter.abs().max(2.)
+        } else {
+            2.
+        };
+        let [a, b, c, d, ..] = s.matrix.0;
+        let extent = |x: f64, y: f64| {
+            if s.width == 0. {
+                factor * 0.5
+            } else {
+                factor * s.width * 0.5 * x.hypot(y)
+            }
+        };
+        draw.canvas
+            .outside_margin(s.matrix, self.bounds, [extent(a, c), extent(b, d)])
+    }
+}
 pub(crate) struct List {
-    fills: Vec<Fill>,
+    marks: Vec<Mark>,
     ids: Box<[Id]>,
     items: Vec<Command>,
     limit: usize,
@@ -43,7 +78,7 @@ impl List {
         Some(Self {
             ids: ids.into(),
             items: vec![],
-            fills: vec![],
+            marks: vec![],
             limit,
             used,
         })
@@ -78,10 +113,10 @@ impl List {
         self.items.push(cmd);
         Ok(true)
     }
-    // Sólo secuencias sin cambios de estado y cerradas por un relleno.
+    // Sólo secuencias sin cambios de estado y cerradas por pintura.
     // Una curva de Bézier queda dentro de la caja de sus puntos de control.
     pub(super) fn index(&mut self) {
-        let cost = 2 * size_of::<Fill>();
+        let cost = 2 * size_of::<Mark>();
         let mut start = None;
         let mut bounds = [0.; 4];
         for (i, cmd) in self.items.iter().enumerate() {
@@ -111,13 +146,17 @@ impl List {
                 Command::Op(k, _) if &**k == b"h" => {}
                 Command::Op(k, _) => {
                     if let Some(first) = start.take()
-                        && matches!(&**k, b"f" | b"F" | b"f*")
+                        && matches!(
+                            &**k,
+                            b"f" | b"F" | b"f*" | b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*"
+                        )
                         && matches!(self.items[first], Command::Rect(_) | Command::Move(_))
                     {
-                        if cost > self.limit - self.used || self.fills.try_reserve(1).is_err() {
+                        if cost > self.limit - self.used || self.marks.try_reserve(1).is_err() {
                             break;
                         }
-                        self.fills.push(Fill {
+                        self.marks.push(Mark {
+                            stroke: !matches!(&**k, b"f" | b"F" | b"f*"),
                             start: first,
                             end: i + 1,
                             bounds,
@@ -131,23 +170,23 @@ impl List {
     pub(super) fn replay(&self, draw: &mut Draw, res: &Dict) -> Result<()> {
         draw.stats.list_hits += 1;
         let mut cursor = 0;
-        let mut fills = self.fills.iter().peekable();
+        let mut marks = self.marks.iter().peekable();
         while cursor < self.items.len() {
-            if let Some(fill) = fills.next_if(|item| item.start == cursor)
+            if let Some(mark) = marks.next_if(|item| item.start == cursor)
                 && draw.path.is_empty()
                 && draw.clip.is_none()
                 && draw.state.pattern.is_none()
-                && draw.canvas.outside(draw.state.matrix, fill.bounds)
+                && mark.outside(draw)
             {
                 if (draw.cancelled)() {
                     return Err(Error::Cancelled);
                 }
-                draw.stats.operations += (fill.end - cursor) as u64;
+                draw.stats.operations += (mark.end - cursor) as u64;
                 if draw.stats.operations > draw.doc.0.options.operations {
                     return Err(Error::Limit("operaciones"));
                 }
                 draw.stats.culled += 1;
-                cursor = fill.end;
+                cursor = mark.end;
                 continue;
             }
             let cmd = &self.items[cursor];

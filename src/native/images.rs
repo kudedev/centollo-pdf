@@ -116,7 +116,7 @@ pub(super) fn draw(
     d: &Dict,
     raw: Input,
     (matrix, fill): (Matrix, centollo_raster::Ink),
-    cancelled: &(dyn Fn() -> bool + Sync),
+    cancelled: &super::Cancel,
     (stats, cache): (&mut Stats, &mut Cache),
 ) -> Result<()> {
     if target.outside(matrix, [0., 0., 1., 1.]) {
@@ -153,7 +153,7 @@ pub(super) fn draw(
             && (size == key.size || d.opt("Interpolate") != Some(&Value::Bool(true)))
             && d.opt("Mask").is_none()
             && d.opt("SMask").is_none()
-            && scan.draw(doc, &raw, key, target, inverse, (stats, cancelled))?
+            && scan.draw(doc, &raw, key, target, inverse, (stats, cancelled.as_ref()))?
         {
             return Ok(());
         }
@@ -230,7 +230,7 @@ fn read(
     d: &Dict,
     raw: Input,
     size: [usize; 2],
-    cancelled: &(dyn Fn() -> bool + Sync),
+    cancelled: &super::Cancel,
     stats: &mut Stats,
     _cache: &mut Cache,
 ) -> Result<Image> {
@@ -340,7 +340,7 @@ fn read(
             doc,
             &raw,
             [w, h, tw, th],
-            cancelled,
+            cancelled.as_ref(),
             stats.max_workers,
             _cache,
         )
@@ -361,6 +361,9 @@ fn read(
             return Err(Syntax::Limit("cancelación"));
         }
         while !part.is_empty() {
+            if rows & 31 == 0 && cancelled() {
+                return Err(Syntax::Limit("cancelación"));
+            }
             let n = (stride - row.len()).min(part.len());
             row.extend_from_slice(&part[..n]);
             part = &part[n..];
@@ -467,7 +470,9 @@ fn read(
         [w, h, channels, bits],
         len,
         &mut stats.bytes_decoded,
-    )?;
+        cancelled,
+    )
+    .map_err(|e| if cancelled() { Error::Cancelled } else { e })?;
     #[cfg(not(any(
         feature = "jpeg",
         feature = "jpeg2000",

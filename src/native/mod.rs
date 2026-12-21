@@ -1,5 +1,7 @@
 //! Ruta independiente. Un documento conserva una revisión y admite sesiones
 //! simultáneas. Las capacidades pendientes devuelven un error explícito.
+mod budget;
+pub use budget::MemoryBudget;
 mod calc;
 #[cfg(any(
     feature = "jpeg",
@@ -36,6 +38,9 @@ use std::sync::{
 use std::{fmt, io, path::Path};
 #[cfg(feature = "fonts")]
 pub use text::{TextPage, TextSpan};
+// Los códecs pueden conservar la comprobación durante la decodificación.
+// Solo se retienen la generación y su contador, nunca el documento.
+type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -138,6 +143,7 @@ struct Inner {
     count: usize,
     tree: Mutex<pages::Tree>,
     groups: std::sync::OnceLock<optional::Groups>,
+    allocation: Option<budget::Reservation>,
 }
 #[derive(Clone)]
 pub struct Document(
@@ -177,6 +183,13 @@ impl Document {
         )
     }
     fn load(bytes: Arc<Bytes>, options: Options) -> Result<Self> {
+        Self::funded(bytes, options, None)
+    }
+    fn funded(
+        bytes: Arc<Bytes>,
+        options: Options,
+        allocation: Option<budget::Reservation>,
+    ) -> Result<Self> {
         let index = Index::open_with(
             &bytes,
             filters::decode,
@@ -231,6 +244,7 @@ impl Document {
                 count,
                 tree: Mutex::new(pages::Tree::new(root, count)),
                 groups: Default::default(),
+                allocation,
             }),
             Default::default(),
             Default::default(),
@@ -325,6 +339,7 @@ impl Session {
             session: self.clone(),
             cache: Default::default(),
             used: 0,
+            cache_funds: None,
             images: Default::default(),
             list: None,
             forms: Default::default(),
@@ -437,6 +452,7 @@ pub struct Renderer {
     session: Session,
     cache: std::collections::VecDeque<(Key, RgbImage)>,
     used: usize,
+    cache_funds: Option<budget::Reservation>,
     images: images::Cache,
     list: Option<draw::list::List>,
     forms: draw::forms::Forms,
@@ -454,7 +470,8 @@ impl Renderer {
         self.forms = Default::default();
         self.cache.clear();
         self.images = Default::default();
-        self.used = 0
+        self.used = 0;
+        self.cache_funds = None;
     }
     pub fn render(&mut self, page: usize, side: u32) -> Result<RgbImage> {
         if !(1..=MAX_SIDE).contains(&side) {
@@ -537,12 +554,21 @@ impl Renderer {
         }
         let doc = &self.session.document;
         let capacity = doc.0.options.pixel_capacity();
+        // La caché queda reservada al conservar las primeras entradas.
+        let cache = if self.cache_funds.is_none() {
+            doc.reserve(doc.0.options.cache_bytes)?
+        } else {
+            None
+        };
         let ticket = if region.width as u64 * region.height as u64 <= (capacity / 3) as u64
             && capacity > 0
         {
             match doc.2.acquire(key, &cancelled)? {
                 shared::Access::Hit(image) => {
                     self.stats.shared_hits += 1;
+                    if cache.is_some() {
+                        self.cache_funds = cache;
+                    }
                     self.remember(key, &image, capacity);
                     return Ok(image);
                 }
@@ -570,6 +596,7 @@ impl Renderer {
             return Err(Error::Size);
         }
         let options = &doc.0.options;
+        let _surface = doc.reserve(options.surface_bytes)?;
         let mut canvas = Canvas::new(
             width as usize,
             height as usize,
@@ -590,12 +617,17 @@ impl Renderer {
             max_workers: workers.0,
             ..Stats::default()
         };
+        if cache.is_some() {
+            self.cache_funds = cache;
+        }
+        let current = self.session.epoch.clone();
+        let stop: Cancel = Arc::new(move || current.load(Ordering::Acquire) != epoch);
         draw::page(
             doc,
             &page,
             tile.concat(page.matrix),
             &mut canvas,
-            &cancelled,
+            &stop,
             &mut stats,
             (&mut self.images, &mut self.list, &mut self.forms),
         )?;

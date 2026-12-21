@@ -8,6 +8,7 @@ pub(super) fn expand(
     [w, h, channels, bits]: [usize; 4],
     len: usize,
     decoded: &mut u64,
+    stop: &super::Cancel,
 ) -> Result<Option<Vec<u8>>> {
     let key = match d.opt("Filter") {
         Some(Value::Array(a)) if !a.is_empty() => a.last().unwrap().name()?,
@@ -67,6 +68,9 @@ pub(super) fn expand(
         params.dict()?
     };
     let _ = p;
+    if stop() {
+        return Err(Error::Cancelled);
+    }
     let output = match key {
         #[cfg(feature = "jpeg")]
         b"DCTDecode" | b"DCT" => {
@@ -94,13 +98,20 @@ pub(super) fn expand(
             if (info.width as usize, info.height as usize) != (w, h) {
                 return Err(Error::Pdf("dimensiones JPEG"));
             }
+            if stop() {
+                return Err(Error::Cancelled);
+            }
             decoder.decode().map_err(|_| Error::Pdf("JPEG"))?
         }
         #[cfg(feature = "jpeg2000")]
         b"JPXDecode" => {
             use hayro_jpeg2000::{DecoderContext, Image};
-            let image =
-                Image::new(source, &Default::default()).map_err(|_| Error::Pdf("JPEG 2000"))?;
+            let check = stop.clone();
+            let settings = hayro_jpeg2000::DecodeSettings {
+                cancel: Some(hayro_jpeg2000::CancelHandle::new(move || check())),
+                ..Default::default()
+            };
+            let image = Image::new(source, &settings).map_err(|_| Error::Pdf("JPEG 2000"))?;
             if image.width() as usize != w || image.height() as usize != h {
                 return Err(Error::Pdf("dimensiones JPEG 2000"));
             }
@@ -120,7 +131,9 @@ pub(super) fn expand(
         #[cfg(feature = "jbig2")]
         b"JBIG2Decode" if bits == 1 && channels == 1 => {
             use hayro_jbig2::{DecodeSettings, Globals, Page};
+            let check = stop.clone();
             let settings = DecodeSettings {
+                cancel: Some(hayro_jbig2::CancelHandle::new(move || check())),
                 memory_limit: Some(limit),
                 ..Default::default()
             };
@@ -146,16 +159,21 @@ pub(super) fn expand(
                 .map_err(|_| Error::Cancelled)?
         }
         #[cfg(feature = "ccitt")]
-        b"CCITTFaxDecode" | b"CCF" if bits == 1 && channels == 1 => fax(source, p, w, h)?,
+        b"CCITTFaxDecode" | b"CCF" if bits == 1 && channels == 1 => {
+            fax(source, p, w, h, stop.clone())?
+        }
         _ => return Err(Error::Unsupported("códec de imagen")),
     };
+    if stop() {
+        return Err(Error::Cancelled);
+    }
     if output.len() != len {
         return Err(Error::Pdf("muestras de imagen"));
     }
     Ok(Some(output))
 }
 #[cfg(feature = "ccitt")]
-fn fax(bytes: &[u8], p: &Dict, w: usize, h: usize) -> Result<Vec<u8>> {
+fn fax(bytes: &[u8], p: &Dict, w: usize, h: usize, stop: super::Cancel) -> Result<Vec<u8>> {
     use hayro_ccitt::{DecodeSettings, Decoder, EncodingMode::*};
     struct Rows {
         width: usize,
@@ -205,7 +223,7 @@ fn fax(bytes: &[u8], p: &Dict, w: usize, h: usize) -> Result<Vec<u8>> {
             Group3_1D
         },
         strict: true,
-        cancel: None,
+        cancel: Some(hayro_ccitt::CancelHandle::new(move || stop())),
     };
     let mut rows = Rows {
         width: w,

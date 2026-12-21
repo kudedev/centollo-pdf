@@ -48,7 +48,7 @@ impl Chains {
             .enumerate()
         {
             let i = pts
-                .partition_point(|p| first_sample(p[1] * scale) <= y)
+                .partition_point(|p| p[1] * scale <= y as f64 + 0.5)
                 .saturating_sub(1);
             let mut l = first_sample(pts[i][1] * scale).max(first);
             for w in pts[i..].windows(2) {
@@ -101,6 +101,13 @@ impl Canvas {
                     starts: &[usize],
                     mut record: Option<&mut [usize]>| {
             let origin = y * s;
+            let mut spans: Vec<_> = clip
+                .iter()
+                .map(|r| match r {
+                    Row::One(span) => *span,
+                    _ => unreachable!(),
+                })
+                .collect();
             let mut edge = vec![[0.; 2]; clip.len()];
             let mut low = band.start.max(origin);
             let mut high = band.end.min(origin + clip.len());
@@ -127,12 +134,11 @@ impl Canvas {
                 p.edges(active, low, first, s);
                 let mut next = low;
                 let top = low;
-                for (i, (row, &[u, v])) in clip[low - origin..high - origin]
+                for (i, (span, &[u, v])) in spans[low - origin..high - origin]
                     .iter_mut()
                     .zip(active.iter())
                     .enumerate()
                 {
-                    let Row::One(span) = row else { unreachable!() };
                     let [a, b] = *span;
                     if a >= b {
                         continue;
@@ -162,16 +168,19 @@ impl Canvas {
                     }
                 }
                 high = next;
-                while low < high && matches!(clip[low-origin],Row::One([a,b]) if a>=b) {
+                while low < high && spans[low - origin][0] >= spans[low - origin][1] {
                     low += 1;
                 }
                 color = p.ink;
+            }
+            for (row, span) in clip.iter_mut().zip(spans) {
+                *row = Row::One(span);
             }
         };
         let mut y = band.start / s;
         let end = band.end.div_ceil(s);
         while y < end {
-            let b = (y + 8).min(end);
+            let b = (y + 6).min(end);
             let from = y;
             // Si esta franja se agota, la próxima completa los inicios
             // que siguen sin conocerse. Los anteriores se conservan.

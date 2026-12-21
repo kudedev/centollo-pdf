@@ -1,5 +1,52 @@
 # Centollo PDF 1.0.0 en Linux
 
+## Algoritmos, fidelidad y memoria frente a 23b7abd
+
+[Resumen](lectura-1.0/tres/resumen.csv) · [Sesiones](lectura-1.0/tres/sesiones.csv) · [Cambios de dibujo](lectura-1.0/tres/cambios.csv) · [Rondas](lectura-1.0/tres/tandas.csv) · [Latencias](lectura-1.0/tres/latencias.csv) · [Funciones](lectura-1.0/tres/funciones.csv) · [Huellas](lectura-1.0/tres/huellas.txt) · [Avisos](lectura-1.0/tres/alertas.txt)
+
+En la misma máquina, la suma de medianas de las 15 sesiones pasa de **7,1985 s a 6,8915 s** con la compilación portátil. El tiempo de proceso baja un 4,26 %, el de dibujo un 5,41 % y el de CPU un 3,27 %. Mejoran 9 sesiones por tiempo de proceso y 8 por dibujo. Las seis tandas portátiles duran entre 6,779 y 7,021 s. La compilación específica del i9-14900K llega a 6,5660 s.
+
+| Medida | Commit `23b7abd` | Portátil | Local para i9-14900K |
+| --- | ---: | ---: | ---: |
+| Proceso completo | 7,1985 s | 6,8915 s | 6,5660 s |
+| Dibujo | 5,973 s | 5,650 s | 5,352 s |
+| CPU | 74,862 s | 72,411 s | 70,305 s |
+| Máximo RSS | 146,77 MiB | 147,00 MiB | 146,98 MiB |
+| Fidelidad de ocho referencias | 99,3648 % | 99,4062 % | 99,4062 % |
+| Conformidad | 33/33 | 33/33 | 33/33 |
+| Cambio de página | 2,725 ms | 2,795 ms | 2,500 ms |
+| Zoom a 4.000 px | 26,995 ms | 17,950 ms | 17,965 ms |
+| Interactividad | 86,55 % | 89,43 % | 90,33 % |
+
+| Dibujo | Commit | Portátil | Local | Cambio portátil |
+| --- | ---: | ---: | ---: | ---: |
+| Gigapixel | 1,520 s | 1,541 s | 1,458 s | 1,41 % |
+| Malla | 0,525 s | 0,311 s | 0,281 s | -40,67 % |
+| Ovillo | 0,398 s | 0,305 s | 0,302 s | -23,47 % |
+| Cebolla | 0,569 s | 0,542 s | 0,533 s | -4,68 % |
+| Infinito · 999.999 | 0,227 s | 0,242 s | 0,223 s | 6,70 % |
+| Babel | 0,072 s | 0,066 s | 0,063 s | -8,97 % |
+| Abismo | 0,874 s | 0,883 s | 0,835 s | 1,08 % |
+| Enigma | 0,514 s | 0,525 s | 0,524 s | 2,11 % |
+
+Medición del 21 de diciembre de 2026 con PDF Arena `e1f43df`, semilla `836952754`, en Linux x86-64 sobre un Intel Core i9-14900K con Rust 1.97.0. Las columnas internas `v2`, `base` y `nuevo` corresponden al commit `23b7abd`, el candidato portátil con el perfil release habitual y el mismo código con PGO, ThinLTO y CPU nativa. El perfil se entrenó con una revisión previa del candidato, semilla `612009284` y una reducción adicional de Gigapixel a partir de 12.000 × 12.000 px. Los ejecutables se alternaron en los seis órdenes posibles. El RSS máximo es el pico de las 90 sesiones de cada binario. La copia privada de Gigapixel ocupa además unos 2,5 GiB en el sistema.
+
+Las 15 imágenes son reproducibles entre rondas y coinciden entre los dos perfiles nuevos. Trece mantienen los píxeles de la revisión anterior. Las dos huellas corregidas están en el manifiesto de imágenes del motor. El error RGB medio de Ovillo baja de 0,659 a 0,606 al integrar los tramos entre cruces de píxel. Malla mantiene la cuadrícula de las máscaras alineadas y reutiliza el sombreado previo a la composición. Arena no puntúa esta escena en fidelidad. Una [referencia separada](lectura-1.0/tres/malla.csv) por interpolación baricéntrica en doble precisión y mezcla de tono, sobre los 999.661 píxeles cubiertos por ambas mallas a 1.000 px, reduce el error medio de 0,121821 a 0,000555 y el máximo de 155 a 1 por canal. Las 339 muestras restantes quedan fuera de ese control.
+
+En Infinito, página 999.999, las seis rondas dan dos avisos superiores al 5 % en dibujo (+6,70 %) y CPU (+6,79 %). Los [24 pares adicionales](lectura-1.0/tres/infinito.csv) no reproducen esa diferencia. El dibujo pasa de 236,06 a 231,97 ms, la CPU de 2,363 a 2,380 s y el RSS de 116,42 a 108,50 MiB. Se conservan ambos resultados. Los otros doce pares corresponden a la página 982.335.
+
+En [122 pares de control](lectura-1.0/tres/pares.csv), Babel con zoom varía de 63,86 a 65,77 ms de dibujo (+3,0 %), por debajo del umbral de aviso. En la primera página de Babel baja de 54,80 a 38,21 ms. Fractal pasa de 46,21 a 46,39 MiB de RSS en doce pares. Gigapixel sigue siendo el mayor coste. En seis pares da 1,498 frente a 1,513 s. La mejora global procede sobre todo de Malla y Ovillo.
+
+El zoom a 4.000 px conserva la misma imagen y pasa de 26,995 a 17,950 ms. La mediana de desplazamiento de Arena sube de 2,725 a 2,795 ms. En la prueba con afinidad para diez CPU, el [registro de altas y bajas](lectura-1.0/tres/trazas.csv) y el [muestreo](lectura-1.0/tres/workers.csv) coinciden en el máximo. La traza muestra 8.141 altas y el mismo número de salidas. El máximo simultáneo fue diez contando el hilo inicial. Se contabiliza desde la petición de creación hasta la llamada de salida. El resultado depende de la carga y no demuestra un límite universal. Solo Abismo crea 5.261 hilos a lo largo de su ejecución.
+
+La [segunda semilla](lectura-1.0/tres/semilla.csv) produce imágenes idénticas entre ambos perfiles nuevos en las 15 sesiones. Las columnas `sha256_antes` y `sha256_despues` se refieren aquí a portátil y local. Abismo y Ovillo cambian respecto a la semilla de evaluación. En [tres tamaños adicionales](lectura-1.0/tres/cobertura.csv), las imágenes de Malla y Ovillo coinciden con una y ocho CPU, también con el perfil local a ocho CPU. Se comprobaron además [15 combinaciones de tamaño y página](lectura-1.0/tres/tamanos.csv) de Enigma, Abismo e Infinito frente al commit anterior.
+
+La [guía de memoria](../docs/rendimiento.md) explica las reservas compartidas, la copia de apertura y los límites. Se puede repetir la traza en Linux con diez CPU disponibles, Python y `strace`, desde la raíz de la biblioteca.
+
+```bash
+python3 checks/thread_trace.py arena/nativo/imagenes.csv "$ARENA/out" target/release/centollo-arena hilos.csv
+```
+
 ## Abismo, Enigma e Infinito
 
 [Resumen](lectura-1.0/prioridades/resumen.csv) · [Sesiones](lectura-1.0/prioridades/sesiones.csv) · [Diferencias](lectura-1.0/prioridades/cambios.csv) · [Rondas](lectura-1.0/prioridades/tandas.csv) · [Latencias](lectura-1.0/prioridades/latencias.csv) · [Funciones](lectura-1.0/prioridades/funciones.csv) · [Huellas](lectura-1.0/prioridades/huellas.txt)

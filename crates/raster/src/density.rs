@@ -45,32 +45,47 @@ impl Sliver {
         if delta > 1e6 {
             return Err(Limit);
         }
-        let steps = (delta * 6.).ceil().max(1.) as usize;
-        let dt = (steps as f64).recip();
-        let k = self.area.abs() * 2. * dt;
         let [a, b] = self.to;
         if x.max(a) < 0. || x.min(a) >= w as f64 || y.max(b) < 0. || y.min(b) >= h as f64 {
             return Ok(());
         }
-        // El límite de longitud garantiza que el número de pasos cabe
-        // en u32. Para segmentos interiores no se recorta cada muestra.
-        if x.min(a) >= 1. && x.max(a) < w as f64 - 1. && y.min(b) >= 1. && y.max(b) < h as f64 - 1.
-        {
-            for i in 0..steps as u32 {
-                let t = (f64::from(i) + 0.5) * dt;
-                let u = (x + dx * t) as u32;
-                let v = (y + dy * t) as u32;
-                dst[v as usize * w + u as usize] += (k * (1. - t)) as f32;
+        // Recorrer los cruces de la cuadrícula en orden paramétrico.
+        // La anchura relativa es 2(1-t), cuya integral en [t,z] es
+        // (z-t)(2-t-z). En un vértice se avanzan ambos ejes.
+        let axis = |p: f64, d: f64| {
+            let cell = p.floor();
+            let step = if d >= 0. { 1isize } else { -1 };
+            let dt = d.abs().recip();
+            let t = if d == 0. {
+                f64::INFINITY
+            } else if d > 0. {
+                (cell + 1. - p) / d
+            } else {
+                (p - cell) / -d
+            };
+            (cell as isize, step, dt, t)
+        };
+        let (mut u, du, sx, mut tx) = axis(x, dx);
+        let (mut v, dv, sy, mut ty) = axis(y, dy);
+        let mut t = 0.;
+        let area = self.area.abs();
+        loop {
+            let z = tx.min(ty).min(1.);
+            if (u as usize) < w && (v as usize) < h {
+                dst[v as usize * w + u as usize] += (area * (z - t) * (2. - t - z)) as f32;
             }
-            return Ok(());
-        }
-        for i in 0..steps as u32 {
-            let t = (i as f64 + 0.5) * dt;
-            let u = x + dx * t;
-            let v = y + dy * t;
-            if u >= 0. && v >= 0. && u < w as f64 && v < h as f64 {
-                dst[v as u32 as usize * w + u as u32 as usize] += (k * (1. - t)) as f32;
+            if z >= 1. {
+                break;
             }
+            if tx <= z {
+                tx += sx;
+                u += du;
+            }
+            if ty <= z {
+                ty += sy;
+                v += dv;
+            }
+            t = z;
         }
         Ok(())
     }
@@ -205,6 +220,35 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn integrated_area_on_axes_corners_and_crop() {
+        let deposit = |from, to| {
+            let mut cells = [0.; 4];
+            Sliver {
+                from,
+                to,
+                area: -1.,
+            }
+            .add(&mut cells, 2, 2)
+            .unwrap();
+            cells
+        };
+        // La primera mitad del eje aloja 3/4 del área.
+        assert_eq!(deposit([0., 0.], [2., 2.]), [0.75, 0., 0., 0.25]);
+        assert_eq!(deposit([2., 2.], [0., 0.]), [0.25, 0., 0., 0.75]);
+        assert_eq!(deposit([1., 2.], [1., 0.]), [0., 0.25, 0., 0.75]);
+        assert_eq!(deposit([-1., 0.5], [1., 0.5]), [0.25, 0., 0., 0.]);
+        assert_eq!(deposit([2., 1.5], [0., 1.5]), [0., 0., 0.25, 0.75]);
+        assert_eq!(deposit([3., 0.], [3., 1.]), [0.; 4]);
+        for n in 1..128 {
+            let t = n as f64 / 128.;
+            let sum = deposit([t, 2. - t], [2. - t, t * 0.5])
+                .into_iter()
+                .sum::<f32>();
+            assert!((sum - 1.).abs() < 1e-6);
+        }
+    }
+
     #[test]
     fn subpixel_accumulation_is_independent_of_workers() {
         let mut p = Path::default();

@@ -404,7 +404,14 @@ impl Canvas {
         (self.width, self.height)
     }
     /// Descarte conservador con margen de un píxel para los bordes.
-    pub fn outside(&self, m: Matrix, [x, y, r, b]: [f64; 4]) -> bool {
+    pub fn outside(&self, m: Matrix, bounds: [f64; 4]) -> bool {
+        self.outside_margin(m, bounds, [0.; 2])
+    }
+    /// Comprueba la caja en coordenadas de superficie, con márgenes por eje.
+    pub fn outside_margin(&self, m: Matrix, [x, y, r, b]: [f64; 4], [dx, dy]: Point) -> bool {
+        if !(dx >= 0. && dy >= 0.) {
+            return false;
+        }
         let corners = [[x, y], [x, b], [r, y], [r, b]].map(|p| m.map(p));
         if !corners
             .iter()
@@ -414,10 +421,10 @@ impl Canvas {
             return false;
         }
         let (w, h) = (self.width as f64, self.height as f64);
-        corners.iter().all(|p| p[0] < -1.)
-            || corners.iter().all(|p| p[0] > w + 1.)
-            || corners.iter().all(|p| p[1] < -1.)
-            || corners.iter().all(|p| p[1] > h + 1.)
+        corners.iter().all(|p| p[0] < -1. - dx)
+            || corners.iter().all(|p| p[0] > w + 1. + dx)
+            || corners.iter().all(|p| p[1] < -1. - dy)
+            || corners.iter().all(|p| p[1] > h + 1. + dy)
     }
     pub fn clip_is_empty(&self) -> bool {
         self.clip

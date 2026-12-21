@@ -6,7 +6,13 @@
 
 `Document::open` conserva una instantánea privada. `from_bytes` toma posesión del vector. Se puede consultar su tamaño con `source_len()` y leer un intervalo de esa misma revisión con `read_at(offset, &mut bytes)`. El intervalo debe caber entero. No se debe cambiar el archivo durante la apertura. Con `mapped` y a partir de 32 MiB se intenta usar un mapa privado en Linux o macOS. El camino portable conserva una copia completa. El tamaño de la instantánea, la memoria residente y las copias retenidas por los consumidores son costes diferentes.
 
-`Options::default()` admite hasta 2.816 MiB, un millón de páginas, seis millones de objetos y 4.096 px de lado de salida por superficie. Establece hasta 32 puestos de trabajo según el equipo, cuatro muestras verticales y 32 MiB para las cachés principales de cada renderizador. El control de admisión comparte hasta 32 puestos por proceso. El límite de 256 MiB por superficie y el recuento de bytes descomprimidos son controles parciales. Todavía falta una contabilidad única para todas las reservas de las sesiones concurrentes.
+`Options::default()` admite hasta 2.816 MiB, un millón de páginas, seis millones de objetos y 4.096 px de lado de salida por superficie. Establece hasta 32 puestos de trabajo según el equipo, cuatro muestras verticales y 32 MiB para las cachés principales de cada renderizador. El control de admisión comparte hasta 32 puestos por proceso. El límite de 256 MiB por superficie y el recuento de bytes descomprimidos son controles parciales. El [presupuesto compartido](API.md#presupuesto-compartido) es opcional.
+
+Con `MemoryBudget`, la apertura reserva el tamaño del archivo o la capacidad del vector, 16 bytes por objeto permitido, 24 por página permitida y 64 MiB para los flujos de objetos. Es una estimación a partir de los límites configurados. Los clones del documento comparten la reserva hasta que se destruye el último. Cada renderizador reserva su cuota de caché al empezar a usarla. La devuelve al vaciarla o destruirse. Cada dibujo activo reserva su límite de superficie. Las capas temporales y retenidas y el sombreado reutilizado añaden reservas propias. La suma de reservas se limita de forma atómica.
+
+El RSS puede quedar por debajo o por encima del contador. Pueden quedar fuera los búferes temporales de códecs, las estructuras auxiliares, los píxeles retenidos por la aplicación y el coste del asignador. En Linux se conservan los huecos de los archivos dispersos si el sistema de archivos informa de sus extensiones. Un PDF denso sigue necesitando la instantánea completa.
+
+El árbol de páginas agrupa los atributos heredados consecutivos. Para ciertos saltos en el primer octavo del documento intenta resolver un prefijo con un límite de visitas y de cargas de bloques. Cuando los objetos están muy dispersos o la página es lejana, construye el índice compacto. Sigue comprobando la estructura del árbol y los ciclos.
 
 ## Precarga y caché
 
@@ -14,11 +20,17 @@ Cada renderizador mantiene su caché local. Cuando dos renderizadores de la mism
 
 `renderer.prefetch_motion(&request, velocidad)` anticipa una tesela para unos 120 ms de movimiento vertical en píxeles por segundo. Un valor positivo avanza y uno negativo retrocede. La predicción se limita a tres filas y respeta el presupuesto de la vista. Es síncrona y está pensada para un trabajador ocioso. La cancelación es cooperativa. Al esperar otra imagen o un puesto de trabajo se revisa la generación cada 4 ms como máximo entre esperas, además de las notificaciones de finalización.
 
-Los presupuestos de caché y de superficie son locales. La memoria ocupada por el archivo, los índices, las vistas simultáneas y las imágenes que retiene el consumidor se debe considerar por separado. El máximo de RSS de una prueba no constituye un límite de memoria para otras entradas.
+Los límites individuales de caché y superficie se mantienen al usar el presupuesto compartido. La memoria ocupada por el archivo, los índices, las vistas simultáneas y las imágenes que retiene el consumidor se debe considerar por separado. El máximo de RSS de una prueba no constituye un límite de memoria para otras entradas.
 
 En un momento de inactividad se puede llamar a `renderer.prefetch_neighbor(&request, Direction::Forward)` o usar `Direction::Backward`. Es una operación síncrona y opcional. Anticipa como máximo una tesela cuando queda espacio para sus píxeles. `trim_cache(bytes)` reduce las cachés del renderizador, incluidas las imágenes y los puntos de reanudación. Los búferes clonados por el consumidor y el índice compartido del documento tienen vidas independientes.
 
 La primera reducción de una imagen RGB de 8 bits con Flate puede conservar un índice una vez verificados la longitud y el flujo. Al ampliar una zona de hasta media altura se pueden descomprimir bandas a partir de esos puntos. Quedan fuera las imágenes con máscaras y las ampliaciones que necesitan interpolación bilineal. El índice ocupa como máximo la mitad del presupuesto de imágenes y sólo se conserva el último. `stats().window_hits` cuenta los dibujos con este método. `stats().culled` cuenta imágenes y rellenos omitidos por sus límites.
+
+## Cobertura y composición
+
+El rasterizador de trazos finos densos recorre las fronteras de píxel e integra el ancho sobre cada tramo. La acumulación de solapes continúa siendo aproximada. Los trazos simples fuera de la vista se descartan con margen para el ancho transformado, las uniones y los extremos. Cuando los límites son inciertos se conserva el dibujo.
+
+En mallas de triángulos, cada vértice conserva los límites de muestreo. Las máscaras alineadas con los píxeles pueden mantener el tamaño exacto de la rejilla. Se puede reutilizar la última superficie de una malla antes de recortarla o mezclarla cuando coinciden la referencia, la matriz y las dimensiones. La caché se limita al dibujo en curso.
 
 ## Paralelismo
 

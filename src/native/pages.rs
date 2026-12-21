@@ -51,7 +51,10 @@ pub(super) struct Tree {
     pub count: usize,
     todo: Vec<Node>,
     seen: Seen,
-    leaves: Vec<Node>,
+    leaves: Vec<Id>,
+    // Los atributos de página se heredan por intervalos contiguos. El
+    // índice guarda una referencia por cambio, no una por hoja.
+    ranges: Vec<(usize, Arc<Inherited>)>,
     failed: bool,
     compact: Option<Compact>,
 }
@@ -62,9 +65,20 @@ impl Tree {
             todo: vec![(root, Arc::default())],
             seen: Seen::default(),
             leaves: vec![],
+            ranges: vec![],
             failed: false,
             compact: None,
         }
+    }
+    fn leaf(&mut self, id: Id, inherited: Arc<Inherited>) {
+        if self
+            .ranges
+            .last()
+            .is_none_or(|(_, state)| !Arc::ptr_eq(state, &inherited))
+        {
+            self.ranges.push((self.leaves.len(), inherited));
+        }
+        self.leaves.push(id)
     }
     // Consumir una secuencia de ramas binarias con hoja inicial y
     // atributos constantes. Cada hijo se comprueba antes de seguir.
@@ -80,6 +94,10 @@ impl Tree {
             return Ok(());
         }
         let capacity = map.nodes.len();
+        let mut new_range = self
+            .ranges
+            .last()
+            .is_none_or(|(_, state)| !Arc::ptr_eq(state, inherited));
         while self.leaves.len() < n {
             let Some(&[first, second]) = map.nodes.get(id.0 as usize) else {
                 break;
@@ -97,7 +115,11 @@ impl Tree {
                 return Err(Invalid("árbol de páginas").into());
             }
             *id = Id(second ^ PAIR, 0);
-            self.leaves.push((child, inherited.clone()));
+            if new_range {
+                self.ranges.push((self.leaves.len(), inherited.clone()));
+                new_range = false;
+            }
+            self.leaves.push(child);
         }
         Ok(())
     }
@@ -114,7 +136,7 @@ impl Tree {
                 if self.leaves.len() >= self.count {
                     return Err(Invalid("recuento de páginas").into());
                 }
-                self.leaves.push((id, inherited));
+                self.leaf(id, inherited);
                 return Ok(());
             }
             if len & PAIR != 0 {
@@ -161,7 +183,7 @@ impl Tree {
                 if self.leaves.len() >= self.count {
                     return Err(Invalid("recuento de páginas").into());
                 }
-                self.leaves.push((id, inherited));
+                self.leaf(id, inherited);
             }
             _ => return Err(Invalid("tipo de página").into()),
         }
@@ -171,7 +193,7 @@ impl Tree {
         if self.failed {
             return Err(Invalid("árbol de páginas").into());
         }
-        if let Some(i) = self.leaves.iter().position(|(id, _)| *id == key) {
+        if let Some(i) = self.leaves.iter().position(|id| *id == key) {
             return Ok(i + 1);
         }
         while self.leaves.len() < self.count {
@@ -182,7 +204,7 @@ impl Tree {
                 self.failed = true;
                 return Err(e);
             }
-            if self.leaves.last().is_some_and(|(id, _)| *id == key) {
+            if self.leaves.last().is_some_and(|id| *id == key) {
                 return Ok(self.leaves.len());
             }
         }
@@ -195,9 +217,30 @@ impl Tree {
         if n == 0 || n > self.count {
             return Err(Error::Page(n));
         }
+        // Saltos intermedios en documentos grandes: si las hojas vecinas
+        // comparten flujos, basta resolver lo que toca el recorrido. Pasar al
+        // índice compacto si se dispersan. No usar /Count para saltar ramas.
+        if self.compact.is_none() && n > self.leaves.len() + 4096 && n <= self.count / 8 {
+            let start = doc.0.index.block_loads();
+            let mut probe = 0usize;
+            while self.leaves.len() < n && probe < 65536 {
+                if probe.is_multiple_of(32) && doc.0.index.block_loads().saturating_sub(start) >= 64
+                {
+                    break;
+                }
+                if let Err(e) = self.advance(doc) {
+                    self.failed = true;
+                    return Err(e);
+                }
+                probe += 1;
+            }
+        }
         // Un salto distante sobre objetos comprimidos dispersos provocaría
         // la relectura de los mismos bloques en cada paso del árbol.
         if self.compact.is_none() && n > self.leaves.len() + 4096 {
+            self.leaves
+                .try_reserve_exact(n - self.leaves.len())
+                .map_err(|_| Error::Limit("páginas"))?;
             self.compact = Some(Compact::build(doc)?)
         }
         while self.leaves.len() < n {
@@ -220,7 +263,9 @@ impl Tree {
             self.compact = None;
             self.seen = Seen::default();
         }
-        let (id, mut inherited) = self.leaves[n - 1].clone();
+        let id = self.leaves[n - 1];
+        let index = self.ranges.partition_point(|(start, _)| *start < n);
+        let mut inherited = self.ranges[index - 1].1.clone();
         let obj = doc.object(id)?;
         let d = obj.value.dict()?;
         inherit(doc, d, &mut inherited)?;

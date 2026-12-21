@@ -75,7 +75,7 @@ impl Table {
         } else {
             range.to_vec()
         };
-        let data = stream(doc, v, d, stats)?;
+        let data = stream(doc, v, d, stats, &|| false)?;
         if data.len() != bytes {
             return Err(Error::Pdf("longitud de tabla de función"));
         }

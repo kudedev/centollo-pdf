@@ -61,6 +61,7 @@ impl Block {
 
 #[derive(Default)]
 struct Cache {
+    loads: u64,
     size: usize,
     blocks: VecDeque<(u32, Arc<Block>)>,
 }
@@ -73,6 +74,7 @@ impl Cache {
         Some(v)
     }
     fn put(&mut self, n: u32, block: Arc<Block>) {
+        self.loads = self.loads.saturating_add(1);
         let cost = block.cost();
         if cost > 64 << 20 {
             return;
@@ -486,6 +488,9 @@ impl Index {
     }
     pub fn capacity(&self) -> usize {
         self.entries.len()
+    }
+    pub fn block_loads(&self) -> u64 {
+        self.cache.lock().map_or(u64::MAX, |cache| cache.loads)
     }
     pub fn packed_blocks(&self) -> Vec<u32> {
         let mut ids = vec![0u64; self.entries.len().div_ceil(64)];

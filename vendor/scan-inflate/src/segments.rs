@@ -365,7 +365,7 @@ pub fn dense_at(
         false,
         threads,
         Some(read_at),
-        Some(&run),
+        if threads >= 8 { None } else { Some(&run) },
         |_, parts| {
             for p in parts {
                 let end = output.len().checked_add(p.len)?;

@@ -38,7 +38,7 @@ struct State {
 struct Draw<'a> {
     doc: &'a Document,
     canvas: &'a mut Canvas,
-    cancelled: &'a (dyn Fn() -> bool + Sync),
+    cancelled: &'a super::Cancel,
     stats: &'a mut Stats,
     state: State,
     layers: layers::Layers,
@@ -65,7 +65,7 @@ pub(super) fn page(
     page: &Page,
     matrix: Matrix,
     canvas: &mut Canvas,
-    cancelled: &(dyn Fn() -> bool + Sync),
+    cancelled: &super::Cancel,
     stats: &mut Stats,
     (images, list, forms): (
         &mut images::Cache,
@@ -106,7 +106,7 @@ fn setup<'a>(
     doc: &'a Document,
     matrix: Matrix,
     canvas: &'a mut Canvas,
-    cancelled: &'a (dyn Fn() -> bool + Sync),
+    cancelled: &'a super::Cancel,
     stats: &'a mut Stats,
 ) -> Draw<'a> {
     Draw {
@@ -157,7 +157,8 @@ fn setup<'a>(
 pub(super) fn extract(doc: &Document, page: &Page, reading: bool) -> Result<super::TextPage> {
     let mut canvas = Canvas::new(1, 1, 1, 1024)?;
     let mut stats = Stats::default();
-    let mut draw = setup(doc, page.matrix, &mut canvas, &|| false, &mut stats);
+    let never: super::Cancel = std::sync::Arc::new(|| false);
+    let mut draw = setup(doc, page.matrix, &mut canvas, &never, &mut stats);
     draw.fonts.extracted = Some(Default::default());
     draw.execute(&page.contents, &page.resources)?;
     let text = draw.fonts.extracted.take().ok_or(Error::Render)?;
@@ -877,7 +878,7 @@ impl Draw<'_> {
     }
     fn paint_shading(&mut self, v: &Value, m: Matrix) -> Result<()> {
         let dim = self.canvas.dimensions();
-        let px = super::shade::raster(self.doc, v, m, dim, self.stats, self.cancelled)?;
+        let px = self.shading(v, m)?;
         self.canvas
             .shade(|[x, y]| Some(px[y as usize * dim.0 + x as usize]));
         Ok(())

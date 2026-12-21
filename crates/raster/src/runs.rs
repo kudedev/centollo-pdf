@@ -63,7 +63,12 @@ impl Runs {
         h: usize,
         threads: usize,
     ) -> Vec<Color> {
-        pixels.resize(w * h, [255; 3]);
+        if w * h >= 2 << 20 && threads >= 2 {
+            drop(pixels);
+            pixels = vec![[0; 3]; w * h];
+        } else {
+            pixels.resize(w * h, [255; 3]);
+        }
         let jobs = threads.clamp(1, 8).min((w * h / 85000).max(1));
         let height = h.div_ceil(jobs);
         let draw = |y0: usize, out: &mut [Color]| {
@@ -71,6 +76,7 @@ impl Runs {
             for (i, dst) in out.chunks_exact_mut(w).enumerate() {
                 let first = 4 * (y0 + i);
                 if self.rows[first..first + 4].iter().all(Vec::is_empty) {
+                    dst.fill([255; 3]);
                     continue;
                 }
                 line.fill([255; 3]);

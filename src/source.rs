@@ -128,6 +128,8 @@ fn sealed_map(source: &File, size: u64, threads: usize) -> io::Result<(memmap2::
     let threads = quota.0;
     let tasks = threads.min(8).min(size.div_ceil(32 << 20) as usize).max(1);
     copy.set_len(size)?;
+    use std::os::unix::fs::MetadataExt;
+    let sparse = source.metadata()?.blocks().saturating_mul(512) < size;
     std::thread::scope(|scope| -> io::Result<()> {
         let mut jobs = Vec::new();
         let dst = &copy;
@@ -136,10 +138,10 @@ fn sealed_map(source: &File, size: u64, threads: usize) -> io::Result<(memmap2::
             let end = size * (i + 1) as u64 / tasks as u64;
             jobs.push(
                 std::thread::Builder::new()
-                    .spawn_scoped(scope, move || copy_range(source, dst, start, end))?,
+                    .spawn_scoped(scope, move || copy_extent(source, dst, start, end, sparse))?,
             );
         }
-        copy_range(source, dst, 0, size / tasks as u64)?;
+        copy_extent(source, dst, 0, size / tasks as u64, sparse)?;
         for job in jobs {
             job.join()
                 .map_err(|_| io::Error::other("Error al copiar el documento"))??;
@@ -153,6 +155,37 @@ fn sealed_map(source: &File, size: u64, threads: usize) -> io::Result<(memmap2::
     memmap2::Mmap::map_if_safe(&copy)
         .map(|view| (view, copy))
         .map_err(io::Error::other)
+}
+
+#[cfg(all(feature = "mapped", target_os = "linux"))]
+fn copy_extent(
+    source: &File,
+    copy: &File,
+    mut offset: u64,
+    end: u64,
+    sparse: bool,
+) -> io::Result<()> {
+    // El memfd recién creado ya devuelve cero en los huecos. Las
+    // consultas de extensión usan posiciones absolutas y la copia es
+    // posicional. Si el volumen no lo soporta se copia el tramo restante.
+    use rustix::fs::{SeekFrom, seek};
+    while sparse && offset < end {
+        let start = match seek(source, SeekFrom::Data(offset)) {
+            Ok(n) if n >= end => return Ok(()),
+            Ok(n) if n >= offset => n,
+            Err(rustix::io::Errno::NXIO) => return Ok(()),
+            _ => break,
+        };
+        let Ok(next) = seek(source, SeekFrom::Hole(start)) else {
+            break;
+        };
+        if next <= start {
+            break;
+        }
+        offset = next.min(end);
+        copy_range(source, copy, start, offset)?;
+    }
+    copy_range(source, copy, offset, end)
 }
 
 #[cfg(all(feature = "mapped", target_os = "linux"))]
