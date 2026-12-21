@@ -1,6 +1,6 @@
 # Centollo PDF en PDF Arena
 
-[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/tres/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
+[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/hilos/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
 
 ## Motor nativo
 
@@ -29,6 +29,12 @@ python arena/medir.py --arena ../pdf-arena --salida arena/run
 Abre `arena/run/hoja.png` para revisar el resultado y `arena/run/resultados.jsonl` para consultar los tiempos completos. La salida debe ser una carpeta nueva. Si ya tienes un corpus generado, puedes indicarlo con `--pdfs CARPETA`. El programa copia las referencias que encuentre en `CARPETA/medidas` y mantiene separados los resultados locales y los de PDF Arena.
 
 En Linux se puede repetir la comparación de [huellas de imagen](nativo/imagenes.csv) con diez CPU lógicas mediante `python3 -B checks/workers.py target/release/centollo-arena ../pdf-arena/out target/hilos.csv`. Una diferencia de huella requiere revisar los píxeles y la plataforma de ejecución.
+
+Para contar también las altas y bajas entre muestras, instala `strace` y ejecuta la comprobación aparte. Ajusta `--cpus` a la afinidad que quieras medir. El valor predeterminado es diez.
+
+```bash
+python3 -B checks/thread_trace.py arena/nativo/imagenes.csv ../pdf-arena/out target/trazas.csv --cpus 10
+```
 
 ## Adaptador
 

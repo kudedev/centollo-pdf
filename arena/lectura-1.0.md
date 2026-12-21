@@ -1,5 +1,48 @@
 # Centollo PDF 1.0.0 en Linux
 
+## Reutilización de hilos y descompresión de contenido
+
+[Resumen](lectura-1.0/hilos/resumen.csv) · [Sesiones](lectura-1.0/hilos/sesiones.csv) · [Cambios de dibujo](lectura-1.0/hilos/cambios.csv) · [Latencias](lectura-1.0/hilos/latencias.csv) · [Tandas](lectura-1.0/hilos/tandas.csv) · [Huellas](lectura-1.0/hilos/huellas.txt) · [Funciones](lectura-1.0/hilos/funciones.csv)
+
+En la misma máquina, el proceso de las 15 sesiones pasa de **6,8630 a 6,5385 s** en el perfil portátil. La suma de medianas baja un 4,73 % y el dibujo un 5,76 %. Mejoran 11 sesiones por tiempo de proceso y 12 por dibujo. Las seis tandas portátiles duran entre 6,496 y 6,605 s. La compilación local con PGO, ThinLTO y CPU nativa llega a 6,380 s. Todas las imágenes coinciden entre los tres binarios.
+
+| Medida | Commit `89e0ff3` | Portátil | Local para i9-14900K |
+| --- | ---: | ---: | ---: |
+| Proceso completo | 6,8630 s | 6,5385 s | 6,3800 s |
+| Dibujo | 5,628 s | 5,304 s | 5,142 s |
+| CPU | 71,825 s | 71,719 s | 70,630 s |
+| Máximo RSS | 146,71 MiB | 147,29 MiB | 146,69 MiB |
+| Fidelidad de ocho referencias | 99,4062 % | 99,4062 % | 99,4062 % |
+| Conformidad | 33/33 | 33/33 | 33/33 |
+| Desplazamiento | 2,790 ms | 2,725 ms | 2,425 ms |
+| Zoom a 4.000 px | 17,750 ms | 19,090 ms | 15,850 ms |
+| Interactividad | 89,27 % | 90,93 % | 93,55 % |
+
+En **Abismo**, el tiempo de dibujo pasa de 878,95 a 663,25 ms (−24,54 %). En [ocho parejas adicionales](lectura-1.0/hilos/pares.csv) pasa de 874,80 a 676,61 ms. La mejora tiene coste. En Arena, la CPU de esta sesión pasa de 2,407 a 3,192 s (+32,61 %) y la mediana de RSS de 67,15 a 114,90 MiB (+71,10 %). Son los dos [avisos superiores al 5 %](lectura-1.0/hilos/alertas.txt). Gigapixel sigue determinando el máximo RSS del conjunto y necesita además unos 2,5 GiB para la instantánea del archivo denso.
+
+El intérprete reutiliza hilos durante la lectura de un flujo y conserva el orden de las operaciones. En flujos grandes compatibles con Flate puede descomprimir varios segmentos a la vez mientras empieza a dibujar. Si faltan recursos o no puede validar la división en segmentos, continúa por la vía secuencial. En [seis parejas con diez CPU](lectura-1.0/hilos/pares-10.csv), sin expansión paralela, la mediana de dibujo de Abismo baja de 829,46 a 806,29 ms y la de RSS de 66,56 a 64,99 MiB.
+
+### Creación de hilos con diez CPU
+
+| Sesión | Altas anteriores | Altas actuales | Máximo simultáneo actual |
+| --- | ---: | ---: | ---: |
+| Abismo | 5261 | 12 | 10 |
+| Ovillo | 304 | 19 | 10 |
+| Cebolla | 997 | 673 | 9 |
+| Total de altas y máximo de las 15 sesiones | 8.141 | 2.283 | 10 |
+
+La [traza anterior](lectura-1.0/hilos/trazas-antes.csv) corresponde al mismo binario e idénticas entradas de la ronda previa. La [traza actual](lectura-1.0/hilos/trazas.csv) registra un 71,96 % menos de altas. El máximo simultáneo incluye el hilo principal y respeta el límite en las 15 sesiones, tanto con [diez CPU](lectura-1.0/hilos/workers.csv) como con [32 CPU](lectura-1.0/hilos/trazas-32.csv). Con 32 CPU, Abismo crea 20 hilos y usa hasta 18 simultáneos. Cada alta tiene su salida registrada.
+
+### Zoom y fidelidad
+
+En Arena el zoom portátil a 4.000 px tarda 1,34 ms más que antes. En [48 pares alternados por resolución](lectura-1.0/hilos/zoom.csv) la diferencia se reduce a 0,12 ms (18,474 frente a 18,598 ms). A 1.000 px la mediana pasa de 5,765 a 5,298 ms. Estas repeticiones no permiten dar por resuelta la variación a 4.000 px.
+
+Las 15 imágenes de la [segunda semilla](lectura-1.0/hilos/semilla.csv) coinciden píxel a píxel entre el binario anterior y el portátil. Esta comprobación mide la estabilidad entre revisiones. La cifra de fidelidad de la tabla procede de las ocho referencias independientes de Arena.
+
+### Condiciones de medida
+
+Medición del 21 de diciembre de 2026 con PDF Arena `e1f43df`, semilla `836952754`, en Linux x86-64 sobre un Intel Core i9-14900K con Rust 1.97.0. Las columnas internas `v2`, `base` y `nuevo` identifican el commit `89e0ff3`, el candidato portátil con el perfil release habitual y el candidato local. Los ejecutables se alternaron en los seis órdenes posibles. El RSS máximo es el pico de las 90 sesiones de cada binario. Para entrenar PGO se usó la semilla `612009284`, con Gigapixel reducido a 12.000 × 12.000 píxeles. El entrenamiento quedó fuera de las medidas.
+
 ## Algoritmos, fidelidad y memoria frente a 23b7abd
 
 [Resumen](lectura-1.0/tres/resumen.csv) · [Sesiones](lectura-1.0/tres/sesiones.csv) · [Cambios de dibujo](lectura-1.0/tres/cambios.csv) · [Rondas](lectura-1.0/tres/tandas.csv) · [Latencias](lectura-1.0/tres/latencias.csv) · [Funciones](lectura-1.0/tres/funciones.csv) · [Huellas](lectura-1.0/tres/huellas.txt) · [Avisos](lectura-1.0/tres/alertas.txt)

@@ -6,6 +6,7 @@ mod geometry;
 mod labels;
 mod layers;
 pub(super) mod list;
+mod parallel;
 mod patterns;
 mod segments;
 #[cfg(feature = "fonts")]
@@ -203,7 +204,7 @@ impl Draw<'_> {
     fn execute(&mut self, streams: &[Id], resources: &Dict) -> Result<()> {
         let level = self.visibility.len();
         let prior = std::mem::take(&mut self.bx_depth);
-        let mut tail = Vec::new();
+        let mut tail = std::sync::Arc::new(Vec::new());
         let mut args = Vec::new();
         for id in streams {
             let obj = self.doc.object(*id)?;
@@ -215,52 +216,53 @@ impl Draw<'_> {
                 .decoded_bytes
                 .saturating_sub(self.stats.bytes_decoded);
             let mut failed = None;
+            let mut pool = parallel::Pool::default();
             let dict = obj.value.dict()?;
             let workers = self.canvas.workers();
-            let maximum = self.stats.max_workers;
-            let pipeline = filters::pipelined(dict, range.len(), workers);
-            if pipeline {
-                self.canvas.set_threads(workers - 1);
-                self.stats.max_workers = maximum.saturating_sub(1).max(1);
-            }
-            let result = filters::content(
-                dict,
-                self.doc,
-                range,
-                usize::try_from(max).unwrap_or(usize::MAX),
-                workers,
-                |part| {
-                    if (self.cancelled)() {
-                        failed = Some(Error::Cancelled);
-                        return Err(centollo_syntax::Error::Incomplete);
-                    }
-                    self.stats.bytes_decoded += part.len() as u64;
-                    tail.extend_from_slice(part);
-                    match self.feed(&tail, &mut args, resources, false) {
-                        Ok(consumed) => {
-                            tail.drain(..consumed);
-                            if tail.len() > 1 << 20 {
-                                return Err(centollo_syntax::Error::Limit("operando"));
+            let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
+            let result = self.with_spare_workers(producers, |draw| {
+                filters::content(
+                    dict,
+                    draw.doc,
+                    range,
+                    usize::try_from(max).unwrap_or(usize::MAX),
+                    producers,
+                    |part| {
+                        if (draw.cancelled)() {
+                            failed = Some(Error::Cancelled);
+                            return Err(centollo_syntax::Error::Incomplete);
+                        }
+                        draw.stats.bytes_decoded += part.len() as u64;
+                        std::sync::Arc::make_mut(&mut tail).extend_from_slice(part);
+                        match draw.feed(&tail, &mut args, resources, false, &mut pool) {
+                            Ok(consumed) => {
+                                std::sync::Arc::make_mut(&mut tail).drain(..consumed);
+                                if tail.len() > 1 << 20 {
+                                    return Err(centollo_syntax::Error::Limit("operando"));
+                                }
+                                Ok(())
                             }
-                            Ok(())
+                            Err(e) => {
+                                failed = Some(e);
+                                Err(centollo_syntax::Error::Incomplete)
+                            }
                         }
-                        Err(e) => {
-                            failed = Some(e);
-                            Err(centollo_syntax::Error::Incomplete)
-                        }
-                    }
-                },
-            );
-            if pipeline {
-                self.canvas.set_threads(workers);
-                self.stats.max_workers = maximum;
-            }
+                    },
+                )
+                .map_err(Error::from)
+            });
             if let Some(e) = failed {
                 return Err(e);
             }
             result?;
         }
-        self.feed(&tail, &mut args, resources, true)?;
+        self.feed(
+            &tail,
+            &mut args,
+            resources,
+            true,
+            &mut parallel::Pool::default(),
+        )?;
         if !args.is_empty()
             || self.clip.is_some()
             || self.bx_depth != 0
@@ -274,11 +276,13 @@ impl Draw<'_> {
     // Guardar el último token incompleto incluso si su prefijo ya es un número válido.
     fn feed(
         &mut self,
-        bytes: &[u8],
+        data: &std::sync::Arc<Vec<u8>>,
         args: &mut Vec<Value>,
         res: &Dict,
         end: bool,
+        pool: &mut parallel::Pool,
     ) -> Result<usize> {
+        let bytes = data.as_slice();
         let mut cur = Cursor::new(bytes);
         let mut after_fill = false;
         let mut attempt_lines = 0;
@@ -291,7 +295,7 @@ impl Draw<'_> {
                 && self.path.is_empty()
                 && self.recording.is_none()
             {
-                let n = self.geometry(cur.rest())?;
+                let n = self.geometry(pool, data, cur.pos)?;
                 if n > 0 {
                     cur.pos += n;
                     continue;
@@ -348,6 +352,14 @@ impl Draw<'_> {
                 if self.pure_fills && !forms::independent(word, args) {
                     self.pure_fills = false;
                 }
+                // Estos operadores pueden iniciar otro flujo o trabajar
+                // sobre toda la superficie. Cederles el grupo completo.
+                if matches!(word, b"BI" | b"Do" | b"gs" | b"sh")
+                    || matches!(word, b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*")
+                        && (!self.path.short_contour() || self.state.pattern.is_some())
+                {
+                    pool.clear();
+                }
                 if word == b"BI" {
                     if self.recorded.is_some() {
                         return Err(Error::Unsupported("mosaico vectorial"));
@@ -374,7 +386,7 @@ impl Draw<'_> {
                         )?;
                     }
                 } else {
-                    self.operator(word, args, res)?;
+                    self.with_spare_workers(pool.len(), |draw| draw.operator(word, args, res))?;
                 }
                 after_fill = matches!(word, b"f" | b"F");
                 args.clear();
@@ -382,7 +394,7 @@ impl Draw<'_> {
                     && cur.rest().len() >= 192 << 10
                     && cur.pos >= attempt_lines
                 {
-                    let read = self.segments(cur.rest())?;
+                    let read = self.segments(pool, data, cur.pos)?;
                     cur.pos += read;
                     if read == 0 {
                         attempt_lines = cur.pos + (128 << 10)
@@ -390,10 +402,31 @@ impl Draw<'_> {
                 }
                 #[cfg(feature = "fonts")]
                 if word == b"ET" && cur.rest().len() >= 4096 {
-                    cur.pos += self.labels(cur.rest(), res)?;
+                    cur.pos += self.labels(pool, data, cur.pos, res)?;
                 }
             }
         }
+    }
+    // Incluso un operador de texto puede acabar pintando una forma de
+    // una fuente Type 3. Descontar los hilos en espera también en llamadas
+    // anidadas y restaurar el cupo al volver, incluso tras un error.
+    fn with_spare_workers<T>(
+        &mut self,
+        busy: usize,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if busy == 0 {
+            return f(self);
+        }
+        let workers = self.canvas.workers();
+        let maximum = self.stats.max_workers;
+        debug_assert!(busy < workers);
+        self.canvas.set_threads(workers - busy);
+        self.stats.max_workers = maximum.saturating_sub(busy).max(1);
+        let result = f(self);
+        self.stats.max_workers = maximum;
+        self.canvas.set_threads(workers);
+        result
     }
     fn visible(&self) -> bool {
         self.visibility.last().copied().unwrap_or(true)

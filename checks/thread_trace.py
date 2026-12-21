@@ -1,17 +1,23 @@
 """Contrasta el muestreo con las altas y bajas de hilos en Linux mediante strace."""
+import argparse
 import csv
 import hashlib
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 
-manifest, inputs, binary, output = map(Path, sys.argv[1:])
+parser = argparse.ArgumentParser(description=__doc__)
+for key in ("manifest", "inputs", "binary", "output"):
+    parser.add_argument(key, type=Path)
+parser.add_argument("--cpus", type=int, default=10, help="CPU lógicas disponibles para el motor")
+args = parser.parse_args()
+manifest, inputs, binary, output = args.manifest, args.inputs, args.binary.resolve(), args.output
 available = sorted(os.sched_getaffinity(0))
-assert len(available) >= 10
-os.sched_setaffinity(0, available[:10])
+if not 1 <= args.cpus <= len(available):
+    parser.error(f"Las CPU disponibles permiten seleccionar entre 1 y {len(available)}")
+os.sched_setaffinity(0, available[:args.cpus])
 with manifest.open() as f:
     sessions = list(csv.DictReader(f))
 assert len(sessions) == 15

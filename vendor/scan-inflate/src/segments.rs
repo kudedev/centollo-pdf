@@ -268,7 +268,7 @@ pub fn parallel(
     decode_batches(
         data,
         expected,
-        true,
+        Stream::Exact,
         threads,
         None,
         Some(&run),
@@ -296,7 +296,7 @@ pub fn append_stream(
     let result = decode_batches(
         data,
         estimate,
-        false,
+        Stream::Content,
         threads,
         None,
         Some(&run),
@@ -336,7 +336,7 @@ pub fn parallel_at(
     decode_batches(
         data,
         expected,
-        true,
+        Stream::Exact,
         threads,
         Some(read_at),
         Some(&run),
@@ -362,7 +362,7 @@ pub fn dense_at(
     decode_batches(
         data,
         estimate,
-        false,
+        Stream::Dense,
         threads,
         Some(read_at),
         if threads >= 8 { None } else { Some(&run) },
@@ -394,14 +394,55 @@ pub fn pipeline_at(
     read_at: ReadAt<'_>,
     consume: impl FnMut(usize, &[Part]) -> Option<()>,
 ) -> Option<Vec<(usize, Decoder)>> {
-    decode_batches(data, expected, true, threads, Some(read_at), None, consume)
+    decode_batches(
+        data,
+        expected,
+        Stream::Exact,
+        threads,
+        Some(read_at),
+        None,
+        consume,
+    )
+}
+
+/// Stream a large content object whose decoded length is not known.
+/// A callback sees only contiguous blocks connected to the initial zlib
+/// header. As with streaming inflate, the trailer is checked at the end.
+/// On failure discard tentative output or validate the immutable input
+/// with the serial decoder before publishing any result.
+pub fn content_at(
+    data: &[u8],
+    threads: usize,
+    read_at: ReadAt<'_>,
+    consume: impl FnMut(usize, &[Part]) -> Option<()>,
+) -> Option<()> {
+    if !(16 * MIB..=128 * MIB).contains(&data.len()) {
+        return None;
+    }
+    decode_batches(
+        data,
+        data.len() * 5,
+        Stream::Content,
+        threads.min(8),
+        Some(read_at),
+        None,
+        consume,
+    )
+    .map(|_| ())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stream {
+    Exact,
+    Dense,
+    Content,
 }
 
 type Runner<'a> = &'a dyn Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync));
 fn decode_batches(
     data: &[u8],
     expected: usize,
-    exact: bool,
+    kind: Stream,
     threads: usize,
     read_at: Option<ReadAt<'_>>,
     run: Option<Runner<'_>>,
@@ -409,7 +450,8 @@ fn decode_batches(
 ) -> Option<Vec<(usize, Decoder)>> {
     // Short, size-checked streams (e.g. dense cross-reference tables)
     // need finer partitions to use the pool without image-sized buffers.
-    let dense = !exact && read_at.is_some();
+    let dense = kind == Stream::Dense;
+    let exact = kind == Stream::Exact;
     let small = dense || exact && expected <= 64 * MIB;
     let per_lane = if small { 2 * MIB } else { 24 * MIB };
     let lanes = threads
@@ -709,6 +751,26 @@ mod tests {
             Some(())
         };
         let mut cursor = 0;
+        content_at(encoded, 6, &read, |base, parts| {
+            assert_eq!(base, cursor);
+            for p in parts {
+                assert_eq!(p.bytes(), &input[cursor..cursor + p.len]);
+                cursor += p.len;
+            }
+            Some(())
+        })
+        .expect("streaming content with no declared length");
+        assert_eq!(cursor, input.len());
+        cursor = 0;
+        assert!(
+            content_at(encoded, 6, &read, |_, _| {
+                cursor += 1;
+                None
+            })
+            .is_none()
+        );
+        assert_eq!(cursor, 1);
+        cursor = 0;
         let piped = pipeline_at(encoded, input.len(), 4, &read, |base, parts| {
             assert_eq!(parts.len(), 1);
             assert_eq!(base, cursor);

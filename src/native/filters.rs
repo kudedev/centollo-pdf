@@ -364,7 +364,6 @@ pub(super) fn window(
     limit: usize,
     mut consume: impl FnMut(&mut Vec<u8>) -> Result<()>,
 ) -> Result<()> {
-    const BLOCK: usize = 1 << 20;
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
     let mut input = vec![0; BLOCK];
     let mut remaining = limit;
@@ -404,12 +403,110 @@ pub(super) fn window(
         }
     }
 }
-pub(super) fn pipelined(d: &Dict, len: usize, workers: usize) -> bool {
-    cfg!(feature = "flate")
-        && len >= 4 << 20
-        && workers >= 4
-        && flate_only(d)
-        && d.opt("F").is_none()
+// La expansión se descuenta del cupo de la vista, incluido el productor.
+// La reserva opcional cubre los dos búferes de 4 MiB por puesto, las
+// ventanas de entrada y el historial de los bloques especulativos.
+pub(super) fn producers(
+    d: &Dict,
+    doc: &super::Document,
+    len: usize,
+    workers: usize,
+) -> (usize, Option<super::budget::Reservation>) {
+    if !cfg!(feature = "flate")
+        || len < 4 << 20
+        || workers < 4
+        || !flate_only(d)
+        || d.opt("F").is_some()
+    {
+        return (0, None);
+    }
+    const SPACE: usize = 80 << 20;
+    if (32 << 20..=128 << 20).contains(&len)
+        && workers >= 16
+        && doc.0.options.surface_bytes >= SPACE
+        && let Ok(space) = doc.reserve(SPACE)
+    {
+        return ((workers - 10).min(8), space);
+    }
+    (1, None)
+}
+
+#[cfg(feature = "flate")]
+const BLOCK: usize = 1 << 20;
+
+#[cfg(feature = "flate")]
+fn produce(
+    doc: &super::Document,
+    range: std::ops::Range<usize>,
+    limit: usize,
+    threads: usize,
+    mut send: impl FnMut(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut sent = 0;
+    if threads > 1 {
+        let read = |offset: usize, buf: &mut [u8]| {
+            doc.0
+                .bytes
+                .read_exact_at(buf, (range.start + offset) as u64)
+                .ok()
+        };
+        let data = &doc.0.bytes[range.clone()];
+        let mut block = vec![0; BLOCK];
+        let mut filled = 0;
+        let mut failure = None;
+        let complete = scan_inflate::content_at(data, threads, &read, |_, parts| {
+            for part in parts {
+                let mut bytes = part.bytes();
+                if bytes.len() > limit - sent - filled {
+                    failure = Some(Limit("bytes decodificados"));
+                    return None;
+                }
+                while !bytes.is_empty() {
+                    let n = (BLOCK - filled).min(bytes.len());
+                    block[filled..filled + n].copy_from_slice(&bytes[..n]);
+                    filled += n;
+                    bytes = &bytes[n..];
+                    if filled == BLOCK {
+                        if let Err(e) = send(&mut block) {
+                            failure = Some(e);
+                            return None;
+                        }
+                        sent += BLOCK;
+                        block.resize(BLOCK, 0);
+                        filled = 0;
+                    }
+                }
+            }
+            Some(())
+        });
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if complete.is_some() {
+            if filled > 0 {
+                block.truncate(filled);
+                send(&mut block)?;
+            }
+            return Ok(());
+        }
+    }
+    // Una frontera no localizable permite volver a la lectura normal.
+    // Verificar el flujo entero, saltando solo los bloques completos ya
+    // enlazados en orden. El último bloque parcial aún no se ha entregado.
+    window(doc, range, limit, |part| {
+        if sent > 0 {
+            if part.len() != BLOCK {
+                return Err(Invalid("Flate"));
+            }
+            sent -= BLOCK;
+            return Ok(());
+        }
+        send(part)
+    })?;
+    if sent > 0 {
+        return Err(Incomplete);
+    }
+    Ok(())
 }
 /// Desacoplar la expansión de flujos largos del barrido de geometría.
 /// La cola tiene capacidad fija y el productor se detiene al cancelar.
@@ -422,7 +519,7 @@ pub(super) fn content(
     emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let source = &doc.0.bytes[range.clone()];
-    if !pipelined(d, source.len(), workers) {
+    if workers == 0 {
         #[cfg(feature = "flate")]
         if source.len() >= 4 << 20 && flate_only(d) && d.opt("F").is_none() {
             let mut emit = emit;
@@ -438,13 +535,17 @@ pub(super) fn content(
         // El productor entrega el propio bloque de salida del decodificador.
         // Las lecturas posicionales evitan incorporar todo el PDF al RSS.
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let (recycle, free) = std::sync::mpsc::sync_channel(3);
         let producer = scope.spawn(move || {
-            window(doc, range, limit, |chunk| {
-                tx.send(std::mem::take(chunk)).map_err(|_| Incomplete)
+            produce(doc, range, limit, workers, |chunk| {
+                tx.send(std::mem::take(chunk)).map_err(|_| Incomplete)?;
+                *chunk = free.try_recv().unwrap_or_default();
+                Ok(())
             })
         });
         for part in rx {
             emit(&part)?;
+            let _ = recycle.try_send(part);
         }
         producer.join().map_err(|_| Incomplete)?
     })

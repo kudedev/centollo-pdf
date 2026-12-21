@@ -2,20 +2,21 @@
 //! está incompleta o necesita otro operador, se reanuda en su BT.
 use super::*;
 
-struct Label<'a> {
-    name: &'a [u8],
+struct Label {
+    name: std::ops::Range<usize>,
     size: f64,
     line: Matrix,
-    text: &'a [u8],
+    text: std::ops::Range<usize>,
     len: usize,
 }
-fn label(input: &[u8], terminated: bool) -> Option<Label<'_>> {
+fn label(input: &[u8], terminated: bool) -> Option<Label> {
     let mut c = Cursor::new(input);
     c.expect(b"BT").ok()?;
     c.skip();
     if c.byte().ok()? != b'/' || centollo_syntax::delimiter(*c.rest().first()?) {
         return None;
     }
+    let name_start = c.pos;
     let name = c.word().ok()?;
     if name.len() > 65536 || name.contains(&b'#') {
         return None;
@@ -45,6 +46,7 @@ fn label(input: &[u8], terminated: bool) -> Option<Label<'_>> {
     if c.byte().ok()? != b'(' {
         return None;
     }
+    let text_start = c.pos;
     let s = c.rest();
     let end = s
         .iter()
@@ -69,16 +71,23 @@ fn label(input: &[u8], terminated: bool) -> Option<Label<'_>> {
         return None;
     }
     Some(Label {
-        name,
+        name: name_start..name_start + name.len(),
         size,
         line,
-        text: &s[..end],
+        text: text_start..text_start + end,
         len: c.pos,
     })
 }
 
 impl Draw<'_> {
-    pub(super) fn labels(&mut self, bytes: &[u8], res: &Dict) -> Result<usize> {
+    pub(super) fn labels(
+        &mut self,
+        pool: &mut super::parallel::Pool,
+        data: &std::sync::Arc<Vec<u8>>,
+        start: usize,
+        res: &Dict,
+    ) -> Result<usize> {
+        let bytes = &data[start..];
         if self.extracting()
             || !self.visible()
             || !self.active.is_empty()
@@ -86,6 +95,7 @@ impl Draw<'_> {
             || self.recorded.is_some()
             || self.pattern_depth != 0
             || self.charproc.is_some()
+            || self.canvas.projection().is_none()
             || self.state.text.mode != 0
             || self.state.overprint != Default::default()
             || self.state.pattern.is_some()
@@ -102,7 +112,9 @@ impl Draw<'_> {
             && label(bytes, false).is_some()
         {
             super::segments::partition(
-                bytes,
+                pool,
+                data,
+                start,
                 workers,
                 |w| {
                     if &w[1..3] == b"ET" && centollo_syntax::space(w[3]) {
@@ -126,14 +138,15 @@ impl Draw<'_> {
         };
         let mut rows = parsed.into_iter().flat_map(|(groups, _)| groups).flatten();
         while let Some(row) = rows.next().or_else(|| label(&bytes[used..], false)) {
+            let name = &bytes[used..][row.name];
             let font = match cached {
-                Some((name, id)) if name == row.name => id,
+                Some((prior, id)) if prior == name => id,
                 _ => {
-                    let id = self.fonts.select(self.doc, res, row.name)?;
+                    let id = self.fonts.select(self.doc, res, name)?;
                     if self.fonts.programs.contains_key(&id) {
                         break;
                     }
-                    cached = Some((row.name, id));
+                    cached = Some((name, id));
                     id
                 }
             };
@@ -156,7 +169,7 @@ impl Draw<'_> {
                 unreachable!()
             };
             buf.clear();
-            buf.extend_from_slice(row.text);
+            buf.extend_from_slice(&bytes[used..][row.text]);
             self.fonts.show(
                 t,
                 &text,

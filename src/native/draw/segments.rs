@@ -46,7 +46,13 @@ fn parse(bytes: &[u8], m: Matrix) -> Option<Vec<Segment>> {
 }
 
 impl Draw<'_> {
-    pub(super) fn segments(&mut self, bytes: &[u8]) -> Result<usize> {
+    pub(super) fn segments(
+        &mut self,
+        pool: &mut super::parallel::Pool,
+        data: &std::sync::Arc<Vec<u8>>,
+        start: usize,
+    ) -> Result<usize> {
+        let bytes = &data[start..];
         let workers = self.canvas.workers().min(10).min(bytes.len() / (64 << 10));
         if workers < 3
             || self.extracting()
@@ -59,9 +65,19 @@ impl Draw<'_> {
         {
             return Ok(0);
         }
+        let mut check = Cursor::new(bytes);
+        check.skip();
+        if !matches!(
+            check.rest().first(),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'h')
+        ) {
+            return Ok(0);
+        }
         let m = self.state.matrix;
         let Some((groups, start)) = partition(
-            bytes,
+            pool,
+            data,
+            start,
             workers,
             |w| {
                 if matches!(w[1], b'l' | b'm' | b'h' | b'c' | b'v' | b'y') && space(w[2]) {
@@ -72,7 +88,7 @@ impl Draw<'_> {
                     0
                 }
             },
-            |b| parse(b, m),
+            move |b| parse(b, m),
         ) else {
             return Ok(0);
         };
@@ -102,12 +118,15 @@ impl Draw<'_> {
 // La frontera es solo candidata. Todos los fragmentos se analizan
 // antes de tocar el estado gráfico. Si alguno falla, el intérprete
 // habitual vuelve a leer los mismos bytes desde la posición inicial.
-pub(super) fn partition<'a, T: Send>(
-    bytes: &'a [u8],
+pub(super) fn partition<T: Send + 'static>(
+    pool: &mut super::parallel::Pool,
+    data: &std::sync::Arc<Vec<u8>>,
+    base: usize,
     workers: usize,
     boundary: impl Fn(&[u8]) -> usize,
-    parse: impl Fn(&'a [u8]) -> Option<T> + Sync,
+    parse: impl Fn(&[u8]) -> Option<T> + Send + Clone + 'static,
 ) -> Option<(Vec<T>, usize)> {
+    let bytes = &data[base..];
     let end = bytes.len().min(1 << 20).checked_sub(256)?;
     let mut start = 0;
     let mut parts = Vec::new();
@@ -127,23 +146,8 @@ pub(super) fn partition<'a, T: Send>(
         if piece.contains(&b'%') {
             return None;
         }
-        parts.push(piece);
+        parts.push(base + start..base + until);
         start = until;
     }
-    let parse = &parse;
-    std::thread::scope(|s| {
-        let mut jobs = Vec::new();
-        for &piece in &parts[1..] {
-            jobs.push(
-                std::thread::Builder::new()
-                    .spawn_scoped(s, move || parse(piece))
-                    .ok()?,
-            );
-        }
-        let mut chunks = vec![parse(parts[0])?];
-        for j in jobs {
-            chunks.push(j.join().ok()??)
-        }
-        Some((chunks, start))
-    })
+    Some((pool.parse(data, parts, parse)?, start))
 }

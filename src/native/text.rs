@@ -416,6 +416,28 @@ impl Fonts {
         self.path.clear();
         let coverage = (a * d - b * c).abs();
         let threshold = canvas.speck_threshold();
+        // En etiquetas horizontales diminutas se puede comprobar la cobertura
+        // antes de situar el glifo. El avance se aplica incluso si no deja tinta.
+        if tiny
+            && t.mode == 0
+            && visible
+            && self.extracted.is_none()
+            && glyphs.cid.is_none()
+            && let Value::Bytes(bytes) = v
+        {
+            for &code in bytes {
+                let g = glyphs.glyph(code.into())?;
+                let area = g.area * coverage;
+                if !g.outline.0.is_empty() && (threshold == 0. || area >= threshold) {
+                    let [u, v] = base.map([x, t.rise]);
+                    canvas.speck(Matrix([a, b, c, d, u, v]).map(g.center), area, color);
+                }
+                x += (g.advance * t.size + t.spacing + if code == 32 { t.word } else { 0. })
+                    * t.horizontal;
+            }
+            t.cursor = t.cursor.concat(Matrix([1., 0., 0., 1., x, 0.]));
+            return Ok(());
+        }
         for item in items {
             if let Value::Num(value) = item {
                 if vertical {

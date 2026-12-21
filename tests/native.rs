@@ -1905,3 +1905,49 @@ fn intermediate_jump_in_large_tree_visits_only_the_required_prefix() {
         assert_eq!(doc.page_size(p).unwrap(), [20., 40.]);
     }
 }
+
+#[test]
+#[cfg(feature = "flate")]
+fn long_stored_stream_falls_back_without_replaying_marks() {
+    // Un flujo de bloques almacenados no ofrece fronteras dinámicas.
+    // Dividir operadores en el borde de 1 MiB y comprobar el último bloque.
+    let mut body = Vec::new();
+    for i in 1..=33 {
+        body.resize((i << 20) - 2, b' ');
+        body.extend_from_slice(b"0.5 g 2 0 6 8 re f ");
+    }
+    let bytes = encoded_scene(&[&body], false, true);
+    let load = |n, limit| {
+        Document::from_bytes_with(
+            bytes.clone(),
+            Options {
+                threads: n,
+                decoded_bytes: limit,
+                cache_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .renderer()
+    };
+    let mut serial = load(1, body.len() as u64);
+    let mut parallel = load(24, body.len() as u64);
+    assert_eq!(
+        parallel.render(1, 128).unwrap(),
+        serial.render(1, 128).unwrap()
+    );
+    assert_eq!(parallel.stats().operations, 99);
+    assert_eq!(parallel.stats().bytes_decoded, body.len() as u64);
+    assert!(matches!(
+        load(24, body.len() as u64 - 1).render(1, 128),
+        Err(Error::Limit(_))
+    ));
+    let mut corrupt = bytes;
+    let end = corrupt
+        .windows(10)
+        .rposition(|w| w == b"\nendstream")
+        .unwrap();
+    corrupt[end - 1] ^= 1;
+    let doc = Document::from_bytes(corrupt).unwrap();
+    assert!(doc.renderer().render(1, 128).is_err());
+}

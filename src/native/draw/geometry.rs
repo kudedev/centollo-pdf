@@ -102,7 +102,7 @@ fn parse(
 
 // Los grupos solo empiezan en una frontera confirmada por el intérprete.
 // Se dejan intactos el último token incompleto y cualquier contenido mixto.
-fn split(bytes: &[u8], lanes: usize) -> Option<Vec<&[u8]>> {
+fn split(bytes: &[u8], lanes: usize, base: usize) -> Option<Vec<std::ops::Range<usize>>> {
     let mut parts = Vec::with_capacity(lanes);
     let mut start = 0;
     let mut right = bytes.len().min(2 << 20);
@@ -129,15 +129,21 @@ fn split(bytes: &[u8], lanes: usize) -> Option<Vec<&[u8]>> {
             .windows(3)
             .position(|w| space(w[0]) && matches!(w[1], b'f' | b'F') && space(w[2]))?;
         let limit = n + index + 2;
-        parts.push(&bytes[start..limit]);
+        parts.push(base + start..base + limit);
         start = limit;
     }
-    parts.push(&bytes[start..right]);
+    parts.push(base + start..base + right);
     Some(parts)
 }
 
 impl Draw<'_> {
-    pub(super) fn geometry(&mut self, bytes: &[u8]) -> Result<usize> {
+    pub(super) fn geometry(
+        &mut self,
+        pool: &mut super::parallel::Pool,
+        data: &std::sync::Arc<Vec<u8>>,
+        start: usize,
+    ) -> Result<usize> {
+        let bytes = &data[start..];
         if self.canvas.workers() < 4
             || self.extracting()
             || !self.visible()
@@ -154,10 +160,10 @@ impl Draw<'_> {
             return Ok(0);
         }
         let threads = (self.canvas.workers() - 1)
-            .min(12)
+            .min(10)
             .min(bytes.len() / (48 << 10))
             .max(1);
-        let Some(parts) = split(bytes, threads) else {
+        let Some(parts) = split(bytes, threads, start) else {
             return Ok(0);
         };
         let Some(view) = self.canvas.projection() else {
@@ -167,18 +173,9 @@ impl Draw<'_> {
         let cancel = self.cancelled.as_ref();
         let budget = self.doc.0.options.surface_bytes.min(48 << 20) / threads;
         let size = parts.iter().map(|p| p.len()).sum();
-        let run = |p: &[u8]| parse(p, matrix, &view, budget, cancel);
-        let chunks = std::thread::scope(|s| {
-            let jobs: Vec<_> = parts[1..]
-                .iter()
-                .map(|&p| s.spawn(move || run(p)))
-                .collect();
-            let mut chunks = Vec::with_capacity(parts.len());
-            chunks.push(run(parts[0])?);
-            for job in jobs {
-                chunks.push(job.join().ok()??);
-            }
-            Some(chunks)
+        let stop = self.cancelled.clone();
+        let chunks = pool.parse(data, parts, move |p| {
+            parse(p, matrix, &view, budget, stop.as_ref())
         });
         if cancel() {
             return Err(Error::Cancelled);
@@ -201,8 +198,14 @@ impl Draw<'_> {
             self.state.fill_space = None;
             self.state.fill = chunk.color;
         }
-        self.canvas
-            .emit(chunks.into_iter().map(|g| g.marks).collect())?;
+        if clipped && self.canvas.workers() - pool.len() < 12 {
+            pool.clear();
+        }
+        self.with_spare_workers(pool.len(), |draw| {
+            draw.canvas
+                .emit(chunks.into_iter().map(|g| g.marks).collect())?;
+            Ok(())
+        })?;
         self.stats.geometry_batches += 1;
         Ok(size)
     }
