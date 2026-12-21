@@ -210,8 +210,44 @@ impl Canvas {
 mod tests {
     use super::*;
     #[test]
+    fn empty_stripes_relay_limits_beyond_the_channel_capacity() {
+        let draw = |workers, parallel| {
+            let mut c = Canvas::new(73, 121, 4, 8 << 20).unwrap();
+            c.set_threads(workers);
+            let mut bg = Path::default();
+            bg.rect(Matrix::default(), [-1., -1., 76., 125.]).unwrap();
+            c.fill(&bg, [13, 42, 65], false).unwrap();
+            let mut group = c.projection().unwrap().chunk(8 << 20);
+            for k in 0..553 {
+                let mut clip = Path::default();
+                let top = (k as f64) * 0.239;
+                clip.begin([2.25, top]).unwrap();
+                clip.line([70., top + 0.9]).unwrap();
+                clip.line([56.5, 125.]).unwrap();
+                clip.line([12., 125.]).unwrap();
+                let ink = [(k % 253) as f32, 35.5, 147.2];
+                if parallel {
+                    group.push(&bg, ink, false, Some((clip, false))).unwrap();
+                } else {
+                    c.clip(&clip, false).unwrap();
+                    c.fill_ink(&bg, ink, false).unwrap();
+                }
+            }
+            if parallel {
+                c.emit(vec![group]).unwrap();
+            }
+            assert!(c.clip_is_empty());
+            c.finish()
+        };
+        let reference = draw(1, false);
+        for n in [1, 2, 7, 18] {
+            assert!(draw(n, true) == reference);
+        }
+    }
+
+    #[test]
     fn clipped_stripes_preserve_rounded_boundaries_and_continuation() {
-        for workers in [1, 2, 7, 12] {
+        for workers in [1, 2, 7, 12, 18] {
             let draw = |parallel: bool| {
                 let mut c = Canvas::new(193, 217, 4, 8 << 20).unwrap();
                 c.set_threads(workers);

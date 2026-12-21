@@ -128,6 +128,76 @@ fn stream(cur: &mut Cursor<'_>, len: usize) -> Result<Range<usize>> {
     Ok(start..end)
 }
 
+// Una tabla completa admite filas contiguas. Conservar como máximo una
+// fila incompleta entre tramos, sin retener todo el flujo descomprimido.
+struct Rows {
+    slots: Vec<Slot>,
+    carry: [u8; 9],
+    pending: usize,
+    size: usize,
+}
+impl Rows {
+    fn append(&mut self, kind: u8, both: u64) -> Result<()> {
+        let pos = both >> 16;
+        self.slots.push(Slot::new(match kind {
+            0 => Entry::Free,
+            1 => Entry::Plain(
+                usize::try_from(pos).map_err(|_| Invalid("posición"))?,
+                both as u16,
+            ),
+            2 => Entry::Packed(
+                u32::try_from(pos).map_err(|_| Invalid("ObjStm"))?,
+                u32::from(both as u16),
+            ),
+            _ => return Err(Unsupported("tipo de referencia")),
+        })?);
+        Ok(())
+    }
+    fn push(&mut self, mut data: &[u8], stride: usize) -> Result<()> {
+        if data.len() > (self.size - self.slots.len()) * stride - self.pending {
+            return Err(Invalid("longitud de tabla"));
+        }
+        if self.slots.is_empty() && !data.is_empty() {
+            self.slots
+                .try_reserve_exact(self.size)
+                .map_err(|_| Limit("referencias"))?;
+        }
+        if self.pending > 0 {
+            let n = data.len().min(stride - self.pending);
+            self.carry[self.pending..self.pending + n].copy_from_slice(&data[..n]);
+            self.pending += n;
+            if self.pending < stride {
+                return Ok(());
+            }
+            let both = self.carry[1..stride]
+                .iter()
+                .fold(0u64, |v, &b| v << 8 | u64::from(b));
+            self.append(self.carry[0], both)?;
+            data = &data[n..];
+            self.pending = 0;
+        }
+        let rest = if stride == 9 {
+            let (rows, rest) = data.as_chunks::<9>();
+            for &[kind, a, b, c, d, e, f, g, h] in rows {
+                self.append(kind, u64::from_be_bytes([a, b, c, d, e, f, g, h]))?;
+            }
+            rest
+        } else {
+            let (rows, rest) = data.as_chunks::<7>();
+            for &[kind, a, b, c, d, e, f] in rows {
+                self.append(kind, u64::from_be_bytes([0, 0, a, b, c, d, e, f]))?;
+            }
+            rest
+        };
+        self.pending = rest.len();
+        self.carry[..rest.len()].copy_from_slice(rest);
+        Ok(())
+    }
+}
+
+type Batch<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+type StreamTable<'a> = dyn Fn(&Dict, Range<usize>, usize, &mut Batch<'_>) -> bool + 'a;
+
 impl Index {
     pub fn open(data: &[u8], decode: Decode, limit: usize) -> Result<Self> {
         Self::open_with(data, decode, limit, |d, src, limit, _| {
@@ -141,6 +211,17 @@ impl Index {
         decode: Decode,
         limit: usize,
         xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::open_progressive(data, decode, limit, xref, &|_, _, _, _| false)
+    }
+    /// El lector recibe intervalos absolutos y devuelve true solo tras
+    /// validar todo el flujo. Al devolver false se descarta cada fila.
+    pub fn open_progressive(
+        data: &[u8],
+        decode: Decode,
+        limit: usize,
+        xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+        read: &StreamTable<'_>,
     ) -> Result<Self> {
         if !data
             .get(..data.len().min(1024))
@@ -202,14 +283,14 @@ impl Index {
                 let trailer = cur.value()?;
                 if let Some(hybrid) = trailer.dict()?.opt("XRefStm") {
                     let mut extra = at(data, hybrid.uint()?)?;
-                    me.xref_stream(&mut extra, limit, &xref)?;
+                    me.xref_stream(&mut extra, limit, &xref, read)?;
                 }
                 for (i, e) in entries {
                     me.put(i, e, limit)?
                 }
                 trailer
             } else {
-                me.xref_stream(&mut cur, limit, &xref)?
+                me.xref_stream(&mut cur, limit, &xref, read)?
             };
             let t = trailer.dict()?;
             if t.opt("Encrypt").is_some() {
@@ -250,6 +331,7 @@ impl Index {
         cur: &mut Cursor<'_>,
         limit: usize,
         decode: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+        read: &StreamTable<'_>,
     ) -> Result<Value> {
         header(cur)?;
         let obj = cur.value()?;
@@ -291,46 +373,39 @@ impl Index {
             .and_then(|n| n.checked_mul(stride))
             .filter(|&n| n <= maximum)
             .ok_or(Limit("longitud de tabla"))?;
-        let raw = decode(d, &cur.buf[range], maximum, expected)?;
-        if raw.len() != expected {
-            return Err(Invalid("longitud de tabla"));
-        }
-        // Tablas completas con generación de dos bytes. Leer los campos
-        // contiguos una sola vez. Las actualizaciones parciales conservan
-        // la precedencia de las entradas procesadas anteriormente.
         if self.entries.is_empty()
             && pairs.as_slice() == [0, size]
             && matches!(widths, [1, 6, 2] | [1, 4, 2])
         {
-            self.entries
-                .try_reserve_exact(size)
-                .map_err(|_| Limit("referencias"))?;
-            let mut append = |kind: u8, both: u64| -> Result<()> {
-                let pos = both >> 16;
-                self.entries.push(Slot::new(match kind {
-                    0 => Entry::Free,
-                    1 => Entry::Plain(
-                        usize::try_from(pos).map_err(|_| Invalid("posición"))?,
-                        both as u16,
-                    ),
-                    2 => Entry::Packed(
-                        u32::try_from(pos).map_err(|_| Invalid("ObjStm"))?,
-                        u32::from(both as u16),
-                    ),
-                    _ => return Err(Unsupported("tipo de referencia")),
-                })?);
-                Ok(())
+            let mut rows = Rows {
+                slots: Vec::new(),
+                carry: [0; 9],
+                pending: 0,
+                size,
             };
-            if stride == 9 {
-                for &[kind, a, b, c, d, e, f, g, h] in raw.as_chunks::<9>().0 {
-                    append(kind, u64::from_be_bytes([a, b, c, d, e, f, g, h]))?;
+            let mut valid = Ok(());
+            if read(d, range.clone(), expected, &mut |buf| {
+                if valid.is_ok() {
+                    valid = rows.push(buf, stride);
                 }
+                valid
+            }) {
+                valid?;
             } else {
-                for &[kind, a, b, c, d, e, f] in raw.as_chunks::<7>().0 {
-                    append(kind, u64::from_be_bytes([0, 0, a, b, c, d, e, f]))?;
-                }
+                rows.slots.clear();
+                rows.pending = 0;
+                let raw = decode(d, &cur.buf[range], maximum, expected)?;
+                rows.push(&raw, stride)?;
             }
+            if rows.slots.len() != size || rows.pending != 0 {
+                return Err(Invalid("longitud de tabla"));
+            }
+            self.entries = rows.slots;
             return Ok(obj);
+        }
+        let raw = decode(d, &cur.buf[range], maximum, expected)?;
+        if raw.len() != expected {
+            return Err(Invalid("longitud de tabla"));
         }
         let mut bytes = raw.chunks_exact(stride);
         for pair in pairs.chunks_exact(2) {
@@ -555,6 +630,81 @@ impl Index {
             }
         }
         Ok(block.bytes.len())
+    }
+}
+
+#[test]
+fn xref_batches_cover_split_rows_and_discard_failed_attempts() {
+    fn identity(_: &Dict, bytes: &[u8], _: usize) -> Result<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+    for width in [4usize, 6] {
+        let mut data = b"%PDF-1.7\n".to_vec();
+        let start = data.len();
+        let mut raw = Vec::new();
+        for (kind, pos, number) in [(0, 0u64, 65535u16), (1, 42, 19), (2, 1234567, 11)] {
+            raw.push(kind);
+            raw.extend_from_slice(&pos.to_be_bytes()[8 - width..]);
+            raw.extend_from_slice(&number.to_be_bytes());
+        }
+        data.extend(format!("3 0 obj\n<< /Type /XRef /Size 3 /Root 1 19 R /W [1 {width} 2] /Length {} >>\nstream\n",raw.len()).bytes());
+        data.extend_from_slice(&raw);
+        data.extend(format!("\nendstream\nendobj\nstartxref\n{start}\n%%EOF\n").bytes());
+        let check = |index: Index| {
+            assert_eq!(index.entries.len(), 3);
+            assert!(matches!(index.entries[0].entry(), Entry::Free));
+            assert!(matches!(index.entries[1].entry(), Entry::Plain(42, 19)));
+            assert!(matches!(
+                index.entries[2].entry(),
+                Entry::Packed(1234567, 11)
+            ));
+        };
+        for size in 1..=raw.len() {
+            check(
+                Index::open_progressive(
+                    &data,
+                    identity,
+                    8,
+                    |_, _, _, _| panic!("relectura"),
+                    &|_, range, n, emit| {
+                        assert_eq!(n, raw.len());
+                        for part in data[range].chunks(size) {
+                            emit(part).unwrap();
+                        }
+                        true
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        check(
+            Index::open_progressive(
+                &data,
+                identity,
+                8,
+                |d, s, m, _| identity(d, s, m),
+                &|_, _, _, emit| {
+                    emit(&[0; 12]).unwrap();
+                    false
+                },
+            )
+            .unwrap(),
+        );
+        for len in [raw.len() - 1, raw.len() + 1] {
+            assert!(
+                Index::open_progressive(
+                    &data,
+                    identity,
+                    8,
+                    |_, _, _, _| panic!("relectura"),
+                    &|_, _, _, emit| {
+                        let _ = emit(&vec![0; len]);
+                        true
+                    }
+                )
+                .is_err()
+            );
+        }
     }
 }
 

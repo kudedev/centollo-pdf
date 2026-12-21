@@ -12,7 +12,13 @@
 //! # Ok::<(), centollo_pdf::Error>(())
 //! ```
 #![deny(unsafe_code)]
-#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
+#![cfg_attr(
+    not(all(feature = "mapped", any(target_os = "linux", target_os = "macos"))),
+    forbid(unsafe_code)
+)]
+
+#[cfg(all(target_os = "linux", feature = "mapped"))]
+mod linux;
 
 #[cfg(all(target_os = "macos", feature = "mapped"))]
 mod macos;

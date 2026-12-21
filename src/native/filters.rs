@@ -404,7 +404,7 @@ pub(super) fn window(
     }
 }
 // La expansión se descuenta del cupo de la vista, incluido el productor.
-// La reserva opcional cubre los dos búferes de 4 MiB por puesto, las
+// La reserva opcional cubre los dos búferes de hasta 4 MiB por puesto, las
 // ventanas de entrada y el historial de los bloques especulativos.
 pub(super) fn producers(
     d: &Dict,
@@ -426,7 +426,7 @@ pub(super) fn producers(
         && doc.0.options.surface_bytes >= SPACE
         && let Ok(space) = doc.reserve(SPACE)
     {
-        return ((workers - 10).min(8), space);
+        return ((workers - 10).min(7), space);
     }
     (1, None)
 }

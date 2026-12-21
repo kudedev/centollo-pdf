@@ -29,9 +29,15 @@ pub(super) fn preview(
         return None;
     }
     let overhead = tw * th * 4 + stride * 2 + (12 << 20);
-    let threads = workers
-        .min(24)
-        .min(opts.surface_bytes.saturating_sub(overhead) / (10 << 20));
+    // Para muchas franjas los segmentos se acortan. Reservar este
+    // reparto solo cuando la superficie cubre toda la cola acotada.
+    let available = opts.surface_bytes.saturating_sub(overhead);
+    let threads =
+        if expected >= 512 << 20 && available >= 232 << 20 && matches!(input, Input::Object(_)) {
+            workers.min(27)
+        } else {
+            workers.min(24).min(available / (10 << 20))
+        };
     if threads < 4 || encoded.len() > expected {
         return None;
     }

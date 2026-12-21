@@ -159,8 +159,11 @@ impl Draw<'_> {
         {
             return Ok(0);
         }
+        // El indicio solo determina el reparto. parse valida todos los
+        // operadores antes de permitir que el lote cambie el recorte.
+        let clips = bytes[..bytes.len().min(2048)].contains(&b'W');
         let threads = (self.canvas.workers() - 1)
-            .min(10)
+            .min(if clips { 12 } else { 10 })
             .min(bytes.len() / (48 << 10))
             .max(1);
         let Some(parts) = split(bytes, threads, start) else {

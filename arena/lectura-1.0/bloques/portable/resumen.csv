@@ -1,0 +1,4 @@
+version,abrir_s,dibujo_s,real_s,cpu_s,rss_mib,max_mib,fidelidad_pct,conformidad,interactividad_pct,min_ronda_s,max_ronda_s
+Release,0.641687,5.268026,6.1025,73.804,140.867,141.277,99.4062,33,90.5994,6.018,6.187
+ThinLTO,0.653621,5.161817,6.0105,73.012,141.3515,142.02,99.4062,33,91.6455,5.928,6.038
+ThinLTO + PGO,0.684621,5.267205,6.137,72.896,141.1465,141.531,99.4062,33,91.362,5.989,6.29

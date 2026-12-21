@@ -34,6 +34,7 @@ pub struct Part {
     history: Vec<u8>,
     len: usize,
     checksum: u32,
+    maximum: usize,
 }
 
 // Four 3-bit code lengths at a time. Zero is an unused symbol.
@@ -108,22 +109,44 @@ impl Part {
 
     fn decode(&mut self, data: &[u8], history: &[u8]) -> Option<usize> {
         let mut decoder = Decoder::raw(data, self.start, history)?;
-        let mut written = 0;
-        if self.end == data.len() * 8 {
-            let (n, last) = decoder.read(data, &mut self.bytes)?;
-            return (last && decoder.consumed + 4 == data.len()).then_some(n);
-        }
-        // Stop short of the desired bit so the next call can explicitly
-        // verify the block boundary, including non-byte-aligned boundaries.
-        let stop = self.end / 8 - 1;
+        let final_part = self.end == data.len() * 8;
+        let stop = if final_part {
+            data.len()
+        } else {
+            self.end / 8 - 1
+        };
         if decoder.consumed >= stop {
             return None;
         }
-        let (n, last) = decoder.read(&data[..stop], &mut self.bytes)?;
-        if last {
+        let mut written = 0;
+        loop {
+            let (n, last) = decoder.read(&data[..stop], &mut self.bytes[written..])?;
+            written += n;
+            if last {
+                return (final_part && decoder.consumed + 4 == data.len()).then_some(written);
+            }
+            if self.bytes.len() - written >= 512 || self.bytes.len() >= self.maximum {
+                break;
+            }
+            self.bytes
+                .resize((self.bytes.len() + 128 * KIB).min(self.maximum), 0);
+            if decoder.consumed == stop {
+                break;
+            }
+        }
+        if final_part {
             return None;
         }
-        written += n;
+        self.finish_block(data, decoder, written)
+    }
+    fn finish_block(
+        &mut self,
+        data: &[u8],
+        mut decoder: Decoder,
+        mut written: usize,
+    ) -> Option<usize> {
+        // A block boundary can fall between bytes. Verify the bit index
+        // explicitly after the final byte has become available.
         for _ in 0..4 {
             let (n, last) = decoder.pump(data, &mut self.bytes[written..], InflateFlush::Block)?;
             written += n;
@@ -454,9 +477,12 @@ fn decode_batches(
     let exact = kind == Stream::Exact;
     let small = dense || exact && expected <= 64 * MIB;
     let per_lane = if small { 2 * MIB } else { 24 * MIB };
+    let wide = exact && expected >= 512 * MIB && run.is_none() && threads >= 25;
     let lanes = threads
         .min(if dense {
             16
+        } else if wide {
+            26
         } else if run.is_none() {
             22
         } else {
@@ -464,12 +490,13 @@ fn decode_batches(
         })
         .min(expected.div_ceil(per_lane).max(4));
     // Scale down large image buffers as more lanes share the working
-    // set. Keep enough data per segment to stay within the 5120 limit.
+    // set. Bound the total number of speculative boundaries per stream.
+    let max_parts = if wide { 8192 } else { 5120 };
     let target = if small {
         TARGET / 4
     } else if exact && lanes > 12 {
-        (TARGET * 12 / lanes)
-            .max(expected.div_ceil(5120))
+        (TARGET * if wide { 11 } else { 12 } / lanes)
+            .max(expected.div_ceil(max_parts))
             .min(TARGET)
     } else {
         TARGET
@@ -494,19 +521,33 @@ fn decode_batches(
     } else if dense {
         data.len().div_ceil(320 * KIB)
     } else {
-        data.len().div_ceil(176 * KIB)
+        data.len().div_ceil(224 * KIB)
     };
-    if count > 5120 || (exact && data.len() / count < target / 8) {
+    if count > max_parts || (exact && data.len() / count < target / 8) {
         return None;
     }
     let mut parts = Vec::with_capacity(lanes);
     for _ in 0..lanes {
+        let span = 2 * target
+            + if wide {
+                512 * KIB
+            } else if exact && !small {
+                128 * KIB
+            } else {
+                0
+            };
         let buffer = |primary| {
-            let span = 2 * target + if exact && !small { 128 * KIB } else { 0 };
             let mut buf = Vec::new();
             buf.try_reserve_exact(span).ok()?;
             if primary {
-                buf.resize(span, 0);
+                buf.resize(
+                    if wide || kind == Stream::Content {
+                        target
+                    } else {
+                        span
+                    },
+                    0,
+                );
             }
             Some(buf)
         };
@@ -515,6 +556,7 @@ fn decode_batches(
             *x = i as u8;
         }
         parts.push(Part {
+            maximum: span,
             bytes: buffer(true)?,
             other: buffer(false)?,
             history,
@@ -600,6 +642,26 @@ fn decode_batches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grows_the_final_part_without_exceeding_the_limit() {
+        let raw: Vec<u8> = (0..360_001).map(|i| (i % 193) as u8).collect();
+        let mut buf = vec![0; zlib_rs::compress_bound(raw.len())];
+        let (encoded, _) = zlib_rs::compress_slice(&mut buf, &raw, Default::default());
+        let mut part = Part {
+            start: 16,
+            end: encoded.len() * 8,
+            bytes: vec![0; 32768],
+            maximum: raw.len() + 512,
+            ..Part::default()
+        };
+        assert_eq!(part.expand(encoded), Some(raw.len()));
+        assert_eq!(part.bytes[..raw.len()], raw);
+        part.bytes.truncate(32768);
+        part.maximum = raw.len() - 1;
+        assert_eq!(part.expand(encoded), None);
+        assert!(part.bytes.len() <= part.maximum);
+    }
 
     #[test]
     fn header_lookup_matches_individual_code_lengths() {

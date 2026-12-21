@@ -92,14 +92,14 @@ impl Canvas {
         let band = self.clip.1.clone();
         let pixels = &self.pixels;
         let rows = &mut Arc::make_mut(&mut self.clip.0)[..];
-        // El límite superior cambia cuando desaparece una fila. Resolver
-        // primero el borde superior y comunicar sus inicios al resto.
-        let mut starts = vec![usize::MAX; layers.len()];
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+        const BATCH: usize = 16;
+        type Starts = [usize; BATCH];
         let draw = |y: usize,
                     clip: &mut [Row],
                     sums: &mut [Ink],
-                    starts: &[usize],
-                    mut record: Option<&mut [usize]>| {
+                    prev: Option<Receiver<Starts>>,
+                    next_band: Option<SyncSender<Starts>>| {
             let origin = y * s;
             let mut spans: Vec<_> = clip
                 .iter()
@@ -112,118 +112,103 @@ impl Canvas {
             let mut low = band.start.max(origin);
             let mut high = band.end.min(origin + clip.len());
             let mut color = ink;
-            for (j, p) in layers.iter().enumerate() {
-                if low >= high {
-                    break;
+            // Una franja vacía nunca se vuelve a abrir. Por eso cada lote
+            // recibe un prefijo de inicios exactos y, a lo sumo, una cola
+            // pendiente que completa la siguiente franja aún visible.
+            for batch in layers.chunks(BATCH) {
+                let mut offsets = prev.as_ref().map_or([usize::MAX; BATCH], |rx| {
+                    rx.recv().expect("franja anterior")
+                });
+                let ready = offsets[batch.len() - 1] != usize::MAX;
+                if ready && let Some(tx) = &next_band {
+                    let _ = tx.send(offsets);
                 }
-                let first = if starts[j] != usize::MAX {
-                    starts[j]
-                } else if let Some(ref mut r) = record {
-                    r[j] = low;
-                    low
-                } else {
-                    unreachable!()
-                };
-                let active = &mut edge[..high - low];
-                // Ambas cadenas monótonas escriben en todas las subfilas
-                // entre sus extremos. Solo hay que limpiar la parte exterior.
-                let lo = first_sample(p.points[0][1] * s as f64).clamp(low, high);
-                let hi = first_sample(p.points[p.turn - 1][1] * s as f64).clamp(low, high);
-                active[..lo - low].fill([0.; 2]);
-                active[hi - low..].fill([0.; 2]);
-                p.edges(active, low, first, s);
-                let mut next = low;
-                let top = low;
-                for (i, (span, &[u, v])) in spans[low - origin..high - origin]
-                    .iter_mut()
-                    .zip(active.iter())
-                    .enumerate()
-                {
-                    let [a, b] = *span;
-                    if a >= b {
-                        continue;
+                for (p, start) in batch.iter().zip(&mut offsets) {
+                    if low >= high {
+                        break;
                     }
-                    let (lo, hi) = if u <= v { (u, v) } else { (v, u) };
-                    if lo <= a && hi >= b {
-                        next = top + i + 1;
-                        continue;
+                    if *start == usize::MAX {
+                        *start = low;
                     }
-                    let l = a.max(lo);
-                    let r = b.min(hi);
-                    *span = [l, r];
-                    let j = top + i;
-                    let start = (j - origin) / s * w;
-                    let acc = &mut sums[start..start + w];
-                    let bg = &pixels[j * w..(j + 1) * w];
-                    if l < r {
-                        next = j + 1;
-                        if l > a {
-                            expose(acc, bg, a, l, color, s)
+                    let first = *start;
+                    let active = &mut edge[..high - low];
+                    // Ambas cadenas monótonas escriben en todas las subfilas
+                    // entre sus extremos. Solo hay que limpiar la parte exterior.
+                    let lo = first_sample(p.points[0][1] * s as f64).clamp(low, high);
+                    let hi = first_sample(p.points[p.turn - 1][1] * s as f64).clamp(low, high);
+                    active[..lo - low].fill([0.; 2]);
+                    active[hi - low..].fill([0.; 2]);
+                    p.edges(active, low, first, s);
+                    let mut next = low;
+                    let top = low;
+                    for (i, (span, &[u, v])) in spans[low - origin..high - origin]
+                        .iter_mut()
+                        .zip(active.iter())
+                        .enumerate()
+                    {
+                        let [a, b] = *span;
+                        if a >= b {
+                            continue;
                         }
-                        if r < b {
-                            expose(acc, bg, r, b, color, s)
+                        let (lo, hi) = if u <= v { (u, v) } else { (v, u) };
+                        if lo <= a && hi >= b {
+                            next = top + i + 1;
+                            continue;
                         }
-                    } else {
-                        expose(acc, bg, a, b, color, s);
+                        let l = a.max(lo);
+                        let r = b.min(hi);
+                        *span = [l, r];
+                        let j = top + i;
+                        let start = (j - origin) / s * w;
+                        let acc = &mut sums[start..start + w];
+                        let bg = &pixels[j * w..(j + 1) * w];
+                        if l < r {
+                            next = j + 1;
+                            if l > a {
+                                expose(acc, bg, a, l, color, s)
+                            }
+                            if r < b {
+                                expose(acc, bg, r, b, color, s)
+                            }
+                        } else {
+                            expose(acc, bg, a, b, color, s);
+                        }
                     }
+                    high = next;
+                    while low < high && spans[low - origin][0] >= spans[low - origin][1] {
+                        low += 1;
+                    }
+                    color = p.ink;
                 }
-                high = next;
-                while low < high && spans[low - origin][0] >= spans[low - origin][1] {
-                    low += 1;
+                if !ready && let Some(tx) = &next_band {
+                    let _ = tx.send(offsets);
                 }
-                color = p.ink;
             }
             for (row, span) in clip.iter_mut().zip(spans) {
                 *row = Row::One(span);
             }
         };
-        let mut y = band.start / s;
+        let y = band.start / s;
         let end = band.end.div_ceil(s);
-        while y < end {
-            let b = (y + 6).min(end);
-            let from = y;
-            // Si esta franja se agota, la próxima completa los inicios
-            // que siguen sin conocerse. Los anteriores se conservan.
-            let mut recorded = vec![usize::MAX; layers.len()];
-            draw(
-                y,
-                &mut rows[y * s..b * s],
-                &mut self.integrated[y * w..b * w],
-                &starts,
-                Some(&mut recorded),
-            );
-            for (k, v) in recorded.into_iter().enumerate() {
-                if v != usize::MAX {
-                    starts[k] = v;
-                }
-            }
-            y = b;
-            if rows[from * s..b * s]
-                .iter()
-                .any(|r| matches!(r,Row::One([a,b]) if a<b))
-            {
-                break;
-            }
-        }
         if y < end {
-            let step = (end - y).div_ceil(self.threads.saturating_sub(1).clamp(1, 12));
+            let lanes = self.threads.clamp(1, 18);
+            let step = (end - y).div_ceil(lanes);
             std::thread::scope(|scope| {
                 let mut stripes = rows[y * s..end * s]
                     .chunks_mut(step * s)
                     .zip(self.integrated[y * w..end * w].chunks_mut(step * w));
                 let (r, t) = stripes.next().unwrap();
                 let draw = &draw;
-                let starts = &starts;
-                let mut jobs = Vec::new();
-                for (j, (r, t)) in stripes.enumerate() {
-                    jobs.push(scope.spawn(move || draw(y + (j + 1) * step, r, t, starts, None)));
+                let mut next = None;
+                // Conectar de abajo arriba. El hilo llamador produce los
+                // primeros límites. Cada canal retiene a lo sumo 16 lotes.
+                for (j, (rows, sums)) in stripes.enumerate().rev() {
+                    let (tx, rx) = sync_channel(16);
+                    let outbound = next;
+                    scope.spawn(move || draw(y + (j + 1) * step, rows, sums, Some(rx), outbound));
+                    next = Some(tx);
                 }
-                draw(y, r, t, starts, None);
-                for job in jobs {
-                    if let Err(e) = job.join() {
-                        std::panic::resume_unwind(e);
-                    }
-                }
+                draw(y, r, t, None, next);
             });
         }
         ink = layers.last().unwrap().ink;

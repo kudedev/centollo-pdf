@@ -190,7 +190,7 @@ impl Document {
         options: Options,
         allocation: Option<budget::Reservation>,
     ) -> Result<Self> {
-        let index = Index::open_with(
+        let index = Index::open_progressive(
             &bytes,
             filters::decode,
             options.objects,
@@ -225,6 +225,34 @@ impl Document {
                     }
                 }
                 filters::decode(d, src, limit)
+            },
+            &|_dict, _range, _size, _emit| {
+                #[cfg(feature = "flate")]
+                if _size >= 16 << 20
+                    && _size <= options.surface_bytes / 2
+                    && options.threads >= 8
+                    && filters::flate_only(_dict)
+                    && _dict.opt("F").is_none()
+                {
+                    let quota = crate::workers::Workers::reserve(
+                        options.threads.min(options.surface_bytes / (6 << 20)),
+                    );
+                    let start = _range.start;
+                    return scan_inflate::pipeline_at(
+                        &bytes[_range],
+                        _size,
+                        quota.0,
+                        &|offset, buf| bytes.read_exact_at(buf, (start + offset) as u64).ok(),
+                        |_, parts| {
+                            for part in parts {
+                                _emit(part.bytes()).ok()?;
+                            }
+                            Some(())
+                        },
+                    )
+                    .is_some();
+                }
+                false
             },
         )?;
         let root = index.get(&bytes, index.root)?;

@@ -1,5 +1,68 @@
 # Centollo PDF 1.0.0 en Linux
 
+## Apertura, descompresión y recortes por franjas
+
+[Resumen](lectura-1.0/bloques/resumen.csv) · [Sesiones](lectura-1.0/bloques/sesiones.csv) · [Apertura y zoom](lectura-1.0/bloques/latencias.csv) · [Cambios de dibujo](lectura-1.0/bloques/cambios.csv) · [Tandas](lectura-1.0/bloques/tandas.csv) · [Controles](lectura-1.0/bloques/funciones.csv) · [Huellas](lectura-1.0/bloques/huellas.txt)
+
+En el i9-14900K, las seis tandas de la compilación local con PGO, ThinLTO y CPU nativa tardaron entre **5,694 y 5,955 s**. La suma de medianas del proceso fue de **5,8285 s**. La compilación habitual pasó de 6,6085 a 6,1540 s (−6,88 %). Mejoró en 9 de las 15 sesiones por tiempo total y en 7 por dibujo. La apertura aporta 366 ms del ahorro global.
+
+| Medida | Commit `674fd94` | Portátil | Local para i9-14900K |
+| --- | ---: | ---: | ---: |
+| Proceso completo | 6,6085 s | 6,1540 s | 5,8285 s |
+| Apertura | 1,0576 s | 0,6914 s | 0,6463 s |
+| Dibujo | 5,3742 s | 5,2687 s | 4,9936 s |
+| CPU | 72,938 s | 74,050 s | 72,342 s |
+| Máximo RSS | 147,18 MiB | 141,55 MiB | 141,61 MiB |
+| Fidelidad de ocho referencias | 99,4062 % | 99,4062 % | 99,4062 % |
+| Conformidad | 33/33 | 33/33 | 33/33 |
+| Desplazamiento | 2,715 ms | 2,725 ms | 2,475 ms |
+| Zoom a 4.000 px | 19,875 ms | 17,290 ms | 16,855 ms |
+| Interactividad | 90,16 % | 91,13 % | 92,56 % |
+
+### Dónde cambia el tiempo
+
+- **Gigapixel.** La copia directa a la instantánea sellada de Linux reduce la apertura de 557,15 a 265,09 ms. Con más segmentos en paralelo y búferes de salida que crecen según la demanda, el dibujo baja de 1,531 a 1,447 s. El proceso pasa de 2,195 a 1,839 s. La copia densa sigue ocupando unos 2,5 GiB adicionales en el sistema, fuera del RSS medido.
+- **Cebolla.** Las franjas se comunican los límites de recorte en lotes de 16 capas. Cada franja empieza a trabajar al recibir el primer lote. El dibujo baja de 549,44 a 452,24 ms (−17,69 %). La CPU sube un 8,89 %.
+- **Abismo.** El RSS mediano baja de 114,38 a 101,23 MiB y la CPU de 3,269 a 3,210 s. El dibujo pasa de 679,43 a 668,20 ms. Con la apertura incluida, el proceso pasa de 722,0 a 731,5 ms.
+- **Infinito.** El lector convierte las filas del índice según llegan. En la primera página el RSS mediano baja de 83,64 a 59,23 MiB. Mejoran los tres tiempos de proceso. Los tres tiempos de dibujo empeoran, incluido el recorrido del árbol.
+
+El control de regresiones registra [diez avisos por encima del 5 %](lectura-1.0/bloques/alertas.txt) al comparar la versión portátil con la inicial. Los de tiempo total corresponden a Malla, Babel y Oráculo. Las alertas de CPU se refieren a Fractal y Cebolla. Se mantienen los cinco avisos de dibujo de Babel, Oráculo y las tres sesiones de Infinito.
+
+### Fidelidad, zoom y límites
+
+Las 15 imágenes y las salidas de navegación coinciden entre los tres binarios. La [segunda semilla](lectura-1.0/bloques/semilla.csv) también conserva los píxeles de las 15 sesiones entre el commit anterior y el perfil portátil. En [48 pares alternados por resolución](lectura-1.0/bloques/zoom.csv), el zoom a 1.000 px baja de 5,542 a 5,356 ms y a 4.000 px de 18,344 a 18,042 ms. En las cuatro pasadas de 1.000 páginas se repitieron exactamente las 1.000 imágenes. En las páginas 2 a 1.000, la mediana conjunta por versión pasa de 2,681 a 2,709 ms y el percentil 95 de 3,105 a 3,670 ms.
+
+Con diez CPU, las altas de hilos pasan de [2.283](lectura-1.0/bloques/trazas-antes.csv) a [2.006](lectura-1.0/bloques/trazas.csv). Con 32 CPU pasan de [4.263](lectura-1.0/bloques/trazas-32-antes.csv) a [4.272](lectura-1.0/bloques/trazas-32.csv). En los dos casos las salidas coinciden con las altas y el pico simultáneo se mantiene dentro del límite en las 15 sesiones. Las trazas y el [muestreo](lectura-1.0/bloques/workers.csv) se tomaron aparte.
+
+### Método
+
+Linux x86-64, Intel Core i9-14900K, 32 CPU lógicas, Rust 1.97.0 y PDF Arena `e1f43df`, 21 de diciembre de 2026. El perfil portátil usa el modo release habitual. Las columnas `v2`, `base` y `nuevo` de la primera comparación corresponden al commit `674fd94`, al candidato portátil y al compilado para este procesador. Se ejecutaron los seis órdenes posibles. El tiempo total suma las medianas de cada sesión. El máximo RSS es el pico de las 90 sesiones de cada binario. El entrenamiento PGO utilizó la semilla `612009284` con Gigapixel a 12.000 × 12.000. La evaluación utilizó `836952754` y el documento completo. Los 46 PDF y las ocho referencias tienen las mismas huellas que en la ronda anterior. El perfil local requiere las instrucciones del procesador de compilación.
+
+### Compilación con instrucciones estándar de x86-64
+
+[Resumen de compilación](lectura-1.0/bloques/portable/resumen.csv) · [Tandas](lectura-1.0/bloques/portable/tandas.csv) · [Sesiones](lectura-1.0/bloques/portable/sesiones.csv) · [Huellas](lectura-1.0/bloques/portable/huellas.txt)
+
+En una segunda serie de 270 ejecuciones se comparó el mismo código con tres configuraciones sin especializarlo para el i9. Cada fila suma las medianas de las 15 sesiones. Se alternaron los seis órdenes, con la misma semilla de evaluación y el mismo perfil de entrenamiento para PGO.
+
+| Perfil | Proceso | Dibujo | Pico RSS | Tandas por debajo de 6 s |
+| --- | ---: | ---: | ---: | ---: |
+| Release habitual (`v2`) | 6,1025 s | 5,2680 s | 141,28 MiB | 0/6 |
+| ThinLTO y una unidad de generación de código (`base`) | 6,0105 s | 5,1618 s | 142,02 MiB | 3/6 |
+| ThinLTO y una unidad con PGO (`nuevo`) | 6,1370 s | 5,2672 s | 141,53 MiB | 1/6 |
+
+ThinLTO sin PGO ahorró 92 ms frente a la compilación habitual en esta serie. Las tres configuraciones conservaron la fidelidad y la conformidad. Se mantiene la configuración predeterminada. El resultado de 5,8285 s corresponde exclusivamente al binario local de la primera serie.
+
+### Pares de control
+
+En [130 parejas adicionales](lectura-1.0/bloques/pares.csv) se alternó el orden de los binarios del commit anterior y del candidato portátil. Se comprobaron los píxeles de las 260 salidas. Se usaron 30 pares para Babel y Oráculo y diez para cada una de las otras siete sesiones. El cronómetro de proceso incluye el arranque y la salida del ejecutable. Estas pruebas sirven para contrastar los avisos de Arena y se presentan por separado.
+
+- Malla repite la regresión de proceso, de 331,11 a 359,85 ms (+8,68 %). El dibujo pasa de 296,30 a 330,20 ms y la CPU de 2,872 a 3,390 s.
+- En Babel el proceso pasa de 42,22 a 44,28 ms (+4,89 %) y en Oráculo de 103,42 a 105,90 ms (+2,40 %). En ambos casos la diferencia queda por debajo del umbral del 5 % en esta repetición.
+- Cebolla conserva la mejora en tiempo de proceso (547,73 a 466,46 ms) con más CPU. En Abismo se repite el ahorro de memoria. El tiempo de proceso aumenta un 0,78 %.
+- Las tres páginas de Infinito mejoran en proceso. El dibujo de la página 982.335 sigue por encima del umbral (+5,55 %). El aumento de CPU de Fractal queda en el 0,36 %.
+
+Se conservan los diez avisos originales para poder contrastarlos con otras máquinas y compilaciones.
+
 ## Reutilización de hilos y descompresión de contenido
 
 [Resumen](lectura-1.0/hilos/resumen.csv) · [Sesiones](lectura-1.0/hilos/sesiones.csv) · [Cambios de dibujo](lectura-1.0/hilos/cambios.csv) · [Latencias](lectura-1.0/hilos/latencias.csv) · [Tandas](lectura-1.0/hilos/tandas.csv) · [Huellas](lectura-1.0/hilos/huellas.txt) · [Funciones](lectura-1.0/hilos/funciones.csv)

@@ -124,10 +124,11 @@ fn sealed_map(source: &File, size: u64, threads: usize) -> io::Result<(memmap2::
     )?);
     // Lectura posicional sobre descriptores privados. Cada tarea tiene una
     // zona de destino disjunta. El sello solo se aplica al terminar todas.
-    let quota = crate::workers::Workers::reserve(threads.min(8));
-    let threads = quota.0;
-    let tasks = threads.min(8).min(size.div_ceil(32 << 20) as usize).max(1);
+    let tasks = threads.min(16).min(size.div_ceil(8 << 20) as usize);
+    let quota = crate::workers::Workers::reserve(tasks);
+    let tasks = quota.0;
     copy.set_len(size)?;
+    fcntl_add_seals(&copy, SealFlags::SHRINK | SealFlags::GROW)?;
     use std::os::unix::fs::MetadataExt;
     let sparse = source.metadata()?.blocks().saturating_mul(512) < size;
     std::thread::scope(|scope| -> io::Result<()> {
@@ -148,10 +149,7 @@ fn sealed_map(source: &File, size: u64, threads: usize) -> io::Result<(memmap2::
         }
         Ok(())
     })?;
-    fcntl_add_seals(
-        &copy,
-        SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
-    )?;
+    fcntl_add_seals(&copy, SealFlags::WRITE | SealFlags::SEAL)?;
     memmap2::Mmap::map_if_safe(&copy)
         .map(|view| (view, copy))
         .map_err(io::Error::other)
@@ -191,6 +189,12 @@ fn copy_extent(
 #[cfg(all(feature = "mapped", target_os = "linux"))]
 fn copy_range(source: &File, copy: &File, mut offset: u64, end: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
+    // Las escrituras sobre un mismo memfd pueden serializarse. En tramos
+    // grandes leemos directamente a ventanas disjuntas de la copia.
+    // Una lectura parcial fallida se sobrescribe desde el principio.
+    if end - offset >= 1 << 20 && crate::linux::direct(source, copy, offset, end).is_ok() {
+        return Ok(());
+    }
     let mut dest = offset;
     while offset < end {
         let n = (end - offset).min(16 << 20) as usize;
