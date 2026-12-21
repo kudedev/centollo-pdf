@@ -1,0 +1,11 @@
+pdf,pagina,inicios,fin,maximo,cpus
+jpg_420,1,0,0,1,1
+jpg_444,1,0,0,1,1
+jpg_gray,1,0,0,1,1
+jpg_prog,1,0,0,1,1
+jpx_gray,1,0,0,1,1
+jpx_lossy,1,0,0,1,1
+jpx_raw,1,0,0,1,1
+jpx_rgb,1,0,0,1,1
+jpx_small,1,0,0,1,1
+jpx_tiles,1,0,0,1,1

@@ -1,11 +1,13 @@
 //! Speculative DEFLATE decoding of large, single zlib streams.
 //!
 //! A candidate can never establish a boundary by itself. Each preceding
-//! decoder must reach that exact bit at the end of a block. Decode the
-//! same stream with two synthetic histories. A literal produces equal bytes
-//! in both passes. A backreference to the history produces a unique pair of
-//! unequal bytes. Resolve the last window in order, then all other bytes in
-//! parallel. Fallback to the normal decoder on any mismatch.
+//! decoder must reach that exact bit at the end of a block.
+//! Represent literals and history references directly for internal dynamic
+//! blocks. Otherwise decode with two synthetic histories. A literal then
+//! produces equal bytes and a reference produces a unique pair of unequal
+//! bytes. Resolve the last window in order, then all other bytes in parallel.
+//! Fall back to the normal decoder on any mismatch.
+mod symbols;
 use super::{Decoder, InflateFlush, adler32, adler32_combine};
 
 const WINDOW: usize = 32768;
@@ -28,11 +30,15 @@ const HISTORY: &[u8; WINDOW] = &[0; WINDOW];
 pub struct Part {
     bytes: Vec<u8>,
     other: Vec<u8>,
+    window: Vec<u8>,
     start: usize,
     end: usize,
     history: Vec<u8>,
     len: usize,
     checksum: u32,
+    symbolic: bool,
+    symbol_limit: usize,
+    maximum: usize,
 }
 
 // Four 3-bit code lengths at a time. Zero is an unused symbol.
@@ -107,22 +113,44 @@ impl Part {
 
     fn decode(&mut self, data: &[u8], history: &[u8]) -> Option<usize> {
         let mut decoder = Decoder::raw(data, self.start, history)?;
-        let mut written = 0;
-        if self.end == data.len() * 8 {
-            let (n, last) = decoder.read(data, &mut self.bytes)?;
-            return (last && decoder.consumed + 4 == data.len()).then_some(n);
-        }
-        // Stop short of the desired bit so the next call can explicitly
-        // verify the block boundary, including non-byte-aligned boundaries.
-        let stop = self.end / 8 - 1;
+        let final_part = self.end == data.len() * 8;
+        let stop = if final_part {
+            data.len()
+        } else {
+            self.end / 8 - 1
+        };
         if decoder.consumed >= stop {
             return None;
         }
-        let (n, last) = decoder.read(&data[..stop], &mut self.bytes)?;
-        if last {
+        let mut written = 0;
+        loop {
+            let (n, last) = decoder.read(&data[..stop], &mut self.bytes[written..])?;
+            written += n;
+            if last {
+                return (final_part && decoder.consumed + 4 == data.len()).then_some(written);
+            }
+            if self.bytes.len() - written >= 512 || self.bytes.len() >= self.maximum {
+                break;
+            }
+            self.bytes
+                .resize((self.bytes.len() + 128 * KIB).min(self.maximum), 0);
+            if decoder.consumed == stop {
+                break;
+            }
+        }
+        if final_part {
             return None;
         }
-        written += n;
+        self.finish_block(data, decoder, written)
+    }
+    fn finish_block(
+        &mut self,
+        data: &[u8],
+        mut decoder: Decoder,
+        mut written: usize,
+    ) -> Option<usize> {
+        // A block boundary can fall between bytes. Verify the bit index
+        // explicitly after the final byte has become available.
         for _ in 0..4 {
             let (n, last) = decoder.pump(data, &mut self.bytes[written..], InflateFlush::Block)?;
             written += n;
@@ -137,15 +165,104 @@ impl Part {
         None
     }
 
+    fn expand_range(
+        &mut self,
+        data: &[u8],
+        range: std::ops::Range<usize>,
+        read: Option<ReadAt<'_>>,
+        window: &mut Vec<u8>,
+        limit: usize,
+    ) -> Option<usize> {
+        // Keep bit 16 reserved for the first block after rebasing.
+        let origin = if read.is_some() {
+            range.start.saturating_sub(4)
+        } else {
+            0
+        };
+        let boundary = |bytes: &[u8], pos: usize| {
+            if pos == 0 {
+                Some(16)
+            } else if pos == data.len() {
+                Some(bytes.len() * 8)
+            } else {
+                locate(bytes, pos.checked_sub(origin)?)
+            }
+        };
+        let mut available = 0;
+        // Only extend the overlap to the whole search distance if the
+        // ordinary lookahead does not suffice for the trial decoder.
+        for search in [32768, 131072] {
+            let bytes = if let Some(load) = read {
+                let end = range.end.saturating_add(search + 16384).min(data.len());
+                let len = end.checked_sub(origin)?;
+                if len > limit || len == available {
+                    return None;
+                }
+                window
+                    .try_reserve_exact(len.saturating_sub(window.len()))
+                    .ok()?;
+                window.resize(len, 0);
+                load(origin + available, &mut window[available..])?;
+                available = len;
+                window.as_slice()
+            } else {
+                data
+            };
+            self.start = boundary(bytes, range.start)?;
+            let Some(bit) = boundary(bytes, range.end) else {
+                if read.is_some() {
+                    continue;
+                }
+                return None;
+            };
+            if read.is_some()
+                && origin + available < data.len()
+                && bit / 8 >= range.end - origin + search
+            {
+                continue;
+            }
+            self.end = bit;
+            if self.start >= self.end {
+                return None;
+            }
+            let n = self.expand(bytes)?;
+            self.start += origin * 8;
+            self.end += origin * 8;
+            return Some(n);
+        }
+        None
+    }
+
     fn expand(&mut self, data: &[u8]) -> Option<usize> {
+        self.symbolic = false;
         if self.start == 16 {
             return self.decode(data, &[]);
+        }
+        if self.symbol_limit > 0 && self.end / 8 + 8 <= data.len() {
+            if self.bytes.len() < self.symbol_limit {
+                self.bytes.resize(self.symbol_limit, 0);
+            }
+            if let Some(count) = symbols::expand(
+                data,
+                self.start,
+                self.end,
+                &mut self.bytes[..self.symbol_limit],
+            ) {
+                self.symbolic = true;
+                return Some(count);
+            }
         }
         let mut history = [0; WINDOW];
         for (i, p) in history.iter_mut().enumerate() {
             *p = i as u8;
         }
         let count = self.decode(data, &history)?;
+        // Both histories produce exactly the same number of symbols.
+        // Leave enough slack for the decoder to finish the boundary read.
+        let need = (count + 512).min(self.bytes.len());
+        if self.other.len() < need {
+            self.other.resize(need, 0);
+        }
         std::mem::swap(&mut self.bytes, &mut self.other);
         for (i, p) in history.iter_mut().enumerate() {
             *p = 1 + (i >> 8) as u8;
@@ -155,8 +272,14 @@ impl Part {
         std::mem::swap(&mut self.bytes, &mut self.other);
         (count == second).then_some(count)
     }
-    fn repair(&mut self) {
-        if self.start != 16 {
+    pub(super) fn repair(&mut self) {
+        if self.symbolic {
+            symbols::pack(
+                &mut self.bytes,
+                self.len,
+                self.history.as_slice().try_into().unwrap(),
+            );
+        } else if self.start != 16 {
             patch(
                 &mut self.bytes[..self.len - WINDOW],
                 &self.other[..self.len - WINDOW],
@@ -190,7 +313,15 @@ pub fn parallel(
     run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
     mut consume: impl FnMut(usize, &[Part]) -> Option<()>,
 ) -> Option<Vec<(usize, Decoder)>> {
-    decode_batches(data, expected, true, threads, run, &mut consume)
+    decode_batches(
+        data,
+        expected,
+        Stream::Exact,
+        threads,
+        None,
+        Some(&run),
+        &mut consume,
+    )
 }
 
 /// Decode a large content stream with unknown uncompressed length. The
@@ -210,16 +341,24 @@ pub fn append_stream(
     // Cover the full fivefold estimate even at the 128 MiB input cap.
     let limit = estimate.max(512 * MIB);
     output.try_reserve_exact(estimate).ok()?;
-    let result = decode_batches(data, estimate, false, threads, run, |_, parts| {
-        for p in parts {
-            if output.len() - saved + p.len > limit {
-                return None;
+    let result = decode_batches(
+        data,
+        estimate,
+        Stream::Content,
+        threads,
+        None,
+        Some(&run),
+        |_, parts| {
+            for p in parts {
+                if output.len() - saved + p.len > limit {
+                    return None;
+                }
+                output.try_reserve(p.len).ok()?;
+                output.extend_from_slice(p.bytes());
             }
-            output.try_reserve(p.len).ok()?;
-            output.extend_from_slice(p.bytes());
-        }
-        Some(())
-    });
+            Some(())
+        },
+    );
     if result.is_none() {
         output.truncate(saved);
         output.shrink_to_fit();
@@ -227,21 +366,167 @@ pub fn append_stream(
     result.map(|_| ())
 }
 
+type ReadAt<'a> = &'a (dyn Fn(usize, &mut [u8]) -> Option<()> + Sync);
+
+/// Decode the same immutable stream via positional reads for the working
+/// set. Only the header, trailer and checkpoint bytes touch the mapping.
+/// Each lane reads its own span of the same snapshot, possibly concurrently.
+/// Ranges can overlap in the lookahead needed to verify a block boundary.
+/// As in parallel(), the caller must discard tentative output on failure.
+pub fn parallel_at(
+    data: &[u8],
+    expected: usize,
+    threads: usize,
+    read_at: ReadAt<'_>,
+    run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
+    consume: impl FnMut(usize, &[Part]) -> Option<()>,
+) -> Option<Vec<(usize, Decoder)>> {
+    decode_batches(
+        data,
+        expected,
+        Stream::Exact,
+        threads,
+        Some(read_at),
+        Some(&run),
+        consume,
+    )
+}
+
+/// Read a dense Flate stream of unknown decoded length from an immutable
+/// snapshot. No output escapes if the size, boundaries or trailer fail.
+pub fn dense_at(
+    data: &[u8],
+    limit: usize,
+    threads: usize,
+    read_at: ReadAt<'_>,
+    run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
+) -> Option<Vec<u8>> {
+    if !(16 * MIB..=128 * MIB).contains(&data.len()) || threads < 4 {
+        return None;
+    }
+    let estimate = (data.len() + data.len() / 4).min(limit);
+    let mut output = Vec::new();
+    output.try_reserve_exact(estimate).ok()?;
+    decode_batches(
+        data,
+        estimate,
+        Stream::Dense,
+        threads,
+        Some(read_at),
+        if threads >= 8 { None } else { Some(&run) },
+        |_, parts| {
+            for p in parts {
+                let end = output.len().checked_add(p.len)?;
+                if end > limit {
+                    return None;
+                }
+                if end > output.capacity() {
+                    let cap = end.max(output.capacity().saturating_mul(2)).min(limit);
+                    output.try_reserve_exact(cap - output.len()).ok()?;
+                }
+                output.extend_from_slice(p.bytes());
+            }
+            Some(())
+        },
+    )?;
+    Some(output)
+}
+
+/// As in parallel_at, but uses its own scoped workers (including the
+/// caller in the thread budget). Output is provisional until the trailer
+/// passes. Consume one part at a time without spawning further workers.
+pub fn pipeline_at(
+    data: &[u8],
+    expected: usize,
+    threads: usize,
+    read_at: ReadAt<'_>,
+    consume: impl FnMut(usize, &[Part]) -> Option<()>,
+) -> Option<Vec<(usize, Decoder)>> {
+    decode_batches(
+        data,
+        expected,
+        Stream::Exact,
+        threads,
+        Some(read_at),
+        None,
+        consume,
+    )
+}
+
+/// Stream a large content object whose decoded length is not known.
+/// A callback sees only contiguous blocks connected to the initial zlib
+/// header. As with streaming inflate, the trailer is checked at the end.
+/// On failure discard tentative output or validate the immutable input
+/// with the serial decoder before publishing any result.
+pub fn content_at(
+    data: &[u8],
+    threads: usize,
+    read_at: ReadAt<'_>,
+    consume: impl FnMut(usize, &[Part]) -> Option<()>,
+) -> Option<()> {
+    if !(16 * MIB..=128 * MIB).contains(&data.len()) {
+        return None;
+    }
+    decode_batches(
+        data,
+        data.len() * 5,
+        Stream::Content,
+        threads.min(8),
+        Some(read_at),
+        None,
+        consume,
+    )
+    .map(|_| ())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stream {
+    Exact,
+    Dense,
+    Content,
+}
+
+type Runner<'a> = &'a dyn Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync));
 fn decode_batches(
     data: &[u8],
     expected: usize,
-    exact: bool,
+    kind: Stream,
     threads: usize,
-    run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
+    read_at: Option<ReadAt<'_>>,
+    run: Option<Runner<'_>>,
     mut consume: impl FnMut(usize, &[Part]) -> Option<()>,
 ) -> Option<Vec<(usize, Decoder)>> {
     // Short, size-checked streams (e.g. dense cross-reference tables)
     // need finer partitions to use the pool without image-sized buffers.
-    let small = exact && expected <= 64 * MIB;
-    let target = if small { TARGET / 4 } else { TARGET };
+    let dense = kind == Stream::Dense;
+    let exact = kind == Stream::Exact;
+    let small = dense || exact && expected <= 64 * MIB;
     let per_lane = if small { 2 * MIB } else { 24 * MIB };
-    let lanes = threads.min(24).min(expected.div_ceil(per_lane).max(4));
-    // The second pass and history repair cost more than serial decoding on
+    let wide = exact && expected >= 512 * MIB && run.is_none() && threads >= 25;
+    let lanes = threads
+        .min(if dense {
+            16
+        } else if wide {
+            27
+        } else if run.is_none() {
+            22
+        } else {
+            21
+        })
+        .min(expected.div_ceil(per_lane).max(4));
+    // Scale down large image buffers as more lanes share the working
+    // set. Bound the total number of speculative boundaries per stream.
+    let max_parts = if wide { 8192 } else { 5120 };
+    let target = if small {
+        TARGET / 4
+    } else if exact && lanes > 12 {
+        (TARGET * if wide { 11 } else { 12 } / lanes)
+            .max(expected.div_ceil(max_parts))
+            .min(TARGET)
+    } else {
+        TARGET
+    };
+    // Parallel scheduling and history repair cost more than serial decoding on
     // small pools. Keep the serial pipeline there.
     if lanes < 4
         || expected < 32 * target
@@ -258,18 +543,37 @@ fn decode_batches(
     // geometry. Use smaller compressed spans to handle varying ratios.
     let count = if exact {
         expected.div_ceil(target)
+    } else if dense {
+        data.len().div_ceil(320 * KIB)
     } else {
-        data.len().div_ceil(176 * KIB)
+        data.len().div_ceil(224 * KIB)
     };
-    if count > 4096 || (exact && data.len() / count < target / 8) {
+    if count > max_parts || (exact && data.len() / count < target / 8) {
         return None;
     }
     let mut parts = Vec::with_capacity(lanes);
     for _ in 0..lanes {
-        let buffer = || {
+        let span = 2 * target
+            + if wide {
+                512 * KIB
+            } else if exact && !small {
+                128 * KIB
+            } else {
+                0
+            };
+        let buffer = |primary| {
             let mut buf = Vec::new();
-            buf.try_reserve_exact(2 * target).ok()?;
-            buf.resize(2 * target, 0);
+            buf.try_reserve_exact(span).ok()?;
+            if primary {
+                buf.resize(
+                    if wide || kind == Stream::Content {
+                        target
+                    } else {
+                        span
+                    },
+                    0,
+                );
+            }
             Some(buf)
         };
         let mut history = vec![0; 65536];
@@ -277,54 +581,71 @@ fn decode_batches(
             *x = i as u8;
         }
         parts.push(Part {
-            bytes: buffer()?,
-            other: buffer()?,
+            maximum: span,
+            // A symbolic byte occupies two bytes and also needs a window.
+            // Avoid re-decoding compact cross-reference tables, and limit
+            // the working set when the content length is unknown.
+            symbol_limit: if exact && small {
+                0
+            } else if kind == Stream::Content {
+                3 * MIB
+            } else {
+                span
+            },
+            bytes: buffer(true)?,
+            other: buffer(false)?,
             history,
             ..Default::default()
         });
     }
     let mut prev = vec![0; WINDOW];
-    let mut bit = 16;
+    let mut bit = 16usize;
     let mut done = 0usize;
     let mut checksum = 1;
     let interval = (32 * MIB).max(expected.div_ceil(192));
     let mut next = interval;
     let mut points = Vec::new();
-    for first in (0..count).step_by(lanes) {
-        let n = lanes.min(count - first);
-        let batch = &mut parts[..n];
-        run(batch, &|i, p| {
-            let index = first + i + 1;
-            p.end = if index == count {
-                data.len() * 8
-            } else {
-                let target = (data.len() as u64 * index as u64 / count as u64) as usize;
-                locate(data, target).unwrap_or(0)
-            };
-        });
-        for part in batch.iter_mut() {
-            if part.end <= bit {
-                return None;
-            }
-            part.start = bit;
-            bit = part.end;
+    let offset = |index: usize| (data.len() as u64 * index as u64 / count as u64) as usize;
+    let expand = |at: usize, p: &mut Part| {
+        let mut window = std::mem::take(&mut p.window);
+        p.len = p
+            .expand_range(
+                data,
+                offset(at)..offset(at + 1),
+                read_at,
+                &mut window,
+                (64 << 20) / lanes,
+            )
+            .unwrap_or(0);
+        p.window = window;
+    };
+    // These two operations are ordered in both scheduling strategies.
+    let mut connect = |part: &mut Part| {
+        if part.len < WINDOW || bit != part.start {
+            return None;
         }
-        run(batch, &|_, p| p.len = p.expand(data).unwrap_or(0));
-        for part in batch.iter_mut() {
-            if part.len < WINDOW {
-                return None;
-            }
-            part.history[256..256 + WINDOW].copy_from_slice(&prev);
-            if part.start != 16 {
-                patch(
-                    &mut part.bytes[part.len - WINDOW..part.len],
-                    &part.other[part.len - WINDOW..part.len],
-                    &part.history,
-                );
-            }
-            prev.copy_from_slice(&part.bytes[part.len - WINDOW..part.len]);
+        bit = part.end;
+        part.history[256..256 + WINDOW].copy_from_slice(&prev);
+        if part.symbolic {
+            symbols::resolve(
+                &part.bytes[part.len * 2..(part.len + WINDOW) * 2],
+                part.history.as_slice().try_into().unwrap(),
+                &mut prev,
+            );
+            return Some(());
         }
-        run(batch, &|_, p| p.repair());
+        if part.start != 16 {
+            patch(
+                &mut part.bytes[part.len - WINDOW..part.len],
+                &part.other[part.len - WINDOW..part.len],
+                &part.history,
+            );
+        }
+        prev.copy_from_slice(&part.bytes[part.len - WINDOW..part.len]);
+
+        Some(())
+    };
+    let mut emit = |batch: &[Part]| {
         let base = done;
         for part in batch.iter() {
             let end = done.checked_add(part.len)?;
@@ -341,7 +662,21 @@ fn decode_batches(
             }
             done = end;
         }
-        consume(base, batch)?;
+
+        consume(base, batch)
+    };
+    if let Some(run) = run {
+        for first in (0..count).step_by(lanes) {
+            let batch = &mut parts[..lanes.min(count - first)];
+            run(batch, &|i, p| expand(first + i, p));
+            for p in batch.iter_mut() {
+                connect(p)?;
+            }
+            run(batch, &|_, p| p.repair());
+            emit(batch)?;
+        }
+    } else {
+        super::pipeline::run(parts, count, threads, expand, connect, emit)?;
     }
     ((!exact || done == expected) && checksum.to_be_bytes() == data[data.len() - 4..])
         .then_some(points)
@@ -350,6 +685,26 @@ fn decode_batches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grows_the_final_part_without_exceeding_the_limit() {
+        let raw: Vec<u8> = (0..360_001).map(|i| (i % 193) as u8).collect();
+        let mut buf = vec![0; zlib_rs::compress_bound(raw.len())];
+        let (encoded, _) = zlib_rs::compress_slice(&mut buf, &raw, Default::default());
+        let mut part = Part {
+            start: 16,
+            end: encoded.len() * 8,
+            bytes: vec![0; 32768],
+            maximum: raw.len() + 512,
+            ..Part::default()
+        };
+        assert_eq!(part.expand(encoded), Some(raw.len()));
+        assert_eq!(part.bytes[..raw.len()], raw);
+        part.bytes.truncate(32768);
+        part.maximum = raw.len() - 1;
+        assert_eq!(part.expand(encoded), None);
+        assert!(part.bytes.len() <= part.maximum);
+    }
 
     #[test]
     fn header_lookup_matches_individual_code_lengths() {
@@ -402,10 +757,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "66 MiB is too large for Miri; this module has no unsafe code"
-    )]
+    #[cfg_attr(miri, ignore = "66 MiB is too large for Miri")]
     fn resolves_history_across_batches_and_validates_the_trailer() {
         // Mix new literals and repeated strips. Copies cross block boundaries
         // and the unaligned final strip exercises both tails of patch().
@@ -449,6 +801,104 @@ mod tests {
         .expect("expected usable dynamic block boundaries");
         assert_eq!(done, input.len());
         assert!(!points.is_empty());
+        let spans = std::sync::Mutex::new(Vec::new());
+        let other = parallel_at(
+            encoded,
+            input.len(),
+            4,
+            &|offset, dst| {
+                spans.lock().unwrap().push((offset, offset + dst.len()));
+                dst.copy_from_slice(&encoded[offset..offset + dst.len()]);
+                Some(())
+            },
+            |parts, job| {
+                std::thread::scope(|scope| {
+                    for (i, p) in parts.iter_mut().enumerate() {
+                        scope.spawn(move || job(i, p));
+                    }
+                })
+            },
+            |mut start, parts| {
+                for part in parts {
+                    assert!(part.bytes() == &input[start..start + part.len]);
+                    start += part.len;
+                }
+                Some(())
+            },
+        )
+        .expect("windowed stream");
+        let mut spans = spans.into_inner().unwrap();
+        spans.sort_unstable();
+        assert!(spans.len() > 1);
+        let mut covered = 0;
+        for (start, end) in spans {
+            assert!(start <= covered && end > start);
+            covered = covered.max(end);
+        }
+        assert_eq!(covered, encoded.len());
+        assert!(
+            parallel_at(
+                encoded,
+                input.len(),
+                4,
+                &|_, _| None,
+                serial,
+                |_, _| panic!("missing read")
+            )
+            .is_none()
+        );
+        assert_eq!(other.len(), points.len());
+        let read = |offset: usize, dst: &mut [u8]| {
+            dst.copy_from_slice(&encoded[offset..offset + dst.len()]);
+            Some(())
+        };
+        let mut cursor = 0;
+        content_at(encoded, 6, &read, |base, parts| {
+            assert_eq!(base, cursor);
+            for p in parts {
+                assert_eq!(p.bytes(), &input[cursor..cursor + p.len]);
+                cursor += p.len;
+            }
+            Some(())
+        })
+        .expect("streaming content with no declared length");
+        assert_eq!(cursor, input.len());
+        cursor = 0;
+        assert!(
+            content_at(encoded, 6, &read, |_, _| {
+                cursor += 1;
+                None
+            })
+            .is_none()
+        );
+        assert_eq!(cursor, 1);
+        cursor = 0;
+        let piped = pipeline_at(encoded, input.len(), 4, &read, |base, parts| {
+            assert_eq!(parts.len(), 1);
+            assert_eq!(base, cursor);
+            cursor += parts[0].len;
+            assert!(parts[0].bytes() == &input[base..cursor]);
+            Some(())
+        })
+        .expect("ordered pipeline");
+        assert_eq!(cursor, input.len());
+        assert_eq!(piped.len(), points.len());
+        let mut delivered = 0;
+        assert!(
+            pipeline_at(encoded, input.len(), 4, &read, |_, _| {
+                delivered += 1;
+                (delivered < 3).then_some(())
+            })
+            .is_none()
+        );
+        assert_eq!(delivered, 3);
+        assert!(
+            pipeline_at(encoded, input.len(), 4, &|_, _| None, |_, _| panic!(
+                "missing read"
+            ))
+            .is_none()
+        );
+        let points = points.into_iter().chain(other).chain(piped);
         for (base, decoder) in points {
             let mut out = vec![0; 65537.min(input.len() - base)];
             let (n, _) = decoder
@@ -476,6 +926,19 @@ mod tests {
         assert!(content[saved..] == input);
         content.truncate(saved);
         *encoded.last_mut().unwrap() ^= 1;
+        assert!(
+            pipeline_at(
+                encoded,
+                input.len(),
+                4,
+                &|offset, dst| {
+                    dst.copy_from_slice(&encoded[offset..offset + dst.len()]);
+                    Some(())
+                },
+                |_, _| Some(())
+            )
+            .is_none()
+        );
         assert!(append_stream(&mut content, encoded, 4, serial).is_none());
         assert_eq!(content, b"previous stream ");
         assert!(parallel(encoded, input.len(), 4, serial, |_, _| Some(())).is_none());

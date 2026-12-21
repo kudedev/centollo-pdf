@@ -1,3 +1,4 @@
+#![cfg(all(feature = "arena", feature = "fonts"))]
 use serde_json::Value;
 use std::{env, fs, process::Command};
 
@@ -26,6 +27,7 @@ fn reports_missing_page_and_writes_next_page_as_binary_ppm() {
     assert_eq!(events.len(), 4);
     assert_eq!(events[0]["paso"], "motor");
     assert_eq!(events[0]["nombre"], "centollo-pdf");
+    assert_eq!(events[0]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(events[1]["paginas"], 1);
     assert_eq!(events[2]["n"], 2);
     assert!(events[2]["error"].is_string());

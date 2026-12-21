@@ -1,6 +1,6 @@
 [package]
 name = "centollo-pdf"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Motor de lectura y rasterización de PDF en CPU"
@@ -8,26 +8,57 @@ license = "MIT"
 repository = "https://github.com/kudedev/centollo-pdf"
 publish = false
 
+[features]
+default = ["codecs", "arena"]
+mapped = ["dep:memmap2", "dep:rustix", "dep:libc", "dep:tempfile"]
+arena = ["dep:serde_json"]
+flate = ["dep:scan-inflate"]
+fonts = ["dep:skrifa"]
+jpeg = ["dep:zune-jpeg"]
+jpeg2000 = ["dep:hayro-jpeg2000"]
+ccitt = ["dep:hayro-ccitt"]
+jbig2 = ["dep:hayro-jbig2"]
+icc = ["dep:moxcms"]
+habitual = ["icc", "mapped", "fonts", "flate", "jpeg"]
+simd = ["dep:fearless_simd", "hayro-jpeg2000?/simd", "hayro-jbig2?/simd", "zune-jpeg?/x86", "zune-jpeg?/neon"]
+codecs = ["habitual", "simd", "jpeg2000", "ccitt", "jbig2"]
+
+[[bin]]
+name = "centollo-arena"
+path = "src/bin/centollo-arena.rs"
+required-features = ["arena"]
+
 [dependencies]
-hayro = { path = "vendor/hayro" }
-image = { version = "0.25", default-features = false }
-self_cell = "1"
-serde_json = "1"
-thiserror = "2"
+moxcms = {version = "0.8.2", default-features = false, features = ["lut"], optional = true}
+fearless_simd = { version = "1.3", optional = true }
+skrifa = { version = "0.50", default-features = false, optional = true, features = ["std", "type1"] }
+zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"], optional = true }
+hayro-jpeg2000 = { path = "vendor/hayro-jpeg2000", default-features = false, features = ["std"], optional = true }
+hayro-ccitt = { version = "0.6", optional = true }
+hayro-jbig2 = { version = "0.5", default-features = false, features = ["std"], optional = true }
+centollo-syntax = { path = "crates/syntax" }
+centollo-raster = { path = "crates/raster" }
+scan-inflate = { path = "vendor/scan-inflate", optional = true }
+serde_json = { version = "1", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-memmap2 = "0.9.12"
-rustix = { version = "1.1", features = ["fs"] }
+memmap2 = { version = "0.9.12", optional = true }
+rustix = { version = "1.1", features = ["fs"], optional = true }
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
-mach2 = "0.8.1"
-tempfile = "3.27"
+tempfile = { version = "3.27", optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"
 
 [workspace]
-members = ["vendor/hayro", "vendor/hayro-font", "vendor/hayro-interpret", "vendor/hayro-syntax", "vendor/vello_cpu", "vendor/scan-inflate"]
+members = ["crates/syntax", "crates/raster", "vendor/scan-inflate", "vendor/hayro-jpeg2000"]
 default-members = ["."]
 resolver = "3"
+
+# Perfil portátil del espacio de trabajo. Los consumidores de la biblioteca
+# eligen el perfil en la raíz de su propio proyecto.
+[profile.release]
+lto = "thin"
+codegen-units = 1

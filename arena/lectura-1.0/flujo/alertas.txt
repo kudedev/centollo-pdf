@@ -1,0 +1,5 @@
+Babel p. 1 · real_s · 0.0515 → 0.056 · +8.74 %
+Babel p. 1 · dibujo_s · 0.052614 → 0.0582877 · +10.78 %
+Guiones p. 1 · real_s · 0.053 → 0.058 · +9.43 %
+Guiones p. 1 · dibujo_s · 0.0543821 → 0.0586 · +7.76 %
+4 avisos con tolerancia del 5 %

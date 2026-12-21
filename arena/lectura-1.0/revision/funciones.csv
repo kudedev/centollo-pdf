@@ -1,0 +1,100 @@
+version,prueba,resultado,diferencia
+6225375,base_devicergb,bien,0.0
+6225375,filtro_asciihex,bien,0.0
+6225375,filtro_ascii85,bien,0.0
+6225375,filtro_rle,bien,0.0
+6225375,filtro_lzw,bien,0.0
+6225375,filtro_flate_pred,bien,0.0
+6225375,filtro_ccitt,bien,0.3
+6225375,filtro_dct,bien,0.0
+6225375,color_separation,bien,0.0
+6225375,color_devicen,bien,0.0
+6225375,color_indexed,bien,0.0
+6225375,color_lab,bien,0.0
+6225375,sombra_axial,bien,0.0
+6225375,sombra_radial,bien,0.0
+6225375,patron_sombreado,bien,0.0
+6225375,sombra_type1,bien,0.0
+6225375,sombra_type4,bien,0.0
+6225375,sombra_type5,bien,0.0
+6225375,sombra_type6,bien,0.0
+6225375,sombra_type7,bien,0.0
+6225375,trans_alpha,bien,0.0
+6225375,trans_multiply,bien,0.0
+6225375,trans_grupo,bien,0.0
+6225375,trans_softmask,bien,0.3
+6225375,fuente_type3,bien,0.0
+6225375,fuente_truetype,bien,0.0
+6225375,fuente_type0,bien,0.0
+6225375,fuente_cff,bien,0.0
+6225375,fuente_type1,bien,0.0
+6225375,capa_oculta,bien,0.0
+6225375,imagen_inline,bien,0.0
+6225375,form_xobject,bien,0.0
+6225375,patron_teselado,bien,0.0
+Portátil,base_devicergb,bien,0.0
+Portátil,filtro_asciihex,bien,0.0
+Portátil,filtro_ascii85,bien,0.0
+Portátil,filtro_rle,bien,0.0
+Portátil,filtro_lzw,bien,0.0
+Portátil,filtro_flate_pred,bien,0.0
+Portátil,filtro_ccitt,bien,0.3
+Portátil,filtro_dct,bien,0.0
+Portátil,color_separation,bien,0.0
+Portátil,color_devicen,bien,0.0
+Portátil,color_indexed,bien,0.0
+Portátil,color_lab,bien,0.0
+Portátil,sombra_axial,bien,0.0
+Portátil,sombra_radial,bien,0.0
+Portátil,patron_sombreado,bien,0.0
+Portátil,sombra_type1,bien,0.0
+Portátil,sombra_type4,bien,0.0
+Portátil,sombra_type5,bien,0.0
+Portátil,sombra_type6,bien,0.0
+Portátil,sombra_type7,bien,0.0
+Portátil,trans_alpha,bien,0.0
+Portátil,trans_multiply,bien,0.0
+Portátil,trans_grupo,bien,0.0
+Portátil,trans_softmask,bien,0.3
+Portátil,fuente_type3,bien,0.0
+Portátil,fuente_truetype,bien,0.0
+Portátil,fuente_type0,bien,0.0
+Portátil,fuente_cff,bien,0.0
+Portátil,fuente_type1,bien,0.0
+Portátil,capa_oculta,bien,0.0
+Portátil,imagen_inline,bien,0.0
+Portátil,form_xobject,bien,0.0
+Portátil,patron_teselado,bien,0.0
+Local + PGO,base_devicergb,bien,0.0
+Local + PGO,filtro_asciihex,bien,0.0
+Local + PGO,filtro_ascii85,bien,0.0
+Local + PGO,filtro_rle,bien,0.0
+Local + PGO,filtro_lzw,bien,0.0
+Local + PGO,filtro_flate_pred,bien,0.0
+Local + PGO,filtro_ccitt,bien,0.3
+Local + PGO,filtro_dct,bien,0.0
+Local + PGO,color_separation,bien,0.0
+Local + PGO,color_devicen,bien,0.0
+Local + PGO,color_indexed,bien,0.0
+Local + PGO,color_lab,bien,0.0
+Local + PGO,sombra_axial,bien,0.0
+Local + PGO,sombra_radial,bien,0.0
+Local + PGO,patron_sombreado,bien,0.0
+Local + PGO,sombra_type1,bien,0.0
+Local + PGO,sombra_type4,bien,0.0
+Local + PGO,sombra_type5,bien,0.0
+Local + PGO,sombra_type6,bien,0.0
+Local + PGO,sombra_type7,bien,0.0
+Local + PGO,trans_alpha,bien,0.0
+Local + PGO,trans_multiply,bien,0.0
+Local + PGO,trans_grupo,bien,0.0
+Local + PGO,trans_softmask,bien,0.3
+Local + PGO,fuente_type3,bien,0.0
+Local + PGO,fuente_truetype,bien,0.0
+Local + PGO,fuente_type0,bien,0.0
+Local + PGO,fuente_cff,bien,0.0
+Local + PGO,fuente_type1,bien,0.0
+Local + PGO,capa_oculta,bien,0.0
+Local + PGO,imagen_inline,bien,0.0
+Local + PGO,form_xobject,bien,0.0
+Local + PGO,patron_teselado,bien,0.0

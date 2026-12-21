@@ -1,0 +1,578 @@
+//! Baja el prefijo entero de una función a registros. Solo se admite si el
+//! dominio demuestra que todos los resultados caben en un entero positivo.
+//! Cada registro se evalúa para un bloque de muestras independientes.
+use super::{Error, Op::*, Program, Result, STACK};
+
+pub(in crate::native) const LANES: usize = 256;
+const REGISTERS: usize = 16;
+#[derive(Clone, Copy)]
+enum Source {
+    Raw(usize, u32),
+    Register(usize, u32),
+    Literal(u32),
+}
+use Source::*;
+impl Source {
+    fn bound(self) -> Option<u32> {
+        match self {
+            Raw(..) => None,
+            Register(_, m) | Literal(m) => Some(m),
+        }
+    }
+    fn literal(self) -> Option<usize> {
+        if let Literal(v) = self {
+            Some(v as usize)
+        } else {
+            None
+        }
+    }
+    fn register(self) -> Option<usize> {
+        if let Register(i, _) | Raw(i, _) = self {
+            Some(i)
+        } else {
+            None
+        }
+    }
+}
+#[derive(Debug, Clone, Copy)]
+enum Instr {
+    Add(usize, usize),
+    Mul(usize, usize),
+    Offset(usize, u32),
+    Scale(usize, u32),
+    Rem(usize, u32, u32),
+    Mask(usize, u32),
+    Polynomial(usize, usize, usize, u32, u32),
+}
+pub(in crate::native) struct Batch {
+    code: Vec<(usize, Instr)>,
+    narrow: bool,
+    #[cfg(feature = "simd")]
+    polynomials: Option<PolynomialPairs>,
+    result: Vec<Source>,
+    end: usize,
+}
+// Programa de dos registros que alterna polinomios con el mismo módulo.
+// No se aplica a prefijos parciales ni a temporales observables. Se guarda
+// el par de constantes de cada paso y se evitan las cargas de instrucciones.
+#[cfg(feature = "simd")]
+struct PolynomialPairs {
+    regs: [usize; 2],
+    pairs: Vec<[f32; 2]>,
+    divisor: f32,
+}
+#[cfg(feature = "simd")]
+impl PolynomialPairs {
+    fn compile(code: &[(usize, Instr)], domain: &[[f64; 2]]) -> Option<Self> {
+        let &(a, Instr::Polynomial(b, _, _, _, m)) = code.first()? else {
+            return None;
+        };
+        if !(16..=4095).contains(&m)
+            || domain.iter().any(|d| d[1] > m as f64)
+            || a == b
+            || !code.len().is_multiple_of(2)
+        {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(code.len() / 2);
+        for pair in code.as_chunks::<2>().0 {
+            let mut k = [0.; 2];
+            for (i, &(dst, ins)) in pair.iter().enumerate() {
+                let Instr::Polynomial(x, y, z, c, d) = ins else {
+                    return None;
+                };
+                let (u, v) = if i == 0 { (a, b) } else { (b, a) };
+                if m * m + 2 * m + c >= (1 << 24)
+                    || dst != u
+                    || x != v
+                    || y != v
+                    || z != u
+                    || m != d
+                {
+                    return None;
+                }
+                k[i] = c as f32;
+            }
+            pairs.push(k);
+        }
+        Some(Self {
+            regs: [a, b],
+            pairs,
+            divisor: m as f32,
+        })
+    }
+    #[inline(always)]
+    fn eval<S: fearless_simd::Simd>(
+        &self,
+        level: S,
+        regs: &mut [[fearless_simd::f32x8<S>; LANES / 8]; REGISTERS],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        use fearless_simd::{f32x8, prelude::*};
+        let [a, b] = self.regs;
+        let d = f32x8::splat(level, self.divisor);
+        let inv = f32x8::splat(level, self.divisor.recip());
+        // Usamos restos con signo durante la evaluación. Su cuadrado y su
+        // suma dan el mismo resto al normalizar los dos registros al final.
+        // La cota m² + 2m + c < 2²⁴ mantiene exactos v, q*m y la resta.
+        // Como m >= 16, |v/m| < 2²⁰. Al sumar 1,5·2²³ la separación de
+        // f32 es uno. El error combinado del recíproco y el producto es
+        // inferior a 1/4. Tras redondear, el error de q es menor que uno
+        // incluso sin FMA. Por inducción el resto cumple |v-q*m| < m.
+        const BIAS: f32 = 12_582_912.;
+        let bias = f32x8::splat(level, BIAS);
+        let next = |x: f32x8<S>, y: f32x8<S>, c: f32| {
+            let v = y.mul_add(y, x + c);
+            let q = v.mul_add(inv, bias) - bias;
+            q.mul_add(-d, v)
+        };
+        const N: usize = 8;
+        const { assert!(LANES.is_multiple_of(8 * N)) };
+        for base in (0..LANES / 8).step_by(N) {
+            let mut x: [_; N] = regs[a][base..base + N].try_into().unwrap();
+            let mut y: [_; N] = regs[b][base..base + N].try_into().unwrap();
+            for batch in self.pairs.chunks(2048) {
+                if stop() {
+                    return Err(Error::Cancelled);
+                }
+                for &[u, v] in batch {
+                    for i in 0..N {
+                        x[i] = next(x[i], y[i], u)
+                    }
+                    for i in 0..N {
+                        y[i] = next(y[i], x[i], v)
+                    }
+                }
+            }
+            for r in x.iter_mut().chain(y.iter_mut()) {
+                *r = r.simd_lt(0.).select(*r + d, *r)
+            }
+            regs[a][base..base + N].copy_from_slice(&x);
+            regs[b][base..base + N].copy_from_slice(&y);
+        }
+        Ok(())
+    }
+}
+// Contraer productos y sumas de funciones de sombreado. Un temporal
+// puede omitirse únicamente si no lo vuelve a leer ninguna instrucción.
+fn contract(code: &mut Vec<(usize, Instr)>, result: &[Source]) {
+    use Instr::*;
+    let bit = |r: usize| 1u32 << r;
+    let mut live = result
+        .iter()
+        .filter_map(|s| s.register())
+        .fold(0, |mask, r| mask | bit(r));
+    let mut n = code.len();
+    let mut out = Vec::with_capacity(n);
+    while n > 0 {
+        let (dst, op) = code[n - 1];
+        let before = live & !bit(dst);
+        if n >= 4
+            && let [
+                (t, Mul(x, y)),
+                (u, Offset(a, k)),
+                (v, Add(b, c)),
+                (_, Rem(d, m, _)),
+            ] = code[n - 4..n]
+            && a == t
+            && v == d
+            && (b == u || c == u)
+            && ![t, u, v].iter().any(|&r| before & bit(r) != 0)
+        {
+            let z = if b == u { c } else { b };
+            if z != t && z != u {
+                out.push((dst, Polynomial(x, y, z, k, m)));
+                live = before | bit(x) | bit(y) | bit(z);
+                n -= 4;
+                continue;
+            }
+        }
+        live = before
+            | match op {
+                Add(x, y) | Mul(x, y) => bit(x) | bit(y),
+                Scale(x, _) | Offset(x, _) | Rem(x, ..) | Mask(x, _) => bit(x),
+                Polynomial(..) => unreachable!(),
+            };
+        out.push((dst, op));
+        n -= 1;
+    }
+    out.reverse();
+    *code = out;
+}
+impl Batch {
+    pub(in crate::native) fn compile(program: &Program, domain: &[[f64; 2]]) -> Option<Self> {
+        if program.len() < 256 || domain.len() > 2 {
+            return None;
+        }
+        let mut stack = vec![];
+        for (i, &[lo, hi]) in domain.iter().enumerate() {
+            if lo < 0. || hi > i32::MAX as f64 {
+                return None;
+            }
+            stack.push(Raw(i, hi as u32))
+        }
+        let mut narrow = domain.iter().all(|d| d[1] < (1 << 24) as f64);
+        let mut code = vec![];
+        let mut end = 0;
+        for op in program.0.iter().copied() {
+            let n = stack.len();
+            match op {
+                Number(v) if v >= 0. && v.fract() == 0. && v <= i32::MAX as f64 => {
+                    stack.push(Literal(v as u32))
+                }
+                Number(v)
+                    if v < 0.
+                        && v.fract() == 0.
+                        && v >= i32::MIN as f64
+                        && program.0.get(end + 1) == Some(&Roll) =>
+                {
+                    stack.push(Literal((v as i32) as u32))
+                }
+                Swap if n >= 2 => stack.swap(n - 1, n - 2),
+                Pop => {
+                    stack.pop()?;
+                }
+                Dup => stack.push(*stack.last()?),
+                Trunc => {
+                    if let Raw(i, max) = *stack.last()? {
+                        stack[n - 1] = Register(i, max)
+                    }
+                }
+                Roll if n >= 2 => {
+                    let steps = stack.pop()?.literal()? as i32;
+                    let count = stack.pop()?.literal()?;
+                    let k = stack.len().checked_sub(count)?;
+                    if count > 0 {
+                        stack[k..].rotate_right(steps.rem_euclid(count as i32) as usize)
+                    }
+                }
+                Copy | Index => {
+                    let count = stack.pop()?.literal()?;
+                    let k = stack.len().checked_sub(count)?;
+                    if op == Copy {
+                        stack.extend_from_within(k..)
+                    } else {
+                        stack.push(stack[k.checked_sub(1)?])
+                    }
+                }
+                Add | Mul | Mod => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    let (max_a, max_b) = (a.bound()?, b.bound()?);
+                    let used = stack
+                        .iter()
+                        .filter_map(|s| s.register())
+                        .fold(0u32, |mask, r| mask | (1 << r));
+                    let dest = used.trailing_ones() as usize;
+                    if dest >= REGISTERS {
+                        return None;
+                    }
+                    let (ins, bound) = match (op, a, b) {
+                        (Add, Register(x, _), Register(y, _)) => {
+                            (Instr::Add(x, y), max_a.checked_add(max_b)?)
+                        }
+                        (Mul, Register(x, _), Register(y, _)) => {
+                            (Instr::Mul(x, y), max_a.checked_mul(max_b)?)
+                        }
+                        (Add, Register(x, _), Literal(b)) | (Add, Literal(b), Register(x, _)) => {
+                            (Instr::Offset(x, b), max_a.checked_add(max_b)?)
+                        }
+                        (Mul, Register(x, _), Literal(b)) | (Mul, Literal(b), Register(x, _)) => {
+                            (Instr::Scale(x, b), max_a.checked_mul(max_b)?)
+                        }
+                        (Mod, Register(x, _), Literal(m)) if m.is_power_of_two() => {
+                            (Instr::Mask(x, m - 1), m - 1)
+                        }
+                        (Mod, Register(x, _), Literal(m)) if m > 1 => {
+                            (Instr::Rem(x, m, ((1u64 << 32) / m as u64) as u32), m - 1)
+                        }
+                        _ => return None,
+                    };
+                    if bound > i32::MAX as u32 {
+                        return None;
+                    }
+                    narrow &= bound < (1 << 24) && max_a < (1 << 24) && max_b < (1 << 24);
+                    code.push((dest, ins));
+                    stack.push(Register(dest, bound))
+                }
+                _ => break,
+            }
+            if stack.len() > STACK {
+                return None;
+            }
+            end += 1;
+        }
+        if code.len() < 128
+            || stack
+                .iter()
+                .any(|v| matches!(v, Raw(..) | Literal(2147483648..)))
+        {
+            return None;
+        }
+        contract(&mut code, &stack);
+        Some(Self {
+            #[cfg(feature = "simd")]
+            polynomials: if narrow {
+                PolynomialPairs::compile(&code, domain)
+            } else {
+                None
+            },
+            code,
+            narrow,
+            result: stack,
+            end,
+        })
+    }
+    pub(in crate::native) fn run(
+        &self,
+        p: &Program,
+        points: &[[f64; 2]],
+        dest: &mut [[f64; 4]],
+        outputs: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let mut regs = [[0u32; LANES]; REGISTERS];
+        for (i, pt) in points.iter().enumerate() {
+            regs[0][i] = pt[0] as u32;
+            regs[1][i] = pt[1] as u32
+        }
+        if self.narrow && cfg!(feature = "simd") {
+            #[cfg(feature = "simd")]
+            fearless_simd::dispatch!(fearless_simd::Level::new(), level => self.small_int(level,&mut regs,stop))?;
+            #[cfg(not(feature = "simd"))]
+            self.execute(&mut regs, stop)?;
+        } else {
+            self.execute(&mut regs, stop)?
+        }
+        let mut stack = [0.; STACK];
+        for (i, pixel) in dest.iter_mut().enumerate() {
+            for (target, source) in stack.iter_mut().zip(&self.result) {
+                *target = match *source {
+                    Literal(v) => v,
+                    Register(r, _) | Raw(r, _) => regs[r][i],
+                } as f64
+            }
+            p.resume(self.end, &stack[..self.result.len()], &mut pixel[..outputs])?
+        }
+        Ok(())
+    }
+    // Todos los intermedios de este camino caben en la mantisa de f32.
+    // Una división redondeada al más próximo tampoco puede saltar al entero
+    // siguiente: su error relativo máximo es 2^-24, menor que 1/n.
+    #[cfg(feature = "simd")]
+    #[inline(always)]
+    fn small_int<S: fearless_simd::Simd>(
+        &self,
+        level: S,
+        out: &mut [[u32; LANES]; REGISTERS],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        use Instr::*;
+        use fearless_simd::{f32x8, prelude::*};
+        let mut regs = [[f32x8::splat(level, 0.); LANES / 8]; REGISTERS];
+        for i in 0..2 {
+            for (dst, samples) in regs[i].iter_mut().zip(out[i].as_chunks::<8>().0) {
+                *dst = f32x8::from_slice(level, &samples.map(|v| v as f32));
+            }
+        }
+        let instructions = if let Some(polynomials) = &self.polynomials {
+            polynomials.eval(level, &mut regs, stop)?;
+            &[][..]
+        } else {
+            &self.code[..]
+        };
+        for (pc, &(dst, ref op)) in instructions.iter().enumerate() {
+            if pc % 4096 == 0 && stop() {
+                return Err(Error::Cancelled);
+            }
+            macro_rules! apply {
+                ($i:ident,$v:expr) => {{
+                    for $i in 0..LANES / 8 {
+                        regs[dst][$i] = $v;
+                    }
+                }};
+            }
+            match *op {
+                Add(x, y) => apply!(i, regs[x][i] + regs[y][i]),
+                Mul(x, y) => apply!(i, regs[x][i] * regs[y][i]),
+                Offset(x, k) => apply!(i, regs[x][i] + k as f32),
+                Scale(x, k) => apply!(i, regs[x][i] * k as f32),
+                Polynomial(x, y, z, k, m) => {
+                    let d = m as f32;
+                    // Redondear el recíproco hacia abajo. Como v < 2^24,
+                    // el redondeo final no alcanza el entero siguiente.
+                    // Con m >= 3, el error de cociente es menor que uno.
+                    // El producto y la resta de la corrección son exactos.
+                    let approx = d.recip();
+                    let inv = if (approx as f64) * (d as f64) > 1. {
+                        approx.next_down()
+                    } else {
+                        approx
+                    };
+                    apply!(i, {
+                        // El análisis de rango demuestra que estos productos
+                        // y sumas son enteros exactos incluso sin FMA.
+                        let v = regs[x][i].mul_add(regs[y][i], regs[z][i]) + k as f32;
+                        let a = (v * inv).floor().mul_add(f32x8::splat(level, -d), v);
+                        a.simd_ge(d).select(a - d, a)
+                    })
+                }
+                Rem(x, k, _) | Mask(x, k) => {
+                    let d = if matches!(op, Mask(..)) { k + 1 } else { k } as f32;
+                    apply!(i, {
+                        let v = regs[x][i];
+                        v - (v / d).floor() * d
+                    })
+                }
+            }
+        }
+        for item in &self.result {
+            if let Register(i, _) = *item {
+                for (dst, v) in out[i].as_chunks_mut::<8>().0.iter_mut().zip(regs[i]) {
+                    *dst = v.to_array().map(|n| n as u32)
+                }
+            }
+        }
+        Ok(())
+    }
+    fn execute(&self, regs: &mut [[u32; LANES]; REGISTERS], stop: &dyn Fn() -> bool) -> Result<()> {
+        use Instr::*;
+        for (pc, &(dst, ref op)) in self.code.iter().enumerate() {
+            if pc % 4096 == 0 && stop() {
+                return Err(Error::Cancelled);
+            }
+            macro_rules! apply {
+                ($i:ident,$v:expr) => {{
+                    for $i in 0..LANES {
+                        regs[dst][$i] = $v;
+                    }
+                }};
+            }
+            match *op {
+                Add(x, y) => apply!(i, regs[x][i] + regs[y][i]),
+                Mul(x, y) => apply!(i, regs[x][i] * regs[y][i]),
+                Offset(x, k) => apply!(i, regs[x][i] + k),
+                Scale(x, k) => apply!(i, regs[x][i] * k),
+                Mask(x, k) => apply!(i, regs[x][i] & k),
+                Polynomial(x, y, z, k, m) => {
+                    apply!(i, (regs[x][i] * regs[y][i] + k + regs[z][i]) % m)
+                }
+                Rem(x, k, recip) => apply!(i, {
+                    // El cociente aproximado queda, como máximo, una unidad por debajo.
+                    let v = regs[x][i];
+                    let q = ((v as u64 * recip as u64) >> 32) as u32;
+                    let r = v - q * k;
+                    if r >= k { r - k } else { r }
+                }),
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fused_samples_match_scalar_and_leave_live_temporaries_intact() {
+        for modulus in [3, 11, 101, 257, 997, 3079, 4094] {
+            let mut formula = String::from("{ cvi exch cvi exch ");
+            for i in 0..96 {
+                formula.push_str(&format!(
+                    "dup dup mul {} add 3 -1 roll add {modulus} mod ",
+                    i % modulus
+                ));
+            }
+            formula.push('}');
+            let p = Program::parse(formula.as_bytes()).unwrap();
+            let b = Batch::compile(&p, &[[0., modulus as f64]; 2]).unwrap();
+            assert!(
+                b.code
+                    .iter()
+                    .any(|(_, op)| matches!(op, Instr::Polynomial(..)))
+            );
+            let args: Vec<_> = (0..LANES)
+                .map(|i| [((i * 137) % modulus) as f64, (modulus - i % modulus) as f64])
+                .collect();
+            let mut out = [[0.; 4]; LANES];
+            b.run(&p, &args, &mut out, 2, &|| false).unwrap();
+            for (input, got) in args.iter().zip(out) {
+                let mut want = [0.; 2];
+                p.run(input, &mut want).unwrap();
+                assert_eq!(got[..2], want);
+            }
+        }
+        let mut code = vec![
+            (2, Instr::Mul(1, 1)),
+            (2, Instr::Offset(2, 5)),
+            (0, Instr::Add(2, 0)),
+            (0, Instr::Rem(0, 317, 0)),
+        ];
+        contract(&mut code, &[Register(2, 10)]);
+        assert_eq!(code.len(), 4);
+    }
+    #[cfg(feature = "simd")]
+    #[test]
+    fn polynomial_pairs_check_bounds_tails_and_cancellation() {
+        for modulus in [17, 127, 773, 2047, 4091, 4094] {
+            let code = (0..116)
+                .map(|i| {
+                    format!(
+                        "dup dup mul {} add 3 -1 roll add {modulus} mod ",
+                        (17 * i + 5) % modulus
+                    )
+                })
+                .collect::<String>();
+            let src = format!("{{ cvi exch cvi exch {code} }}");
+            let p = Program::parse(src.as_bytes()).unwrap();
+            let b = Batch::compile(&p, &[[0., modulus as f64]; 2]).unwrap();
+            assert!(b.polynomials.is_some());
+            let mut out = [[0.; 4]; LANES];
+            for count in [1, 7, 64, LANES - 1, LANES] {
+                let input = (0..count)
+                    .map(|i| {
+                        [
+                            (i * 113 % (modulus + 1)) as f64,
+                            (modulus - i * 207 % modulus) as f64,
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                b.run(&p, &input, &mut out[..count], 2, &|| false).unwrap();
+                for (xy, sample) in input.iter().zip(out.iter()) {
+                    let mut expected = [0.; 2];
+                    p.run(xy, &mut expected).unwrap();
+                    assert_eq!(sample[..2], expected);
+                }
+            }
+            assert!(matches!(
+                b.run(&p, &[[0.; 2]], &mut out[..1], 2, &|| true),
+                Err(Error::Cancelled)
+            ));
+            let pairs = &b.code;
+            assert!(PolynomialPairs::compile(pairs, &[[0., modulus as f64 + 1.]; 2]).is_none());
+            assert!(PolynomialPairs::compile(&pairs[..pairs.len() - 1], &[[0., 1.]; 2]).is_none());
+            let mut mixed = pairs.clone();
+            mixed[3].1 = Instr::Add(0, 1);
+            assert!(PolynomialPairs::compile(&mixed, &[[0., 1.]; 2]).is_none());
+        }
+    }
+    #[test]
+    fn equals_scalar() {
+        let mut src = String::from("{cvi exch cvi exch ");
+        for i in 0..144 {
+            src.push_str(&format!("{i} add 937 mod exch 2 mul 853 mod "))
+        }
+        src.push_str("exch 10 div exch 12 div}");
+        let p = Program::parse(src.as_bytes()).unwrap();
+        let b = Batch::compile(&p, &[[0., 1000.]; 2]).unwrap();
+        let args: Vec<_> = (0..LANES)
+            .map(|i| [i as f64 + 0.1, 1000. - i as f64])
+            .collect();
+        let mut out = [[0.; 4]; LANES];
+        b.run(&p, &args, &mut out, 2, &|| false).unwrap();
+        for (pt, v) in args.iter().zip(out) {
+            let mut scalar = [0.; 2];
+            p.run(pt, &mut scalar).unwrap();
+            assert_eq!(v[..2], scalar)
+        }
+    }
+}

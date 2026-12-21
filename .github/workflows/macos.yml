@@ -54,11 +54,11 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.arena
         run: |
           git clone --quiet https://github.com/devruso-php-caca/pdf-arena.git "$RUNNER_TEMP/arena"
-          git -C "$RUNNER_TEMP/arena" checkout --detach c2ac7fd0cbca998127f2110a9062e82a2e797dc8
+          git -C "$RUNNER_TEMP/arena" checkout --detach 9253948cd629e2c96bf3e140a1ed6550c194b578
           python3 -m venv "$RUNNER_TEMP/venv"
           source "$RUNNER_TEMP/venv/bin/activate"
           python -m pip install numpy pillow
-          python "$RUNNER_TEMP/arena/generar.py" todos --semilla 860008013
+          python "$RUNNER_TEMP/arena/generar.py" todos --semilla 836952754
           python "$RUNNER_TEMP/arena/medir/referencia.py"
 
       - name: Medir tiempos, memoria y diferencias de imagen

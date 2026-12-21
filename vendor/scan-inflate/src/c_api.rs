@@ -63,6 +63,21 @@ impl Decoder {
         self.pump(data, out, Flush::NoFlush)
     }
 
+    /// First unread byte in the original compressed input.
+    pub fn input_offset(&self) -> usize {
+        self.consumed
+    }
+
+    /// Decode from a sliding input window starting at the first unread
+    /// byte. Returns consumed input, written output and end-of-stream.
+    pub fn read_window(&mut self, input: &[u8], out: &mut [u8]) -> Option<(usize, usize, bool)> {
+        let start = std::mem::take(&mut self.consumed);
+        let result = self.read(input, out);
+        let used = self.consumed;
+        self.consumed = start.checked_add(used)?;
+        result.map(|(written, end)| (used, written, end))
+    }
+
     pub(crate) fn raw(data: &[u8], bit: usize, history: &[u8]) -> Option<Self> {
         let mut decoder = Self::init(-15)?;
         decoder.consumed = bit.div_ceil(8);
@@ -146,7 +161,10 @@ pub(crate) fn adler32(start: u32, data: &[u8]) -> u32 {
 }
 
 pub(crate) fn adler32_combine(first: u32, second: u32, len: u64) -> u32 {
-    libz_rs_sys::adler32_combine64(first.into(), second.into(), len as i64) as u32
+    // On Windows GNU even z_off64_t is 32 bits. Adler combination
+    // uses only the length modulo BASE. Reduce before converting.
+    let reduced = (len % 65521) as libz_rs_sys::z_off64_t;
+    libz_rs_sys::adler32_combine64(first.into(), second.into(), reduced) as u32
 }
 
 #[cfg(test)]
@@ -154,6 +172,19 @@ pub(crate) fn adler32_combine(first: u32, second: u32, len: u64) -> u32 {
 // the buffers or the original state.
 mod tests {
     use super::*;
+    #[test]
+    fn combination_across_the_signed_32_bit_boundary() {
+        let first = adler32(1, b"prefix");
+        let bytes = vec![45u8; 100_000];
+        let second = adler32(1, &bytes);
+        let length = bytes.len() as u64 + 65521 * 65536;
+        assert!(length > i32::MAX as u64);
+        assert_eq!(
+            adler32_combine(first, second, length),
+            adler32(first, &bytes)
+        );
+    }
+
     #[test]
     fn copied_windows_survive_dropped_buffers_and_divergent_reads() {
         // Under Miri the stream stays small, but the cut still follows a

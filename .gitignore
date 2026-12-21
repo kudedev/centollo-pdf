@@ -1,3 +1,7 @@
 /target/
+/plan/
+/centollo-pdf*.tar.gz
+/pdfs.txt
+/prueba_p*.ppm
 /arena/run*/
 __pycache__/

@@ -1,0 +1,99 @@
+# Rendimiento y memoria
+
+El perfil `release` de este espacio de trabajo usa ThinLTO y una unidad de generación de código. Este ajuste aumenta el tiempo de compilación. Conserva las instrucciones estándar de cada plataforma. Al integrar la biblioteca se aplica el perfil del proyecto consumidor.
+
+## JPEG y JPEG 2000
+
+Al activar `jpeg` y `simd`, `zune-jpeg` puede usar sus rutas x86 y NEON. El perfil `jpeg` aislado conserva la ruta escalar. Las imágenes RGB o grises de ocho bits con decodificación identidad y sin máscara de rango se reducen por área directamente desde la salida del códec. Las sumas se redondean una vez y las franjas se reparten entre un máximo de ocho hilos. Las paletas, los perfiles ICC y las transformaciones de color siguen el recorrido general.
+
+En JPEG 2000 el contexto de Centollo recibe el cupo de la vista, hasta doce hilos incluido el llamador. El contexto de la biblioteca por defecto usa un hilo. Cada componente de cada tesela utiliza un solo grupo de trabajadores para todas sus subbandas. Para repartir el trabajo hacen falta al menos dos tareas y 32.768 coeficientes por puesto. Las subbandas de un único recinto se dividen en filas completas y se procesan primero las franjas más grandes. Los recintos múltiples se decodifican en el hilo principal. Cada trabajador reutiliza su estado de decodificación y escribe en una zona exclusiva del búfer de salida. El control de cancelación se mantiene por bloque. La reconstrucción de la imagen sigue el orden original. Todas las fases comparten el cupo existente.
+
+El [ensayo de códecs](../arena/lectura-1.0.md) mide imágenes individuales y páginas PDF. En procesadores con muchos núcleos, reducir la latencia puede aumentar la CPU acumulada. Para equipos con un presupuesto de CPU reducido se puede limitar `Options::threads`.
+
+[Inicio](../README.md) · [Guía de la API](API.md) · [Formatos y límites](formatos.md) · [Resultados de PDF Arena](../arena/lectura-1.0.md)
+
+## Apertura y límites de memoria
+
+`Document::open` conserva una instantánea privada. `from_bytes` toma posesión del vector. Se puede consultar su tamaño con `source_len()` y leer un intervalo de esa misma revisión con `read_at(offset, &mut bytes)`. El intervalo debe caber entero. No se debe cambiar el archivo durante la apertura. Con `mapped` y a partir de 32 MiB se intenta usar un mapa privado en Linux o macOS. El camino portable conserva una copia completa. El tamaño de la instantánea, la memoria residente y las copias retenidas por los consumidores son costes diferentes.
+
+`Options::default()` admite hasta 2.816 MiB, un millón de páginas, seis millones de objetos y 4.096 px de lado de salida por superficie. Establece hasta 32 puestos de trabajo según el equipo, cuatro muestras verticales y 32 MiB para las cachés principales de cada renderizador. El control de admisión comparte hasta 32 puestos por proceso. El límite de 256 MiB por superficie y el recuento de bytes descomprimidos son controles parciales. El [presupuesto compartido](API.md#presupuesto-compartido) es opcional.
+
+Con `MemoryBudget`, la apertura reserva el tamaño del archivo o la capacidad del vector, 16 bytes por objeto permitido, 24 por página permitida y 64 MiB para los flujos de objetos. Es una estimación a partir de los límites configurados. Los clones del documento comparten la reserva hasta que se destruye el último. Cada renderizador reserva su cuota de caché al empezar a usarla. La devuelve al vaciarla o destruirse. Cada dibujo activo reserva su límite de superficie. Las capas temporales y retenidas y el sombreado reutilizado añaden reservas propias. La suma de reservas se limita de forma atómica.
+
+El RSS puede quedar por debajo o por encima del contador. Pueden quedar fuera los búferes temporales de códecs, las estructuras auxiliares, los píxeles retenidos por la aplicación y el coste del asignador. En Linux se conservan los huecos de los archivos dispersos si el sistema de archivos informa de sus extensiones. Un PDF denso sigue necesitando la instantánea completa.
+
+En Linux el motor fija el tamaño de la copia privada antes de rellenarla. Hasta 16 trabajadores leen por posición y escriben en regiones disjuntas de la copia, en ventanas de hasta 4 MiB. Si la lectura directa falla, se vuelve a copiar el tramo desde su inicio por la vía ordinaria. Al cerrar todas las ventanas se sellan las escrituras y se obtiene el mapa de solo lectura. El documento abierto permanece disponible si después se modifica o trunca el archivo original.
+
+Al abrir tablas de referencias completas con filas de siete o nueve bytes, el motor puede construir el índice a medida que llegan los bloques Flate. Entre dos bloques conserva como máximo una fila incompleta. Si falla la verificación del flujo, elimina las filas provisionales antes de probar la ruta habitual. Las actualizaciones parciales conservan la precedencia de las revisiones posteriores.
+
+El árbol de páginas agrupa los atributos heredados consecutivos. Para ciertos saltos en el primer octavo del documento intenta resolver un prefijo con un límite de visitas y de cargas de bloques. Cuando los objetos están muy dispersos o la página es lejana, construye el índice compacto. Sigue comprobando la estructura del árbol y los ciclos.
+
+## Precarga y caché
+
+Cada renderizador mantiene su caché local. Cuando dos renderizadores de la misma revisión y configuración de capas piden la misma página, escala y región, uno dibuja y el otro puede reutilizar la superficie. El índice común conserva hasta 1.024 referencias débiles y los trabajos pendientes. Los píxeles dejan de ocupar memoria cuando desaparece su último propietario. `Stats::shared_hits` cuenta estas reutilizaciones y `cache_hits` las locales.
+
+`renderer.prefetch_motion(&request, velocidad)` anticipa una tesela para unos 120 ms de movimiento vertical en píxeles por segundo. Un valor positivo avanza y uno negativo retrocede. La predicción se limita a tres filas y respeta el presupuesto de la vista. Es síncrona y está pensada para un trabajador ocioso. La cancelación es cooperativa. Al esperar otra imagen o un puesto de trabajo se revisa la generación cada 4 ms como máximo entre esperas, además de las notificaciones de finalización.
+
+Los límites individuales de caché y superficie se mantienen al usar el presupuesto compartido. La memoria ocupada por el archivo, los índices, las vistas simultáneas y las imágenes que retiene el consumidor se debe considerar por separado. El máximo de RSS de una prueba no constituye un límite de memoria para otras entradas.
+
+En un momento de inactividad se puede llamar a `renderer.prefetch_neighbor(&request, Direction::Forward)` o usar `Direction::Backward`. Es una operación síncrona y opcional. Anticipa como máximo una tesela cuando queda espacio para sus píxeles. `trim_cache(bytes)` reduce las cachés del renderizador, incluidas las imágenes y los puntos de reanudación. Los búferes clonados por el consumidor y el índice compartido del documento tienen vidas independientes.
+
+La primera reducción de una imagen RGB de 8 bits con Flate puede conservar un índice una vez verificados la longitud y el flujo. Al ampliar una zona de hasta media altura se pueden descomprimir bandas a partir de esos puntos. Quedan fuera las imágenes con máscaras y las ampliaciones que necesitan interpolación bilineal. El índice ocupa como máximo la mitad del presupuesto de imágenes y sólo se conserva el último. `stats().window_hits` cuenta los dibujos con este método. `stats().culled` cuenta imágenes y rellenos omitidos por sus límites.
+
+## Cobertura y composición
+
+El rasterizador de trazos finos densos recorre las fronteras de píxel e integra el ancho sobre cada tramo. La acumulación de solapes continúa siendo aproximada. Los trazos simples fuera de la vista se descartan con margen para el ancho transformado, las uniones y los extremos. Cuando los límites son inciertos se conserva el dibujo.
+
+En mallas de triángulos, cada vértice conserva los límites de muestreo. Las máscaras alineadas con los píxeles pueden mantener el tamaño exacto de la rejilla. Se puede reutilizar la última superficie de una malla antes de recortarla o mezclarla cuando coinciden la referencia, la matriz y las dimensiones. La caché se limita al dibujo en curso.
+
+## Paralelismo
+
+Durante el dibujo de teselas, las vistas activas del proceso se reparten los trabajadores disponibles hasta el máximo de cada documento. El motor revisa el reparto entre teselas y libera la participación de la vista al terminar o cancelar. Una vista que vuelve a estar sola puede utilizar el cupo completo. El dibujo de una página completa sigue solicitando el límite del documento.
+
+El intérprete divide las series largas de segmentos, rellenos y etiquetas sencillas en hasta diez fragmentos. Puede usar hasta doce al detectar posibles recortes. Procesa el primero en el hilo que hace la petición. El resto usa un grupo que crece según la demanda y se reutiliza dentro del mismo flujo. Cada trabajador recibe un rango del bloque compartido de entrada y devuelve su resultado en el orden de los operadores originales. Se descuenta el grupo del cupo de las llamadas anidadas. Operaciones como pintar una imagen o ejecutar otro flujo pueden recuperar el cupo completo. Al terminar el flujo se cierran los canales y se espera a cada trabajador.
+
+En los flujos de contenido con Flate sin parámetros, el productor puede reutilizar los bloques de 1 MiB devueltos por el intérprete. Con 16 puestos o más, entre 32 y 128 MiB de datos comprimidos y espacio suficiente, reparte la expansión en hasta siete puestos, incluido el productor. El límite de superficie debe admitir 80 MiB y, si hay presupuesto compartido, se reserva esa cantidad durante la operación. Sin espacio o con menos puestos sigue disponible la expansión secuencial. El motor enlaza los segmentos en orden, verifica los límites de bytes y comprueba la suma de control. Si no puede confirmar una frontera, vuelve a leer el flujo completo de forma secuencial y evita entregar dos veces los bloques completos ya interpretados. Esta vía puede reducir la latencia a costa de más CPU y memoria.
+
+Al admitir un grupo se validan todos sus operadores y el recorte de entrada. Los rellenos se aplican en orden. Una cadena de recortes monótonos sobre fondos opacos se procesa en hasta 18 franjas. Cada una comunica a la siguiente la primera subfila visible para cada capa en lotes de 64. Cada canal admite cuatro lotes. La cobertura se especializa para cuatro y ocho muestras y conserva la ruta general para las demás configuraciones. Cuando una franja queda vacía, la siguiente completa los inicios pendientes. El motor espera la salida de todos los hilos de las franjas antes de volver a asignar sus puestos. Se conservan el inicio exacto del barrido y la sucesión de colores. Si el grupo no cumple estas condiciones se vuelve al intérprete secuencial. El contador `stats().geometry_batches` indica cuántos lotes se han utilizado.
+
+Los segmentos interiores formados por bloques dinámicos de [DEFLATE](https://www.rfc-editor.org/rfc/rfc1951.html#section-3.2) se pueden leer en una sola pasada. Cada literal ocupa un identificador de 0 a 255. Las referencias externas propagan la posición en los 32 KiB de historial anterior. Las coincidencias cortas se copian juntas cuando todos sus símbolos ya existen en el historial. Las que reutilizan la salida del propio paso se expanden en orden. La última ventana se resuelve en orden y el resto se compacta en paralelo, en el mismo búfer. La variante para x86-64 comprueba AVX2 y BMI2 antes de ejecutarse. En los demás equipos se utiliza el mismo algoritmo portable. Si una tabla, una frontera o la capacidad disponible impiden terminar, se conserva la doble lectura con diccionarios sintéticos y zlib. Las tablas de referencias cruzadas de hasta 64 MiB omiten el intento de una pasada.
+
+En la primera reducción de imágenes RGB grandes, el motor reparte la expansión y la corrección del historial entre trabajadores. A partir de 256 MiB de datos descomprimidos y con al menos ocho puestos disponibles, los flujos de imagen indirectos pueden mantener hasta 22 segmentos en curso. A partir de 512 MiB de salida y con suficiente espacio y paralelismo, el límite sube a 27 segmentos. La reducción acumula cuatro filas RGB completas por pasada y trata aparte los extremos parciales de cada segmento. En x86-64 puede usar AVX2 tras comprobar su disponibilidad. La memoria de salida se mantiene dentro de la reserva de cada segmento. El hilo que hace la solicitud cuenta dentro del cupo. Este hilo verifica las fronteras y reconstruye el historial en orden mientras el resto trabaja en otros segmentos. Al cancelar, el motor deja de enviar trabajo y espera a que terminen las tareas iniciadas. La longitud y la suma de control se comprueban antes de publicar la imagen o los puntos de reanudación. Si falla la expansión especulativa se conserva la vía secuencial.
+
+En el resto de las imágenes se mantienen los lotes de hasta 21 segmentos cuando el tamaño y los recursos permiten el paralelismo. Los índices de documentos con muchos objetos comprimidos pueden guardar pares de hijos y atributos directos de ramas dispersas. El recorrido sigue el orden de referencias del PDF y comprueba los ciclos.
+
+Los rellenos vectoriales opacos con cuatro muestras se pueden resolver por filas. La mezcla de subfilas emplea hasta ocho puestos y, a partir de 2.097.152 píxeles, hasta dieciséis dentro del cupo de la vista. La primera reserva de píxeles cubre una imagen final, con espacio temporal para las subfilas de cada trabajador. El presupuesto se comprueba para la superficie completa. Si la página necesita composición, el búfer se amplía al materializar las muestras. Se conserva el orden de las marcas y se vuelve a la superficie completa cuando hace falta componer, integrar recortes sucesivos o superar el presupuesto de intervalos. La reducción final usa la misma media entera en ambos casos.
+
+## Flujos de dibujo e índices grandes
+
+Las series de segmentos poligonales y curvas cúbicas se dividen en fragmentos de análisis dentro de una ventana de hasta 1 MiB. Se usan como máximo diez trabajadores del cupo disponible. Los fragmentos deben terminar en operadores completos y pasar la validación antes de modificar el trazado. El hilo de dibujo conserva el orden de los operadores, los límites del trazado y la composición.
+
+Los grupos de texto independientes pueden compartir la resolución de una fuente y el búfer para cadenas. Se admiten rótulos simples con `Tf`, `Td` o `Tm` y una cadena en `Tj` o `TJ`. Las cadenas con escapes, la extracción, el texto de tipo 3 y los cambios de composición requieren el intérprete general. Los glifos diminutos siguen usando su avance aunque el área pintada quede por debajo del umbral de redondeo de un canal opaco.
+
+En los sombreados de tipo 4 con pasos cuadráticos repetidos se conservan las coordenadas en registros si las traslaciones son constantes. Un contador independiente se puede sumar al terminar si cada resultado intermedio es un entero exacto. Los ciclos solo se omiten cuando ambas coordenadas coinciden bit a bit. Para otros casos se conserva la evaluación por pasos.
+
+Para funciones de sombreado de tipo 4, el compilador reconoce series completas de pares de polinomios que alternan dos registros enteros. El evaluador SIMD conserva los restos con signo hasta la última operación. Solo se usa cuando se demuestran los límites de los operandos y de los resultados intermedios. Si la función contiene pasos incompatibles o el rango es demasiado amplio, se usa el evaluador anterior.
+
+Las tablas completas de referencias cruzadas con anchos de columna `[1 4 2]` o `[1 6 2]` se leen por filas de tamaño fijo. Se conservan las comprobaciones de tipo, generación y posición. El lector general sigue resolviendo las tablas parciales y las revisiones incrementales.
+
+El índice compacto de páginas reparte los flujos de objetos entre un máximo de 20 trabajadores a medida que quedan disponibles. Los posibles marcadores se dejan para la resolución ordinaria si más adelante se solicitan como páginas. Cuando varias ramas sucesivas tienen una hoja como primer hijo y conservan los mismos atributos, el lector recorre la cadena sin apilar y retirar cada pareja. Comprueba los objetos visitados y se detiene al llegar a la página solicitada o al cambiar la estructura. Los saltos lejanos aún pueden exigir examinar todos los flujos de objetos.
+
+## Reutilización entre páginas
+
+Un renderizador puede reutilizar los rellenos opacos de un formulario vectorial en páginas distintas del mismo documento. La clave incluye la referencia PDF, la transformación, el color inicial, el tamaño de superficie y el recorte rectangular. Se reproducen las marcas en orden sobre el fondo actual. El texto, los trazos, las máscaras, las tintas externas y los formularios anidados se interpretan normalmente. La caché necesita cuatro muestras verticales y una superficie apta para el dibujo diferido.
+
+El máximo por renderizador es de 32 entradas y una dieciseisava parte de `cache_bytes`, con un tope de 2 MiB. Esa reserva sale del presupuesto de píxeles. `stats().form_hits` cuenta reutilizaciones y `cached_list_bytes()` suma los costes de las instrucciones y de estas marcas. `trim_cache(0)` y `clear()` descartan las entradas. Para conservarlas al cambiar de página, seguir usando el mismo renderizador.
+
+La reducción de imágenes RGB grandes reparte las filas de salida entre los trabajadores disponibles. Las sumas de celdas incompletas continúan en el siguiente lote. En la ruta con lecturas por posición, los intervalos comprimidos se pueden leer en paralelo y se comprueba que las fronteras de los bloques coincidan bit a bit antes de aceptar el resultado.
+
+## Medir la lectura y el zoom
+
+Con Rust y Python 3.11 o posterior, ejecuta desde la raíz del proyecto los siguientes comandos. El ensayo genera un documento sintético de 1.000 páginas y guarda los resultados de cada recorrido en una carpeta nueva.
+
+```sh
+cargo build --release --locked --example reading
+python3 -B checks/reading.py target/release/examples/reading target/lectura
+python3 -B checks/reading.py target/release/examples/reading target/lectura-doble --pair
+```
+
+En cada carpeta, `summary.csv` recoge la mediana y el percentil 95 de la vista previa y el detalle. `requests.csv` conserva cada solicitud. Para comparar equipos, registra también la arquitectura, la versión de Rust, la configuración de compilación y el número de CPU disponibles.

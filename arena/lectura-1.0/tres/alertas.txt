@@ -1,0 +1,3 @@
+Infinito · 999.999 p. 999999 · dibujo_s · 0.227114 → 0.242331 · +6.70 %
+Infinito · 999.999 p. 999999 · cpu_s · 2.091 → 2.233 · +6.79 %
+2 avisos con tolerancia del 5 %

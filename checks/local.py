@@ -1,0 +1,45 @@
+"""Controles del motor que comparten los trabajos de escritorio y el desarrollo local."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGES = ["-p", "centollo-syntax", "-p", "centollo-raster", "-p", "centollo-pdf"]
+PROFILES = ("default", "minimal", "flate", "habitual", "codecs", "codecs,arena")
+
+
+def run(*cmd):
+    print("+", *cmd, flush=True)
+    subprocess.run(cmd, check=True, cwd=ROOT)
+
+
+def main():
+    run("cargo", "fmt", "--check", *PACKAGES, "-p", "scan-inflate")
+    run("cargo", "test", "--release", "--locked", "-p", "centollo-syntax",
+        "-p", "centollo-raster", "-p", "scan-inflate")
+    for profile in PROFILES:
+        extra = [] if profile == "default" else ["--no-default-features"]
+        if profile not in ("default","minimal"):
+            extra.extend(["--features",profile])
+        run("cargo", "test", "--release", "--locked", *extra)
+    run("cargo", "clippy", "--locked", *PACKAGES, "--no-default-features",
+        "--features", "codecs,arena", "--all-targets", "--no-deps", "--", "-D", "warnings")
+    run("cargo", "doc", "--locked", "--release", "--no-default-features",
+        "--features", "codecs,arena", "-p", "centollo-pdf", "--no-deps")
+    target = os.environ.get("CARGO_TARGET_DIR", ROOT / "target")
+    os.environ["CARGO_TARGET_DIR"] = str(Path(target).resolve())
+    for profile in PROFILES:
+        run(sys.executable, "-B", "checks/consumer.py", profile)
+    with tempfile.TemporaryDirectory(prefix="centollo-install-") as directory:
+        run("cargo", "install", "--path", ".", "--root", directory, "--no-default-features",
+            "--features", "codecs,arena", "--locked")
+        exe = Path(directory) / "bin" / ("centollo-arena.exe" if os.name == "nt" else "centollo-arena")
+        run(exe, "vendor/tests/pdfs/custom/text_with_rise.pdf", "256", Path(directory) / "sample", "1")
+        if not (Path(directory) / "sample_p1.ppm").read_bytes().startswith(b"P6\n198 256\n255\n"):
+            raise ValueError("El adaptador instalado produjo una imagen incorrecta")
+
+
+if __name__ == "__main__":
+    main()

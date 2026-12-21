@@ -1,0 +1,4 @@
+version,abrir,salto_ms,scroll_ms,zoom1000_ms,zoom_ms,gigante_ms,nota_pct
+Release,13.795,5.31,2.82,5.7,18.195,682.525,90.5994
+ThinLTO,10.92,4.99,2.645,5.035,17.465,654.38,91.6455
+ThinLTO + PGO,11.61,5.02,2.65,5.3,18.04,657.47,91.362

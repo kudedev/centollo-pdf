@@ -1,0 +1,100 @@
+version,prueba,resultado,diferencia
+71ee0e8,base_devicergb,bien,0.0
+71ee0e8,filtro_asciihex,bien,0.0
+71ee0e8,filtro_ascii85,bien,0.0
+71ee0e8,filtro_rle,bien,0.0
+71ee0e8,filtro_lzw,bien,0.0
+71ee0e8,filtro_flate_pred,bien,0.0
+71ee0e8,filtro_ccitt,bien,0.0
+71ee0e8,filtro_dct,bien,0.0
+71ee0e8,color_separation,bien,0.0
+71ee0e8,color_devicen,bien,0.0
+71ee0e8,color_indexed,bien,0.0
+71ee0e8,color_lab,bien,0.0
+71ee0e8,sombra_axial,bien,0.0
+71ee0e8,sombra_radial,bien,0.0
+71ee0e8,patron_sombreado,bien,0.0
+71ee0e8,sombra_type1,bien,0.0
+71ee0e8,sombra_type4,bien,0.0
+71ee0e8,sombra_type5,bien,0.0
+71ee0e8,sombra_type6,bien,0.0
+71ee0e8,sombra_type7,bien,0.0
+71ee0e8,trans_alpha,bien,0.0
+71ee0e8,trans_multiply,bien,0.0
+71ee0e8,trans_grupo,bien,0.0
+71ee0e8,trans_softmask,bien,0.3
+71ee0e8,fuente_type3,bien,0.0
+71ee0e8,fuente_truetype,bien,0.0
+71ee0e8,fuente_type0,bien,0.0
+71ee0e8,fuente_cff,bien,0.0
+71ee0e8,fuente_type1,bien,0.0
+71ee0e8,capa_oculta,bien,0.0
+71ee0e8,imagen_inline,bien,0.0
+71ee0e8,form_xobject,bien,0.0
+71ee0e8,patron_teselado,bien,0.0
+Flate y JPX,base_devicergb,bien,0.0
+Flate y JPX,filtro_asciihex,bien,0.0
+Flate y JPX,filtro_ascii85,bien,0.0
+Flate y JPX,filtro_rle,bien,0.0
+Flate y JPX,filtro_lzw,bien,0.0
+Flate y JPX,filtro_flate_pred,bien,0.0
+Flate y JPX,filtro_ccitt,bien,0.0
+Flate y JPX,filtro_dct,bien,0.0
+Flate y JPX,color_separation,bien,0.0
+Flate y JPX,color_devicen,bien,0.0
+Flate y JPX,color_indexed,bien,0.0
+Flate y JPX,color_lab,bien,0.0
+Flate y JPX,sombra_axial,bien,0.0
+Flate y JPX,sombra_radial,bien,0.0
+Flate y JPX,patron_sombreado,bien,0.0
+Flate y JPX,sombra_type1,bien,0.0
+Flate y JPX,sombra_type4,bien,0.0
+Flate y JPX,sombra_type5,bien,0.0
+Flate y JPX,sombra_type6,bien,0.0
+Flate y JPX,sombra_type7,bien,0.0
+Flate y JPX,trans_alpha,bien,0.0
+Flate y JPX,trans_multiply,bien,0.0
+Flate y JPX,trans_grupo,bien,0.0
+Flate y JPX,trans_softmask,bien,0.3
+Flate y JPX,fuente_type3,bien,0.0
+Flate y JPX,fuente_truetype,bien,0.0
+Flate y JPX,fuente_type0,bien,0.0
+Flate y JPX,fuente_cff,bien,0.0
+Flate y JPX,fuente_type1,bien,0.0
+Flate y JPX,capa_oculta,bien,0.0
+Flate y JPX,imagen_inline,bien,0.0
+Flate y JPX,form_xobject,bien,0.0
+Flate y JPX,patron_teselado,bien,0.0
+Flate y JPX + zlib 16,base_devicergb,bien,0.0
+Flate y JPX + zlib 16,filtro_asciihex,bien,0.0
+Flate y JPX + zlib 16,filtro_ascii85,bien,0.0
+Flate y JPX + zlib 16,filtro_rle,bien,0.0
+Flate y JPX + zlib 16,filtro_lzw,bien,0.0
+Flate y JPX + zlib 16,filtro_flate_pred,bien,0.0
+Flate y JPX + zlib 16,filtro_ccitt,bien,0.0
+Flate y JPX + zlib 16,filtro_dct,bien,0.0
+Flate y JPX + zlib 16,color_separation,bien,0.0
+Flate y JPX + zlib 16,color_devicen,bien,0.0
+Flate y JPX + zlib 16,color_indexed,bien,0.0
+Flate y JPX + zlib 16,color_lab,bien,0.0
+Flate y JPX + zlib 16,sombra_axial,bien,0.0
+Flate y JPX + zlib 16,sombra_radial,bien,0.0
+Flate y JPX + zlib 16,patron_sombreado,bien,0.0
+Flate y JPX + zlib 16,sombra_type1,bien,0.0
+Flate y JPX + zlib 16,sombra_type4,bien,0.0
+Flate y JPX + zlib 16,sombra_type5,bien,0.0
+Flate y JPX + zlib 16,sombra_type6,bien,0.0
+Flate y JPX + zlib 16,sombra_type7,bien,0.0
+Flate y JPX + zlib 16,trans_alpha,bien,0.0
+Flate y JPX + zlib 16,trans_multiply,bien,0.0
+Flate y JPX + zlib 16,trans_grupo,bien,0.0
+Flate y JPX + zlib 16,trans_softmask,bien,0.3
+Flate y JPX + zlib 16,fuente_type3,bien,0.0
+Flate y JPX + zlib 16,fuente_truetype,bien,0.0
+Flate y JPX + zlib 16,fuente_type0,bien,0.0
+Flate y JPX + zlib 16,fuente_cff,bien,0.0
+Flate y JPX + zlib 16,fuente_type1,bien,0.0
+Flate y JPX + zlib 16,capa_oculta,bien,0.0
+Flate y JPX + zlib 16,imagen_inline,bien,0.0
+Flate y JPX + zlib 16,form_xobject,bien,0.0
+Flate y JPX + zlib 16,patron_teselado,bien,0.0
