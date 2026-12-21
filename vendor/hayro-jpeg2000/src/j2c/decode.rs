@@ -1,4 +1,4 @@
-// Modified for Centollo. Bounded parallel decoding of independent code-block rows.
+// Modified for Centollo. Reuse a bounded team across the sub-bands of each component.
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -73,7 +73,7 @@ pub struct DecoderContext<'a> {
 
 impl DecoderContext<'_> {
     /// Set a ceiling for concurrent code-block decoding, including the caller.
-    /// Decoding stays sequential by default and for small sub-bands.
+    /// Decoding stays sequential by default and for small components.
     #[cfg(feature = "std")]
     pub fn set_workers(&mut self, workers: usize) {
         self.tile_decode_context.workers = workers.clamp(1, 12);
@@ -260,37 +260,135 @@ fn decode_component_tile_bit_planes<'a>(
 ) -> Result<()> {
     let component_info = &tile.component_infos[component_idx];
 
+    let composition = &storage.tile_decompositions[component_idx];
+    let packets = (storage.layers.as_slice(), storage.segments.as_slice());
+    let decode = |stripe: Stripe<'_>, ctx: &mut TileDecodeContext| {
+        decode_stripe(stripe, component_info, ctx, packets, header, cancel)
+    };
+    #[cfg(feature = "std")]
+    let workers = tile_ctx.workers.min(composition.coefficient_count / 32768);
+    #[cfg(not(feature = "std"))]
+    let workers = 1;
+    let mut tasks = Vec::new();
+    let mut output = &mut storage.coefficients[..composition.coefficient_count];
     for resolution in 0..component_info.num_resolution_levels() - header.skipped_resolution_levels {
-        let tile_composition = &storage.tile_decompositions[component_idx];
-        let sub_band_iter = tile_composition.sub_band_iter(resolution, &storage.decompositions);
-
-        for sub_band_idx in sub_band_iter {
-            decode_sub_band_bitplanes(
-                sub_band_idx,
-                resolution,
-                component_info,
-                tile_ctx,
-                storage,
-                header,
-                cancel,
-            )?;
+        for index in composition.sub_band_iter(resolution, &storage.decompositions) {
+            cancel.check()?;
+            let band = &storage.sub_bands[index];
+            // build() assigns contiguous coefficients in resolution and band order.
+            let (mut band_out, tail) = output.split_at_mut(band.coefficients.len());
+            output = tail;
+            let precincts = &storage.precincts[band.precincts.clone()];
+            for precinct in precincts {
+                let blocks = &storage.code_blocks[precinct.code_blocks.clone()];
+                if workers <= 1 || precincts.len() != 1 {
+                    decode(
+                        Stripe {
+                            band,
+                            resolution,
+                            blocks,
+                            output: band_out,
+                            first_row: 0,
+                        },
+                        tile_ctx,
+                    )?;
+                    continue;
+                }
+                // Only a single precinct guarantees a whole rectangular grid.
+                // Keep complete rows together, including clipped boundary blocks.
+                let cols = blocks.partition_point(|b| b.y_idx == 0).max(1);
+                let mut first_row = 0;
+                let width = band.rect.width() as usize;
+                // Even an unusually tall band creates at most two stripes per worker.
+                let rows = blocks.len().div_ceil(cols);
+                let group = rows.div_ceil(2 * workers).max(1);
+                for row in blocks.chunks(cols * group) {
+                    let end = (row[row.len() - 1].rect.y1 - band.rect.y0) as usize;
+                    let (dst, rest) = band_out.split_at_mut((end - first_row) * width);
+                    tasks.push(Stripe {
+                        band,
+                        resolution,
+                        blocks: row,
+                        output: dst,
+                        first_row,
+                    });
+                    band_out = rest;
+                    first_row = end;
+                }
+            }
         }
     }
-
+    #[cfg(feature = "std")]
+    if workers > 1 && tasks.len() > 1 {
+        // Reuse the same workers and MQ scratch across all sub-bands of
+        // this component. Start the most expensive rows before the tail.
+        let workers = workers.min(tasks.len());
+        tasks.sort_unstable_by_key(|s| s.output.len());
+        let initial = tasks.split_off(tasks.len() - workers);
+        let queue = std::sync::Mutex::new(tasks);
+        let run = |first: Stripe<'_>, ctx: &mut TileDecodeContext| -> Result<()> {
+            decode(first, ctx)?;
+            loop {
+                let task = queue.lock().unwrap().pop();
+                let Some(stripe) = task else {
+                    return Ok(());
+                };
+                decode(stripe, ctx)?;
+            }
+        };
+        return std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            let mut initial = initial.into_iter();
+            let caller = initial.next().unwrap();
+            let run = &run;
+            for stripe in initial {
+                handles.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            run(stripe, &mut TileDecodeContext::default())
+                        })
+                        .map_err(|_| DecodingError::CodeBlockDecodeFailure)?,
+                );
+            }
+            let last = run(caller, tile_ctx);
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| DecodingError::CodeBlockDecodeFailure)??;
+            }
+            last
+        });
+    }
+    for stripe in tasks {
+        decode(stripe, tile_ctx)?;
+    }
     Ok(())
 }
 
-fn decode_sub_band_bitplanes(
-    sub_band_idx: usize,
+struct Stripe<'a> {
+    band: &'a SubBand,
     resolution: u8,
+    blocks: &'a [CodeBlock],
+    output: &'a mut [f32],
+    first_row: usize,
+}
+
+fn decode_stripe(
+    stripe: Stripe<'_>,
     component_info: &ComponentInfo,
     tile_ctx: &mut TileDecodeContext,
-    storage: &mut DecompositionStorage<'_>,
+    packets: (&[Layer], &[Segment<'_>]),
     header: &Header,
     cancel: Cancel<'_>,
 ) -> Result<()> {
-    let sub_band = &storage.sub_bands[sub_band_idx];
-
+    let Stripe {
+        band: sub_band,
+        resolution,
+        blocks,
+        output: base_store,
+        first_row,
+    } = stripe;
+    let width = sub_band.rect.width() as usize;
     let quantised =
         component_info.quantization_info.quantization_style != QuantizationStyle::NoQuantization;
     let irreversible = component_info.wavelet_transform() == WaveletTransform::Irreversible97;
@@ -331,104 +429,43 @@ fn decode_sub_band_bitplanes(
         num_bitplanes as u8
     };
 
-    let packets = (storage.layers.as_slice(), storage.segments.as_slice());
-    let width = sub_band.rect.width() as usize;
-    let decode_rows = |blocks: &[CodeBlock],
-                       base_store: &mut [f32],
-                       first_row: usize,
-                       tile_ctx: &mut TileDecodeContext|
-     -> Result<()> {
-        for code_block in blocks {
-            cancel.check()?;
+    for code_block in blocks {
+        cancel.check()?;
 
-            bitplane::decode(
-                code_block,
-                sub_band.sub_band_type,
-                num_bitplanes,
-                &component_info.coding_style.parameters.code_block_style,
-                tile_ctx,
-                packets,
-                header.strict,
-            )?;
+        bitplane::decode(
+            code_block,
+            sub_band.sub_band_type,
+            num_bitplanes,
+            &component_info.coding_style.parameters.code_block_style,
+            tile_ctx,
+            packets,
+            header.strict,
+        )?;
 
-            let x_offset = code_block.rect.x0 - sub_band.rect.x0;
-            let y_offset = code_block.rect.y0 - sub_band.rect.y0;
+        let x_offset = code_block.rect.x0 - sub_band.rect.x0;
+        let y_offset = code_block.rect.y0 - sub_band.rect.y0;
 
-            let mut base_idx = (y_offset as usize - first_row) * width + x_offset as usize;
+        let mut base_idx = (y_offset as usize - first_row) * width + x_offset as usize;
 
-            for (coefficients, coefficient_states) in
-                tile_ctx.bit_plane_decode_context.coefficient_rows()
-            {
-                let out_row = &mut base_store[base_idx..];
-
-                for ((output, coefficient), coefficient_state) in
-                    out_row.iter_mut().zip(coefficients).zip(coefficient_states)
-                {
-                    *output = coefficient.reconstructed(
-                        coefficient_state,
-                        irreversible,
-                        component_info.roi_shift,
-                    );
-                    *output *= dequantization_step;
-                }
-
-                base_idx += width;
-            }
-        }
-        Ok(())
-    };
-    let output = &mut storage.coefficients[sub_band.coefficients.clone()];
-    let precincts = &storage.precincts[sub_band.precincts.clone()];
-    for precinct in precincts {
-        let blocks = &storage.code_blocks[precinct.code_blocks.clone()];
-        #[cfg(feature = "std")]
-        if precincts.len() == 1
-            && tile_ctx.workers > 1
-            && output.len() >= 32768
-            && !blocks.is_empty()
+        for (coefficients, coefficient_states) in
+            tile_ctx.bit_plane_decode_context.coefficient_rows()
         {
-            // build_code_blocks emits one rectangular grid, in row-major order.
-            // Split on complete rows so even clipped boundary blocks only ever
-            // write to their own slice. Each decoder has independent MQ state.
-            let cols = blocks.partition_point(|b| b.y_idx == 0);
-            let rows = blocks.len() / cols;
-            let workers = tile_ctx.workers.min(rows).min(output.len() / 16384);
-            if workers > 1 {
-                return std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers - 1);
-                    let mut rest = &mut *output;
-                    let mut start = 0;
-                    let mut y = 0;
-                    let decode = &decode_rows;
-                    for i in 1..workers {
-                        let end = ((i as u64 * rows as u64) / workers as u64) as usize * cols;
-                        let next = (blocks[end].rect.y0 - sub_band.rect.y0) as usize;
-                        let (dst, tail) = rest.split_at_mut((next - y) * width);
-                        let part = &blocks[start..end];
-                        handles.push(
-                            std::thread::Builder::new()
-                                .spawn_scoped(scope, move || {
-                                    decode(part, dst, y, &mut TileDecodeContext::default())
-                                })
-                                .map_err(|_| DecodingError::CodeBlockDecodeFailure)?,
-                        );
-                        rest = tail;
-                        start = end;
-                        y = next;
-                    }
-                    let last = decode_rows(&blocks[start..], rest, y, tile_ctx);
-                    for handle in handles {
-                        handle
-                            .join()
-                            .map_err(|_| DecodingError::CodeBlockDecodeFailure)??;
-                    }
-                    last
-                });
-            }
-        }
-        decode_rows(blocks, output, 0, tile_ctx)?;
-    }
+            let out_row = &mut base_store[base_idx..];
 
+            for ((output, coefficient), coefficient_state) in
+                out_row.iter_mut().zip(coefficients).zip(coefficient_states)
+            {
+                *output = coefficient.reconstructed(
+                    coefficient_state,
+                    irreversible,
+                    component_info.roi_shift,
+                );
+                *output *= dequantization_step;
+            }
+
+            base_idx += width;
+        }
+    }
     Ok(())
 }
 

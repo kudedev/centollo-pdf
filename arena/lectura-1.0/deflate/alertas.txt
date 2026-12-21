@@ -1,0 +1,13 @@
+Fractal p. 1 · real_s · 0.223 → 0.25 · +12.11 %
+Fractal p. 1 · dibujo_s · 0.224268 → 0.250303 · +11.61 %
+Fractal p. 1 · cpu_s · 1.007 → 1.095 · +8.74 %
+Malla p. 1 · real_s · 0.3185 → 0.336 · +5.49 %
+Babel p. 1 · real_s · 0.058 → 0.0695 · +19.83 %
+Babel p. 1 · dibujo_s · 0.0618784 → 0.070815 · +14.44 %
+Oráculo p. 1 · real_s · 0.0965 → 0.1075 · +11.40 %
+Oráculo p. 1 · dibujo_s · 0.0989139 → 0.108948 · +10.14 %
+Guiones p. 1 · dibujo_s · 0.0504005 → 0.0536343 · +6.42 %
+Infinito · 982.335 p. 982335 · real_s · 0.3755 → 0.4035 · +7.46 %
+Infinito · 982.335 p. 982335 · dibujo_s · 0.2532 → 0.271358 · +7.17 %
+Infinito · 982.335 p. 982335 · cpu_s · 2.16 → 2.2935 · +6.18 %
+12 avisos con tolerancia del 5 %

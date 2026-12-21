@@ -1,10 +1,10 @@
 # Centollo PDF en PDF Arena
 
-[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/codecs/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
+[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/deflate/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
 
 ## Motor nativo
 
-La [medición de 1.0.0](lectura-1.0.md) compara los tres binarios en la misma máquina. Conservamos también la [medición nativa anterior](motor-nativo.md).
+La [medición de 1.0.0](lectura-1.0.md) compara los tres binarios en la misma máquina. Con el lector de Flate y los trabajadores de JPEG 2000, el tiempo de proceso de las 15 sesiones pasa de 6,054 a 6,002 s y el tiempo de CPU acumulado baja un 9,62 %. Conservamos también la [medición nativa anterior](motor-nativo.md).
 
 ### Medición anterior
 

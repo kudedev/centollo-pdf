@@ -1,0 +1,4 @@
+version,abrir_s,dibujo_s,real_s,cpu_s,rss_mib,max_mib,fidelidad_pct,conformidad,interactividad_pct,min_ronda_s,max_ronda_s
+71ee0e8,0.672889,5.200295,6.054,74.06,140.9665,141.562,99.4062,33,90.6407,6.004,6.202
+Flate y JPX,0.672199,5.12289,6.002,66.936,145.965,146.586,99.4062,33,91.7111,5.85,6.148
+Flate y JPX + zlib 16,0.673217,5.08715,5.9525,67.2135,146.674,147.227,99.4062,33,90.3881,5.872,6.063

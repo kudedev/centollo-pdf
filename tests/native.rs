@@ -1973,6 +1973,33 @@ fn jpeg2000_parallel_block_rows_match_the_lossless_samples() {
 
 #[cfg(feature = "jpeg2000")]
 #[test]
+fn jpeg2000_reuses_workers_across_sub_bands_of_one_component() {
+    use hayro_jpeg2000::{CancelHandle, DecodeSettings, DecoderContext, Image};
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+    };
+    let ids = Arc::new(Mutex::new(HashSet::new()));
+    let recorded = Arc::clone(&ids);
+    let settings = DecodeSettings {
+        cancel: Some(CancelHandle::new(move || {
+            recorded.lock().unwrap().insert(std::thread::current().id());
+            false
+        })),
+        ..Default::default()
+    };
+    let image = Image::new(include_bytes!("data/bands.jp2"), &settings).unwrap();
+    let mut context = DecoderContext::default();
+    for workers in [1, 3, 2] {
+        ids.lock().unwrap().clear();
+        context.set_workers(workers);
+        image.decode(&mut context).unwrap();
+        assert_eq!(ids.lock().unwrap().len(), workers);
+    }
+}
+
+#[cfg(feature = "jpeg2000")]
+#[test]
 fn jpeg2000_can_cancel_in_a_worker_and_resume_with_a_clean_context() {
     use hayro_jpeg2000::{CancelHandle, DecodeError, DecodeSettings, DecoderContext, Image};
     let bytes = include_bytes!("data/bands.jp2");

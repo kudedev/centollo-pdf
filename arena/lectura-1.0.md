@@ -1,5 +1,50 @@
 # Centollo PDF 1.0.0 en Linux
 
+## Flate y JPEG 2000 tras el commit `71ee0e8`
+
+[Resumen](lectura-1.0/deflate/resumen.csv) · [15 sesiones](lectura-1.0/deflate/sesiones.csv) · [Tandas](lectura-1.0/deflate/tandas.csv) · [Latencias](lectura-1.0/deflate/latencias.csv) · [Conformidad](lectura-1.0/deflate/funciones.csv) · [Imágenes](lectura-1.0/deflate/imagenes.csv) · [Controles por pares](lectura-1.0/deflate/control_pares.csv)
+
+El motor integra la lectura en una pasada de los bloques dinámicos de Flate que caben en la reserva y reutiliza trabajadores entre subbandas de JPEG 2000. Conserva la lectura anterior para los demás bloques. La lista de dependencias y el formato de la salida se mantienen.
+
+### PDF Arena
+
+Se compararon tres compilaciones `release` de 1.0.0 en Linux x86-64, Intel Core i9-14900K, 32 CPU lógicas y Rust 1.97.0. [PDF Arena e1f43df](https://github.com/devruso-php-caca/pdf-arena/tree/e1f43dff9cd781d5fe7a87b93b43c2d73a4a7dce) usó la semilla 836952754. Se midieron los seis órdenes de ejecución el 21 de diciembre de 2026. Las cifras de proceso, dibujo y CPU suman las medianas de las 15 sesiones. La CPU suma el tiempo de todos los hilos. El pico recoge el mayor RSS observado.
+
+| Medida | `71ee0e8` | Flate y JPX | Flate y JPX con parche en zlib-rs |
+| --- | ---: | ---: | ---: |
+| Proceso | 6,054 s | 6,002 s | 5,9525 s |
+| Dibujo | 5,200 s | 5,123 s | 5,087 s |
+| CPU | 74,060 s | 66,936 s | 67,214 s |
+| RSS máximo | 141,56 MiB | 146,59 MiB | 147,23 MiB |
+| Interactividad | 90,64 % | 91,71 % | 90,39 % |
+| Desplazamiento | 2,760 ms | 2,700 ms | 2,855 ms |
+| Fidelidad en ocho referencias | 99,4062 % | 99,4062 % | 99,4062 % |
+| Conformidad | 33/33 | 33/33 | 33/33 |
+
+En los CSV de las tandas, `v2` identifica el commit de partida, `base` la versión integrada y `nuevo` el experimento con copias AVX2 de 16 bytes en zlib-rs 0.6.10. Las [huellas](lectura-1.0/deflate/huellas.txt) cubren 46 PDF, ocho referencias y tres binarios. Los píxeles coinciden en los 270 procesos de las sesiones y los 18 recorridos de interactividad. La [comparación de documentos reales](lectura-1.0/deflate/control.csv) conserva las 285 páginas accesibles y 21 recortes. Las tres páginas cifradas siguen fuera de la comparación.
+
+**Gigapixel** pasó de 1,454 a 1,326 s de dibujo (−8,80 %) y de 31,841 a 24,881 s de CPU (−21,86 %). El proceso completo de esa sesión bajó de 1,846 a 1,727 s. En el conjunto de Arena la mejora de CPU es del 9,62 %. El ahorro de 52 ms en tiempo de proceso queda dentro de la variación entre tandas. La versión integrada ganó en tres de las seis tandas frente al punto de partida. Es una mejora modesta en tiempo de espera.
+
+Los [12 avisos superiores al 5 %](lectura-1.0/deflate/alertas.txt) afectaron a seis sesiones. En [114 pares alternados](lectura-1.0/deflate/pares.csv) de nueve sesiones, ninguna de las seis repitió un empeoramiento superior al 5 % en proceso o dibujo. En Infinito, página 1, apareció un incremento de CPU del 14,77 %. En [otros 40 pares](lectura-1.0/deflate/infinito.csv) pasó de 1.082 a 1.072 ms de CPU y de 221,31 a 224,10 ms de proceso.
+
+**Parche de zlib-rs.** La variante experimental obtuvo el mejor total en esta serie. En [30 pares adicionales](lectura-1.0/deflate/parche.csv) frente a la versión integrada, el proceso de Gigapixel y Abismo mejoró un 1,55 % y un 1,20 %. Malla e Infinito empeoraron un 0,73 % y un 5,42 %. La dependencia se mantiene sin modificar por el resultado desigual y el coste de mantener una copia local.
+
+### PDF con imágenes
+
+Las 15 sesiones cronometradas de Arena usan Flate. El efecto de JPEG 2000 se midió por separado con [diez PDF sintéticos](lectura-1.0/deflate/fixtures.sha256), lado mayor de 1.000 píxeles y diez rondas alternadas. El tiempo de dibujo mide la página completa. Se suman las medianas por página.
+
+| Medida | `71ee0e8` | Flate y JPX | Cambio |
+| --- | ---: | ---: | ---: |
+| Dibujo de seis JPEG 2000 | 763,24 ms | 438,63 ms | −42,53 % |
+| CPU de seis JPEG 2000 | 2.664,01 ms | 2.667,07 ms | +0,11 % |
+| JPEG 2000 con teselas | 328,02 ms | 139,83 ms | −57,37 % |
+| JPEG 2000 RGB | 167,38 ms | 112,52 ms | −32,77 % |
+| Dibujo de las diez páginas | 890,30 ms | 559,91 ms | −37,11 % |
+
+Los cuatro JPEG ordinarios sirven de control. El código de JPEG se mantuvo intacto. Coinciden los píxeles en las [200 muestras](lectura-1.0/deflate/muestras.csv), a [1.703 píxeles](lectura-1.0/deflate/extra.csv) y en [60 variaciones](lectura-1.0/deflate/variety.csv) de tamaño, color, compresión y organización de los bloques.
+
+Se contaron creaciones y salidas de hilos en procesos separados con [1](lectura-1.0/deflate/hilos1.csv), [4](lectura-1.0/deflate/hilos4.csv) y [12](lectura-1.0/deflate/hilos12.csv) CPU. Se respetaron los tres límites, incluido el hilo principal. Con doce CPU, las creaciones acumuladas para los seis JPEG 2000 bajaron de [729](lectura-1.0/deflate/prev12.csv) a 352. En el PDF con teselas pasaron de 222 a 198. Los trabajadores se reutilizan entre subbandas de cada componente y se liberan antes de reconstruirlo.
+
 ## JPEG 2000, JPEG y coste de los códecs
 
 [Medianas por imagen](lectura-1.0/codecs/imagenes.csv) · [180 muestras](lectura-1.0/codecs/muestras.csv) · [Rutas de Arena](lectura-1.0/codecs/rutas.csv) · [Tiempos de Arena](lectura-1.0/codecs/resumen.csv) · [Sesiones](lectura-1.0/codecs/sesiones.csv) · [Alertas](lectura-1.0/codecs/alertas.txt)

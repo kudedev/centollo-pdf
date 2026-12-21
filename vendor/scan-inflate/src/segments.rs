@@ -1,11 +1,13 @@
 //! Speculative DEFLATE decoding of large, single zlib streams.
 //!
 //! A candidate can never establish a boundary by itself. Each preceding
-//! decoder must reach that exact bit at the end of a block. Decode the
-//! same stream with two synthetic histories. A literal produces equal bytes
-//! in both passes. A backreference to the history produces a unique pair of
-//! unequal bytes. Resolve the last window in order, then all other bytes in
-//! parallel. Fallback to the normal decoder on any mismatch.
+//! decoder must reach that exact bit at the end of a block.
+//! Represent literals and history references directly for internal dynamic
+//! blocks. Otherwise decode with two synthetic histories. A literal then
+//! produces equal bytes and a reference produces a unique pair of unequal
+//! bytes. Resolve the last window in order, then all other bytes in parallel.
+//! Fall back to the normal decoder on any mismatch.
+mod symbols;
 use super::{Decoder, InflateFlush, adler32, adler32_combine};
 
 const WINDOW: usize = 32768;
@@ -34,6 +36,8 @@ pub struct Part {
     history: Vec<u8>,
     len: usize,
     checksum: u32,
+    symbolic: bool,
+    symbol_limit: usize,
     maximum: usize,
 }
 
@@ -230,8 +234,23 @@ impl Part {
     }
 
     fn expand(&mut self, data: &[u8]) -> Option<usize> {
+        self.symbolic = false;
         if self.start == 16 {
             return self.decode(data, &[]);
+        }
+        if self.symbol_limit > 0 && self.end / 8 + 8 <= data.len() {
+            if self.bytes.len() < self.symbol_limit {
+                self.bytes.resize(self.symbol_limit, 0);
+            }
+            if let Some(count) = symbols::expand(
+                data,
+                self.start,
+                self.end,
+                &mut self.bytes[..self.symbol_limit],
+            ) {
+                self.symbolic = true;
+                return Some(count);
+            }
         }
         let mut history = [0; WINDOW];
         for (i, p) in history.iter_mut().enumerate() {
@@ -254,7 +273,13 @@ impl Part {
         (count == second).then_some(count)
     }
     pub(super) fn repair(&mut self) {
-        if self.start != 16 {
+        if self.symbolic {
+            symbols::pack(
+                &mut self.bytes,
+                self.len,
+                self.history.as_slice().try_into().unwrap(),
+            );
+        } else if self.start != 16 {
             patch(
                 &mut self.bytes[..self.len - WINDOW],
                 &self.other[..self.len - WINDOW],
@@ -482,7 +507,7 @@ fn decode_batches(
         .min(if dense {
             16
         } else if wide {
-            26
+            27
         } else if run.is_none() {
             22
         } else {
@@ -501,7 +526,7 @@ fn decode_batches(
     } else {
         TARGET
     };
-    // The second pass and history repair cost more than serial decoding on
+    // Parallel scheduling and history repair cost more than serial decoding on
     // small pools. Keep the serial pipeline there.
     if lanes < 4
         || expected < 32 * target
@@ -557,6 +582,16 @@ fn decode_batches(
         }
         parts.push(Part {
             maximum: span,
+            // A symbolic byte occupies two bytes and also needs a window.
+            // Avoid re-decoding compact cross-reference tables, and limit
+            // the working set when the content length is unknown.
+            symbol_limit: if exact && small {
+                0
+            } else if kind == Stream::Content {
+                3 * MIB
+            } else {
+                span
+            },
             bytes: buffer(true)?,
             other: buffer(false)?,
             history,
@@ -591,6 +626,14 @@ fn decode_batches(
         }
         bit = part.end;
         part.history[256..256 + WINDOW].copy_from_slice(&prev);
+        if part.symbolic {
+            symbols::resolve(
+                &part.bytes[part.len * 2..(part.len + WINDOW) * 2],
+                part.history.as_slice().try_into().unwrap(),
+                &mut prev,
+            );
+            return Some(());
+        }
         if part.start != 16 {
             patch(
                 &mut part.bytes[part.len - WINDOW..part.len],
@@ -714,10 +757,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "66 MiB is too large for Miri; this module has no unsafe code"
-    )]
+    #[cfg_attr(miri, ignore = "66 MiB is too large for Miri")]
     fn resolves_history_across_batches_and_validates_the_trailer() {
         // Mix new literals and repeated strips. Copies cross block boundaries
         // and the unaligned final strip exercises both tails of patch().
