@@ -911,7 +911,7 @@ fn embedded_rgb_gray_and_cmyk_profiles_convert_to_srgb() {
     for c in out[(9, 1)].0 {
         assert!((180..=195).contains(&c), "{c}")
     }
-    let cmyk = include_bytes!("data/CGATS001Compat-v2-micro.icc");
+    let cmyk = include_bytes!("../assets/icc/CGATS001Compat-v2-micro.icc");
     let out = icc_document(cmyk, 4, &[0, 0, 0, 0, 0, 0, 0, 255])
         .renderer()
         .render(1, 16)
@@ -1129,7 +1129,7 @@ fn unmapped_control_in_unembedded_font_is_replaced() {
 }
 
 #[test]
-fn overprint_is_limited_to_process_black_and_respects_save_restore() {
+fn overprint_of_process_black_respects_mode_and_save_restore() {
     let states = "/ExtGState << /Ink << /OP true /OPM 1 >> /Outline << /OP true /op false >> >>";
     let doc = resources(
         states,
@@ -1142,8 +1142,13 @@ fn overprint_is_limited_to_process_black_and_respects_save_restore() {
     assert_eq!(page[(12, 4)].0, [0, 255, 0]);
     let doc = resources(states, b"/Outline gs 1 0 0 rg 0 0 0 1 K 0 0 16 8 re B", &[]);
     assert_eq!(doc.renderer().render(1, 16).unwrap()[(6, 4)].0, [255, 0, 0]);
+    let r=resources(states,b"1 0 0 rg 0 0 16 8 re f q /Ink gs 0 0 0 0.5 k 0 0 8 8 re f 0 0 0 0 K 2 w 12 0 m 12 8 l S Q",&[]);
+    let im = r.renderer().render(1, 16).unwrap();
+    assert!((126..=129).contains(&im[(4, 4)].0[0]));
+    assert_eq!(im[(4, 4)].0[1..], [0, 0]);
+    assert_eq!(im[(12, 4)].0, [255, 0, 0]);
     for op in [
-        b"/Ink gs 0 0 0 0.9 k 0 0 8 8 re f".as_slice(),
+        b"/Ink gs 0.2 0 0 0.9 k 0 0 8 8 re f".as_slice(),
         b"/Ink gs 0 0 0 1 k 0 0 1 rg 0 0 8 8 re f",
         b"/Outline gs 1 0 0 0 K 0 0 8 8 re S",
     ] {
@@ -1155,7 +1160,7 @@ fn overprint_is_limited_to_process_black_and_respects_save_restore() {
 }
 
 #[test]
-fn knockout_without_marks_preserves_background_and_rejects_nonempty_streams() {
+fn knockout_accepts_opaque_paths_and_refuses_missing_state() {
     let form =
         "/Type /XObject /Subtype /Form /Group << /S /Transparency /K true >> /BBox [0 0 8 8]";
     let draw = |stream| {
@@ -1176,9 +1181,13 @@ fn knockout_without_marks_preserves_background_and_rejects_nonempty_streams() {
         draw(stream(&format!("{form} /Filter/FlateDecode"), &stored(b""))).unwrap()[(2, 2)].0,
         [0, 255, 0]
     );
+    let im = draw(stream(form, b"1 0 0 rg 0 0 8 8 re f 0 0 1 rg 0 0 4 8 re f")).unwrap();
+    assert_eq!(im[(2, 2)].0, [0, 0, 255]);
+    assert_eq!(im[(6, 2)].0, [255, 0, 0]);
+    assert_eq!(im[(10, 2)].0, [0, 255, 0]);
     assert!(matches!(
-        draw(stream(form, b"0 0 8 8 re f")),
-        Err(Error::Unsupported(_))
+        draw(stream(form, b"/Alpha gs 0 0 8 8 re f")),
+        Err(Error::Pdf(_))
     ));
 }
 
@@ -2028,4 +2037,835 @@ fn jpeg2000_can_cancel_in_a_worker_and_resume_with_a_clean_context() {
     context.set_workers(1);
     let pixels = image.decode(&mut context).unwrap().data_u8().unwrap();
     assert_eq!(pixels.len(), 575 * 521);
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn vector_print_colors_match_icc_samples_and_keep_overprint_local() {
+    let cmyk = include_bytes!("../assets/icc/CGATS001Compat-v2-micro.icc");
+    let samples = icc_document(cmyk, 4, &[255, 0, 0, 0, 0, 0, 0, 255])
+        .renderer()
+        .render(1, 16)
+        .unwrap();
+    let doc = resources(
+        "/ColorSpace << /Print [/ICCBased 5 0 R] >> /ExtGState << /Ink << /OP true /OPM 1 >> >>",
+        b"1 0 0 0 k 0 0 4 8 re f /Print cs 1 0 0 0 scn 4 0 4 8 re f 0 0 0 1 k q /Ink gs 8 0 4 8 re f Q 12 0 4 8 re f",
+        &[stream("/N 4", cmyk)],
+    );
+    let out = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(out[(2, 4)], samples[(2, 4)]);
+    assert_eq!(out[(6, 4)], samples[(2, 4)]);
+    assert_eq!(out[(10, 4)].0, [0; 3]);
+    assert_eq!(out[(14, 4)], samples[(14, 4)]);
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn direct_font_resources_match_indirect_references() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+    let text = b"BT /My 5 Tf 1 2 Td (PDF) Tj ET";
+    let direct = resources(&format!("/Font << /My {font} >>"), text, &[]);
+    let indirect = resources("/Font << /My 5 0 R >>", text, &[font.as_bytes().to_vec()]);
+    assert_eq!(direct.text(1).unwrap().trim(), "PDF");
+    let out = direct.renderer().render(1, 64).unwrap();
+    assert!(out.enumerate_pixels().any(|(_, _, p)| p.0 != [255; 3]));
+    assert_eq!(out, indirect.renderer().render(1, 64).unwrap());
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn cmyk_vectors_images_palettes_and_decode_agree() {
+    let cmyk = include_bytes!("../assets/icc/CGATS001Compat-v2-micro.icc");
+    let ink = [255, 0, 0, 0, 0, 0, 0, 255];
+    let expected = icc_document(cmyk, 4, &ink)
+        .renderer()
+        .render(1, 16)
+        .unwrap();
+    let raw = "/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceCMYK";
+    let cmyk_space = resources(
+        "/ColorSpace << /Ink /DeviceCMYK >>",
+        b"/DeviceCMYK cs 1 0 0 0 sc 0 0 8 8 re f /Ink cs 8 0 8 8 re f",
+        &[],
+    );
+    for doc in [
+        cmyk_space,
+        sample_image(raw, &ink),
+        sample_image(
+            &format!("{raw} /Decode [1 0 1 0 1 0 1 0]"),
+            &ink.map(|v| 255 - v),
+        ),
+        sample_image(
+            "/Width 2 /Height 1 /BitsPerComponent 1 /ColorSpace [/Indexed /DeviceCMYK 1 <FF000000000000FF>]",
+            &[0x40],
+        ),
+    ] {
+        let im = doc.renderer().render(1, 16).unwrap();
+        for x in [2, 14] {
+            assert_eq!(im[(x, 4)], expected[(x, 4)]);
+        }
+    }
+    let im = sample_image(&format!("{raw} /Mask [255 255 0 0 0 0 0 0]"), &ink)
+        .renderer()
+        .render(1, 16)
+        .unwrap();
+    assert_eq!(im[(2, 4)].0, [255; 3]);
+    assert_eq!(im[(14, 4)], expected[(14, 4)]);
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn vector_icc_reuses_a_profile_and_validates_components() {
+    let profile = moxcms::ColorProfile::new_gray_with_gamma(1.)
+        .encode()
+        .unwrap();
+    let res = "/ColorSpace << /A [/ICCBased 5 0 R] /B [/ICCBased 5 0 R] >>";
+    let body = b"/A cs 0.5 scn 0 0 8 8 re f /B CS 0.5 SC 4 w 12 0 m 12 8 l S";
+    let mut r = resources(res, body, &[stream("/N 1", &profile)]).renderer();
+    let im = r.render(1, 16).unwrap();
+    assert_eq!(im[(3, 3)], im[(12, 3)]);
+    assert!((180..=195).contains(&im[(3, 3)].0[0]));
+    assert_eq!(r.stats().bytes_decoded, (body.len() + profile.len()) as u64);
+    for operands in [b"/A cs 1 0 0 sc".as_slice(), b"/B CS 0 1 0 0 0 SCN"] {
+        let doc = resources(res, operands, &[stream("/N 1", &profile)]);
+        assert!(matches!(doc.renderer().render(1, 16), Err(Error::Pdf(_))));
+    }
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn substitution_respects_family_subset_tags_and_styles() {
+    let paint = |name: &str| {
+        let res = format!(
+            "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >> >>"
+        );
+        let doc = resources(&res, b"BT /F 5 Tf 0 2 Td (WiFi) Tj ET", &[]);
+        assert_eq!(doc.text(1).unwrap().trim(), "WiFi");
+        doc.renderer().render(1, 96).unwrap()
+    };
+    let sans = paint("Helvetica");
+    let serif = paint("Times-Roman");
+    let mono = paint("Courier");
+    assert!(sans != serif && serif != mono && mono != sans);
+    assert!(paint("ABCXYZ+ArialMT") == sans);
+    assert!(paint("ABCXYZ+TimesNewRomanPSMT") == serif);
+    #[cfg(feature = "font-styles")]
+    {
+        for family in ["Helvetica", "Courier", "Times"] {
+            let faces = ["Regular", "Bold", "Italic", "BoldItalic"]
+                .map(|style| paint(&format!("{family}-{style}")));
+            for (i, face) in faces.iter().enumerate() {
+                assert!(!faces[..i].contains(face));
+            }
+        }
+        assert!(paint("Helvetica-BoldOblique") == paint("Arial-BoldItalicMT"));
+    }
+    #[cfg(not(feature = "font-styles"))]
+    assert!(paint("Helvetica-BoldOblique") == sans);
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn inline_fonts_with_reused_local_names_stay_distinct() {
+    let font = |family: &str| format!("<< /Type /Font /Subtype /Type1 /BaseFont /{family} >>");
+    let res = format!(
+        "/Font << /F {} >> /XObject << /X 5 0 R >>",
+        font("Times-Roman")
+    );
+    let form = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 16 8] /Resources << /Font << /F {} >> >>",
+        font("Courier")
+    );
+    let nested = resources(
+        &res,
+        b"BT /F 4 Tf 0 2 Td (Wi) Tj ET /X Do",
+        &[stream(&form, b"BT /F 4 Tf 8 2 Td (Wi) Tj ET")],
+    );
+    let flat = resources(
+        &format!(
+            "/Font << /A {} /B {} >>",
+            font("Times-Roman"),
+            font("Courier")
+        ),
+        b"BT /A 4 Tf 0 2 Td (Wi) Tj ET BT /B 4 Tf 8 2 Td (Wi) Tj ET",
+        &[],
+    );
+    assert_eq!(nested.text(1).unwrap(), flat.text(1).unwrap());
+    assert!(nested.renderer().render(1, 96).unwrap() == flat.renderer().render(1, 96).unwrap());
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn cmyk_tints_shading_and_initial_overprint_use_the_print_profile() {
+    let doc = resources(
+        "/ColorSpace << /Spot [/Separation /Cyan /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >>] /Alias /DeviceCMYK >>
+         /ExtGState << /Ink << /OP true /OPM 1 >> >>
+         /Shading << /Cyan << /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 16 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0 0] /C1 [1 0 0 0] /N 1 >> >> >>",
+        b"/Cyan sh /Spot cs 1 scn 4 0 4 8 re f 1 0 0 0 k 8 0 4 8 re f q /Ink gs /Alias cs 12 0 4 8 re f Q",
+        &[],
+    );
+    let im = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(im[(2, 4)], im[(10, 4)]);
+    assert_eq!(im[(6, 4)], im[(10, 4)]);
+    assert_ne!(im[(2, 4)].0, [0, 255, 255]);
+    assert_eq!(im[(14, 4)].0, [0; 3]);
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn mac_roman_glyphs_follow_encoding_differences_and_to_unicode() {
+    let paint = |encoding: &str, hex: &str, map: &str, text: &str| {
+        let res = format!(
+            "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding {encoding} {map} >> >>"
+        );
+        let body = format!("BT /F 5 Tf 1 2 Td <{hex}> Tj ET");
+        let doc = resources(
+            &res,
+            body.as_bytes(),
+            &[stream("", b"1 beginbfchar <80> <0058> endbfchar")],
+        );
+        assert_eq!(doc.text(1).unwrap().trim(), text);
+        doc.renderer().render(1, 96).unwrap()
+    };
+    let expected = paint("/WinAnsiEncoding", "C4E9", "", "Äé");
+    assert!(paint("/MacRomanEncoding", "808E", "", "Äé") == expected);
+    assert!(paint("/MacRomanEncoding", "808E", "/ToUnicode 5 0 R", "Xé") == expected);
+    assert!(
+        paint(
+            "<< /BaseEncoding /MacRomanEncoding /Differences [128 /A] >>",
+            "808E",
+            "",
+            "Aé"
+        ) == paint("/WinAnsiEncoding", "41E9", "", "Aé")
+    );
+}
+
+#[test]
+fn empty_annotation_appearance_preserves_page_and_link() {
+    let doc = Document::from_bytes(pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 16 8] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Annots [4 0 R] /Contents 6 0 R >>".to_vec(),
+        b"<< /Subtype /Link /Rect [2 1 4 3] /AP << /N 5 0 R >> /Dest [3 0 R /Fit] >>".to_vec(),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 0 0]", b"q Q"),
+        stream("", b"0 1 0 rg 0 0 16 8 re f"),
+    ]))
+    .unwrap();
+    let ann = doc.annotations(1).unwrap();
+    assert_eq!(ann.len(), 1);
+    assert!(ann[0].destination.is_some());
+    let image = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(image[(3, 6)].0, [0, 255, 0]);
+}
+
+#[test]
+fn empty_link_border_preserves_destination_without_drawing() {
+    for border in ["[]", "5 0 R", "[0]", "[0 0]"] {
+        let doc = Document::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".to_vec(),
+            format!("<< /Subtype /Link /Rect [2 1 4 3] /Border {border} /Dest [3 0 R /Fit] >>")
+                .into_bytes(),
+            b"[]".to_vec(),
+        ]))
+        .unwrap();
+        assert!(doc.annotations(1).unwrap()[0].destination.is_some());
+        let image = doc.renderer().render(1, 16);
+        if matches!(border, "[]" | "5 0 R") {
+            assert!(image.unwrap().as_raw().iter().all(|&b| b == 255));
+        } else {
+            assert!(matches!(image, Err(centollo_pdf::Error::Pdf("Border"))));
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn bounded_icc_values_are_clamped_before_color_conversion() {
+    let profile = moxcms::ColorProfile::new_gray_with_gamma(1.)
+        .encode()
+        .unwrap();
+    let data = "/ColorSpace << /A [/ICCBased 5 0 R] >>";
+    let im = resources(
+        data,
+        b"/A cs 0 sc 0 0 8 8 re f 1 sc 8 0 8 8 re f",
+        &[stream("/N 1 /Range [0.25 0.75]", &profile)],
+    )
+    .renderer()
+    .render(1, 16)
+    .unwrap();
+    let expected = resources(
+        data,
+        b"/A cs 0.25 sc 0 0 8 8 re f 0.75 sc 8 0 8 8 re f",
+        &[stream("/N 1", &profile)],
+    )
+    .renderer()
+    .render(1, 16)
+    .unwrap();
+    assert!(im == expected);
+    let extended = resources(
+        data,
+        b"/A cs -1 sc 0 0 8 8 re f 1.5 sc 8 0 8 8 re f",
+        &[stream("/N 1 /Range [-1 2]", &profile)],
+    )
+    .renderer()
+    .render(1, 16)
+    .unwrap();
+    let unit = resources(
+        data,
+        b"/A cs 0 sc 0 0 8 8 re f 1 sc 8 0 8 8 re f",
+        &[stream("/N 1", &profile)],
+    )
+    .renderer()
+    .render(1, 16)
+    .unwrap();
+    assert_eq!(extended, unit);
+    assert!(
+        resources(data, b"/A cs", &[stream("/N 1 /Range [0.9 0.2]", &profile)])
+            .renderer()
+            .render(1, 16)
+            .is_err()
+    );
+}
+
+#[test]
+fn explicit_read_only_recovery_only_ignores_a_repeated_tail() {
+    let source = |last| {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Count 1 /MediaBox [0 0 64 32] /Kids [3 0 R {last} 0 R] >>")
+                .into_bytes(),
+            b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+        ])
+    };
+    assert!(
+        Document::from_bytes(source(3))
+            .unwrap()
+            .page_size(1)
+            .is_err()
+    );
+    let reader = Document::from_read_only_snapshot(source(3), Options::default()).unwrap();
+    assert_eq!(reader.page_size(1).unwrap(), [64., 32.]);
+    #[cfg(feature = "write")]
+    assert!(reader.edit().is_err());
+    assert!(
+        Document::from_read_only_snapshot(source(4), Options::default())
+            .unwrap()
+            .page_size(1)
+            .is_err()
+    );
+}
+
+#[test]
+fn text_note_without_appearance_only_draws_the_icon() {
+    let doc = Document::from_bytes(pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 32 32] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>".to_vec(),
+        b"<< /Subtype /Text /Rect [2 2 18 18] /C [1 0 0] /Contents (private) >>".to_vec(),
+        b"<< /Subtype /Text /Rect [19 2 30 18] /F 2 >>".to_vec(),
+    ]))
+    .unwrap();
+    let mut r = doc.renderer();
+    let image = r.render(1, 32).unwrap();
+    assert_eq!(image[(3, 15)].0, [255, 0, 0]);
+    assert_eq!(image[(20, 15)].0, [255; 3]);
+    assert_eq!(
+        r.render_region(1, 1., [3, 15, 4, 4]).unwrap()[(0, 0)].0,
+        [255, 0, 0]
+    );
+}
+
+#[test]
+#[cfg(all(feature = "fonts", feature = "font-styles"))]
+fn standard_helvetica_uses_thousandths_of_an_em_for_advances() {
+    // Helvetica-Bold A=722 y B=722. La anchura explícita siempre prevalece.
+    for (width, expected) in [("", 14.44), ("/FirstChar 65 /Widths [750 755]", 15.05)] {
+        let doc = Document::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 32 32] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", b"BT /F 10 Tf 0 12 Td (AB) Tj ET"),
+            format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold {width} >>").into_bytes(),
+        ])).unwrap();
+        let data = doc.text_page(1).unwrap();
+        assert!((data.glyphs[1].quad[1][0] - expected).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn repeated_contours_preserve_winding_and_even_odd_holes() {
+    let render = |n: usize, rule: &str| {
+        let path = format!(
+            "{}1 1 m 1 5 l 5 1 l h {rule}",
+            "0 0 m 12 0 l 0 8 l h ".repeat(n)
+        );
+        Document::from_bytes(scene(&[path.as_bytes()], false))
+            .unwrap()
+            .renderer()
+            .render(1, 16)
+            .unwrap()
+    };
+    assert_eq!(render(8200, "f*"), render(0, "f*"));
+    assert_eq!(render(8201, "f*"), render(1, "f*"));
+    assert_ne!(render(1, "f"), render(8200, "f"));
+    assert_eq!(render(2, "f"), render(8200, "f"));
+}
+
+#[test]
+fn annotation_visibility_is_part_of_each_raster_cache_key() {
+    let doc = Document::from_bytes(pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/MediaBox[0 0 16 8]/Count 1/Kids[3 0 R]>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Annots[4 0 R]>>".to_vec(),
+        b"<</Subtype/Stamp/Name/Test/Rect[0 0 8 8]/AP<</N 5 0 R>>>>".to_vec(),
+        stream(
+            "/Type/XObject/Subtype/Form/BBox[0 0 8 8]",
+            b"1 0 0 rg 0 0 8 8 re f",
+        ),
+    ]))
+    .unwrap();
+    assert_eq!(doc.annotations(1).unwrap()[0].name.as_deref(), Some("Test"));
+    let mut a = doc.renderer();
+    let mut b = doc.renderer();
+    let painted = a.render(1, 16).unwrap();
+    assert_eq!(painted[(3, 4)].0, [255, 0, 0]);
+    b.set_annotations(false);
+    let clean = b.render(1, 16).unwrap();
+    assert_eq!(clean[(3, 4)].0, [255; 3]);
+    a.set_annotations(false);
+    assert_eq!(a.render(1, 16).unwrap(), clean);
+    a.set_annotations(true);
+    assert_eq!(a.render(1, 16).unwrap(), painted);
+    assert_eq!(b.render(1, 16).unwrap(), clean);
+}
+
+#[test]
+#[cfg(all(feature = "fonts", feature = "write"))]
+fn editor_resolves_page_information_fonts_and_original_objects() {
+    use centollo_pdf::native::structure::{Id, Keys};
+    let d = layers(b"BT /F 6 Tf 1 2 Td (ABC) Tj ET");
+    let info = d.page_info(1).unwrap();
+    assert_eq!(info.id, Id(3, 0));
+    assert_eq!(info.size, [16., 8.]);
+    let mut f = d.page_font(1, b"F").unwrap();
+    let (a, w) = f.metrics(65).unwrap();
+    assert_eq!(a, "A");
+    assert!((0.5..0.9).contains(&w));
+    assert!(f.metrics(257).is_err());
+    assert!(!d.is_scan(1).unwrap());
+    let objects = d.objects().unwrap();
+    assert!(objects.ids().any(|id| id == info.id));
+    assert_eq!(
+        objects
+            .get(info.id)
+            .unwrap()
+            .value
+            .dict()
+            .unwrap()
+            .req("Type")
+            .unwrap()
+            .name()
+            .unwrap(),
+        b"Page"
+    );
+}
+
+#[test]
+fn large_image_windows_match_full_decode_with_partial_rows_and_rotation() {
+    for (space, n) in [("DeviceGray", 1), ("DeviceRGB", 3)] {
+        let raw: Vec<u8> = (0..257 * 256 * n)
+            .map(|p| ((p / 19 + p * 7) % 255) as u8)
+            .collect();
+        for matrix in ["227 0 0 223 -94 -120", "0 225 -214 0 155 -87"] {
+            let bytes = pdf(&[
+                b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+                b"<</Type/Pages/MediaBox[0 0 32 32]/Count 1/Kids[3 0 R]>>".to_vec(),
+                b"<</Type/Page/Parent 2 0 R/Resources<</XObject<</I 5 0 R>>>>/Contents 4 0 R>>"
+                    .to_vec(),
+                stream("", format!("{matrix} cm /I Do").as_bytes()),
+                stream(
+                    &format!(
+                        "/Type/XObject/Subtype/Image/Width 257/Height 256/ColorSpace/{space}/BitsPerComponent 8"
+                    ),
+                    &raw,
+                ),
+            ]);
+            let render = |surface_bytes| {
+                Document::from_bytes_with(
+                    bytes.clone(),
+                    Options {
+                        surface_bytes,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .renderer()
+                .render(1, 32)
+                .unwrap()
+            };
+            assert_eq!(render(64 << 10), render(1 << 20));
+        }
+    }
+}
+
+#[test]
+fn interrupted_region_does_not_publish_partial_pixels_or_poison_the_next_draw() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut path = "0.5 w 0 0 m 16 8 l S ".repeat(600);
+    path.push_str("1 0 0 rg 0 0 16 8 re f");
+    let bytes = scene(&[path.as_bytes()], false);
+    let doc = Document::from_bytes(bytes.clone()).unwrap();
+    let mut renderer = doc.renderer();
+    let area = Region {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 8,
+    };
+    let queries = AtomicUsize::new(0);
+    let stopped = renderer.region_with_cancel(1, 1., area, move || {
+        queries.fetch_add(1, Ordering::Relaxed) >= 10
+    });
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(renderer.stats().draws, 0);
+    assert_eq!(renderer.cached_pixel_bytes(), 0);
+    let expected = Document::from_bytes(bytes)
+        .unwrap()
+        .renderer()
+        .region(1, 1., area)
+        .unwrap();
+    assert_eq!(renderer.region(1, 1., area).unwrap(), expected);
+    assert_eq!(renderer.stats().draws, 1);
+    assert!(matches!(
+        renderer.region_with_cancel(1, 1., area, || true),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(doc.renderer().region(1, 1., area).unwrap(), expected);
+}
+
+#[test]
+#[cfg(feature = "write")]
+fn layout_inherits_boxes_and_defers_unrelated_streams() {
+    use centollo_pdf::native::structure::Id;
+    let doc = Document::from_bytes(pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/MediaBox 5 0 R/CropBox[10 10 90 60]/Rotate 90/Count 2/Kids[3 0 R 4 0 R]>>"
+            .to_vec(),
+        b"<</Type/Page/Parent 2 0 R/UserUnit 2/Contents 99 0 R>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Rotate 0/CropBox[0 0 42 21]>>".to_vec(),
+        b"[0 0 100 80]".to_vec(),
+    ]))
+    .unwrap();
+    let first = doc.page_info(1).unwrap();
+    assert_eq!(first.id, Id(3, 0));
+    assert_eq!(first.size, [100., 160.]);
+    assert_eq!(first.rotation, 90);
+    let next = doc.page_info(2).unwrap();
+    assert_eq!(next.size, [42., 21.]);
+    assert_eq!(next.rotation, 0);
+    assert_eq!(doc.page_info(1).unwrap().matrix, first.matrix);
+    assert!(doc.renderer().render(1, 100).is_err());
+    assert_eq!(doc.page_size(2).unwrap(), [42., 21.]);
+    assert!(doc.page_info(0).is_err());
+    assert!(doc.page_info(3).is_err());
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn sequential_text_reader_keeps_font_ids_and_graphics_state_local() {
+    let doc = Document::from_bytes(pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/MediaBox[0 0 160 80]/Count 3/Kids[3 0 R 4 0 R 5 0 R]>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Resources<</Font<</F 6 0 R>>>>/Contents 8 0 R>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Resources<</Font<</F 7 0 R>>>>/Contents 8 0 R>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Resources<</Font<</F 7 0 R>>>>/Contents 9 0 R>>".to_vec(),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec(),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Courier>>".to_vec(),
+        stream("", b"BT /F 10 Tf 2 12 Td (WWii) Tj ET"),
+        stream("", b"BT /F 6 Tf 30 23 Td (xy) Tj ET"),
+    ]))
+    .unwrap();
+    let mut reader = doc.text_reader();
+    for n in [1, 2, 3, 1, 1, 3] {
+        let (size, text) = reader.page(n).unwrap();
+        let other = doc.text_page(n).unwrap();
+        assert_eq!(text.content, other.content);
+        assert_eq!(size, doc.page_size(n).unwrap());
+        assert_eq!(text.glyphs.len(), other.glyphs.len());
+        for (a, b) in text.glyphs.iter().zip(other.glyphs) {
+            assert_eq!(a.quad, b.quad)
+        }
+    }
+}
+
+#[test]
+fn uncolored_cells_reuse_geometry_but_keep_fill_and_stroke_tints_local() {
+    let resources_spec = "/ColorSpace <</Colors [/Pattern /DeviceRGB]>> /Pattern <</P 5 0 R>>";
+    let p = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >>",
+        b"0 0 1 4 re f 1 w 2.5 0 m 2.5 4 l S",
+    );
+    let doc = resources(
+        resources_spec,
+        b"/Colors cs 1 0 0 /P scn q 0 0 1 /P scn 8 0 8 8 re f Q 0 0 8 8 re f",
+        std::slice::from_ref(&p),
+    );
+    let image = doc.renderer().render(1, 16).unwrap();
+    for x in 0..16 {
+        let expected = if x % 2 == 1 {
+            [255; 3]
+        } else if x < 8 {
+            [255, 0, 0]
+        } else {
+            [0, 0, 255]
+        };
+        assert_eq!(image[(x, 2)].0, expected);
+    }
+    for bad in [
+        "/Colors cs 1 /P scn 0 0 8 8 re f",
+        "/Pattern cs /P scn 0 0 8 8 re f",
+    ] {
+        assert!(
+            resources(resources_spec, bad.as_bytes(), std::slice::from_ref(&p))
+                .renderer()
+                .render(1, 16)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn process_black_separation_can_overprint_without_erasing_the_background() {
+    let res = "/ExtGState << /Ink << /OP true /OPM 1 >> >> /ColorSpace << /Spot [/Separation /Black /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 0 1] /N 1 >>] >>";
+    let im = resources(res,b"0 1 0 rg 0 0 16 8 re f /Ink gs /Spot cs 0.5 scn 0 0 8 8 re f /Spot CS 0 SCN 2 w 12 0 m 12 8 l S",&[]).renderer().render(1,16).unwrap();
+    assert!((126..=129).contains(&im[(4, 4)].0[1]));
+    assert_eq!(im[(12, 4)].0, [0, 255, 0]);
+}
+
+#[test]
+fn isolated_knockout_replaces_coverage_even_for_zero_opacity() {
+    let res = "/XObject << /F 5 0 R >> /ExtGState << /Half << /ca 0.5 >> /None << /ca 0 >> >>";
+    for knockout in [false, true] {
+        let d = resources(
+            res,
+            b"0 1 0 rg 0 0 16 8 re f /F Do",
+            &[stream(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 16 8] /Group << /S /Transparency /I true /K {knockout} >>"
+                ),
+                b"1 0 0 rg 0 0 16 8 re f /Half gs 0 0 1 rg 4 0 8 8 re f /None gs 12 0 4 8 re f",
+            )],
+        );
+        let mut r = d.renderer();
+        let im = r.render(1, 16).unwrap();
+        assert_eq!(im[(2, 3)].0, [255, 0, 0]);
+        let center = im[(8, 3)].0;
+        assert!(center[2].abs_diff(128) <= 1);
+        assert!(center[usize::from(knockout)].abs_diff(127) <= 1);
+        assert_eq!(center[usize::from(!knockout)], 0);
+        assert_eq!(
+            im[(14, 3)].0,
+            if knockout { [0, 255, 0] } else { [255, 0, 0] }
+        );
+        assert_eq!(
+            r.render_region(1, 1., [8, 3, 1, 1]).unwrap()[(0, 0)],
+            im[(8, 3)]
+        );
+    }
+}
+#[test]
+fn luminosity_mask_uses_backdrop_then_transfers_samples_including_outside_bbox() {
+    let doc = resources(
+        "/ExtGState << /G << /SMask << /S /Luminosity /BC [1 1 1] /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> /G 5 0 R >> >> >>",
+        b"/G gs 0 g 0 0 16 8 re f",
+        &[stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 12 8] /Group << /S /Transparency /I true /CS /DeviceRGB >>",
+            b"0 g 0 0 4 8 re f 0.5 g 4 0 4 8 re f",
+        )],
+    );
+    let im = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(im[(2, 3)].0, [0; 3]);
+    assert!(im[(6, 3)].0[0].abs_diff(128) <= 1);
+    assert_eq!(im[(10, 3)].0, [255; 3]);
+    assert_eq!(im[(14, 3)].0, [255; 3]);
+}
+
+#[test]
+fn non_marking_plate_keeps_clipping_and_process_overprint_preserves_other_channels() {
+    let res = "/ExtGState << /Ink << /OP true /OPM 1 >> >> /ColorSpace << /Skip [/Separation /None /DeviceGray 5 0 R] /Reg [/Separation /All /DeviceGray 5 0 R] /C [/Separation /Cyan /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >>] >>";
+    let im=resources(res,b"1 0 1 rg 0 0 16 8 re f /Skip cs /Skip CS 2 w 1 1 14 6 re B q 0 0 4 8 re W f /Reg cs 1 scn 0 0 16 8 re f Q /Ink gs /C cs 1 scn 8 0 4 8 re f /C CS 0.5 SCN 14 0 m 14 8 l S",&[b"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>".to_vec()]).renderer().render(1,16).unwrap();
+    assert_eq!(im[(2, 3)].0, [0, 0, 0]);
+    assert_eq!(im[(6, 1)].0, [255, 0, 255]);
+    assert_eq!(im[(10, 3)].0, [0, 0, 255]);
+    let [r, g, b] = im[(14, 3)].0;
+    assert!((126..=129).contains(&r));
+    assert_eq!([g, b], [0, 255]);
+}
+#[test]
+fn devicen_calculator_accepts_five_inks_and_rejects_bad_arity() {
+    let res = "/ColorSpace << /N [/DeviceN [/A /B /C /D /E] /DeviceRGB 5 0 R] >>";
+    let program = stream(
+        "/FunctionType 4 /Domain [0 1 0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1]",
+        b"{ add add }",
+    );
+    let pdf = resources(
+        res,
+        b"/N cs 1 0 .1 .2 .3 scn 0 0 16 8 re f",
+        std::slice::from_ref(&program),
+    );
+    assert_eq!(
+        pdf.renderer().render(1, 16).unwrap()[(2, 2)].0,
+        [255, 0, 153]
+    );
+    assert!(
+        resources(res, b"/N cs 1 0 .1 .2 scn 0 0 16 8 re f", &[program])
+            .renderer()
+            .render(1, 16)
+            .is_err()
+    );
+}
+
+#[test]
+fn normal_nonisolated_group_applies_parent_alpha_once_after_knockout() {
+    for k in [true, false] {
+        let d = resources(
+            "/XObject << /F 5 0 R >> /ExtGState << /Half << /ca 0.5 >> >>",
+            b"0 1 0 rg 0 0 16 8 re f /Half gs /F Do",
+            &[stream(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 16 8] /Group << /S /Transparency /I false /K {k} >>"
+                ),
+                b"1 0 0 rg 0 0 16 8 re f /Half gs 0 0 1 rg 4 0 8 8 re f",
+            )],
+        );
+        let im = d.renderer().render(1, 16).unwrap();
+        let wanted = if k { [0, 191, 64] } else { [64, 128, 64] };
+        assert!(
+            im[(6, 2)]
+                .0
+                .into_iter()
+                .zip(wanted)
+                .all(|(v, t)| v.abs_diff(t) <= 1)
+        );
+        assert_eq!(im[(2, 2)].0, [128, 128, 0]);
+    }
+}
+
+#[test]
+fn devicen_sampled_table_interpolates_in_pdf_order_and_checks_length() {
+    let res = "/ColorSpace << /N [/DeviceN [/A /B /C /D] /DeviceRGB 5 0 R] >>";
+    let header = "/FunctionType 0 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1] /Size [2 2 2 2] /BitsPerSample 8";
+    let data: Vec<u8> = (0..16)
+        .flat_map(|i| {
+            [
+                255 * (i & 1),
+                255 * ((i >> 1) & 1),
+                255 * u8::from(i & 12 == 12),
+            ]
+        })
+        .collect();
+    let commands = b"/N cs .25 .75 .5 .5 scn 0 0 8 8 re f 0 1 1 1 scn 8 0 8 8 re f";
+    let im = resources(res, commands, &[stream(header, &data)])
+        .renderer()
+        .render(1, 16)
+        .unwrap();
+    assert_eq!(im[(4, 3)].0, [64, 191, 64]);
+    assert_eq!(im[(12, 3)].0, [0, 255, 255]);
+    assert!(
+        resources(res, commands, &[stream(header, &data[..47])])
+            .renderer()
+            .render(1, 16)
+            .is_err()
+    );
+}
+
+#[test]
+fn nonisolated_blend_samples_each_backdrop_and_does_not_cache_it() {
+    let res = "/XObject << /F 5 0 R >> /ExtGState << /Half << /ca .5 >> >>";
+    for k in [true, false] {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 8 8] /Resources << /ExtGState << /M << /BM /Multiply >> >> >> /Group << /S /Transparency /I false /K {k} >>"
+            ),
+            b"/M gs 1 0 0 rg 0 0 8 8 re f",
+        );
+        let d = resources(
+            res,
+            b"0 1 0 rg 0 0 8 8 re f 1 1 0 rg 8 0 8 8 re f /Half gs /F Do 1 0 0 1 8 0 cm /F Do",
+            &[form],
+        );
+        let im = d.renderer().render(1, 16).unwrap();
+        assert_eq!(im[(4, 4)].0, [0, 128, 0]);
+        assert_eq!(im[(12, 4)].0, [255, 128, 0]);
+    }
+}
+#[test]
+fn nested_alpha_masks_intersect_in_parent_coordinates() {
+    let form =
+        "/Type /XObject /Subtype /Form /BBox [0 0 16 8] /Group << /S /Transparency /I true >>";
+    let doc = resources(
+        "/ExtGState << /A << /SMask << /S /Alpha /G 5 0 R >> >> >>",
+        b"/A gs 0 g 0 0 16 8 re f",
+        &[
+            stream(
+                &format!(
+                    "{form} /Resources << /ExtGState << /B << /SMask << /S /Alpha /G 6 0 R >> >> >> >>"
+                ),
+                b"/B gs 0 0 12 8 re f",
+            ),
+            stream(form, b"4 0 12 8 re f"),
+        ],
+    );
+    let im = doc.renderer().render(1, 16).unwrap();
+    for x in [2, 14] {
+        assert_eq!(im[(x, 4)].0, [255; 3]);
+    }
+    assert_eq!(im[(8, 4)].0, [0; 3]);
+}
+
+#[test]
+fn spot_plate_preserves_devicen_components_overprint_and_registration() {
+    let res = "/ColorSpace << /N [/DeviceN [/Gold /Varnish] /DeviceRGB 5 0 R] /R [/Separation /All /DeviceGray 6 0 R] >> /ExtGState << /Ink << /OP true >> >>";
+    let doc=resources(res,b"/N cs .25 .75 scn 0 0 16 8 re f q /Ink gs 0 1 0 rg 0 0 4 8 re f Q 0 g 8 0 4 8 re f /R cs 1 scn 12 0 4 8 re f",&[stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",b"{ 0 }"),b"<< /FunctionType 2 /Domain [0 1] /N 1 >>".to_vec()]);
+    for (name, tone) in [(b"Gold".as_slice(), 191), (b"Varnish", 64)] {
+        let im = doc.spot_plate(1, 16, name).unwrap();
+        assert_eq!(im[(2, 3)].0, [tone; 3]);
+        assert_eq!(im[(6, 3)].0, [tone; 3]);
+        assert_eq!(im[(10, 3)].0, [255; 3]);
+        assert_eq!(im[(14, 3)].0, [0; 3]);
+    }
+    assert!(doc.spot_plate(1, 16, b"Other").is_err());
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn spot_tints_use_the_alternate_icc_before_rgb_conversion() {
+    let profile = moxcms::ColorProfile::new_gray_with_gamma(1.)
+        .encode()
+        .unwrap();
+    let direct = resources(
+        "/ColorSpace << /A [/ICCBased 5 0 R] >>",
+        b"/A cs 0.25 sc 0 0 16 16 re f",
+        &[stream("/N 1", &profile)],
+    )
+    .renderer()
+    .render(1, 16)
+    .unwrap();
+    assert!(direct.as_raw()[0] > 100 && direct.as_raw()[0] < 170);
+    for kind in ["Separation /Ocean", "DeviceN [/Ocean]"] {
+        let data = format!(
+            "/ColorSpace << /A [/{kind} [/ICCBased 5 0 R] << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>] >>"
+        );
+        let preview = resources(
+            &data,
+            b"/A cs 0.75 scn 0 0 16 16 re f",
+            &[stream("/N 1", &profile)],
+        )
+        .renderer()
+        .render(1, 16)
+        .unwrap();
+        assert_eq!(direct.as_raw(), preview.as_raw());
+    }
 }

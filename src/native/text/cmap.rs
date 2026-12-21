@@ -123,7 +123,7 @@ impl Cid {
             let obj = doc.object(v.id()?)?;
             Some(filters::decode(
                 obj.value.dict()?,
-                &doc.0.bytes[obj.stream.ok_or(Error::Pdf("CIDToGIDMap"))?],
+                &doc.stream(v.id()?, &obj, "CIDToGIDMap")?,
                 131072,
             )?)
         } else {

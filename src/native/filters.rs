@@ -413,6 +413,7 @@ pub(super) fn producers(
     workers: usize,
 ) -> (usize, Option<super::budget::Reservation>) {
     if !cfg!(feature = "flate")
+        || doc.access().is_some()
         || len < 4 << 20
         || workers < 4
         || !flate_only(d)
@@ -513,11 +514,18 @@ fn produce(
 pub(super) fn content(
     d: &Dict,
     doc: &super::Document,
-    range: std::ops::Range<usize>,
+    (id, range): (centollo_syntax::Id, std::ops::Range<usize>),
     limit: usize,
     workers: usize,
     emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    if doc.access().is_some() {
+        let clear =
+            doc.0
+                .index
+                .stream_data(&doc.0.bytes, id, d, range, doc.0.options.surface_bytes)?;
+        return visit(d, &clear, limit, emit);
+    }
     let source = &doc.0.bytes[range.clone()];
     if workers == 0 {
         #[cfg(feature = "flate")]

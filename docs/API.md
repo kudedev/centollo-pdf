@@ -1,6 +1,6 @@
 # Guía de la API de Centollo PDF
 
-[Inicio](../README.md) · [Formatos y límites](formatos.md) · [Rendimiento y memoria](rendimiento.md)
+[Inicio](../README.md) · [Escritura](escritura.md) · [Escritura avanzada](escritura-avanzada.md) · [Edición](edicion.md) · [Páginas](paginas.md) · [Formatos y límites](formatos.md) · [Rendimiento y memoria](rendimiento.md)
 
 Para dibujar una página abre un `Document`, crea un `Renderer` y reutilízalo al navegar. Para una vista interactiva, crea una `Session` por ventana y solicita las teselas de la región visible. Los ejemplos usan las opciones predeterminadas de la biblioteca.
 
@@ -16,11 +16,16 @@ centollo-pdf = { path = "../centollo-pdf", default-features = false, features = 
 | Opciones con los valores predeterminados desactivados | Funciones adicionales |
 | --- | --- |
 | Ninguna | Sintaxis y dibujo con `std`. Vectores, regiones e imágenes básicas sin Flate |
-| `flate` | Lectura de flujos comprimidos con `scan-inflate` |
+| `flate` | Lectura de flujos comprimidos con `scan-inflate`. En combinación con `write` permite [optimizar la copia](escritura-avanzada.md#reducir-el-tamaño) |
 | `fonts`, `jpeg`, `mapped` | Texto, JPEG y mapas de archivos privados. Se pueden elegir por separado |
-| `icc` | Convierte los perfiles ICC de gris, RGB y CMYK en imágenes a sRGB |
+| `cjk` | Activa `fonts` y `flate`. Incluye mapas Unicode de Adobe y una fuente de sustitución para caracteres asiáticos |
+| `arabic` | Activa `fonts` y añade Noto Sans Arabic y composición contextual con HarfRust |
+| `passwords` | Apertura con contraseña y consulta de permisos. Los flujos comprimidos necesitan su códec habitual |
+| `font-styles` | Activa `fonts` y añade negrita, cursiva y negrita cursiva a las tres familias de sustitución |
+| `icc` | Convierte perfiles ICC de gris, RGB y CMYK a sRGB en imágenes y pintura vectorial. Emplea CGATS001 para DeviceCMYK |
+| `write` | [Crear y guardar PDF](escritura.md), anotar, insertar imágenes, [organizar páginas](paginas.md), editar [formularios y adjuntos](formularios.md) y escribir [propiedades, gráficos, enlaces y capas OCR](escritura-avanzada.md). Añade `fonts` para escribir texto visible y modificar listas |
 | `habitual` | Reúne `flate`, `fonts`, `jpeg`, `icc` y `mapped` |
-| `codecs` | Añade `ccitt`, `jbig2`, `jpeg2000` y `simd` a `habitual` |
+| `codecs` | Añade `write`, `arabic`, `cjk`, `passwords`, `font-styles`, `ccitt`, `jbig2`, `jpeg2000` y `simd` a `habitual` |
 | `arena` | Adaptador de línea de órdenes con salida JSON y PPM |
 
 Para probar en una carpeta local el adaptador y un consumidor nuevo con el perfil completo, desde el repositorio del motor se puede ejecutar lo siguiente.
@@ -68,11 +73,44 @@ fn main() -> Result<(), Error> {
 - Con `fonts`, `text_page(n)` entrega texto en el orden de los operadores del PDF. `text(n)` devuelve esa misma cadena. `reading_page(n)` reconstruye el orden de lectura por posición y devuelve también un `TextPage`. En ambos casos `find` busca coincidencias literales y `selection` recibe un intervalo de bytes UTF-8 de esa misma página.
 - `metadata`, `bookmarks`, `page_number` y `annotations` permiten navegar sin dibujar. Con `page_label(n)` se obtiene la numeración impresa. `named_destination(nombre)` consulta el árbol de nombres o el diccionario antiguo y devuelve una referencia de página local. Los destinos externos se devuelven como datos.
 
+### Documentos protegidos
+
+Con `passwords`, `Document::open` y `Document::from_bytes` prueban la contraseña vacía que usan algunos PDF con permisos restringidos. Si se obtiene `Error::Password`, la aplicación puede pedir la contraseña al lector y llamar a `Document::open_with_password(ruta, clave)` o `Document::from_bytes_with_password(bytes, clave)`. La clave es un `&str`. Las variantes `open_with_password_and_options` y `from_snapshot_with_password` reciben además `Options` como último argumento. `MemoryBudget` ofrece `open_with_password` y `from_bytes_with_password` con opciones.
+
+`access()` devuelve `None` para documentos sin cifrado. En los protegidos indica si el acceso es de propietario y los permisos efectivos de copia, impresión, impresión en alta resolución, cambios, anotación, formularios y reorganización. Si el lector carece de permiso de copia, `text`, `text_page` y `reading_page` devuelven `Error::CopyRestricted`. El cliente debe consultar los demás permisos antes de ofrecer las acciones correspondientes.
+
+El motor conserva los bytes de entrada y descifra las cadenas y los flujos que necesita durante la lectura. `read_at` devuelve los bytes originales. Se han probado los casos estándar R4 y R6 de [las pruebas de apertura](../tests/protected.rs). El adaptador de Arena sigue usando la apertura ordinaria.
+
+Con `write` y `passwords` se pueden [crear copias protegidas](compatibilidad-1.1.md#recuperación-y-permisos) desde una revisión íntegra sin cifrar.
+
 ### Copiar y buscar en el orden de lectura
 
-`reading_page` se orienta por la dirección dominante. Agrupa líneas, infiere espacios por los avances, recupera superíndices, reconoce dos columnas con separación persistente, incluidas algunas con líneas desalineadas, y reúne algunas palabras partidas por guion. Elimina etiquetas repetidas con el mismo texto y geometría. En planos con muchas etiquetas cortas, separa bloques por franjas vacías entre cajas de texto, respeta la orientación de cada rótulo y conserva los espacios de búsqueda entre palabras próximas. Una leyenda o un número de pin pueden quedar separados del elemento que describen. Es una reconstrucción aproximada. Para preservar guiones literales, tablas complejas o el orden de dibujo de rótulos dispersos, consultar también `text_page`. En páginas con texto vertical CID o caracteres de las familias hebrea y árabe se conserva el orden del flujo.
+`reading_page` se orienta por la dirección dominante. Agrupa líneas, infiere espacios por los avances, recupera superíndices, reconoce dos columnas con separación persistente, incluidas algunas con líneas desalineadas, y reúne algunas palabras partidas por guion. Elimina rótulos superpuestos cuando coincide su texto y cada esquina de cada glifo se desvía como máximo un 1 % de su altura, con un tope de 0,125 puntos. Una letra aislada exige una coincidencia exacta. En planos con muchas etiquetas cortas, separa bloques por franjas vacías entre cajas de texto, respeta la orientación de cada rótulo y conserva los espacios de búsqueda entre palabras próximas. Una leyenda o un número de pin pueden quedar separados del elemento que describen. Es una reconstrucción aproximada. Para preservar guiones literales, tablas complejas o el orden de dibujo de rótulos dispersos, consultar también `text_page`. Con texto vertical CID se conserva el orden del flujo. En líneas horizontales con árabe o hebreo se estima el orden lógico a partir de las posiciones y las clases bidireccionales de Unicode. Las cifras, marcas combinantes y sustituciones se tratan como parte de la misma línea. Puede haber ambigüedad en la dirección del párrafo y en la puntuación.
 
 Una sustitución `ActualText` puede abarcar varios glifos. Todos comparten el intervalo de la sustitución. La selección de un fragmento de ese texto puede devolver varios cuadriláteros. Los separadores inferidos carecen de posiciones propias. Si hay anchos explícitos, extraer el texto no exige dibujar el contorno. Las etiquetas invisibles de fuente simple sin mapa explícito y con marca UTF-16BE se interpretan como una sola cadena.
+
+`find_with_options` permite una consulta puntual. Para consultas repetidas, `search_index` normaliza una vez el texto de la página. Por defecto trata espacios y saltos de línea como un solo espacio, expande ligaduras por compatibilidad Unicode, distingue acentos e ignora diferencias habituales entre mayúsculas y minúsculas. Se pueden activar `case_sensitive`, `ignore_accents` y `whole_words`. Los límites de palabra siguen la segmentación Unicode. Los intervalos se refieren a los bytes UTF-8 del contenido original de esa página, incluso cuando una coincidencia ocupa solo parte de una ligadura.
+
+```rust
+use centollo_pdf::{Document, Error, native::SearchOptions};
+
+fn localizar(doc: &Document) -> Result<(), Error> {
+    let pagina = doc.reading_page(1)?;
+    let indice = pagina.search_index(SearchOptions {
+        ignore_accents: true,
+        whole_words: true,
+        ..Default::default()
+    })?;
+    for rango in indice.find("capitulo")? {
+        let texto = &pagina.content[rango.clone()];
+        let marcas = pagina.selection(rango).count();
+        println!("{texto} ({marcas} marcas)");
+    }
+    Ok(())
+}
+```
+
+`hit_test([x, y], tolerancia)` devuelve el glifo más próximo dentro de la tolerancia. `selection_between(inicio, fin, tolerancia)` devuelve el intervalo que incluye ambos extremos, también al arrastrar hacia atrás. Usa coordenadas y tolerancia en puntos de la página presentada, descontando el desplazamiento y la escala de la vista. Si algún extremo queda fuera de alcance devuelve `None`. Con `selection(rango)` se recuperan los cuadriláteros para resaltar el texto.
 
 El ejemplo escribe un archivo UTF-8 por página en una carpeta nueva. El segundo comando permite contrastar los órdenes.
 
@@ -80,6 +118,55 @@ El ejemplo escribe un archivo UTF-8 por página en una carpeta nueva. El segundo
 cargo run --release --locked --no-default-features --features habitual --example text_pages -- ejemplo.pdf lectura
 cargo run --release --locked --no-default-features --features habitual --example text_pages -- ejemplo.pdf flujo --raw
 ```
+
+## Organización de páginas
+
+Con `write`, `Document::organize()` abre una sesión `write::PageEditor` con deshacer y rehacer. Las posiciones se cuentan desde 1 en el orden actual. `Document::extract_pages(&[3, 1])` crea un documento con la tercera página seguida de la primera. Consulta [operaciones, ejemplos y límites](paginas.md) antes de combinar archivos. La sesión guarda una copia completa en un destino nuevo.
+
+## Objetos de una página
+
+Con `write`, `Document::page_objects(n)` enumera las apariciones editables de la página en orden de pintura. `PageObject::contains([x, y])` prueba la caja orientada. Los métodos de `Editor` reciben la selección de la instantánea original. Para editar texto se necesita también `fonts`. Consulta la [guía de edición](edicion.md) para el alcance local y compartido, las restricciones de fuente y la edición de anotaciones.
+
+## Archivos adjuntos
+
+`Document::attachments()` devuelve los registros `native::Attachment` del índice del catálogo. `Document::attachment_bytes(&registro.key)` extrae el contenido en memoria. Con `write` se puede editar el índice mediante `add_attachment`, `replace_attachment` y `remove_attachment`. Consulta [ejemplos y límites](formularios.md#archivos-adjuntos).
+
+## Recomposición y datos XFA
+
+Las operaciones `Editor::reflow_text` y `Editor::reflow_vertical_text` se describen en [Texto y anotaciones](edicion.md#texto-y-anotaciones). Para consultar valores XML y crear una copia sincronizada con campos estáticos, consulta [Datos XFA](formularios.md#datos-xfa).
+
+## Formularios AcroForm
+
+Con `write`, `Editor::add_field` recibe un número de página, `write::FieldOptions` y `write::Control`. Los controles con texto requieren además `fonts`. Consulta [diseño, edición y ejemplo ejecutable](formularios.md).
+
+`Document::form_fields(n)` devuelve los controles de la página en orden de anotación. El número de página empieza en uno. El atributo `annotation` es el índice desde cero en `annotations(n)`. Puede haber enlaces intercalados, así que hay que usar el índice devuelto por el campo. Los límites están en puntos desde la esquina superior izquierda de la página visible.
+
+`FormField` incluye nombre jerárquico, tipo, visibilidad, estado de selección, valores y opciones de exportación. Se distinguen campos obligatorios, de solo lectura, multilínea y de contraseña. El motor omite las contraseñas y el contenido de las firmas. En documentos con restricción de copia también omite los valores y opciones. Los controles ocultos siguen siendo consultables.
+
+```rust
+use centollo_pdf::{Document, Error, native::FieldKind};
+
+fn marcar_primera(original: &Document) -> Result<Document, Error> {
+    for campo in original.form_fields(1)? {
+        if campo.kind == FieldKind::Checkbox && campo.visible && !campo.read_only {
+            return original.with_button(1, campo.annotation, true);
+        }
+    }
+    Ok(original.clone())
+}
+```
+
+Cada operación devuelve un `Document` con caché de dibujo independiente. Para encadenar cambios, aplica la siguiente operación al documento devuelto. El renderizador, las teselas y `form_fields` de esa vista reflejan los cambios. Para descartarlos, vuelve al original. `read_at` sigue leyendo los bytes originales. Con `write`, llama a `vista.save_copy("relleno.pdf")?` para [guardar los valores y sus apariencias](escritura.md).
+
+| Operación | Uso y alcance |
+| --- | --- |
+| `with_button(página, índice, marcado)` | Casillas y botones de opción. Cada grupo conserva su selección y respeta la prohibición de desmarcar |
+| `with_choice(página, índice, valor)` | Lista o desplegable de selección única. Recibe el valor de exportación de `Choice` y presenta su etiqueta |
+| `with_text_field(página, índice, texto)` | Texto latino con comprobación de `MaxLen` y hasta 64 líneas explícitas si el campo es multilínea |
+
+Los dos métodos de texto requieren `fonts`. Usan una apariencia sencilla de Helvetica y admiten caracteres imprimibles del intervalo latino de un byte, con un máximo de 4096 bytes UTF-8. Las contraseñas, texto enriquecido, campos de archivo y casillas por carácter quedan fuera. Los controles deben ser referencias indirectas. El motor rechaza cambios en campos de solo lectura. Las acciones y los guiones del documento quedan sin ejecutar.
+
+Si falta una apariencia, el dibujo básico representa casillas, botones de opción o las líneas de un valor compatible. La lista muestra hasta ocho opciones y resalta la selección. Si hay una apariencia normal y el botón carece de `AS`, se consulta el valor heredado del campo. Los cambios de texto generan una vista simplificada que prescinde del estilo de `DA`. Las funciones de búsqueda de página operan sobre el contenido del PDF. Para buscar valores de formulario, consulta `form_fields`.
 
 ## Capas y navegación
 
@@ -107,6 +194,8 @@ Los identificadores corresponden a la revisión que los emitió. La vista interp
 Si el programa ya tiene los bytes, `Document::from_snapshot(origen, opciones)` conserva el propietario sin copiar todo el archivo. Acepta, por ejemplo, un `Arc<[u8]>`. La fuente debe devolver los mismos bytes durante toda la vida del documento. Clonar el documento comparte su índice. Abrir la misma ruta dos veces crea dos revisiones distintas.
 
 Para una tabla clásica que apunta unos bytes antes o después del inicio real, `Document::from_misaligned_xref(bytes, opciones)` permite corregir explícitamente el número de `startxref` en la copia recibida. Admite una desviación de hasta 64 bytes, una única revisión y un único candidato en el intervalo. Las comprobaciones habituales del lector siguen activas. La instantánea expuesta por `read_at` contiene la corrección. El archivo original permanece intacto.
+
+Algunos productores añaden una última tabla clásica vacía y apuntan `Prev` al tráiler inmediatamente anterior. El lector sigue el `startxref` de ese cierre solo si los catálogos coinciden, el cierre ocupa como máximo 64 KiB, termina en `%%EOF` seguido exclusivamente de espacios o saltos de línea y la tabla clásica indicada acaba en ese mismo tráiler. Se conservan las comprobaciones de cifrado, ciclos y límites. No se modifican los bytes originales.
 
 ## Presupuesto compartido
 
@@ -172,6 +261,8 @@ El tipo de imagen ofrece `dimensions`, acceso por píxel y copias explícitas. P
 | `Io`, `Pdf` | Error del sistema o de la estructura del documento |
 | `Page`, `Size` | Página, región o escala inválida |
 | `TooLarge`, `Limit` | Límite del archivo o de otro recurso |
+| `Password` | Hace falta una contraseña o la suministrada es incorrecta |
+| `CopyRestricted` | El documento restringe la extracción de texto |
 | `Unsupported` | Función ausente, variante pendiente o perfil sin la opción requerida |
 | `Cancelled` | Solicitud sustituida o cancelada. La sesión se puede reutilizar |
 | `Render` | Fallo interno del dibujo |

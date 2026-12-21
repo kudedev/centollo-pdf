@@ -2,6 +2,7 @@
 //! simultáneas. Las capacidades pendientes devuelven un error explícito.
 mod budget;
 pub use budget::MemoryBudget;
+pub use centollo_syntax::Access;
 mod calc;
 #[cfg(any(
     feature = "jpeg",
@@ -14,6 +15,8 @@ mod draw;
 mod filters;
 mod images;
 mod interactive;
+pub use interactive::attachments::Attachment;
+pub use interactive::fields::{Choice, FieldKind, FormField};
 pub use interactive::{Annotation, Bookmark, Destination, PageRef};
 mod optional;
 pub use optional::{Layer, LayerId};
@@ -21,7 +24,13 @@ mod pages;
 mod repair;
 mod shade;
 mod shared;
+#[cfg(feature = "write")]
+pub mod structure;
 mod tiles;
+#[cfg(feature = "write")]
+pub mod write;
+#[cfg(all(feature = "write", feature = "fonts"))]
+pub use text::PageFont;
 pub use tiles::{Direction, Request, Tile, Viewport};
 #[cfg(feature = "fonts")]
 mod text;
@@ -37,7 +46,7 @@ use std::sync::{
 };
 use std::{fmt, io, path::Path};
 #[cfg(feature = "fonts")]
-pub use text::{TextPage, TextSpan};
+pub use text::{SearchIndex, SearchOptions, TextPage, TextReader, TextSpan};
 // Los códecs pueden conservar la comprobación durante la decodificación.
 // Solo se retienen la generación y su contador, nunca el documento.
 type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -45,6 +54,8 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
 pub enum Error {
+    Password,
+    CopyRestricted,
     Io(io::Error),
     Pdf(&'static str),
     Unsupported(&'static str),
@@ -58,6 +69,8 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Password => f.write_str("Contraseña necesaria o incorrecta"),
+            Self::CopyRestricted => f.write_str("El documento restringe la extracción de texto"),
             Self::Io(e) => e.fmt(f),
             Self::Pdf(s) => write!(f, "PDF incorrecto ({s})"),
             Self::Unsupported(s) => write!(f, "Capacidad pendiente ({s})"),
@@ -79,6 +92,7 @@ impl From<io::Error> for Error {
 impl From<Syntax> for Error {
     fn from(v: Syntax) -> Self {
         match v {
+            Syntax::Password => Self::Password,
             Syntax::Invalid(s) => Self::Pdf(s),
             Syntax::Unsupported(s) => Self::Unsupported(s),
             Syntax::Limit(s) => Self::Limit(s),
@@ -137,6 +151,8 @@ impl Default for Options {
     }
 }
 struct Inner {
+    #[cfg(feature = "write")]
+    repaired: bool,
     bytes: Arc<Bytes>,
     index: Index,
     options: Options,
@@ -150,6 +166,7 @@ pub struct Document(
     Arc<Inner>,
     Arc<std::collections::BTreeMap<Id, bool>>,
     Arc<shared::Shared>,
+    Arc<std::collections::BTreeMap<Id, interactive::fields::Edit>>,
 );
 impl Document {
     /// Abre una instantánea compartida sin copiarla. El propietario debe
@@ -183,14 +200,59 @@ impl Document {
         )
     }
     fn load(bytes: Arc<Bytes>, options: Options) -> Result<Self> {
-        Self::funded(bytes, options, None)
+        Self::funded(bytes, options, None, "")
     }
+
+    /// Abre una revisión con la contraseña suministrada por el lector.
+    #[cfg(feature = "passwords")]
+    pub fn open_with_password(path: impl AsRef<Path>, password: &str) -> Result<Self> {
+        Self::open_with_password_and_options(path, password, Options::default())
+    }
+
+    #[cfg(feature = "passwords")]
+    pub fn open_with_password_and_options(
+        path: impl AsRef<Path>,
+        password: &str,
+        options: Options,
+    ) -> Result<Self> {
+        let bytes = source::read_with(path.as_ref(), options.file_bytes, options.threads)?;
+        Self::funded(bytes, options, None, password)
+    }
+
+    #[cfg(feature = "passwords")]
+    pub fn from_bytes_with_password(bytes: Vec<u8>, password: &str) -> Result<Self> {
+        Self::from_snapshot_with_password(bytes, password, Options::default())
+    }
+
+    #[cfg(feature = "passwords")]
+    pub fn from_snapshot_with_password(
+        source: impl AsRef<[u8]> + Send + Sync + 'static,
+        password: &str,
+        options: Options,
+    ) -> Result<Self> {
+        if source.as_ref().len() as u64 > options.file_bytes.min(MAX_FILE) {
+            return Err(Error::TooLarge);
+        }
+        Self::funded(
+            Arc::new(Bytes::Shared(Box::new(source))),
+            options,
+            None,
+            password,
+        )
+    }
+
+    /// Permisos efectivos, o None cuando el documento no está cifrado.
+    pub fn access(&self) -> Option<Access> {
+        self.0.index.access()
+    }
+
     fn funded(
         bytes: Arc<Bytes>,
         options: Options,
         allocation: Option<budget::Reservation>,
+        password: &str,
     ) -> Result<Self> {
-        let index = Index::open_progressive(
+        let index = Index::open_authenticated(
             &bytes,
             filters::decode,
             options.objects,
@@ -254,6 +316,7 @@ impl Document {
                 }
                 false
             },
+            password,
         )?;
         let root = index.get(&bytes, index.root)?;
         let root = root.value.dict()?.req("Pages")?.id()?;
@@ -266,6 +329,8 @@ impl Document {
         }
         Ok(Self(
             Arc::new(Inner {
+                #[cfg(feature = "write")]
+                repaired: false,
                 bytes,
                 index,
                 options,
@@ -276,10 +341,26 @@ impl Document {
             }),
             Default::default(),
             Default::default(),
+            Default::default(),
         ))
     }
     fn object(&self, id: Id) -> Result<Object> {
         Ok(self.0.index.get(&self.0.bytes, id)?)
+    }
+    fn stream(
+        &self,
+        id: Id,
+        obj: &Object,
+        what: &'static str,
+    ) -> Result<std::borrow::Cow<'_, [u8]>> {
+        let range = obj.stream.clone().ok_or(Error::Pdf(what))?;
+        Ok(self.0.index.stream_data(
+            &self.0.bytes,
+            id,
+            obj.value.dict()?,
+            range,
+            self.0.options.surface_bytes,
+        )?)
     }
     fn resolve(&self, v: &Value) -> Result<Value> {
         Ok(self.0.index.resolve(&self.0.bytes, v.clone())?)
@@ -291,6 +372,12 @@ impl Document {
     #[cfg(feature = "fonts")]
     pub fn text(&self, n: usize) -> Result<String> {
         Ok(self.text_page(n)?.content)
+    }
+    #[cfg(feature = "fonts")]
+    pub fn is_scan(&self, n: usize) -> Result<bool> {
+        let page = self.page(n)?;
+        let (text, area) = draw::extract_with_images(self, &page, false)?;
+        Ok(text.glyphs.is_empty() && area >= page.size[0] * page.size[1] * 0.45)
     }
     #[cfg(feature = "fonts")]
     pub fn text_page(&self, n: usize) -> Result<TextPage> {
@@ -365,6 +452,7 @@ impl Session {
     pub fn renderer(&self) -> Renderer {
         Renderer {
             session: self.clone(),
+            annotations: true,
             cache: Default::default(),
             used: 0,
             cache_funds: None,
@@ -472,11 +560,13 @@ pub struct Stats {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
+    annotations: bool,
     page: usize,
     scale: u64,
     region: Region,
 }
 pub struct Renderer {
+    annotations: bool,
     session: Session,
     cache: std::collections::VecDeque<(Key, RgbImage)>,
     used: usize,
@@ -487,6 +577,12 @@ pub struct Renderer {
     stats: Stats,
 }
 impl Renderer {
+    /// Activa las apariencias de las anotaciones. Las teselas con apariencias
+    /// nunca se reutilizan para el fondo sin ellas, ni entre sesiones.
+    pub fn set_annotations(&mut self, visible: bool) {
+        self.annotations = visible;
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -557,6 +653,26 @@ impl Renderer {
             self.session.document.0.options.threads,
         )
     }
+    /// Dibuja una región con cancelación cooperativa adicional a la de la sesión.
+    /// La consulta puede ejecutarse desde varios hilos. Debe ser breve y mantener
+    /// el valor verdadero hasta el retorno. Una región interrumpida no se publica.
+    pub fn region_with_cancel(
+        &mut self,
+        n: usize,
+        scale: f64,
+        region: Region,
+        stop: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<RgbImage> {
+        let current = self.session.epoch.clone();
+        let epoch = current.load(Ordering::Acquire);
+        self.draw_until(
+            n,
+            scale,
+            region,
+            self.session.document.0.options.threads,
+            Arc::new(move || current.load(Ordering::Acquire) != epoch || stop()),
+        )
+    }
     fn at_generation(
         &mut self,
         n: usize,
@@ -565,11 +681,29 @@ impl Renderer {
         epoch: u64,
         threads: usize,
     ) -> Result<RgbImage> {
-        let cancelled = || self.session.epoch.load(Ordering::Acquire) != epoch;
+        let current = self.session.epoch.clone();
+        self.draw_until(
+            n,
+            scale,
+            region,
+            threads,
+            Arc::new(move || current.load(Ordering::Acquire) != epoch),
+        )
+    }
+    fn draw_until(
+        &mut self,
+        n: usize,
+        scale: f64,
+        region: Region,
+        threads: usize,
+        stop: Cancel,
+    ) -> Result<RgbImage> {
+        let cancelled = || stop();
         if cancelled() {
             return Err(Error::Cancelled);
         }
         let key = Key {
+            annotations: self.annotations,
             page: n,
             scale: scale.to_bits(),
             region,
@@ -605,7 +739,10 @@ impl Renderer {
         } else {
             None
         };
-        let page = doc.page(n)?;
+        let mut page = doc.page(n)?;
+        if !self.annotations {
+            page.annotations.clear();
+        }
         let Region {
             x,
             y,
@@ -648,8 +785,6 @@ impl Renderer {
         if cache.is_some() {
             self.cache_funds = cache;
         }
-        let current = self.session.epoch.clone();
-        let stop: Cancel = Arc::new(move || current.load(Ordering::Acquire) != epoch);
         draw::page(
             doc,
             &page,

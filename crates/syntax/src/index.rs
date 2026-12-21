@@ -90,12 +90,28 @@ impl Cache {
         self.blocks.push_front((n, block))
     }
 }
+/// Datos del cierre original necesarios al crear otra revisión.
+#[cfg(feature = "write")]
+#[derive(Default)]
+pub struct Revision {
+    pub startxref: usize,
+    pub stream: bool,
+    pub size: usize,
+    pub trailer: Dict,
+    pub repaired: bool,
+    pub depth: usize,
+}
+
 pub struct Index {
     pub root: Id,
     pub info: Option<Value>,
     entries: Vec<Slot>,
+    #[cfg(feature = "write")]
+    revision: Revision,
     decode: Decode,
     cache: Mutex<Cache>,
+    #[cfg(feature = "passwords")]
+    protection: Option<Box<protection::Protection>>,
 }
 fn at(data: &[u8], pos: usize) -> Result<Cursor<'_>> {
     if pos >= data.len() {
@@ -103,6 +119,37 @@ fn at(data: &[u8], pos: usize) -> Result<Cursor<'_>> {
     }
     Ok(Cursor { buf: data, pos })
 }
+// Algunos productores añaden una revisión vacía cuyo Prev apunta al
+// trailer inmediatamente anterior. Solo admitimos el startxref de ese
+// mismo cierre y comprobamos al leer la tabla que termina en ese trailer.
+fn table_before_empty_revision(data: &[u8], trailer: usize, end: usize, root: Id) -> Result<usize> {
+    let invalid = Invalid("cierre de revisión anterior");
+    let bytes = data
+        .get(trailer..end)
+        .filter(|s| s.len() <= 65536)
+        .ok_or(invalid)?;
+    let mut previous = Cursor::new(bytes);
+    previous.expect(b"trailer")?;
+    if previous.value()?.dict()?.req("Root")?.id()? != root {
+        return Err(invalid);
+    }
+    previous.expect(b"startxref")?;
+    let table = previous.uint()?;
+    let end = previous
+        .rest()
+        .trim_ascii_start()
+        .strip_prefix(b"%%EOF")
+        .ok_or(invalid)?;
+    if !end.iter().all(|&b| space(b))
+        || !data
+            .get(table..trailer)
+            .is_some_and(|s| s.starts_with(b"xref"))
+    {
+        return Err(invalid);
+    }
+    Ok(table)
+}
+
 fn header(cur: &mut Cursor<'_>) -> Result<Id> {
     let id = Id(
         cur.uint()?.try_into().map_err(|_| Invalid("objeto"))?,
@@ -223,6 +270,17 @@ impl Index {
         xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
         read: &StreamTable<'_>,
     ) -> Result<Self> {
+        Self::open_authenticated(data, decode, limit, xref, read, "")
+    }
+
+    pub fn open_authenticated(
+        data: &[u8],
+        decode: Decode,
+        limit: usize,
+        xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+        read: &StreamTable<'_>,
+        _password: &str,
+    ) -> Result<Self> {
         if !data
             .get(..data.len().min(1024))
             .unwrap_or_default()
@@ -236,15 +294,29 @@ impl Index {
             .windows(9)
             .rposition(|s| s == b"startxref")
             .ok_or(Invalid("startxref"))?;
-        let mut next = Some(Cursor::new(&tail[last + 9..]).uint()?);
+        let startxref = Cursor::new(&tail[last + 9..]).uint()?;
+        let mut next = Some(startxref);
         let mut me = Self {
             root: Id::default(),
             info: None,
             entries: vec![],
+            #[cfg(feature = "write")]
+            revision: Revision {
+                startxref,
+                // El índice puede ser legible aun cuando se haya perdido
+                // el cierre. En ese caso no se puede ampliar esta revisión.
+                repaired: !tail[last + 9..].windows(5).any(|s| s == b"%%EOF"),
+                ..Default::default()
+            },
             decode,
             cache: Mutex::default(),
+            #[cfg(feature = "passwords")]
+            protection: None,
         };
+        #[cfg(feature = "passwords")]
+        let mut encrypted: Option<(Value, Vec<u8>)> = None;
         let mut visited = HashSet::new();
+        let mut expected_trailer = None;
         let limit = limit.min(8_000_000);
         while let Some(off) = next {
             if visited.len() >= 1024 || !visited.insert(off) {
@@ -252,12 +324,16 @@ impl Index {
             }
             let mut cur = at(data, off)?;
             cur.skip();
+            let mut empty_table = false;
             let trailer = if cur.rest().starts_with(b"xref") {
                 cur.expect(b"xref")?;
                 let mut entries = Vec::new();
                 loop {
                     cur.skip();
                     if cur.rest().starts_with(b"trailer") {
+                        if expected_trailer.take().is_some_and(|pos| pos != cur.pos) {
+                            return Err(Invalid("posición del trailer anterior"));
+                        }
                         cur.expect(b"trailer")?;
                         break;
                     }
@@ -281,6 +357,7 @@ impl Index {
                     }
                 }
                 let trailer = cur.value()?;
+                empty_table = entries.is_empty() && trailer.dict()?.opt("XRefStm").is_none();
                 if let Some(hybrid) = trailer.dict()?.opt("XRefStm") {
                     let mut extra = at(data, hybrid.uint()?)?;
                     me.xref_stream(&mut extra, limit, &xref, read)?;
@@ -290,11 +367,72 @@ impl Index {
                 }
                 trailer
             } else {
+                #[cfg(feature = "write")]
+                if visited.len() == 1 {
+                    me.revision.stream = true;
+                }
                 me.xref_stream(&mut cur, limit, &xref, read)?
             };
             let t = trailer.dict()?;
-            if t.opt("Encrypt").is_some() {
+            #[cfg(feature = "write")]
+            {
+                let rev = &mut me.revision;
+                rev.depth = visited.len();
+                rev.size = rev.size.max(
+                    t.opt("Size")
+                        .and_then(|v| v.uint().ok())
+                        .unwrap_or_default(),
+                );
+                // Nunca trasladar parámetros del flujo de referencias a una tabla clásica.
+                for (key, value) in t {
+                    if matches!(
+                        key.as_slice(),
+                        b"Size"
+                            | b"Prev"
+                            | b"Root"
+                            | b"Info"
+                            | b"Encrypt"
+                            | b"XRefStm"
+                            | b"Type"
+                            | b"W"
+                            | b"Index"
+                            | b"Length"
+                            | b"Filter"
+                            | b"DecodeParms"
+                            | b"DL"
+                            | b"F"
+                            | b"FFilter"
+                            | b"FDecodeParms"
+                    ) {
+                        continue;
+                    }
+                    if !rev.trailer.contains_key(key) {
+                        rev.trailer.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            if let Some(_entry) = t.opt("Encrypt") {
+                #[cfg(not(feature = "passwords"))]
                 return Err(Unsupported("cifrado"));
+                #[cfg(feature = "passwords")]
+                {
+                    let identifier = match t.opt("ID") {
+                        Some(Value::Array(a)) if let Some(Value::Bytes(b)) = a.first() => {
+                            b.as_slice()
+                        }
+                        None => &[],
+                        _ => return Err(Invalid("ID de documento")),
+                    };
+                    if let Some((entry, first)) = &encrypted {
+                        if entry != _entry || first != identifier {
+                            return Err(Invalid("cambio de cifrado entre revisiones"));
+                        }
+                    } else if visited.len() == 1 {
+                        encrypted = Some((_entry.clone(), identifier.to_vec()));
+                    } else {
+                        return Err(Invalid("falta Encrypt en la última revisión"));
+                    }
+                }
             }
             if me.info.is_none() {
                 me.info = t.get(b"Info".as_slice()).cloned()
@@ -305,12 +443,64 @@ impl Index {
                 me.root = v.id()?
             }
             next = t.opt("Prev").map(Value::uint).transpose()?;
+            if empty_table
+                && visited.len() == 1
+                && let Some(prev) = next
+                && data
+                    .get(prev..off)
+                    .is_some_and(|s| s.starts_with(b"trailer"))
+            {
+                #[cfg(feature = "write")]
+                {
+                    me.revision.repaired = true;
+                }
+                next = Some(table_before_empty_revision(data, prev, off, me.root)?);
+                expected_trailer = Some(prev);
+            }
         }
         if me.root.0 == 0 {
             return Err(Invalid("catálogo"));
         }
+        #[cfg(feature = "passwords")]
+        if let Some((entry, identifier)) = encrypted {
+            me.protection = Some(Box::new(protection::Protection::open(
+                &me,
+                data,
+                &entry,
+                &identifier,
+                _password,
+            )?));
+        }
         Ok(me)
     }
+
+    pub fn access(&self) -> Option<Access> {
+        #[cfg(feature = "passwords")]
+        {
+            self.protection.as_ref().map(|p| p.permissions())
+        }
+        #[cfg(not(feature = "passwords"))]
+        {
+            None
+        }
+    }
+
+    pub fn stream_data<'a>(
+        &self,
+        bytes: &'a [u8],
+        _id: Id,
+        _dict: &Dict,
+        range: Range<usize>,
+        _limit: usize,
+    ) -> Result<std::borrow::Cow<'a, [u8]>> {
+        let data = bytes.get(range).ok_or(Incomplete)?;
+        #[cfg(feature = "passwords")]
+        if let Some(protection) = &self.protection {
+            return protection.stream(_id, _dict, data, _limit);
+        }
+        Ok(data.into())
+    }
+
     fn put(&mut self, i: usize, e: Entry, limit: usize) -> Result<()> {
         if i >= limit {
             return Err(Limit("referencias"));
@@ -499,9 +689,18 @@ impl Index {
             return Err(Limit("referencias indirectas"));
         }
         match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
-            Some(Entry::Plain(offset, g)) if g == id.1 => Self::plain(bytes, offset, id, |child| {
-                self.lookup(bytes, child, depth + 1)?.value.uint()
-            }),
+            Some(Entry::Plain(offset, g)) if g == id.1 => {
+                let obj = Self::plain(bytes, offset, id, |child| {
+                    self.lookup(bytes, child, depth + 1)?.value.uint()
+                })?;
+                #[cfg(feature = "passwords")]
+                if let Some(p) = &self.protection {
+                    let mut obj = obj;
+                    p.strings(id, &mut obj.value)?;
+                    return Ok(obj);
+                }
+                Ok(obj)
+            }
             Some(Entry::Packed(n, i)) if id.1 == 0 => {
                 let block = self.block(bytes, n, depth)?;
                 let &(object, offset) = block
@@ -533,9 +732,9 @@ impl Index {
     }
     fn parse_block(&self, bytes: &[u8], n: u32, depth: usize) -> Result<Block> {
         let obj = self.lookup(bytes, Id(n, 0), depth + 1)?;
-        self.unpack(bytes, obj)
+        self.unpack(bytes, n, obj)
     }
-    fn unpack(&self, bytes: &[u8], obj: Object) -> Result<Block> {
+    fn unpack(&self, bytes: &[u8], n: u32, obj: Object) -> Result<Block> {
         let d = obj.value.dict()?;
         if d.req("Type")?.name()? != b"ObjStm" {
             return Err(Invalid("ObjStm"));
@@ -545,8 +744,9 @@ impl Index {
             return Err(Limit("objetos en flujo"));
         }
         let first = d.req("First")?.uint()?;
-        let stream = bytes.get(obj.stream.ok_or(Incomplete)?).ok_or(Incomplete)?;
-        let raw = (self.decode)(d, stream, 32 << 20)?;
+        let stream =
+            self.stream_data(bytes, Id(n, 0), d, obj.stream.ok_or(Incomplete)?, 32 << 20)?;
+        let raw = (self.decode)(d, &stream, 32 << 20)?;
         let mut cur = Cursor::new(raw.get(..first).ok_or(Incomplete)?);
         let mut offsets = Vec::new();
         for _ in 0..count {
@@ -561,6 +761,21 @@ impl Index {
             bytes: raw,
             offsets,
         })
+    }
+    #[cfg(feature = "write")]
+    pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(n, slot)| match slot.entry() {
+                Entry::Plain(_, g) => Some(Id(n as u32, g)),
+                Entry::Packed(_, _) => Some(Id(n as u32, 0)),
+                _ => None,
+            })
+    }
+    #[cfg(feature = "write")]
+    pub fn revision(&self) -> &Revision {
+        &self.revision
     }
     pub fn capacity(&self) -> usize {
         self.entries.len()
@@ -618,7 +833,7 @@ impl Index {
                     .as_ref()
                     .is_some_and(|s| s.end < len || start + len == bytes.len())
             {
-                return self.visit(id, self.unpack(part, obj)?, f);
+                return self.visit(id, self.unpack(part, id, obj)?, f);
             }
         }
         self.visit(id, self.parse_block(bytes, id, 0)?, f)

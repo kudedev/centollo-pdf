@@ -47,6 +47,22 @@ fn main() {
             Err(centollo_pdf::Error::Page(2))
         ));
     }
+    #[cfg(feature = "write_copy")]
+    {
+        use centollo_pdf::write::{SaveMode, Style};
+        let doc = Document::open(&file).unwrap();
+        let mut edit = doc.edit().unwrap();
+        edit.note(1, [1., 2., 12., 12.], "Nota", Style::default())
+            .unwrap();
+        let copy = dir.join("copy.pdf");
+        edit.save_copy(&copy, SaveMode::Incremental).unwrap();
+        let reopened = Document::open(&copy).unwrap();
+        let full = reopened.to_pdf_bytes(SaveMode::Full).unwrap();
+        let notes = Document::from_bytes(full).unwrap().annotations(1).unwrap();
+        assert_eq!(notes[0].contents.as_deref(), Some("Nota"));
+        assert!(doc.annotations(1).unwrap().is_empty());
+        std::fs::remove_file(copy).unwrap();
+    }
     if let Some(sample) = std::env::args_os().nth(1) {
         let doc = Document::open(Path::new(&sample)).unwrap();
         #[cfg(feature = "read_text")]

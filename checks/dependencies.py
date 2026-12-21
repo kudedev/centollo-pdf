@@ -9,7 +9,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin",
            "aarch64-linux-android", "aarch64-apple-ios")
-PROFILES = ("minimal", "flate", "jpeg", "fonts", "mapped", "ccitt", "jbig2", "jpeg2000", "icc",
+PROFILES = ("minimal", "flate", "jpeg", "fonts", "font-styles", "cjk", "arabic", "write", "passwords", "mapped", "ccitt", "jbig2", "jpeg2000", "icc",
             "habitual", "codecs", "codecs,arena", "default")
 OLD = {"hayro", "hayro-font", "hayro-syntax", "hayro-interpret", "vello", "image",
        "pdfium-render", "mupdf", "poppler"}
@@ -41,7 +41,9 @@ def inventory():
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["target", "profile", "direct", "normal", "extra_build", "extra_dev",
                      "duplicates", "direct_packages", "fallback_font_bytes"])
-    font = (ROOT / "vendor/tests/fonts/NotoSans-Regular.ttf").stat().st_size
+    fonts = ROOT / "assets/liberation"
+    regular = sum(p.stat().st_size for p in fonts.glob("*-Regular.ttf"))
+    styled = sum(p.stat().st_size for p in fonts.glob("*.ttf"))
     for target in TARGETS:
         for profile in PROFILES:
             normal, direct = packages(profile, target, "normal")
@@ -58,6 +60,11 @@ def inventory():
                 if len(versions) > 1:
                     for k in versions:
                         duplicates.append(f"{name}@{k[1]}[{','.join(sorted(tests[k]))}]")
+            font = styled if profile in ("font-styles", "codecs", "codecs,arena", "default") else regular
+            if profile in ("cjk", "codecs", "codecs,arena", "default"):
+                font += (ROOT / "assets/cjk/DroidSansFallbackFull.ttf.z").stat().st_size
+            if profile in ("arabic", "codecs", "codecs,arena", "default"):
+                font += (ROOT / "assets/arabic/NotoSansArabic-Regular.ttf").stat().st_size
             writer.writerow([target, profile, len(direct), len(normal), len(build.keys()-normal.keys()),
                              len(tests.keys()-build.keys()), " ".join(duplicates),
                              " ".join(f"{n}@{v}" for n, v in sorted(direct)),

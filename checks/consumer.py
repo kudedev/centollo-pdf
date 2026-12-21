@@ -18,8 +18,10 @@ with tempfile.TemporaryDirectory(prefix="centollo-client-") as temp:
         '[package]\nname="consumer"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n'
         'centollo-pdf = { path = ' + json.dumps(str(root)) + options + ' }\n', encoding="utf-8")
     with (client / "Cargo.toml").open("a", encoding="utf-8") as file:
-        file.write("[features]\nread_text=[]\n")
+        file.write("[features]\nread_text=[]\nwrite_copy=[]\n")
     args = ["cargo", "run", "--release", "--quiet"]
+    if profile in ("default", "write", "codecs", "codecs,arena"):
+        args += ["--features", "write_copy"]
     if profile in ("default", "habitual", "codecs", "codecs,arena"):
         args += ["--features","read_text"]
         args += ["--", str(root / "vendor/tests/pdfs/custom/text_with_rise.pdf")]

@@ -23,6 +23,17 @@ pub(super) fn simple(
     let mut names = HashMap::<u16, String>::new();
     match base.map(Value::name).transpose()? {
         Some(b"WinAnsiEncoding") => {}
+        Some(b"MacRomanEncoding") => {
+            use skrifa::raw::tables::name::MacRomanMapping;
+            // ASCII coincide con WinAnsi. Para los demás códigos separamos
+            // la selección del contorno del texto que puede aportar ToUnicode.
+            for code in 128..=255u8 {
+                let ch = MacRomanMapping.decode(code);
+                let key = u16::from(code);
+                ids.insert(key, cmap.map_unicode(ch).unwrap_or(GlyphId::NOTDEF));
+                builtin_text.insert(key, ch.to_string());
+            }
+        }
         Some(b"StandardEncoding") => {
             for code in 0..=255 {
                 let name = PredefinedEncoding::Standard.name(code);

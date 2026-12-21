@@ -11,23 +11,42 @@ El paquete base de [hayro-jpeg2000 0.6.0](https://crates.io/crates/hayro-jpeg200
 
 ## Recursos
 
-- Las pruebas usan [Noto Sans Regular](tests/fonts/NotoSans-Regular.ttf) bajo la [SIL Open Font License](tests/fonts/OFL.txt) y cuatro [PDF sintéticos](tests/pdfs/) de tamaño reducido.
+- [DejaVu Sans](../assets/symbols/DejaVuSans.ttf) proporciona contornos para Symbol y ZapfDingbats. Fuente sin modificar del paquete fonts-dejavu-core, con su [licencia](../assets/symbols/LICENSE).
+
+- [Liberation Fonts 2.1.5](https://github.com/liberationfonts/liberation-fonts/releases/tag/2.1.5) aporta las familias Sans, Serif y Mono. Los [12 archivos TrueType](../assets/liberation/) proceden del paquete `fonts-liberation` 1:2.1.5-3build1 y se distribuyen sin modificar. El [aviso y la licencia SIL OFL 1.1](../assets/liberation/OFL.txt) acompañan a las fuentes. Incluye ese aviso al distribuir un binario con `fonts`.
+- [Noto Sans Arabic Regular](../assets/arabic/NotoSansArabic-Regular.ttf) se incluye sin modificaciones desde el paquete `fonts-noto-core`. Distribuye su [aviso y licencia SIL OFL 1.1](tests/fonts/OFL.txt) y la [licencia MIT de HarfRust](LICENSE-HARFRUST) cuando actives `arabic`.
+- El repositorio conserva [Noto Sans Regular](tests/fonts/NotoSans-Regular.ttf) bajo la [SIL Open Font License](tests/fonts/OFL.txt) y cuatro [PDF sintéticos](tests/pdfs/) de tamaño reducido.
+- Los [mapas de Adobe](../assets/cjk/) proceden de `poppler-data` 0.4.12-1build1. Se distribuyen como tablas de rangos comprimidas con sus [avisos de Adobe](../assets/cjk/ADOBE.txt). Droid Sans Fallback procede de `fonts-droid-fallback` 1:8.1.0r7-1~1.gbp36536bbuild1 y se almacena comprimida sin cambiar los datos TrueType. La fuente utiliza [Apache 2.0](../LICENSE). Incluye los avisos de Adobe y [NOTICE](../NOTICE) al distribuir `cjk`.
+- [Los PDF de prueba de contraseña](../tests/data/) se generan con [checks/protected.py](../checks/protected.py) y pikepdf 10.18.5. Solo hace falta el generador para crear nuevas muestras.
+
+Para regenerar los recursos en un equipo con los dos paquetes de datos se puede ejecutar `python3 -B checks/cjk.py /usr/share/poppler/cMap /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf`. El binario usa los recursos incluidos y prescinde de Poppler al abrir y dibujar.
 
 ## Dependencias
 
 El [inventario de licencias](licencias-independiente.csv) enumera los paquetes y sus licencias declaradas, incluidos los opcionales y de pruebas. Para regenerarlo desde ese paquete se usa `python3 -B checks/licenses.py`. Las entradas del propio árbol se identifican por nombre y versión. Para los paquetes de registro se incluye la suma de Cargo.lock.
 
-Los paquetes locales `centollo-syntax` y `centollo-raster` se distribuyen con la licencia MIT del repositorio. Los dos dependen solo de la biblioteca estándar. La opción `fonts` utiliza la fuente de sustitución Noto Sans indicada arriba y su aviso OFL también en tiempo de ejecución.
+Los paquetes locales `centollo-syntax` y `centollo-raster` se distribuyen con la licencia [Apache 2.0](../LICENSE) del repositorio. En el perfil mínimo ambos usan solo la biblioteca estándar. Con `passwords`, el lector de sintaxis utiliza [pdf-crypt](https://docs.rs/pdf-crypt/0.1.0-alpha.2/pdf_crypt/) para autenticar la contraseña y leer los datos protegidos. Esta dependencia está en fase alfa. Los datos Unicode cuentan con su [aviso de licencia](LICENSE-UNICODE).
 
 | Componente opcional | Uso | Licencia declarada en el manifiesto fijado |
 | --- | --- | --- |
+| pdf-crypt 0.1.0-alpha.2 | Manejador estándar de contraseñas | MIT o Apache-2.0 |
+| unicode-bidi 0.3.18 | Orden de lectura por línea | MIT o Apache-2.0 |
+| unicode-normalization 0.1.26 | Equivalencias de búsqueda | MIT o Apache-2.0, y Unicode-3.0 |
+| unicode-segmentation 1.14.0 | Grafemas y límites de palabra | MIT o Apache-2.0 |
+| harfrust 0.15.0 | Formas contextuales y ligaduras de la fuente árabe de sustitución | [MIT](LICENSE-HARFRUST) |
 | skrifa 0.50.0 | Métricas y contornos, incluida la opción Type 1 | MIT o Apache-2.0 |
 | zune-jpeg 0.5.17 | JPEG | MIT, Apache-2.0 o Zlib |
 | hayro-ccitt 0.6.0 | CCITT | Apache-2.0 o MIT |
 | hayro-jbig2 0.5.0 | JBIG2 | Apache-2.0 o MIT |
 | fearless_simd 1.3.0 | Evaluación por lotes de funciones | Apache-2.0 o MIT |
+| [roxmltree 0.21.3](LICENSE-ROXMLTREE) | Lectura estructural de paquetes XMP durante la escritura | MIT o Apache-2.0 |
+| zlib-rs 0.6.10 | Compresión de flujos PDF en la copia optimizada | Zlib |
 | libz-rs-sys 0.6.10 | Interfaz de zlib-rs para scan-inflate | Zlib |
 
 Los tres códecs de la familia Hayro se usan por separado. El árbol de cada perfil se comprueba desde un [consumidor externo](../checks/consumer.py). Los documentos que genera [la comparación de texto](../checks/compare.py) usan fuentes locales de la máquina de pruebas. Poppler y Ghostscript se ejecutan como procesos de referencia independientes.
 
-La opción `icc`, incluida en `habitual`, usa `moxcms` 0.8.2 con la característica `lut` (BSD-3-Clause o Apache-2.0) para transformar imágenes con perfil de color. La prueba CMYK usa una copia de [CGATS001Compat-v2-micro.icc](../tests/data/CGATS001Compat-v2-micro.icc) de Compact ICC Profiles, [CC0-1.0](../tests/data/CGATS_LICENSE.txt). Las pruebas RGB y de gris generan sus perfiles en memoria.
+La opción `icc`, incluida en `habitual`, usa `moxcms` 0.8.2 con la característica `lut` (BSD-3-Clause o Apache-2.0) para transformar muestras de imágenes, trazos y rellenos. La conversión predeterminada de DeviceCMYK usa una copia de [CGATS001Compat-v2-micro.icc](../assets/icc/CGATS001Compat-v2-micro.icc) de Compact ICC Profiles, [CC0-1.0](../assets/icc/CGATS_LICENSE.txt). Las pruebas RGB y de gris generan sus perfiles en memoria.
+
+Con `arabic`, HarfRust usa `read-fonts` 0.46.0 y skrifa usa 0.47.0. Se conservan las dos versiones para mantener el soporte Type 1. El perfil `habitual` prescinde de HarfRust y de la fuente árabe.
+
+La opción `write` usa `tempfile` para publicar copias sin sobrescribir destinos y `getrandom` para renovar el segundo identificador de un PDF que ya tiene el par de identificadores. La lectura de XMP emplea `roxmltree` y la optimización con `flate` usa `zlib-rs`. Las bibliotecas figuran en el [inventario de licencias](licencias-independiente.csv). Las herramientas de verificación externa de [escritura](../docs/escritura.md) se ejecutan por separado.

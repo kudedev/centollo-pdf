@@ -99,3 +99,58 @@ fn compressed_object_in_hybrid_or_stream_table() {
         }
     }
 }
+
+#[test]
+fn empty_update_can_reference_the_immediately_preceding_trailer() {
+    fn sample(table: &str, prior: &str, intervening: &str, root: usize) -> Vec<u8> {
+        let mut data = b"%PDF-1.4\n".to_vec();
+        let first = object(&mut data, 1, 0, "<< /Type /Catalog >>");
+        let offset = data.len();
+        writeln!(data, "xref\n0 2\n0000000000 65535 f \n{first:010} 00000 n ").unwrap();
+        let trailer = data.len();
+        writeln!(
+            data,
+            "trailer\n<< /Size 2 /Root 1 0 R {prior} >>\nstartxref\n{offset}\n%%EOF{intervening}"
+        )
+        .unwrap();
+        let current = data.len();
+        writeln!(data, "xref\n{table}\ntrailer\n<< /Size 2 /Root {root} 0 R /Prev {trailer} >>\nstartxref\n{current}\n%%EOF").unwrap();
+        data
+    }
+    let bytes = sample("0 0", "", "", 1);
+    let index = Index::open(&bytes, decode, 8).unwrap();
+    assert_eq!(index.root, Id(1, 0));
+    assert!(index.get(&bytes, index.root).is_ok());
+    assert!(Index::open(&bytes, decode, 1).is_err());
+    for bytes in [
+        sample("0 0", "", "", 2),
+        sample("0 0", "", "\nstartxref\n0\n%%EOF", 1),
+        sample("0 1\n0000000000 65535 f ", "", "", 1),
+        sample("0 0", "/Encrypt 3 0 R", "", 1),
+        sample("0 0", "/Prev 0", "", 1),
+    ] {
+        assert!(Index::open(&bytes, decode, 8).is_err());
+    }
+    // El startxref antiguo apunta a otra tabla que no acaba en el
+    // trailer indicado. Aunque ambos cierres son válidos, no se elige uno.
+    let mut ambiguous = b"%PDF-1.4\n".to_vec();
+    let x = ambiguous.len();
+    writeln!(
+        ambiguous,
+        "xref\n0 0\ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF"
+    )
+    .unwrap();
+    let prev = ambiguous.len();
+    writeln!(
+        ambiguous,
+        "trailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF"
+    )
+    .unwrap();
+    let end = ambiguous.len();
+    writeln!(
+        ambiguous,
+        "xref\n0 0\ntrailer\n<< /Size 2 /Root 1 0 R /Prev {prev} >>\nstartxref\n{end}\n%%EOF"
+    )
+    .unwrap();
+    assert!(Index::open(&ambiguous, decode, 8).is_err());
+}

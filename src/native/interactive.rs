@@ -1,5 +1,7 @@
 //! Datos de navegación. Leer un destino no abre archivos ni ejecuta acciones.
-mod trees;
+pub(super) mod attachments;
+pub(super) mod fields;
+pub(super) mod trees;
 use super::{Document, Error, Result, pages::Page};
 use centollo_raster::Matrix;
 use centollo_syntax::{Dict, Id, Keys, Value};
@@ -23,6 +25,7 @@ pub struct PageRef(Id);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Annotation {
     pub kind: String,
+    pub name: Option<String>,
     /// Límites en puntos a partir de la esquina superior izquierda de la página visible.
     pub bounds: [f64; 4],
     pub contents: Option<String>,
@@ -181,6 +184,7 @@ impl Document {
                 let text = |key| d.opt(key).map(|v| string(&self.resolve(v)?)).transpose();
                 Ok(Annotation {
                     kind: string(d.req("Subtype")?)?,
+                    name: text("Name")?,
                     bounds: bounds(page.matrix, self.resolve(d.req("Rect")?)?.numbers()?),
                     author: text("T")?,
                     contents: text("Contents")?,

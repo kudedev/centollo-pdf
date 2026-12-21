@@ -5,20 +5,21 @@ use centollo_syntax::{Dict, Error as Syntax, Keys, Value};
 #[cfg(any(feature = "jpeg", feature = "jpeg2000"))]
 mod decoded;
 #[cfg(feature = "icc")]
-mod icc;
+pub(super) mod icc;
 pub(super) mod palette;
 #[cfg(feature = "flate")]
 mod reduce;
+mod viewport;
 #[cfg(feature = "flate")]
 mod window;
 pub(super) enum Input<'a> {
-    Object(std::ops::Range<usize>),
+    Object(centollo_syntax::Id, std::ops::Range<usize>),
     Inline(&'a [u8]),
 }
 impl Input<'_> {
     fn data<'a>(&'a self, doc: &'a Document) -> &'a [u8] {
         match self {
-            Self::Object(range) => &doc.0.bytes[range.clone()],
+            Self::Object(_, range) => &doc.0.bytes[range.clone()],
             Self::Inline(bytes) => bytes,
         }
     }
@@ -130,7 +131,7 @@ pub(super) fn draw(
     };
     let [a, b, c, e, ..] = matrix.0;
     let size = [a.hypot(b).ceil() as usize, c.hypot(e).ceil() as usize];
-    let key = if let Input::Object(range) = &raw {
+    let key = if let Input::Object(_, range) = &raw {
         let w = doc.resolve(d.req("Width")?)?.uint()?;
         let h = doc.resolve(d.req("Height")?)?.uint()?;
         let tint = if d.opt("ImageMask") == Some(&Value::Bool(true)) {
@@ -159,6 +160,13 @@ pub(super) fn draw(
         {
             return Ok(());
         }
+        if let Some(key) = &key
+            && key.size[0].saturating_mul(key.size[1]) > doc.0.options.surface_bytes / 4
+            && (size == key.size || d.opt("Interpolate") != Some(&Value::Bool(true)))
+            && viewport::draw(doc, target, d, &raw, (inverse, key.size), cancelled, stats)?
+        {
+            return Ok(());
+        }
         let mut image = read(doc, d, raw, size, cancelled, stats, cache)?;
         if d.opt("ImageMask") == Some(&Value::Bool(true)) {
             let [r, g, b] = fill.map(|v| v.round() as u8);
@@ -168,7 +176,8 @@ pub(super) fn draw(
         }
         let soft = d.opt("SMask").filter(|v| v.name().ok() != Some(b"None"));
         if let Some(mask) = soft.or_else(|| d.opt("Mask").filter(|m| matches!(m, Value::Ref(_)))) {
-            let mask = doc.object(mask.id()?)?;
+            let mask_id = mask.id()?;
+            let mask = doc.object(mask_id)?;
             let dict = mask.value.dict()?;
             let matte = if let Some(v) = dict.opt("Matte") {
                 Some(match v.array()? {
@@ -182,7 +191,7 @@ pub(super) fn draw(
             let alpha = read(
                 doc,
                 dict,
-                Input::Object(mask.stream.ok_or(Error::Pdf("SMask"))?),
+                Input::Object(mask_id, mask.stream.ok_or(Error::Pdf("SMask"))?),
                 size,
                 cancelled,
                 stats,
@@ -236,6 +245,23 @@ fn read(
     stats: &mut Stats,
     _cache: &mut Cache,
 ) -> Result<Image> {
+    // Tras autenticar el flujo, las rutas de lectura posicional sobre el
+    // archivo todavía cifrado no son aplicables.
+    let clear;
+    let raw = if let Input::Object(id, range) = &raw
+        && doc.access().is_some()
+    {
+        clear = doc.0.index.stream_data(
+            &doc.0.bytes,
+            *id,
+            d,
+            range.clone(),
+            doc.0.options.surface_bytes,
+        )?;
+        Input::Inline(&clear)
+    } else {
+        raw
+    };
     let stencil = d.opt("ImageMask") == Some(&Value::Bool(true));
     let w = doc.resolve(d.req("Width")?)?.uint()?;
     let h = doc.resolve(d.req("Height")?)?.uint()?;
@@ -264,10 +290,9 @@ fn read(
             {
                 #[cfg(feature = "icc")]
                 {
-                    let transform = icc::Conversion::new(doc, profile, tw, stats)?;
-                    let n = transform.channels();
-                    conversion = Some(transform);
-                    n
+                    let profile = icc::Profile::load(doc, profile, stats)?;
+                    conversion = Some(profile.row(doc, tw)?);
+                    profile.channels()
                 }
                 #[cfg(not(feature = "icc"))]
                 {
@@ -282,7 +307,13 @@ fn read(
             match space.name()? {
                 b"DeviceGray" => 1,
                 b"DeviceRGB" => 3,
-                b"DeviceCMYK" => 4,
+                b"DeviceCMYK" => {
+                    #[cfg(feature = "icc")]
+                    {
+                        conversion = Some(icc::Profile::print()?.row(doc, tw)?);
+                    }
+                    4
+                }
                 _ => return Err(Error::Unsupported("color de imagen")),
             }
         }
@@ -465,17 +496,22 @@ fn read(
                             .round()
                             .clamp(0., 255.) as u8
                     };
-                    #[cfg(feature = "icc")]
-                    if let Some(t) = &mut conversion {
-                        t.add(sample);
-                    }
-                    let [r, g, b] = match channels {
+                    let unprofiled = || match channels {
                         1 if palette.is_some() => [sample(0), sample(1), sample(2)],
                         1 => [sample(0); 3],
                         3 => [sample(0), sample(1), sample(2)],
                         _ => [sample(0), sample(1), sample(2)]
                             .map(|c| 255 - c.saturating_add(sample(3))),
                     };
+                    #[cfg(feature = "icc")]
+                    let [r, g, b] = if let Some(t) = &mut conversion {
+                        t.add(sample);
+                        [0; 3] // finish convierte la fila completa y conserva el alfa.
+                    } else {
+                        unprofiled()
+                    };
+                    #[cfg(not(feature = "icc"))]
+                    let [r, g, b] = unprofiled();
                     let alpha = if let Some(bounds) = transparent
                         && (0..channels).all(|k| {
                             let v = (sums[if palette.is_some() { 3 } else { k }] as f64 / div)
@@ -503,11 +539,11 @@ fn read(
     let result = if let Some(buf) = decoded {
         consume(&buf).map_err(Error::from)
     } else if bits == 8 {
-        visit_image(doc, d, raw, len, &mut consume)
+        visit_image(doc, d, &raw, len, &mut consume)
     } else {
         let mut tmp = Vec::with_capacity(row_bytes);
         let mut expanded = vec![0; stride];
-        visit_image(doc, d, raw, packed, &mut |mut src| {
+        visit_image(doc, d, &raw, packed, &mut |mut src| {
             while !src.is_empty() {
                 let take = src.len().min(row_bytes - tmp.len());
                 tmp.extend_from_slice(&src[..take]);
@@ -542,7 +578,7 @@ fn read(
 fn visit_image(
     doc: &Document,
     d: &Dict,
-    source: Input,
+    source: &Input,
     len: usize,
     emit: &mut impl FnMut(&[u8]) -> centollo_syntax::Result<()>,
 ) -> Result<()> {
@@ -552,7 +588,7 @@ fn visit_image(
         any(target_os = "linux", target_os = "macos")
     ))]
     if let crate::source::Bytes::Mapped(_, _) = &*doc.0.bytes
-        && let Input::Object(range) = &source
+        && let Input::Object(_, range) = source
         && filters::flate_only(d)
         && range.len() >= 8 << 20
     {

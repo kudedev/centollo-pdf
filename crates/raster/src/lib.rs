@@ -280,6 +280,9 @@ impl Crossings {
         if len == 0 {
             return Row::One([0.; 2]);
         }
+        if len == 2 && odd && self.first[0].1 & 1 == 0 && self.first[1].1 & 1 == 0 {
+            return Row::One([0.; 2]);
+        }
         if len == 2
             && let Row::One([l, r]) = *row
         {
@@ -298,7 +301,7 @@ impl Crossings {
         let clip = row.spans();
         for &(x, n) in edges.iter() {
             let before = winding;
-            winding = if odd { winding ^ 1 } else { winding + n };
+            winding = if odd { winding ^ (n & 1) } else { winding + n };
             if before == 0 {
                 start = x
             }
@@ -612,6 +615,16 @@ impl Canvas {
         }
     }
     pub fn shade(&mut self, color: impl Fn(Point) -> Option<[u8; 4]> + Sync) {
+        self.shade_rows(|y| y, |&y, x| color([x, y]));
+    }
+
+    /// Calcula una vez por subfila las coordenadas independientes de X.
+    /// Cada trabajador conserva solo los datos de la fila en curso.
+    pub fn shade_rows<T>(
+        &mut self,
+        prepare: impl Fn(f64) -> T + Sync,
+        color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
+    ) {
         self.flush();
         let Self {
             pixels,
@@ -629,7 +642,7 @@ impl Canvas {
             for (offset, row) in pixels.chunks_exact_mut(width).enumerate() {
                 let j = base + offset;
                 let clip = &clip.0[j];
-                let y = (j as f64 + 0.5) / samples as f64;
+                let row_state = prepare((j as f64 + 0.5) / samples as f64);
                 for [l, r] in clip.covered() {
                     if l >= r {
                         continue;
@@ -638,7 +651,7 @@ impl Canvas {
                     let b = (r.ceil() as usize).min(row.len());
                     for (i, d) in row[a..b].iter_mut().enumerate() {
                         let x = (a + i) as f64;
-                        if let Some([red, g, b, alpha]) = color([x + 0.5, y]) {
+                        if let Some([red, g, b, alpha]) = color(&row_state, x + 0.5) {
                             let weight = ((x + 1.).min(r) - x.max(l)) * alpha as f64 / 255.;
                             if opacity.is_none() && composite.simple() {
                                 mix(d, [red, g, b], weight)
@@ -860,6 +873,26 @@ fn paint(p: &mut [Color], l: f64, r: f64, c: Color) {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shade_rows_prepares_once_per_subrow_across_bands() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let mut actual = super::Canvas::new(512, 192, 3, 1 << 22).unwrap();
+        actual.set_threads(4);
+        actual.shade_rows(
+            |y| {
+                count.fetch_add(1, Ordering::Relaxed);
+                y.floor() as u8
+            },
+            |&red, x| Some([red, (x as usize % 251) as u8, 17, 255]),
+        );
+        let pixels = actual.finish();
+        assert_eq!(count.load(Ordering::Relaxed), 192 * 3);
+        for (i, pixel) in pixels.iter().enumerate() {
+            assert_eq!(*pixel, [(i / 512) as u8, (i % 512 % 251) as u8, 17]);
+        }
+    }
+
     use super::*;
     #[test]
     fn sample_centres_keep_exact_ties_and_limits() {

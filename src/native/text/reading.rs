@@ -1,8 +1,9 @@
 //! Reconstrucción geométrica para copiar, leer y buscar. No modifica la ruta
 //! de dibujo ni la extracción literal en orden de operadores.
+mod bidi;
 mod blocks;
 use super::{Error, Point, Result, TextPage, TextSpan};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -76,9 +77,97 @@ impl Run {
     }
 }
 
-// Las etiquetas invisibles y las sombras pueden repetir el mismo texto.
-// Exigir el mismo tramo completo, origen, tamaño, orientación y avance.
-// Nunca quitar dos letras iguales por proximidad dentro de una palabra.
+// Algunos generadores imprimen dos capas de rótulos, una con coordenadas
+// redondeadas. Se comprueba cada esquina de cada glifo. Una letra aislada
+// solo se elimina si coincide exactamente con otro tramo completo.
+fn same_label(page: &TextPage, run: &Run, other: &Run, start: usize) -> bool {
+    let count = run.spans.len();
+    let end = start + count;
+    if end > other.spans.end || (count < 3 && count != other.spans.len()) {
+        return false;
+    }
+    let glyphs = &page.glyphs;
+    if end < other.spans.end && glyphs[end - 1].range == glyphs[end].range {
+        return false; // No dividir una sustitución ActualText.
+    }
+    let bytes = glyphs[start].range.start..glyphs[end - 1].range.end;
+    if &page.content[bytes] != run.text(page) {
+        return false;
+    }
+    let tolerance = if count > 1 {
+        (run.pos.em * 0.01).min(0.125)
+    } else {
+        0.
+    };
+    glyphs[run.spans.clone()]
+        .iter()
+        .zip(&glyphs[start..end])
+        .all(|(g, h)| {
+            g.quad
+                .iter()
+                .flatten()
+                .zip(h.quad.iter().flatten())
+                .all(|(x, y)| (x - y).abs() <= tolerance)
+        })
+}
+
+// Una capa puede agrupar varias etiquetas cercanas. Considerar primero
+// los tramos largos para no perder sus otras etiquetas. Las celdas de
+// 1/4 de punto limitan la búsqueda a cuatro candidatos por tramo.
+fn deduplicate(page: &TextPage, runs: &mut Vec<Run>) {
+    if runs.len() < 2 {
+        return;
+    }
+    // Distintos rótulos pueden compartir origen y prefijo. Conservar
+    // primero el criterio exacto aunque después ocupen la misma celda.
+    {
+        let mut exact = std::collections::HashSet::new();
+        runs.retain(|run| {
+            let first = &page.glyphs[run.spans.start].quad;
+            let end = &page.glyphs[run.spans.end - 1].quad;
+            let points = [first[0], first[3], end[1]].map(|p| p.map(f64::to_bits));
+            exact.insert((points, run.text(page)))
+        });
+    }
+    let mut order: Vec<_> = (0..runs.len()).collect();
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(runs[i].spans.len()), i));
+    let mut skip = vec![false; runs.len()];
+    let mut seen: HashMap<_, (usize, usize)> = HashMap::new();
+    let coords = |i: usize| page.glyphs[i].quad[0].map(|v| v * 4.);
+    let prefix = |i: usize| page.content.as_bytes()[page.glyphs[i].range.start];
+    let cells = |v: f64| [(v - 0.5).floor() as i32, (v + 0.5).floor() as i32];
+    let labels = runs[order[(runs.len() - 1) / 2]].spans.len() <= 12;
+    'next: for i in order {
+        let span = runs[i].spans.clone();
+        let [x, y] = coords(span.start);
+        for a in cells(x) {
+            for b in cells(y) {
+                if let Some(&(j, start)) = seen.get(&(a, b, prefix(span.start)))
+                    && same_label(page, &runs[i], &runs[j], start)
+                {
+                    skip[i] = true;
+                    continue 'next;
+                }
+            }
+        }
+        // En prosa basta con indexar el inicio de cada tramo.
+        let positions = if labels {
+            span.len().saturating_sub(2).max(1)
+        } else {
+            1
+        };
+        for j in span.clone().take(positions) {
+            if j != span.start && page.glyphs[j - 1].range == page.glyphs[j].range {
+                continue;
+            }
+            let [x, y] = coords(j);
+            seen.insert((x.floor() as i32, y.floor() as i32, prefix(j)), (i, j));
+        }
+    }
+    let mut flags = skip.into_iter();
+    runs.retain(|_| flags.next() == Some(false));
+}
+
 fn runs(page: &TextPage, axis: usize) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut i = 0;
@@ -120,13 +209,7 @@ fn runs(page: &TextPage, axis: usize) -> Vec<Run> {
         }
         last = Some(pos);
     }
-    let mut seen = HashSet::new();
-    runs.retain(|run| {
-        let first = &page.glyphs[run.spans.start].quad;
-        let end = &page.glyphs[run.spans.end - 1].quad;
-        let points = [first[0], first[3], end[1]].map(|p| p.map(f64::to_bits));
-        seen.insert((points, run.text(page)))
-    });
+    deduplicate(page, &mut runs);
     for run in &mut runs {
         run.bounds = blocks::bounds(page, run.spans.clone(), axis);
     }
@@ -144,7 +227,12 @@ fn lines(runs: &mut [Run]) -> Vec<Range<usize>> {
         let start = i;
         let p = runs[i].pos;
         i += 1;
-        while i < runs.len() && (runs[i].pos.y - p.y).abs() <= 0.32 * p.em.min(runs[i].pos.em) {
+        // En planos pequeños dos rótulos pueden compartir la ordenada sin
+        // compartir la línea de lectura.
+        while i < runs.len()
+            && runs[i].pos.upright == p.upright
+            && (runs[i].pos.y - p.y).abs() <= 0.32 * p.em.min(runs[i].pos.em)
+        {
             i += 1;
         }
         runs[start..i].sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
@@ -309,15 +397,60 @@ fn margin_notes(runs: &[Run], lines: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 impl TextPage {
-    pub(in crate::native) fn into_reading_order(self) -> Result<Self> {
-        // Evitar invertir palabras de páginas con escritura bidireccional.
-        // A falta de una resolución completa de bidi se conserva el flujo.
-        if self.glyphs.is_empty()
-            || self.content.chars().any(|c| {
-                matches!(c,
-            '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}')
-            })
-        {
+    pub(in crate::native) fn ordered(self, vertical: &[usize]) -> Result<Self> {
+        if vertical.is_empty() {
+            return self.into_reading_order();
+        }
+        if vertical.len() == self.glyphs.len() {
+            return self.vertical_columns();
+        }
+        // No separar un ActualText compartido por varios glifos.
+        if self.glyphs.windows(2).any(|p| p[0].range == p[1].range) {
+            return Ok(self);
+        }
+        let mut parts = [Self::default(), Self::default()];
+        let mut positions = vertical.iter().copied().peekable();
+        for (i, glyph) in self.glyphs.into_iter().enumerate() {
+            let is_vertical = positions.next_if_eq(&i).is_some();
+            let part = &mut parts[usize::from(is_vertical)];
+            let start = part.content.len();
+            part.content.push_str(&self.content[glyph.range]);
+            part.glyphs.push(TextSpan {
+                range: start..part.content.len(),
+                quad: glyph.quad,
+            });
+        }
+        let [h, v] = parts;
+        let mut parts = [h.into_reading_order()?, v.vertical_columns()?];
+        // Las coordenadas de extracción crecen hacia abajo. Leer primero la
+        // banda que empieza más arriba, con desempate estable en horizontal.
+        let top = |p: &Self| {
+            p.glyphs
+                .iter()
+                .flat_map(|g| g.quad.map(|p| p[1]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        if top(&parts[1]) < top(&parts[0]) {
+            parts.swap(0, 1);
+        }
+        let [mut out, extra] = parts;
+        if !out.content.is_empty() && !out.content.ends_with('\n') {
+            out.content.push('\n');
+        }
+        let offset = out.content.len();
+        if offset + extra.content.len() > 32 << 20 {
+            return Err(Error::Limit("texto de lectura"));
+        }
+        out.content.push_str(&extra.content);
+        out.glyphs
+            .extend(extra.glyphs.into_iter().map(|g| TextSpan {
+                range: g.range.start + offset..g.range.end + offset,
+                quad: g.quad,
+            }));
+        Ok(out)
+    }
+    fn into_reading_order(self) -> Result<Self> {
+        if self.glyphs.is_empty() {
             return Ok(self);
         }
         let mut counts = [0usize; 4];
@@ -331,7 +464,7 @@ impl TextPage {
         let mut runs = runs(&self, axis);
         let mut out = Self::default();
         let mut prev = None;
-        if blocks::diagram(&mut runs) {
+        if blocks::diagram(&self, &mut runs) {
             // Un rótulo puede repartir sus palabras entre varios BT/ET.
             // Se conserva el espacio de búsqueda si comparten línea local.
             let mut last = None::<usize>;
@@ -355,7 +488,7 @@ impl TextPage {
                 }
             }
             out.content.push('\n');
-            return Ok(out);
+            return Ok(out.logical());
         }
         for band in lines(&mut runs) {
             let line = &runs[band];
@@ -384,7 +517,7 @@ impl TextPage {
         if !out.content.is_empty() {
             out.content.push('\n');
         }
-        Ok(out)
+        Ok(out.logical())
     }
 
     fn space(&mut self) {
@@ -456,4 +589,53 @@ fn joins(page: &TextPage, prev: &Run, next: &Run) -> bool {
                     .take(2)
                     .count()
                     == 2))
+}
+
+impl TextPage {
+    // Conservar los cuadriláteros originales de los glifos. El eje de avance
+    // de una columna vertical sigue la dirección local de arriba hacia abajo.
+    pub(in crate::native) fn vertical_columns(self) -> Result<Self> {
+        if self.glyphs.len() < 2
+            || self.glyphs.iter().any(|g| g.range.is_empty())
+            || self.glyphs.windows(2).any(|p| p[0].range == p[1].range)
+        {
+            return Ok(self);
+        }
+        let axis = (direction(&self.glyphs[0].quad) + 1) % 4;
+        let mut positions = Vec::with_capacity(self.glyphs.len());
+        for (i, g) in self.glyphs.iter().enumerate() {
+            if (direction(&g.quad) + 1) % 4 != axis {
+                return Ok(self);
+            }
+            let [x, y] = project(g.quad[3], axis);
+            let em = (project(g.quad[0], axis)[0] - x).abs();
+            if ![x, y, em].into_iter().all(f64::is_finite) || em < 1e-6 {
+                return Ok(self);
+            }
+            positions.push((y, x, em, i));
+        }
+        positions.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut i = 0;
+        let mut out = Self::default();
+        while i < positions.len() {
+            let start = i;
+            let (y, _, em, _) = positions[i];
+            i += 1;
+            while i < positions.len() && positions[i].0 - y <= em.min(positions[i].2) * 0.45 {
+                i += 1;
+            }
+            positions[start..i].sort_by(|a, b| a.1.total_cmp(&b.1));
+            for &(_, _, _, j) in &positions[start..i] {
+                let g = &self.glyphs[j];
+                let start = out.content.len();
+                out.content.push_str(&self.content[g.range.clone()]);
+                out.glyphs.push(TextSpan {
+                    range: start..out.content.len(),
+                    quad: g.quad,
+                });
+            }
+            out.content.push('\n');
+        }
+        Ok(out)
+    }
 }

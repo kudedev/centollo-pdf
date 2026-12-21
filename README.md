@@ -1,16 +1,24 @@
 # CENTOLLO PDF
 
-Motor de lectura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos.
+Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos.
 
-[API](docs/API.md) · [Formatos y límites](docs/formatos.md) · [Rendimiento](docs/rendimiento.md) · [PDF Arena](arena/README.md) · [Licencia MIT](LICENSE)
+[API](docs/API.md) · [Guardar una copia](docs/escritura.md) · [Escritura avanzada](docs/escritura-avanzada.md) · [Editar objetos](docs/edicion.md) · [Organizar páginas](docs/paginas.md) · [Formularios y adjuntos](docs/formularios.md) · [Formatos y límites](docs/formatos.md) · [Rendimiento](docs/rendimiento.md) · [PDF Arena](arena/README.md) · [Licencia Apache 2.0](LICENSE)
+
+[Lectura, recuperación y copias rasterizadas en 1.1](docs/compatibilidad-1.1.md)
 
 ## Motor nativo
 
-El lector de objetos, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
+El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
 
-La versión **1.0.0** está en preparación. El motor nativo devuelve imágenes de tipo `centollo_pdf::RgbImage`. Las comparativas con la versión publicada 0.2.0 identifican cada ejecutable por su huella.
+## Novedades de 1.1.0
 
-[Comparativa de 1.0.0 con 0.2.0](arena/lectura-1.0.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
+Centollo permite crear y editar PDF con el propio motor. La opción `write` incluye el [guardado incremental, completo y optimizado](docs/escritura.md#elegir-el-tipo-de-copia), la [organización de páginas](docs/paginas.md), la [edición de texto, imágenes y anotaciones](docs/edicion.md) y el [diseño de formularios AcroForm con adjuntos](docs/formularios.md). Consulta los [límites de la escritura](#alcance-y-límites) antes de guardar una copia.
+
+La versión **1.1.0** incorpora perfiles ICC en trazos y rellenos, un perfil común para CMYK y sustitutos tipográficos para fuentes latinas sin incrustar. Admite diccionarios de fuentes directos e indirectos. El perfil completo permite abrir PDF con contraseña y usar mapas asiáticos horizontales y verticales. La búsqueda Unicode y la selección por posición se pueden usar con `fonts`. El perfil completo añade composición contextual de árabe en fuentes de sustitución. El editor admite recomposición con subconjuntos de fuentes, columnas verticales, selección múltiple y texto enriquecido de una línea. La lectura permite separar una tinta directa en páginas de trazados compatibles. El motor devuelve imágenes de tipo `centollo_pdf::RgbImage`. Los resultados de Arena corresponden a las revisiones indicadas en cada informe.
+
+[Formularios, composición y planos](docs/validacion-formularios.md) · [Pruebas de lectura y documentos protegidos](docs/validacion-lectura.md) · [Validación inicial durante el desarrollo de 1.1.0](docs/validacion-1.1.md) · [Comparativa de 1.0.0 con 0.2.0](arena/lectura-1.0.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
+
+[Pruebas multiplataforma, comparación RGB y mediciones SIMD](docs/plataformas.md)
 
 ## Compilar y probar
 
@@ -35,6 +43,13 @@ El comando crea `prueba_p1.ppm` de 773 × 1000 píxeles. La salida estándar con
 - **Zoom.** Regiones y teselas con vista previa, precarga según la dirección y la velocidad, cancelación y reutilización de píxeles entre vistas de la misma revisión.
 - **Vectores.** Curvas, rellenos y recortes por franjas. Los trabajadores preparan lotes independientes y el motor conserva el orden de pintura.
 - **Imágenes.** Reducción progresiva de imágenes RGB grandes y puntos de reanudación en flujos Flate admitidos. Los códecs se eligen al compilar.
+- **Formularios.** [Crear y editar campos AcroForm](docs/formularios.md), rellenar, previsualizar y guardar texto de una línea, listas, desplegables, casillas y botones de opción.
+- **Adjuntos.** [Consultar, extraer, añadir, sustituir y retirar archivos](docs/formularios.md#archivos-adjuntos) del índice del documento.
+- **Edición de contenido existente.** [Seleccionar imágenes y texto](docs/edicion.md), transformar o sustituir una imagen, cambiar texto compatible y mover o quitar anotaciones. Las sustituciones de imagen pueden ser locales o compartidas.
+- **Organización.** [Reordenar, extraer y combinar páginas](docs/paginas.md), insertar hojas en blanco, duplicar, girar y recortar con deshacer y rehacer. La copia conserva el contenido PDF y reajusta enlaces, marcadores, etiquetas y formularios compatibles.
+- **Escritura.** [Copias incrementales o completas](docs/escritura.md) con notas, resaltado, tinta, texto, imágenes con transparencia y giro de página. El original permanece intacto.
+- **Escritura avanzada.** [Añadir texto seleccionable, formas y enlaces](docs/escritura-avanzada.md), actualizar Info y XMP e incorporar una capa OCR a un escaneo.
+- **Optimización.** [Reducir el tamaño sin pérdida](docs/escritura-avanzada.md#reducir-el-tamaño) mediante compresión y reutilización de recursos idénticos. Opción de guardar solo si la copia ocupa menos.
 - **Texto.** Extracción por posición u orden de lectura, búsqueda y selección. Para esta parte se requiere la opción `fonts`.
 
 ## Usar como biblioteca
@@ -92,13 +107,13 @@ cargo test --release --locked --test large_document -- --ignored --nocapture
 
 ## Alcance y límites
 
-Esta versión se centra en lectura y rasterización. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
+La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Requiere un destino nuevo y rechaza como origen los documentos ya cifrados, los campos de firma, XFA y las reparaciones detectadas. Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas de flujo vertical compatibles. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
 
 - Hasta 2816 MiB de entrada y 1 000 000 de páginas, según la memoria disponible.
 - De 1 a 4096 píxeles por lado de salida. La región debe empezar dentro de la página.
-- La API abre documentos que se pueden leer sin proporcionar una contraseña.
+- La opción `passwords` admite la [apertura con contraseña](docs/API.md#documentos-protegidos). Se han probado documentos con el manejador estándar y AES de 128 y 256 bits.
 - La reproducción de algunas transparencias, patrones y trazos muy finos puede variar respecto a otros motores.
 
 ## Licencia
 
-El código de `centollo-pdf` se distribuye bajo [MIT](LICENSE). Las bibliotecas y los recursos incluidos conservan sus [licencias y avisos](vendor/README.md).
+El código de `centollo-pdf` se distribuye bajo [Apache 2.0](LICENSE) con su [aviso de autoría](NOTICE). Las bibliotecas y los recursos incluidos conservan sus [licencias y avisos](vendor/README.md).

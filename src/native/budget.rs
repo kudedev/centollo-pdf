@@ -69,6 +69,14 @@ impl MemoryBudget {
         self.charge(index)
     }
     pub fn open(&self, path: impl AsRef<Path>, options: Options) -> Result<Document> {
+        self.open_with_password(path, "", options)
+    }
+    pub fn open_with_password(
+        &self,
+        path: impl AsRef<Path>,
+        password: &str,
+        options: Options,
+    ) -> Result<Document> {
         let path = path.as_ref();
         let size = std::fs::metadata(path)?.len();
         if size > options.file_bytes.min(super::MAX_FILE) {
@@ -76,14 +84,27 @@ impl MemoryBudget {
         }
         let reservation = self.document(size, &options)?;
         let bytes = source::read_with(path, size, options.threads)?;
-        Document::funded(bytes, options, Some(reservation))
+        Document::funded(bytes, options, Some(reservation), password)
     }
     pub fn from_bytes(&self, bytes: Vec<u8>, options: Options) -> Result<Document> {
+        self.from_bytes_with_password(bytes, "", options)
+    }
+    pub fn from_bytes_with_password(
+        &self,
+        bytes: Vec<u8>,
+        password: &str,
+        options: Options,
+    ) -> Result<Document> {
         if bytes.len() as u64 > options.file_bytes.min(super::MAX_FILE) {
             return Err(Error::TooLarge);
         }
         let reservation = self.document(bytes.capacity() as u64, &options)?;
-        Document::funded(Arc::new(Bytes::Owned(bytes)), options, Some(reservation))
+        Document::funded(
+            Arc::new(Bytes::Owned(bytes)),
+            options,
+            Some(reservation),
+            password,
+        )
     }
 }
 impl Document {

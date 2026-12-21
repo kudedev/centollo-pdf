@@ -15,9 +15,16 @@ pub(super) fn scan(
     let s = samples as f64;
     let mut active: std::ops::Range<usize> = 0..0;
     let mut total = 0usize;
-    for points in path.contours() {
+    // Un mismo contorno puede aparecer miles de veces en la misma
+    // operación. Acumular sus vueltas sin materializar los mismos cruces.
+    let mut contours = path.contours().peekable();
+    while let Some(points) = contours.next() {
         if points.len() < 3 {
             continue;
+        }
+        let mut copies = 1;
+        while contours.next_if(|next| *next == points).is_some() {
+            copies += 1
         }
         let mut last = points[points.len() - 1];
         for &p in points {
@@ -49,7 +56,7 @@ pub(super) fn scan(
             let dx = (b[0] - a[0]) / (b[1] - a[1]);
             let mut x = a[0] + ((start as f64 + 0.5) / s - a[1]) * dx;
             for line in &mut rows[start..end] {
-                line.push(x, sign);
+                line.push(x, sign * copies);
                 x += dx / s;
             }
         }

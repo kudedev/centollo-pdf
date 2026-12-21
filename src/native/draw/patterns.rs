@@ -4,7 +4,7 @@
 use super::*;
 use centollo_raster::Point;
 use std::{collections::BTreeMap, sync::Arc};
-const FALLBACK: Error = Error::Unsupported("mosaico vectorial");
+pub(super) const FALLBACK: Error = Error::Unsupported("mosaico vectorial");
 type Box2 = [f64; 4];
 pub(super) struct Command {
     bounds: Box2,
@@ -147,25 +147,27 @@ impl Draw<'_> {
                     Axis::new(axis([x, 0.])[0], l, a, &node.columns, &node.x)
                 })
                 .collect();
-            self.canvas.shade(|[x, y]| {
-                let row = Axis::new(axis([0., y])[1], t, b, &node.rows, &node.y);
-                let mut total = [0.; 3];
-                let start = x as usize * taps;
-                for col in &columns[start..start + taps] {
-                    let k = usize::from(!col.inside || !row.inside);
-                    let (i, u) = col.slots[k];
-                    let (j, v) = row.slots[k];
-                    let c = match &node.contents[j * node.x.len() + i] {
-                        Paint::Flat(c) => *c,
-                        Paint::Nested(child) => child.sample([u, v], size),
-                    };
-                    for i in 0..3 {
-                        total[i] += c[i]
+            self.canvas.shade_rows(
+                |y| Axis::new(axis([0., y])[1], t, b, &node.rows, &node.y),
+                |row, x| {
+                    let mut total = [0.; 3];
+                    let start = x as usize * taps;
+                    for col in &columns[start..start + taps] {
+                        let k = usize::from(!col.inside || !row.inside);
+                        let (i, u) = col.slots[k];
+                        let (j, v) = row.slots[k];
+                        let c = match &node.contents[j * node.x.len() + i] {
+                            Paint::Flat(c) => *c,
+                            Paint::Nested(child) => child.sample([u, v], size),
+                        };
+                        for i in 0..3 {
+                            total[i] += c[i]
+                        }
                     }
-                }
-                let [r, g, b] = total.map(|v| (v / taps as f32).round() as u8);
-                Some([r, g, b, 255])
-            });
+                    let [r, g, b] = total.map(|v| (v / taps as f32).round() as u8);
+                    Some([r, g, b, 255])
+                },
+            );
             return Ok(true);
         }
         self.canvas.shade(|[x, y]| {

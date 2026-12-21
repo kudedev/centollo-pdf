@@ -1,4 +1,4 @@
-//! Funciones de interpolación lineal de una o dos dimensiones. El primer
+//! Interpolación multilineal para una a ocho dimensiones. El primer
 //! índice de la tabla es el que varía más rápido. Se conserva la precisión
 //! hasta la conversión final al espacio de salida.
 use super::*;
@@ -22,7 +22,7 @@ fn map(v: f64, [lo, hi]: [f64; 2], [a, b]: [f64; 2]) -> f64 {
 }
 
 pub(super) struct Table {
-    size: [usize; 2],
+    size: Vec<usize>,
     bits: usize,
     encode: Vec<[f64; 2]>,
     decode: Vec<[f64; 2]>,
@@ -45,18 +45,20 @@ impl Table {
             return Err(Error::Pdf("BitsPerSample"));
         }
         let a = d.req("Size")?.array()?;
-        if a.len() != inputs || !(1..=2).contains(&inputs) {
+        if a.len() != inputs || !(1..=8).contains(&inputs) {
             return Err(Error::Pdf("Size de función"));
         }
-        let mut size = [1; 2];
+        let mut size = vec![1; inputs.max(2)];
         for (n, v) in size.iter_mut().zip(a) {
             *n = v.uint()?;
             if *n == 0 {
                 return Err(Error::Pdf("dimensiones de función"));
             }
         }
-        let bytes = size[0]
-            .checked_mul(size[1])
+        let bytes = size
+            .iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
             .and_then(|n| n.checked_mul(bits * range.len()))
             .ok_or(Error::TooLarge)?
             .div_ceil(8);
@@ -99,7 +101,51 @@ impl Table {
         }
         value as f64 / ((1u64 << self.bits) - 1) as f64
     }
-    pub fn eval(&self, args: Point, domain: &[[f64; 2]], dest: &mut [f64; 4]) {
+    // Hasta 256 esquinas. Las dimensiones con fracción nula no
+    // duplican el trabajo y el presupuesto cubre el peor caso.
+    fn multidimensional(&self, args: &[f64], domain: &[[f64; 2]], dest: &mut [f64; 4]) {
+        let mut corners = [(0usize, 0.); 256];
+        corners[0].1 = 1.;
+        let mut count = 1;
+        let mut stride = self.decode.len();
+        for (i, &interval) in domain.iter().enumerate() {
+            let last = self.size[i] - 1;
+            let at = map(args[i], interval, self.encode[i]).clamp(0., last as f64);
+            let low = at as usize;
+            let fraction = at.fract();
+            let split = low < last && fraction > 0.;
+            for j in 0..count {
+                let (offset, weight) = corners[j];
+                let base = offset + low * stride;
+                corners[j] = (
+                    base,
+                    if split {
+                        weight * (1. - fraction)
+                    } else {
+                        weight
+                    },
+                );
+                if split {
+                    corners[j + count] = (base + stride, weight * fraction);
+                }
+            }
+            if split {
+                count *= 2;
+            }
+            stride *= self.size[i];
+        }
+        for (k, &[lo, hi]) in self.decode.iter().enumerate() {
+            let value = corners[..count]
+                .iter()
+                .map(|&(i, w)| w * self.value(i + k))
+                .sum::<f64>();
+            dest[k] = lo + value * (hi - lo)
+        }
+    }
+    pub fn eval(&self, args: &[f64], domain: &[[f64; 2]], dest: &mut [f64; 4]) {
+        if domain.len() > 2 {
+            return self.multidimensional(args, domain, dest);
+        }
         let mut pos = [[0; 2]; 2];
         let mut frac = [0.; 2];
         for i in 0..domain.len() {

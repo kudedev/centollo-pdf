@@ -178,3 +178,43 @@ fn format_number(style: &[u8], mut n: usize) -> Result<String> {
         _ => Err(Error::Unsupported("estilo de etiqueta")),
     }
 }
+
+pub(crate) fn index_entries(
+    doc: &Document,
+    root: &Value,
+    kind: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<(Value, Value)>> {
+    let limit = if kind == "Nums" { 1_100_000 } else { 100_000 };
+    let mut stack = vec![root.clone()];
+    let mut seen = BTreeSet::new();
+    let mut out = vec![];
+    while let Some(node) = stack.pop() {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        if let Value::Ref(id) = node
+            && !seen.insert(id)
+        {
+            return Err(Error::Pdf("ciclo en índice de catálogo"));
+        }
+        let d = doc.resolve(&node)?;
+        if let Some(kids) = d.dict()?.opt("Kids") {
+            let children = doc.resolve(kids)?;
+            stack.extend(children.array()?.iter().rev().cloned());
+        } else if let Some(names) = d.dict()?.opt(kind) {
+            let entries = doc.resolve(names)?;
+            let (pairs, rest) = entries.array()?.as_chunks::<2>();
+            if !rest.is_empty() {
+                return Err(Error::Pdf("pares de índice de catálogo"));
+            }
+            for [key, v] in pairs {
+                out.push((doc.resolve(key)?, v.clone()));
+            }
+        }
+        if stack.len() + seen.len() + out.len() > limit {
+            return Err(Error::Limit("entradas del índice"));
+        }
+    }
+    Ok(out)
+}

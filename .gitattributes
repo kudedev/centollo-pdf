@@ -5,3 +5,4 @@
 *.icc binary
 *.png binary
 *.sha256 text eol=lf
+*.z binary

@@ -28,7 +28,7 @@ pub(super) fn preview(
     // reparto solo cuando la superficie cubre toda la cola acotada.
     let available = opts.surface_bytes.saturating_sub(overhead);
     let threads =
-        if expected >= 512 << 20 && available >= 232 << 20 && matches!(input, Input::Object(_)) {
+        if expected >= 512 << 20 && available >= 232 << 20 && matches!(input, Input::Object(..)) {
             workers.min(27)
         } else {
             workers.min(24).min(available / (10 << 20))
@@ -38,7 +38,7 @@ pub(super) fn preview(
     }
     // Las imágenes de gran tamaño mantienen la expansión y la reparación
     // en curso mientras el llamador reduce una sola franja, en orden.
-    let pipeline = expected >= 256 << 20 && threads >= 8 && matches!(input, Input::Object(_));
+    let pipeline = expected >= 256 << 20 && threads >= 8 && matches!(input, Input::Object(..));
     let mut rows = Rows::new([w, h, tw, th], if pipeline { 1 } else { threads })?;
     let emit = |offset: usize, parts: &[Part]| {
         if cancelled() {
@@ -55,7 +55,7 @@ pub(super) fn preview(
     let mapped = matches!(&*doc.0.bytes, crate::source::Bytes::Mapped(..));
     #[cfg(not(all(feature = "mapped", any(target_os = "linux", target_os = "macos"))))]
     let mapped = false;
-    let points = if let Input::Object(range) = input
+    let points = if let Input::Object(_, range) = input
         && (pipeline || mapped)
     {
         let read = |offset: usize, buf: &mut [u8]| {

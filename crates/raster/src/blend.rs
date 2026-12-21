@@ -11,6 +11,9 @@ pub enum Blend {
     Lighten,
     Overlay,
     HardLight,
+    SoftLight,
+    ColorDodge,
+    ColorBurn,
     Difference,
     Exclusion,
     Hue,
@@ -67,6 +70,26 @@ impl Blend {
                     Lighten => a.max(b),
                     Difference => (a - b).abs(),
                     Exclusion => a + b - 2. * a * b / 255.,
+                    ColorDodge if a == 0. => 0.,
+                    ColorDodge if b >= 255. => 255.,
+                    ColorDodge => (a * 255. / (255. - b)).min(255.),
+                    ColorBurn if a == 255. => 255.,
+                    ColorBurn if b <= 0. => 0.,
+                    ColorBurn => 255. - ((255. - a) * 255. / b).min(255.),
+                    SoftLight => {
+                        let x = a / 255.;
+                        let t = 2. * b - 255.;
+                        if t <= 0. {
+                            a + t * x * (1. - x)
+                        } else {
+                            let f = if x <= 0.25 {
+                                ((16. * x - 12.) * x + 4.) * x
+                            } else {
+                                x.sqrt()
+                            };
+                            a + t * (f - x)
+                        }
+                    }
                     Overlay | HardLight => {
                         if (if self == Overlay { a } else { b }) <= 127.5 {
                             2. * a * b / 255.
@@ -83,32 +106,76 @@ impl Blend {
 #[derive(Clone, PartialEq)]
 pub struct Composite {
     pub opacity: f32,
+    /// Los objetos de un grupo aislado con calado se componen contra
+    /// el fondo inicial transparente de la capa.
+    pub knockout: bool,
     pub blend: Blend,
     pub mask: Option<Arc<Vec<u8>>>,
+    /// Fondo inicial para resolver mezclas dentro de un grupo no aislado.
+    /// La capa conserva únicamente el aporte de las marcas del grupo.
+    pub backdrop: Option<Arc<Vec<[u8; 4]>>>,
 }
 impl Default for Composite {
     fn default() -> Self {
         Self {
             opacity: 1.,
+            knockout: false,
             blend: Blend::Normal,
             mask: None,
+            backdrop: None,
         }
     }
 }
 impl Composite {
     pub(super) fn simple(&self) -> bool {
-        self.opacity == 1. && self.blend == Blend::Normal && self.mask.is_none()
+        !self.knockout && self.opacity == 1. && self.blend == Blend::Normal && self.mask.is_none()
     }
     pub(super) fn write(
         &self,
         dst: &mut Color,
-        alpha: Option<&mut u8>,
+        mut alpha: Option<&mut u8>,
         index: usize,
         src: Color,
         coverage: f32,
     ) {
         let sa =
             coverage * self.opacity * self.mask.as_ref().map_or(1., |m| m[index] as f32 / 255.);
+        // El modo de mezcla de una marca ve el color real detrás de ella.
+        // El fondo heredado no se vuelve a sumar al cerrar el grupo.
+        let mut mode = self.blend;
+        let mut src = src;
+        if mode != Blend::Normal
+            && let Some(base) = &self.backdrop
+        {
+            let da = if self.knockout {
+                0.
+            } else {
+                alpha.as_deref().map_or(1., |a| *a as f32 / 255.)
+            };
+            let bg = over(base[index], *dst, da);
+            let f = bg[3] as f32 / 255.;
+            let s = src.map(f32::from);
+            let b = mode.apply([bg[0], bg[1], bg[2]].map(f32::from), s);
+            src = std::array::from_fn(|i| (s[i] + (b[i] - s[i]) * f).round() as u8);
+            mode = Blend::Normal;
+        }
+        if self.knockout
+            && let Some(alpha) = alpha.as_deref_mut()
+        {
+            // La forma sustituye el fondo anterior, incluso si la opacidad
+            // del nuevo objeto es cero. En los bordes queda cobertura parcial.
+            let keep = f32::from(*alpha) / 255. * (1. - coverage);
+            let sum = keep + sa;
+            if sum > 0. {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = ((f32::from(*d) * keep + f32::from(s) * sa) / sum).round() as u8;
+                }
+            } else {
+                *dst = [0; 3];
+            }
+            *alpha = (sum * 255.).round() as u8;
+            return;
+        }
         if sa <= 0. {
             return;
         }
@@ -116,7 +183,7 @@ impl Composite {
         let a = sa + da * (1. - sa);
         let s = src.map(f32::from);
         let d = dst.map(f32::from);
-        let c = self.blend.apply(d, s);
+        let c = mode.apply(d, s);
         for i in 0..3 {
             let v = s[i] + da * (c[i] - s[i]);
             dst[i] = (d[i] + (v - d[i]) * sa / a).round() as u8;
@@ -126,9 +193,65 @@ impl Composite {
         }
     }
 }
+fn over(base: [u8; 4], src: Color, alpha: f32) -> [u8; 4] {
+    let keep = (1. - alpha) * f32::from(base[3]) / 255.;
+    let a = alpha + keep;
+    if a == 0. {
+        return [0; 4];
+    }
+    let mut output = [0; 4];
+    for i in 0..3 {
+        output[i] = ((f32::from(src[i]) * alpha + f32::from(base[i]) * keep) / a).round() as u8;
+    }
+    output[3] = (a * 255.).round() as u8;
+    output
+}
+
 impl Canvas {
+    /// Proyecta el fondo del padre a la cuadrícula de una capa hija.
+    pub fn group_backdrop(
+        &mut self,
+        w: usize,
+        h: usize,
+        to_parent: super::Matrix,
+    ) -> Result<Arc<Vec<[u8; 4]>>> {
+        self.flush();
+        self.materialize();
+        let mut data = Vec::new();
+        data.try_reserve_exact(w.checked_mul(h).ok_or(Limit)?)
+            .map_err(|_| Limit)?;
+        for y in 0..h {
+            for x in 0..w {
+                let [u, v] = to_parent.map([x as f64 + 0.5, y as f64 + 0.5]);
+                if !(0. ..self.width as f64).contains(&u) || !(0. ..self.height as f64).contains(&v)
+                {
+                    data.push([0; 4]);
+                    continue;
+                }
+                let index = v as usize * self.width + u as usize;
+                let initial = self
+                    .composite
+                    .backdrop
+                    .as_ref()
+                    .map_or([0; 4], |bg| bg[index]);
+                if self.composite.knockout {
+                    data.push(initial);
+                    continue;
+                }
+                let at = ((v * self.samples as f64) as usize).min(self.height * self.samples - 1)
+                    * self.width
+                    + u as usize;
+                let a = self.alpha.as_ref().map_or(1., |a| a[at] as f32 / 255.);
+                data.push(over(initial, self.pixels[at], a));
+            }
+        }
+        Ok(Arc::new(data))
+    }
     pub fn set_composite(&mut self, c: Composite) -> Result<()> {
-        if !c.opacity.is_finite()
+        if c.backdrop
+            .as_ref()
+            .is_some_and(|v| v.len() != self.width * self.height)
+            || !c.opacity.is_finite()
             || !(0.0..=1.0).contains(&c.opacity)
             || c.mask
                 .as_ref()

@@ -1,0 +1,130 @@
+//! Decodificación secuencial de escaneos cuyo lienzo RGBA completo
+//! excedería el presupuesto. Se valida el flujo hasta su última fila.
+use super::*;
+
+pub(super) fn draw(
+    doc: &Document,
+    target: &mut Canvas,
+    d: &Dict,
+    raw: &Input,
+    (inverse, [tw, th]): (Matrix, [usize; 2]),
+    cancelled: &super::super::Cancel,
+    stats: &mut Stats,
+) -> Result<bool> {
+    if doc.access().is_some()
+        || ["Mask", "SMask", "Decode", "DecodeParms", "ImageMask", "F"]
+            .iter()
+            .any(|k| d.opt(k).is_some())
+        || d.opt("Filter")
+            .is_some_and(|v| v.name().ok() != Some(b"FlateDecode"))
+        || d.opt("BitsPerComponent").and_then(|v| v.uint().ok()) != Some(8)
+    {
+        return Ok(false);
+    }
+    let channels = match d.opt("ColorSpace").and_then(|v| v.name().ok()) {
+        Some(b"DeviceGray") => 1,
+        Some(b"DeviceRGB") => 3,
+        _ => return Ok(false),
+    };
+    let w = doc.resolve(d.req("Width")?)?.uint()?;
+    let h = doc.resolve(d.req("Height")?)?.uint()?;
+    if w.max(h) > 262144 || tw == 0 || th == 0 {
+        return Ok(false);
+    }
+    let (cw, ch) = target.dimensions();
+    let corners = [
+        [0., 0.],
+        [cw as f64, 0.],
+        [0., ch as f64],
+        [cw as f64, ch as f64],
+    ]
+    .map(|p| inverse.map(p));
+    let span = |n: usize, vertical: bool| {
+        let axis = corners
+            .map(|[u, v]| ((if vertical { 1. - v } else { u } * n as f64) as usize).min(n - 1));
+        axis.into_iter().min().unwrap().saturating_sub(1)
+            ..(axis.into_iter().max().unwrap() + 2).min(n)
+    };
+    let xs = span(tw, false);
+    let ys = span(th, true);
+    let stride = w * channels;
+    let len = stride.checked_mul(h).ok_or(Error::TooLarge)?;
+    let pixels = xs.len().checked_mul(ys.len()).ok_or(Error::TooLarge)?;
+    let scratch = stride + xs.len() * std::mem::size_of::<[u64; 3]>();
+    if pixels > doc.0.options.surface_bytes.saturating_sub(scratch) / 4 {
+        return Ok(false);
+    }
+    stats.bytes_decoded = stats
+        .bytes_decoded
+        .checked_add(len as u64)
+        .filter(|&n| n <= doc.0.options.decoded_bytes)
+        .ok_or(Error::Limit("imagen decodificada"))?;
+    let col = |x: usize| (x as u64 * w as u64 / tw as u64) as usize;
+    let line = |y: usize| (y as u64 * h as u64 / th as u64) as usize;
+    let mut data = Vec::with_capacity(pixels);
+    let mut totals = vec![[0u64; 3]; xs.len()];
+    let mut row = Vec::with_capacity(stride);
+    let mut y = ys.start;
+    let mut count = 0;
+    let result = visit_image(doc, d, raw, len, &mut |mut src| {
+        while !src.is_empty() {
+            if count >= h {
+                return Err(Syntax::Invalid("exceso de filas"));
+            }
+            if cancelled() {
+                return Err(Syntax::Limit("cancelación"));
+            }
+            let n = (stride - row.len()).min(src.len());
+            row.extend_from_slice(&src[..n]);
+            src = &src[n..];
+            if row.len() != stride {
+                continue;
+            }
+            if y < ys.end && count >= line(y) {
+                for (x, sum) in xs.clone().zip(&mut totals) {
+                    for p in row[col(x) * channels..col(x + 1) * channels].chunks_exact(channels) {
+                        for (a, &b) in sum.iter_mut().zip(p) {
+                            *a += u64::from(b)
+                        }
+                    }
+                }
+                if count + 1 == line(y + 1) {
+                    for (x, sum) in xs.clone().zip(&mut totals) {
+                        let n = (col(x + 1) - col(x)) as u64 * (line(y + 1) - line(y)) as u64;
+                        let [r, g, b] = sum.map(|v| ((v + n / 2) / n) as u8);
+                        data.push(if channels == 1 {
+                            [r, r, r, 255]
+                        } else {
+                            [r, g, b, 255]
+                        });
+                        *sum = [0; 3];
+                    }
+                    y += 1;
+                }
+            }
+            row.clear();
+            count += 1;
+        }
+        Ok(())
+    });
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    result?;
+    if count != h || !row.is_empty() || data.len() != pixels {
+        return Err(Error::Pdf("imagen incompleta"));
+    }
+    target.shade(|p| {
+        let [u, v] = inverse.map(p);
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            return None;
+        }
+        let x = ((u * tw as f64) as usize).min(tw - 1);
+        let y = (((1. - v) * th as f64) as usize).min(th - 1);
+        if !xs.contains(&x) || !ys.contains(&y) {
+            return None;
+        }
+        Some(data[(y - ys.start) * xs.len() + x - xs.start])
+    });
+    Ok(true)
+}
