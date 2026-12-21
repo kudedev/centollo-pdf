@@ -56,3 +56,9 @@ tempfile = "3.27"
 members = ["crates/syntax", "crates/raster", "vendor/scan-inflate", "vendor/hayro-jpeg2000"]
 default-members = ["."]
 resolver = "3"
+
+# Perfil portátil del espacio de trabajo. Los consumidores de la biblioteca
+# eligen el perfil en la raíz de su propio proyecto.
+[profile.release]
+lto = "thin"
+codegen-units = 1

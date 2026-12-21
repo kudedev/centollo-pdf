@@ -1,0 +1,3 @@
+Fractal p. 1 · cpu_s · 1.0855 → 1.145 · +5.48 %
+Guiones p. 1 · cpu_s · 0.0545 → 0.0585 · +7.34 %
+2 avisos con tolerancia del 5 %

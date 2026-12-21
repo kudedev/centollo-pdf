@@ -63,13 +63,17 @@ impl Runs {
         h: usize,
         threads: usize,
     ) -> Vec<Color> {
-        if w * h >= 2 << 20 && threads >= 2 {
+        let large = w * h >= 2 << 20;
+        if large && threads >= 2 {
             drop(pixels);
             pixels = vec![[0; 3]; w * h];
         } else {
             pixels.resize(w * h, [255; 3]);
         }
-        let jobs = threads.clamp(1, 8).min((w * h / 85000).max(1));
+        // En superficies grandes, repartir también la mezcla de subfilas.
+        // Las teselas pequeñas mantienen el límite de ocho puestos.
+        let lanes = if large { 16 } else { 8 };
+        let jobs = threads.clamp(1, lanes).min((w * h / 85000).max(1));
         let height = h.div_ceil(jobs);
         let draw = |y0: usize, out: &mut [Color]| {
             let mut line = vec![[255; 3]; 4 * w];
@@ -285,6 +289,22 @@ mod tests {
         assert_eq!(canvas.pixels[w], [255; 3]);
         assert_eq!(canvas.finish()[0], [191; 3]);
         assert!(Canvas::new(w, h, 4, w * h * 12 - 1).is_err());
+    }
+
+    #[test]
+    fn large_surfaces_match_single_thread_with_partial_last_band() {
+        let (w, h) = (2049, 1025);
+        let draw = |threads| {
+            let mut runs = Runs::new(w, h, 4, 16 << 20).unwrap();
+            for y in 0..h {
+                let x = (y % 17) as f64;
+                assert!(runs.push(y * 4 + y % 4, [x + 0.125, x + 9.75], [13, 85, 179]));
+            }
+            runs.finish(Vec::new(), w, h, threads)
+        };
+        let single = draw(1);
+        assert_ne!(single[w * (h - 1) + (h - 1) % 17 + 1], [255; 3]);
+        assert!(single == draw(16));
     }
 
     #[test]

@@ -811,6 +811,7 @@ fn first_sample(x: f64) -> usize {
 }
 // Al encoger un recorte cada muestra queda expuesta una sola vez. Acumular
 // la diferencia respecto al fondo evita redondear en cada intersección.
+#[inline(always)]
 fn expose(acc: &mut [Ink], base: &[Color], l: f64, r: f64, ink: Ink, samples: usize) {
     let a = first_sample(l * samples as f64);
     let b = first_sample(r * samples as f64).min(samples * base.len());

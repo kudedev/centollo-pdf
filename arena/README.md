@@ -1,10 +1,10 @@
 # Centollo PDF en PDF Arena
 
-[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/deflate/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
+[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/revision/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
 
 ## Motor nativo
 
-La [medición de 1.0.0](lectura-1.0.md) compara los tres binarios en la misma máquina. Con el lector de Flate y los trabajadores de JPEG 2000, el tiempo de proceso de las 15 sesiones pasa de 6,054 a 6,002 s y el tiempo de CPU acumulado baja un 9,62 %. Conservamos también la [medición nativa anterior](motor-nativo.md).
+En la [medición de 1.0.0](lectura-1.0.md) con PDF Arena 07684c8, la compilación portátil baja de 6,018 a 5,6885 s de proceso y de 67,324 a 62,983 s de CPU acumulada. Los tres binarios superan los 33 controles de conformidad. Conservamos también la [medición nativa anterior](motor-nativo.md).
 
 ### Medición anterior
 
@@ -17,7 +17,7 @@ El orquestador requiere Linux o macOS y Python con NumPy y Pillow. La generació
 ```sh
 cargo build --release --locked --bin centollo-arena
 git clone https://github.com/devruso-php-caca/pdf-arena.git ../pdf-arena
-git -C ../pdf-arena checkout e1f43dff9cd781d5fe7a87b93b43c2d73a4a7dce
+git -C ../pdf-arena checkout 07684c8da07464572e6955e7c218d5e2a065b71c
 python3 -m venv ../entorno-arena
 . ../entorno-arena/bin/activate
 python -m pip install numpy pillow

@@ -86,14 +86,24 @@ impl Canvas {
         if !self.simple() || !self.clip.2 {
             return Err(Geometry);
         }
-        let mut ink = self.pending.ok_or(Geometry)?;
+        let ink = self.pending.ok_or(Geometry)?;
         self.integrate()?;
-        let (w, s) = (self.width, self.samples);
+        // Mantener constante el número de muestras en los bucles de cobertura
+        // habituales. El resto de configuraciones comparte la ruta dinámica.
+        match self.samples {
+            4 => self.layers_impl::<4>(layers, ink),
+            8 => self.layers_impl::<8>(layers, ink),
+            _ => self.layers_impl::<0>(layers, ink),
+        }
+    }
+
+    fn layers_impl<const S: usize>(&mut self, layers: &[&Chains], ink: Ink) -> Result<()> {
+        let (w, s) = (self.width, if S > 0 { S } else { self.samples });
         let band = self.clip.1.clone();
         let pixels = &self.pixels;
         let rows = &mut Arc::make_mut(&mut self.clip.0)[..];
         use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-        const BATCH: usize = 16;
+        const BATCH: usize = 64;
         type Starts = [usize; BATCH];
         let draw = |y: usize,
                     clip: &mut [Row],
@@ -200,19 +210,30 @@ impl Canvas {
                 let (r, t) = stripes.next().unwrap();
                 let draw = &draw;
                 let mut next = None;
+                let mut jobs = Vec::with_capacity(stripes.len());
                 // Conectar de abajo arriba. El hilo llamador produce los
-                // primeros límites. Cada canal retiene a lo sumo 16 lotes.
+                // primeros límites. Cada canal retiene a lo sumo 256 límites.
                 for (j, (rows, sums)) in stripes.enumerate().rev() {
-                    let (tx, rx) = sync_channel(16);
+                    let (tx, rx) = sync_channel(256 / BATCH);
                     let outbound = next;
-                    scope.spawn(move || draw(y + (j + 1) * step, rows, sums, Some(rx), outbound));
+                    jobs.push(
+                        scope.spawn(move || {
+                            draw(y + (j + 1) * step, rows, sums, Some(rx), outbound)
+                        }),
+                    );
                     next = Some(tx);
                 }
                 draw(y, r, t, None, next);
+                // Esperar también a la salida de los hilos antes de reutilizar
+                // sus puestos en el siguiente lote de geometría.
+                for job in jobs {
+                    if let Err(panic) = job.join() {
+                        std::panic::resume_unwind(panic);
+                    }
+                }
             });
         }
-        ink = layers.last().unwrap().ink;
-        self.pending = Some(ink);
+        self.pending = Some(layers.last().unwrap().ink);
         let live = |r: &Row| matches!(r,Row::One([a,b]) if a<b);
         let a = rows[band.clone()]
             .iter()

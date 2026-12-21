@@ -11,4 +11,4 @@ pub use c_api::Decoder;
 use c_api::{Flush as InflateFlush, adler32, adler32_combine};
 
 mod samples;
-pub use samples::rgb_totals;
+pub use samples::{accumulate, rgb_totals};

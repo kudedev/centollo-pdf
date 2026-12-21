@@ -4,7 +4,7 @@ El repositorio incluye los siguientes componentes locales para procesar imágene
 
 | Componente | Modificaciones o función en el motor | Licencia |
 | --- | --- | --- |
-| [scan-inflate 0.1.0](scan-inflate/) | Lectura propia de bloques dinámicos, descompresión reanudable de Flate mediante `libz-rs-sys` y reducción RGB con NEON en ARM64 | [Apache-2.0](scan-inflate/LICENSE-APACHE) |
+| [scan-inflate 0.1.0](scan-inflate/) | Lectura propia de bloques dinámicos, descompresión reanudable de Flate mediante `libz-rs-sys` y reducción RGB con AVX2 en x86-64 y NEON en ARM64 | [Apache-2.0](scan-inflate/LICENSE-APACHE) |
 | [hayro-jpeg2000 0.6.0](hayro-jpeg2000/) | Procesamiento paralelo por filas de bloques con reutilización de hilos entre subbandas | [MIT](hayro-jpeg2000/LICENSE-MIT) o [Apache-2.0](hayro-jpeg2000/LICENSE-APACHE) |
 
 El paquete base de [hayro-jpeg2000 0.6.0](https://crates.io/crates/hayro-jpeg2000/0.6.0) tiene SHA-256 `a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776` y corresponde a la revisión `3edadef18b22fa36c9e836306beac99282fa1ff7`. Se conservan las licencias y los dos [perfiles de color utilizados](hayro-jpeg2000/assets/README.md) con su [aviso CC0](hayro-jpeg2000/assets/LICENSE.txt). Se ha adaptado el manifiesto para incluir el decodificador sin el adaptador opcional para `image`, el ejemplo ni el perfil CMYK exclusivo del adaptador. Las modificaciones en `src/lib.rs`, `src/j2c/bitplane.rs` y `src/j2c/decode.rs` están marcadas en sus cabeceras.

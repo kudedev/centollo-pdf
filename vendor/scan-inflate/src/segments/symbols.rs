@@ -175,7 +175,11 @@ fn tables(bits: &mut Bits<'_>, lit: &mut Table<1024>, dist: &mut Table<512>) -> 
 #[inline(always)]
 fn repeat(buf: &mut [Symbol], pos: usize, dist: usize, len: usize) {
     let from = pos - dist;
-    if dist >= 8 && len <= 8 {
+    // El decodificador reserva al menos 259 símbolos. Si toda la
+    // coincidencia ya existe, se pueden copiar ocho de una vez incluso
+    // con distancias menores que ocho. Solo se consumen los primeros
+    // len símbolos y la siguiente operación sobrescribe el resto.
+    if len <= 8 && dist >= len {
         buf.copy_within(from..from + 8, pos);
     } else if len <= dist {
         buf.copy_within(from..from + len, pos);
@@ -309,7 +313,7 @@ mod tests {
 
     #[test]
     fn overlapping_matches_preserve_history_and_literals() {
-        for distance in [1, 2, 3, 7, 8, 9, 23, 127, 256, WINDOW] {
+        for distance in (1..=9).chain([23, 127, 256, WINDOW]) {
             for length in [3, 4, 8, 9, 16, 24, 128, 258] {
                 let mut a: Vec<_> = (0..WINDOW + 258)
                     .map(|i| (i as u16).to_le_bytes())

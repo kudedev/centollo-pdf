@@ -1,13 +1,8 @@
 //! Acumula primero columnas RGB de hasta 128 filas. El único redondeo
 //! se hace al cerrar cada celda de salida, igual que en el camino escalar.
 use super::*;
-use scan_inflate::{Part, rgb_totals};
+use scan_inflate::{Part, accumulate, rgb_totals};
 
-fn add(sums: &mut [u16], bytes: &[u8]) {
-    for (sum, &v) in sums.iter_mut().zip(bytes) {
-        *sum += u16::from(v);
-    }
-}
 pub(super) fn preview(
     doc: &Document,
     input: &Input<'_>,
@@ -193,18 +188,6 @@ impl Rows {
         self.next = stop - usize::from(partial);
         self.offset = end;
         Some(())
-    }
-}
-fn accumulate(sums: &mut [u16], mut cursor: usize, bytes: &[u8]) {
-    let stride = sums.len();
-    for chunk in bytes.chunks(stride) {
-        let n = chunk.len().min(stride - cursor);
-        add(&mut sums[cursor..cursor + n], &chunk[..n]);
-        add(&mut sums[..chunk.len() - n], &chunk[n..]);
-        cursor += chunk.len();
-        if cursor >= stride {
-            cursor -= stride;
-        }
     }
 }
 fn finish_row(sums: &mut [u16], pixels: &mut [[u8; 4]], height: usize) {

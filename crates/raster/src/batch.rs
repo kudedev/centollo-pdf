@@ -247,9 +247,9 @@ mod tests {
 
     #[test]
     fn clipped_stripes_preserve_rounded_boundaries_and_continuation() {
-        for workers in [1, 2, 7, 12, 18] {
+        for (workers, samples) in [(1, 4), (2, 4), (7, 4), (12, 4), (18, 4), (7, 3), (7, 8)] {
             let draw = |parallel: bool| {
-                let mut c = Canvas::new(193, 217, 4, 8 << 20).unwrap();
+                let mut c = Canvas::new(193, 217, samples, 8 << 20).unwrap();
                 c.set_threads(workers);
                 let mut bg = Path::default();
                 bg.rect(Matrix::default(), [-1., -1., 200., 220.]).unwrap();

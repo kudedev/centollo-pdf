@@ -1,5 +1,36 @@
 # Centollo PDF 1.0.0 en Linux
 
+## Descompresión, recortes y sombreados tras el commit `6225375`
+
+[Resumen](lectura-1.0/revision/resumen.csv) · [Sesiones](lectura-1.0/revision/sesiones.csv) · [Tandas](lectura-1.0/revision/tandas.csv) · [Latencias](lectura-1.0/revision/latencias.csv) · [Conformidad](lectura-1.0/revision/funciones.csv) · [Huellas](lectura-1.0/revision/huellas.txt)
+
+El motor agrupa las coincidencias cortas de Flate y acumula cuatro filas RGB por pasada. El rasterizador especializa el cálculo de cobertura para cuatro y ocho muestras. Espera la salida de los trabajadores antes de reutilizar sus puestos en los recortes. La mezcla de subfilas puede aprovechar hasta 16 puestos en superficies de al menos dos megapíxeles. En las funciones de sombreado de tipo 4 se pueden repetir pasos cuadráticos sin volver a cargar toda la pila. El perfil portátil usa ThinLTO y una unidad de generación de código.
+
+Medición local del 21 de diciembre de 2026 con [PDF Arena 07684c8](https://github.com/devruso-php-caca/pdf-arena/tree/07684c8da07464572e6955e7c218d5e2a065b71c), semilla 836952754, Linux x86-64, Intel Core i9-14900K, 32 CPU lógicas y Rust 1.97.0. Cada una de las seis tandas usa un orden distinto. Se suman las medianas de las 15 sesiones. El tiempo de proceso incluye la apertura, el dibujo, la salida PPM y el cierre. La CPU suma el tiempo de todos los hilos. La memoria indica el máximo RSS observado y excluye la parte de la instantánea privada que queda fuera de ese contador.
+
+| Medida | [6225375](https://github.com/kudedev/centollo-pdf/commit/62253752cde081557d795e8d252b11eeee30991d) | Portátil | Local con PGO |
+| --- | ---: | ---: | ---: |
+| Proceso | 6,018 s | 5,6885 s | 5,6505 s |
+| Dibujo | 5,138 s | 4,823 s | 4,763 s |
+| CPU | 67,324 s | 62,983 s | 62,477 s |
+| RSS máximo | 147 MiB | 146,69 MiB | 145,94 MiB |
+| Fidelidad en las ocho referencias | 99,41 % | 99,41 % | 99,41 % |
+| Conformidad | 33/33 | 33/33 | 33/33 |
+| Interactividad | 91,16 % | 91,44 % | 93,29 % |
+| Desplazamiento | 2,755 ms | 2,78 ms | 2,525 ms |
+
+En las tandas, `v2` identifica el commit publicado, `base` la compilación portátil del candidato y `nuevo` la variante local con LTO completo, PGO y `target-cpu=native`. El entrenamiento usó otra semilla (421367208) y un lado de 13.000 píxeles para la imagen grande. La instalación normal con Cargo utiliza la configuración portátil.
+
+**La compilación portátil reduce el tiempo de proceso un 5,48 % y la CPU acumulada un 6,45 %.** Mejora el tiempo de proceso en 12 de las 15 sesiones. Gigapixel pasa de 1,7135 a 1,5705 s de proceso. Los principales [ahorros en dibujo](lectura-1.0/revision/cambios.csv) corresponden a Gigapixel (141 ms), Firmamento (48 ms) y Oráculo (30 ms).
+
+Se mantienen las mismas imágenes en las 270 ejecuciones, las 18 sesiones de interacción, [otra semilla](lectura-1.0/revision/semilla.csv) y [285 páginas y 21 recortes de documentos reales](lectura-1.0/revision/control.csv). El control real se limita a las páginas que ya se podían dibujar. El candidato superó los 24 casos estructurales de estabilidad de Arena.
+
+En el [control de regresiones](lectura-1.0/revision/alertas.txt) no hubo aumentos por encima del 5 % en proceso, dibujo o memoria por sesión. La CPU acumulada subió un 5,48 % en Fractal y un 7,34 % en Guiones. En [24 pares adicionales](lectura-1.0/revision/pares.csv) se observaron medianas de CPU un 0,38 % y un 1,71 % menores, respectivamente.
+
+En la prueba de interacción, el zoom a 4.000 px tardó 17,130 ms frente a 17,105 ms con el commit publicado. Al repetir [48 pares por tamaño](lectura-1.0/revision/zoom.csv) fuera de la sesión de interacción, el dibujo a 4.000 px mejoró de 17,395 a 16,226 ms. A 1.000 px pasó de 5,285 a 5,643 ms. Las imágenes de ambas resoluciones coincidieron en todos los pares.
+
+Con afinidad para diez CPU, tanto el [muestreo](lectura-1.0/revision/workers.csv) como la [traza de creación y salida](lectura-1.0/revision/trazas10.csv) contaron como máximo diez hilos simultáneos en las 15 sesiones. En Cebolla, los 721 hilos creados durante el proceso terminaron antes de cerrarse el adaptador.
+
 ## Flate y JPEG 2000 tras el commit `71ee0e8`
 
 [Resumen](lectura-1.0/deflate/resumen.csv) · [15 sesiones](lectura-1.0/deflate/sesiones.csv) · [Tandas](lectura-1.0/deflate/tandas.csv) · [Latencias](lectura-1.0/deflate/latencias.csv) · [Conformidad](lectura-1.0/deflate/funciones.csv) · [Imágenes](lectura-1.0/deflate/imagenes.csv) · [Controles por pares](lectura-1.0/deflate/control_pares.csv)

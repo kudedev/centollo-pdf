@@ -198,6 +198,65 @@ struct Quadratic {
     counter: Option<(usize, f64)>,
 }
 impl Quadratic {
+    // Las traslaciones deben permanecer constantes durante todo el bloque.
+    // Un contador independiente puede actualizarse al final solo si todos
+    // sus valores intermedios son enteros representables exactamente.
+    fn invariant(&self, r: &Row, block: &Block) -> bool {
+        let changes = |k| k == self.x || k == self.y;
+        !changes(self.tx)
+            && !changes(self.ty)
+            && self.counter.is_none_or(|(k, delta)| {
+                block.counters[k]
+                    && k != self.tx
+                    && k != self.ty
+                    && r[k].fract() == 0.
+                    && r[k].abs() + delta.abs() * (block.times as f64) < (1u64 << 52) as f64
+            })
+    }
+
+    // Mantener las dos coordenadas en registros y comparar los bits, incluido
+    // el signo del cero. Solo se saltan periodos completos del mismo estado.
+    fn repeat(&self, r: &mut Row, times: usize) -> Result<()> {
+        let (mut x, mut y) = (r[self.x], r[self.y]);
+        let (tx, ty) = (r[self.tx], r[self.ty]);
+        let mut i = 0;
+        let mut anchor = (x.to_bits(), y.to_bits());
+        let mut start = 0;
+        while i < times {
+            if i.is_power_of_two() {
+                anchor = (x.to_bits(), y.to_bits());
+                start = i;
+            }
+            let (xx, yy) = (x * x, y * y);
+            let norm = xx + yy;
+            if !norm.is_finite() {
+                return Err(Error::Pdf("número de función"));
+            }
+            if norm > self.bound || (!self.inclusive && norm == self.bound) {
+                break;
+            }
+            let next = tx + (xx - yy);
+            y = ty + self.factor * (x * y);
+            x = next;
+            i += 1;
+            if (x.to_bits(), y.to_bits()) == anchor {
+                let period = i - start;
+                i += (times - i) / period * period;
+            }
+        }
+        if !x.is_finite() || !y.is_finite() {
+            return Err(Error::Pdf("número de función"));
+        }
+        if i != 0
+            && let Some((index, delta)) = self.counter
+        {
+            r[index] += i as f64 * delta;
+        }
+        r[self.x] = x;
+        r[self.y] = y;
+        Ok(())
+    }
+
     fn compile(step: &Step, n: usize) -> Option<Self> {
         let mut used = [false; MAX];
         let mut get = |i: usize| {
@@ -444,6 +503,12 @@ struct Block {
 }
 impl Block {
     fn run(&self, s: &mut Row, n: usize) -> Result<()> {
+        if let [step] = self.steps.as_slice()
+            && let Some(q) = &step.quadratic
+            && q.invariant(s, self)
+        {
+            return q.repeat(s, self.times);
+        }
         let mut anchor = [0.; WIDTH];
         let mut start = 0;
         let mut i = 0;
@@ -641,6 +706,71 @@ mod tests {
         });
         assert!(Quadratic::compile(&step, 5).is_none());
     }
+    #[test]
+    fn repeated_map_matches_individual_steps() {
+        let mut map = Quadratic {
+            x: 0,
+            y: 1,
+            tx: 2,
+            ty: 3,
+            factor: 2.,
+            bound: 4.,
+            inclusive: false,
+            counter: Some((4, -3.)),
+        };
+        let mut block = Block {
+            times: 0,
+            steps: vec![],
+            counters: [false; WIDTH],
+        };
+        block.counters[4] = true;
+        for times in [0, 1, 2, 7, 128, 513] {
+            block.times = times;
+            for inclusive in [false, true] {
+                map.inclusive = inclusive;
+                for args in [
+                    [0., -0., 0., -0., 1.],
+                    [0., 0., -1., 0., -2.],
+                    [2., 0., 0., 0., -0.],
+                    [-0.3, 0.2, 0.35, -0.15, 7.],
+                    [0.2, 0.9, -0.2, 0.9, 0.],
+                ] {
+                    let mut expected = [0.; MAX];
+                    expected[..5].copy_from_slice(&args);
+                    let mut result = expected;
+                    assert!(map.invariant(&result, &block));
+                    for _ in 0..times {
+                        map.apply(&mut expected).unwrap();
+                    }
+                    map.repeat(&mut result, times).unwrap();
+                    assert_eq!(expected.map(f64::to_bits), result.map(f64::to_bits));
+                }
+            }
+        }
+        let mut values = [0.; MAX];
+        for v in [0.25, (1u64 << 52) as f64] {
+            values[4] = v;
+            assert!(!map.invariant(&values, &block));
+        }
+        values[4] = 0.;
+        block.counters[4] = false;
+        assert!(!map.invariant(&values, &block));
+        block.counters[4] = true;
+        for k in [0, 1, 4] {
+            map.tx = k;
+            assert!(!map.invariant(&values, &block));
+        }
+        map.tx = 2;
+        map.counter = None;
+        assert!(map.invariant(&values, &block));
+        values[0] = f64::MAX;
+        assert!(map.repeat(&mut values, 1).is_err());
+        values[0] = 1.;
+        values[1] = 1.25;
+        map.factor = f64::MAX;
+        assert!(map.repeat(&mut values, 1).is_err());
+    }
+
     #[test]
     fn step_and_counter() {
         let source = format!(
