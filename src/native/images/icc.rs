@@ -23,10 +23,10 @@ impl Conversion {
         };
         if let Some(range) = d.opt("Range") {
             let range = doc.resolve(range)?;
-            let a = range.array()?;
-            if a.len() != n * 2
-                || a.chunks_exact(2)
-                    .any(|p| p != [Value::Num(0.), Value::Num(1.)])
+            let (pairs, remainder) = range.array()?.as_chunks::<2>();
+            if !remainder.is_empty()
+                || pairs.len() != n
+                || pairs.iter().any(|p| *p != [Value::Num(0.), Value::Num(1.)])
             {
                 return Err(Error::Unsupported("rango ICC"));
             }
@@ -75,7 +75,7 @@ impl Conversion {
         self.transform
             .transform(&self.input, &mut self.output)
             .map_err(|_| Syntax::Unsupported("transformación ICC"))?;
-        for (pixel, color) in row.iter_mut().zip(self.output.chunks_exact(3)) {
+        for (pixel, color) in row.iter_mut().zip(self.output.as_chunks::<3>().0) {
             pixel[..3].copy_from_slice(color);
         }
         self.input.clear();

@@ -4,12 +4,13 @@
 use super::*;
 
 fn pairs(v: &Value, count: usize) -> Result<Vec<[f64; 2]>> {
-    let a = v.array()?;
-    if a.len() != 2 * count {
+    let (pairs, remainder) = v.array()?.as_chunks::<2>();
+    if !remainder.is_empty() || pairs.len() != count {
         return Err(Error::Pdf("Encode o Decode"));
     }
-    a.chunks_exact(2)
-        .map(|p| Ok([p[0].number()?, p[1].number()?]))
+    pairs
+        .iter()
+        .map(|[a, b]| Ok([a.number()?, b.number()?]))
         .collect()
 }
 fn map(v: f64, [lo, hi]: [f64; 2], [a, b]: [f64; 2]) -> f64 {

@@ -360,7 +360,8 @@ impl Index {
         } else {
             vec![0, size]
         };
-        if pairs.len() % 2 != 0 {
+        let (pairs, remainder) = pairs.as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err(Invalid("Index"));
         }
         cur.expect(b"stream")?;
@@ -368,13 +369,13 @@ impl Index {
         let maximum = limit.saturating_mul(24).min(128 << 20);
         let stride = widths.iter().sum::<usize>();
         let expected = pairs
-            .chunks_exact(2)
-            .try_fold(0usize, |sum, pair| sum.checked_add(pair[1]))
+            .iter()
+            .try_fold(0usize, |sum, &[_, count]| sum.checked_add(count))
             .and_then(|n| n.checked_mul(stride))
             .filter(|&n| n <= maximum)
             .ok_or(Limit("longitud de tabla"))?;
         if self.entries.is_empty()
-            && pairs.as_slice() == [0, size]
+            && pairs == [[0, size]]
             && matches!(widths, [1, 6, 2] | [1, 4, 2])
         {
             let mut rows = Rows {
@@ -408,12 +409,12 @@ impl Index {
             return Err(Invalid("longitud de tabla"));
         }
         let mut bytes = raw.chunks_exact(stride);
-        for pair in pairs.chunks_exact(2) {
-            let end = pair[0]
-                .checked_add(pair[1])
+        for &[start, count] in pairs {
+            let end = start
+                .checked_add(count)
                 .filter(|&v| v <= size)
                 .ok_or(Invalid("Index"))?;
-            for i in pair[0]..end {
+            for i in start..end {
                 let row = bytes.next().ok_or(Incomplete)?;
                 let (kind, rest) = row.split_at(widths[0]);
                 let (a, b) = rest.split_at(widths[1]);

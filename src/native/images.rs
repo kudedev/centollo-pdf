@@ -292,8 +292,8 @@ fn read(
             return Err(Error::Unsupported("rango de máscara"));
         }
         let mut bounds = [[0; 2]; 4];
-        for (p, n) in bounds.iter_mut().zip(a.chunks_exact(2)) {
-            *p = [n[0].uint()?, n[1].uint()?]
+        for (p, [lo, hi]) in bounds.iter_mut().zip(a.as_chunks::<2>().0) {
+            *p = [lo.uint()?, hi.uint()?]
         }
         Some(bounds)
     } else {
@@ -307,8 +307,8 @@ fn read(
         if a.len() != channels * 2 {
             return Err(Error::Pdf("Decode"));
         }
-        for (dest, src) in ranges.iter_mut().zip(a.chunks_exact(2)) {
-            *dest = [src[0].number()?, src[1].number()?]
+        for (dest, [lo, hi]) in ranges.iter_mut().zip(a.as_chunks::<2>().0) {
+            *dest = [lo.number()?, hi.number()?]
         }
     }
     let stride = w * channels;

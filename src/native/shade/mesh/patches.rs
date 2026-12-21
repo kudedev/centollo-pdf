@@ -104,7 +104,8 @@ impl Patch {
         };
         let mut p = [0.; 2];
         let bv = basis(v);
-        for (row, w) in self.pts.chunks_exact(4).zip(basis(u)) {
+        let (rows, _) = self.pts.as_chunks::<4>();
+        for (row, w) in rows.iter().zip(basis(u)) {
             for (q, t) in row.iter().zip(bv) {
                 p[0] += q[0] * w * t;
                 p[1] += q[1] * w * t;

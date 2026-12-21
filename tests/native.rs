@@ -1583,12 +1583,20 @@ fn streamed_geometry_matches_serial_including_mixed_content_and_budget() {
         Ok::<_, Error>((image, r.stats()))
     };
     let (a, sa) = render(1, 2_000_000).unwrap();
-    let (b, sb) = render(8, 2_000_000).unwrap();
-    assert_eq!(a, b);
-    assert_eq!(sa.operations, sb.operations);
-    assert_eq!(sa.bytes_decoded, sb.bytes_decoded);
-    if sb.max_workers >= 4 {
-        assert!(sb.geometry_batches > 0);
+    assert_eq!(sa.geometry_batches, 0);
+    for threads in [4, 5, 8] {
+        let (b, sb) = render(threads, 2_000_000).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(sa.operations, sb.operations);
+        assert_eq!(sa.bytes_decoded, sb.bytes_decoded);
+        // En este flujo de más de 4 MiB, Flate ocupa un hilo y los lotes
+        // necesitan otros cuatro. El cupo concedido puede ser menor al solicitado.
+        assert_eq!(
+            sb.geometry_batches > 0,
+            sb.max_workers >= 5,
+            "hilos solicitados: {threads}, concedidos: {}",
+            sb.max_workers
+        );
     }
     assert!(matches!(render(8, sa.operations - 5), Err(Error::Limit(_))));
 }

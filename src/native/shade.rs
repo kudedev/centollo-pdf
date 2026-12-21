@@ -22,13 +22,14 @@ pub(super) struct Function {
     curve: Curve,
 }
 fn intervals(v: &Value, count: usize) -> Result<Vec<[f64; 2]>> {
-    let a = v.array()?;
-    if a.len() != count * 2 {
+    let (pairs, remainder) = v.array()?.as_chunks::<2>();
+    if !remainder.is_empty() || pairs.len() != count {
         return Err(Error::Pdf("dimensiones de función"));
     }
-    a.chunks_exact(2)
-        .map(|p| {
-            let [l, r] = [p[0].number()?, p[1].number()?];
+    pairs
+        .iter()
+        .map(|[lo, hi]| {
+            let [l, r] = [lo.number()?, hi.number()?];
             if l > r {
                 return Err(Error::Pdf("intervalo de función"));
             }
