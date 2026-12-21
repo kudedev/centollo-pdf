@@ -205,7 +205,7 @@ impl Document {
             let form = self.resolve(catalog.value.dict()?.req("AcroForm")?)?;
             let packets = self.resolve(form.dict()?.req("XFA")?)?;
             let mut target = None;
-            for pair in packets.array()?.chunks_exact(2) {
+            for pair in packets.array()?.as_chunks::<2>().0 {
                 if let Value::Bytes(name) = self.resolve(&pair[0])?
                     && name == b"template"
                     && target.replace(pair[1].id()?).is_some()

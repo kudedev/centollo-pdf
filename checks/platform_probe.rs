@@ -127,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rgb = image.as_raw();
             if n == 0 {
                 assert!(
-                    rgb.chunks_exact(3).any(|p| p != &rgb[..3]),
+                    rgb.as_chunks::<3>().0.iter().any(|p| p != &rgb[..3]),
                     "imagen uniforme en {name}"
                 );
                 previous = rgb;

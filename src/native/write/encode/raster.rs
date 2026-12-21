@@ -57,7 +57,7 @@ impl RasterPdf {
         }
         let mut rgb = Vec::with_capacity(len);
         let mut alpha = Vec::with_capacity(len / 3);
-        for p in data.chunks_exact(4) {
+        for p in data.as_chunks::<4>().0 {
             rgb.extend_from_slice(&p[..3]);
             alpha.push(p[3]);
         }

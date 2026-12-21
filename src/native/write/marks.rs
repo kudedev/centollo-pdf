@@ -390,7 +390,7 @@ impl Revision<'_> {
             if source.channels == 3 {
                 rgb.extend_from_slice(row);
             } else {
-                for pixel in row.chunks_exact(4) {
+                for pixel in row.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&pixel[..3]);
                     alpha.push(pixel[3]);
                 }

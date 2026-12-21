@@ -281,7 +281,7 @@ impl Document {
         if packet.index.is_some() {
             let packets = self.resolve(form.dict()?.req("XFA")?)?;
             let mut remaining = MAX.checked_sub(packet.text.len()).ok_or(LIMIT)?;
-            for pair in packets.array()?.chunks_exact(2) {
+            for pair in packets.array()?.as_chunks::<2>().0 {
                 let Value::Bytes(label) = self.resolve(&pair[0])? else {
                     return Err(Error::Pdf("nombre XFA"));
                 };
