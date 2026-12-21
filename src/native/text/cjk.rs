@@ -14,14 +14,21 @@ fn unpack(bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
     filters::decode(&d, bytes, limit).ok()
 }
 
-pub(super) fn fallback() -> Result<ScalerFont> {
-    static FONT: LazyLock<Option<skrifa::Font>> = LazyLock::new(|| {
-        let bytes = unpack(
+/// El lector, el compositor y el generador de subconjuntos comparten
+/// una única descompresión durante la vida del proceso.
+pub(in crate::native) fn font_bytes() -> Result<&'static [u8]> {
+    static DATA: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
+        unpack(
             include_bytes!("../../../assets/cjk/DroidSansFallbackFull.ttf.z"),
             5 << 20,
-        )?;
-        skrifa::Font::new(bytes, 0)
+        )
     });
+    DATA.as_deref().ok_or(Error::Pdf("fuente CJK"))
+}
+
+pub(super) fn fallback() -> Result<ScalerFont> {
+    static FONT: LazyLock<Option<skrifa::Font>> =
+        LazyLock::new(|| skrifa::Font::new(font_bytes().ok()?, 0));
     let face = FONT.as_ref().ok_or(Error::Pdf("fuente CJK"))?.clone();
     Ok(ScalerFont::force_unhinted(face, Some(1.)))
 }

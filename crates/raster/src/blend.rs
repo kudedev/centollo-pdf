@@ -109,6 +109,8 @@ pub struct Composite {
     /// Los objetos de un grupo aislado con calado se componen contra
     /// el fondo inicial transparente de la capa.
     pub knockout: bool,
+    /// Convertir cada marca antes de mezclarla en un grupo DeviceGray.
+    pub gray: bool,
     pub blend: Blend,
     pub mask: Option<Arc<Vec<u8>>>,
     /// Fondo inicial para resolver mezclas dentro de un grupo no aislado.
@@ -120,6 +122,7 @@ impl Default for Composite {
         Self {
             opacity: 1.,
             knockout: false,
+            gray: false,
             blend: Blend::Normal,
             mask: None,
             backdrop: None,
@@ -128,7 +131,11 @@ impl Default for Composite {
 }
 impl Composite {
     pub(super) fn simple(&self) -> bool {
-        !self.knockout && self.opacity == 1. && self.blend == Blend::Normal && self.mask.is_none()
+        !self.gray
+            && !self.knockout
+            && self.opacity == 1.
+            && self.blend == Blend::Normal
+            && self.mask.is_none()
     }
     pub(super) fn write(
         &self,
@@ -143,7 +150,7 @@ impl Composite {
         // El modo de mezcla de una marca ve el color real detrás de ella.
         // El fondo heredado no se vuelve a sumar al cerrar el grupo.
         let mut mode = self.blend;
-        let mut src = src;
+        let mut src = if self.gray { [luminance(src); 3] } else { src };
         if mode != Blend::Normal
             && let Some(base) = &self.backdrop
         {
@@ -152,7 +159,13 @@ impl Composite {
             } else {
                 alpha.as_deref().map_or(1., |a| *a as f32 / 255.)
             };
-            let bg = over(base[index], *dst, da);
+            let mut initial = base[index];
+            if self.gray {
+                let [r, g, b, a] = initial;
+                let v = luminance([r, g, b]);
+                initial = [v, v, v, a];
+            }
+            let bg = over(initial, *dst, da);
             let f = bg[3] as f32 / 255.;
             let s = src.map(f32::from);
             let b = mode.apply([bg[0], bg[1], bg[2]].map(f32::from), s);
@@ -192,6 +205,10 @@ impl Composite {
             *dest = (a * 255.).round() as u8
         }
     }
+}
+fn luminance(rgb: Color) -> u8 {
+    let [r, g, b] = rgb.map(u16::from);
+    ((30 * r + 59 * g + 11 * b + 50) / 100) as u8
 }
 fn over(base: [u8; 4], src: Color, alpha: f32) -> [u8; 4] {
     let keep = (1. - alpha) * f32::from(base[3]) / 255.;

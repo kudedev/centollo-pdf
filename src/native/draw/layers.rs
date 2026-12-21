@@ -304,6 +304,7 @@ impl Draw<'_> {
         // Con composición normal y opaca, un grupo no aislado sin calado
         // puede dibujarse directamente sobre el fondo del formulario padre.
         if !isolated
+            && g.opt("CS").is_none()
             && !knockout
             && self.state.composite == Composite::default()
             && self.state.stroke_opacity == 1.
@@ -363,10 +364,22 @@ impl Draw<'_> {
         let sy = h as f64 / (b - y);
         let matrix = Matrix([sx, 0., 0., -sy, -x * sx, b * sy]);
         let mut state = self.state.clone();
-        state.composite = Composite::default();
+        state.composite = Composite {
+            gray: self.state.composite.gray,
+            ..Default::default()
+        };
         if let Some(group) = d.opt("Group") {
             let g = self.doc.resolve(group)?;
             let g = g.dict()?;
+            if let Some(space) = g.opt("CS") {
+                let space = self.doc.resolve(space)?;
+                state.composite.gray = match &space {
+                    Value::Array(values) => {
+                        values.first().and_then(|v| v.name().ok()) == Some(b"CalGray")
+                    }
+                    _ => space.name()? == b"DeviceGray",
+                };
+            }
             state.composite.knockout = g.opt("K") == Some(&Value::Bool(true));
             if g.opt("I") == Some(&Value::Bool(true)) {
                 parent = None;
@@ -375,7 +388,8 @@ impl Draw<'_> {
         state.stroke_opacity = 1.;
         state.matrix = matrix;
         state.enter_cell();
-        if parent.is_none()
+        if self.plate.is_none()
+            && parent.is_none()
             && let Some((_, _, layer)) = self
                 .layers
                 .cache
@@ -418,12 +432,16 @@ impl Draw<'_> {
         };
         let mut child = setup(self.doc, matrix, &mut canvas, self.cancelled, self.stats);
         child.state = state.clone();
+        child.plate = self.plate.as_ref().map(|p| p.child());
         child.pattern_depth = self.pattern_depth;
         std::mem::swap(&mut self.active, &mut child.active);
         std::mem::swap(&mut self.layers, &mut child.layers);
         #[cfg(feature = "fonts")]
         std::mem::swap(&mut self.fonts, &mut child.fonts);
         child.execute(&[id], resources)?;
+        if let (Some(parent), Some(layer)) = (&mut self.plate, &child.plate) {
+            parent.include(layer);
+        }
         #[cfg(feature = "fonts")]
         std::mem::swap(&mut self.fonts, &mut child.fonts);
         std::mem::swap(&mut self.active, &mut child.active);
@@ -436,7 +454,8 @@ impl Draw<'_> {
             data: Arc::new(canvas.rgba()),
         });
         // Una misma forma puede heredar recursos distintos en cada invocación.
-        if parent.is_none()
+        if self.plate.is_none()
+            && parent.is_none()
             && local.is_some()
             && self.layers.cost + cost <= opts.cache_bytes
             && self.layers.cache.len() < 512
@@ -478,10 +497,15 @@ impl Draw<'_> {
             .as_ref()
             .and_then(colors::Space::pattern_channels)
             .is_some();
-        if !self.canvas.clip_is_empty() && (stencil || !self.rectangular(id)?) {
+        if !self.canvas.clip_is_empty()
+            && (self.plate.is_some() || stencil || !self.rectangular(id)?)
+        {
             let obj = self.doc.object(id)?;
             let d = obj.value.dict()?;
             if d.req("PatternType")?.uint()? == 2 {
+                if self.plate.is_some() {
+                    return Err(Error::Unsupported("patrón sombreado en plancha"));
+                }
                 if d.opt("ExtGState").is_some() {
                     return Err(Error::Unsupported("estado de patrón de sombreado"));
                 }
@@ -533,7 +557,8 @@ impl Draw<'_> {
             };
             let (x0, x1) = bounds(0, x, dx);
             let (y0, y1) = bounds(1, y, dy);
-            if pw.max(ph) > 640.
+            if self.plate.is_none()
+                && pw.max(ph) > 640.
                 && x1.abs_diff(x0) <= 3
                 && y1.abs_diff(y0) <= 3
                 && self.state.composite == Composite::default()

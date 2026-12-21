@@ -107,7 +107,7 @@ cargo test --release --locked --test large_document -- --ignored --nocapture
 
 ## Alcance y límites
 
-La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Requiere un destino nuevo y rechaza como origen los documentos ya cifrados, los campos de firma, XFA y las reparaciones detectadas. Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas de flujo vertical compatibles. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
+La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
 
 - Hasta 2816 MiB de entrada y 1 000 000 de páginas, según la memoria disponible.
 - De 1 a 4096 píxeles por lado de salida. La región debe empezar dentro de la página.

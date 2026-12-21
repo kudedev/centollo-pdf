@@ -2,7 +2,7 @@
 #[cfg(feature = "arabic")]
 mod arabic;
 #[cfg(feature = "cjk")]
-mod cjk;
+pub(super) mod cjk;
 mod cmap;
 mod encoding;
 mod reading;
@@ -501,21 +501,38 @@ impl Fonts {
     }
 
     #[cfg(feature = "write")]
-    pub fn editing_glyph(&mut self, key: FontKey, code: u16) -> Result<(Option<char>, f64)> {
+    pub fn editing_glyph(
+        &mut self,
+        key: FontKey,
+        source: u16,
+        remaining: &mut &[u8],
+    ) -> Result<(u16, Option<char>, f64)> {
         let font = self
             .fonts
             .get_mut(&key)
             .ok_or(Error::Pdf("fuente de edición"))?;
-        let ch = font.mapping.get(&code).and_then(|s| {
+        #[cfg(feature = "cjk")]
+        let (code, scalar) = if let Some(map) = &font.cjk {
+            let (cid, ch) = map.decode(source, remaining)?;
+            (cid, Some(ch))
+        } else {
+            (source, None)
+        };
+        #[cfg(not(feature = "cjk"))]
+        let (code, scalar) = {
+            let _ = remaining;
+            (source, None)
+        };
+        let ch = font.mapping.get(&source).map_or(scalar, |s| {
             let mut chars = s.chars();
             let ch = chars.next()?;
             chars.next().is_none().then_some(ch)
         });
         let advance = match font.width(code) {
             Some(w) => w,
-            None => font.glyph(code, None)?.advance,
+            None => font.glyph(code, scalar)?.advance,
         };
-        Ok((ch, advance))
+        Ok((code, ch, advance))
     }
 
     #[cfg(feature = "write")]

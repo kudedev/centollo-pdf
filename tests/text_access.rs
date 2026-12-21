@@ -386,3 +386,40 @@ fn small_drawing_separates_rotated_dimensions_from_horizontal_labels() {
     assert!(t.content.lines().any(|s| s == "BASE"));
     assert!(t.content.lines().any(|s| s == "SIDE"));
 }
+
+#[cfg(feature = "cjk")]
+#[test]
+fn shared_replacements_survive_mixed_vertical_and_horizontal_sorting() {
+    let doc=Document::from_bytes(pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 160 140] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /V 5 0 R /H 7 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream("",b"BT /H 9 Tf 10 12 Td (End) Tj ET BT /V 14 Tf 40 95 Td /Span << /ActualText (China) >> BDC <4E2D6587> Tj EMC ET BT /H 10 Tf 12 123 Td /Span << /ActualText (Title) >> BDC (AB) Tj EMC ET BT /V 14 Tf 75 95 Td <67714EAC> Tj ET"),
+        b"<< /Subtype /Type0 /Encoding /UniJIS-UTF16-V /DescendantFonts [6 0 R] >>".to_vec(),
+        b"<< /Subtype /CIDFontType2 /BaseFont /SimSun /DW 1000 >>".to_vec(),
+        b"<< /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ])).unwrap();
+    let t = doc.reading_page(1).unwrap();
+    assert_eq!(t.content, "Title\n東京\nChina\nEnd\n");
+    for word in ["China", "Title"] {
+        assert_eq!(t.selection(t.find(word)[0].clone()).count(), 2);
+    }
+}
+#[test]
+fn asymmetric_staggered_columns_between_spanning_headings() {
+    let mut body = String::from("BT /F 5 Tf 4 73 Td (MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM) Tj ET ");
+    for i in 0..3 {
+        body += &format!(
+            "BT /F 5 Tf 4 {} Td (L{i}MMMMMMM) Tj ET BT /F 5 Tf 51 {} Td (R{i}MMMMMMMMMMMMMMMMMMMMM) Tj ET ",
+            64 - i * 10,
+            59 - i * 10
+        );
+    }
+    let d = page(
+        "<< /Subtype /Type1 /BaseFont /Helvetica >>",
+        body.as_bytes(),
+        &[],
+    );
+    let s = d.reading_page(1).unwrap().content;
+    assert!(s.find("L2").unwrap() < s.find("R0").unwrap(), "{s}");
+}

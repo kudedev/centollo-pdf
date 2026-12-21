@@ -274,6 +274,17 @@ impl Revision<'_> {
         };
         let mut offsets = BTreeMap::new();
         let mut trailer = rev.trailer.clone();
+        #[cfg(feature = "passwords")]
+        if doc.access().is_some() {
+            if mode != SaveMode::Incremental {
+                return Err(Error::Unsupported("reescritura de original protegido"));
+            }
+            put(
+                &mut trailer,
+                "Encrypt",
+                Value::Ref(index.encryption_reference()?),
+            );
+        }
         put(&mut trailer, "Root", Value::Ref(index.root));
         put(&mut trailer, "Size", number(self.next as usize));
         if let Some(info) = &self.info {
@@ -300,6 +311,13 @@ impl Revision<'_> {
                 out.write_all(b"\n")?;
                 put(&mut trailer, "Prev", number(rev.startxref));
                 for (&id, o) in &self.objects {
+                    #[cfg(feature = "passwords")]
+                    if doc.access().is_some() {
+                        let mut value = o.value.clone();
+                        let bytes = index.protect_change(id, &mut value, self.raw(id))?;
+                        out.object(&mut offsets, id, &value, bytes.as_deref())?;
+                        continue;
+                    }
                     out.object(&mut offsets, id, &o.value, self.raw(id))?;
                 }
                 if rev.stream {

@@ -23,9 +23,13 @@ pub use ocr::OcrWord;
 #[cfg(feature = "flate")]
 mod optimize;
 mod organize;
-pub use objects::{ObjectKind, PageObject};
+pub use objects::{GraphicKind, GraphicObject, ObjectKind, PageObject};
 pub use organize::PageEditor;
+#[cfg(feature = "passwords")]
+mod protected;
 mod revision;
+#[cfg(feature = "passwords")]
+pub use protected::ProtectedEditor;
 mod xfa;
 use super::{
     Document, Error, FieldKind, Id, Keys, Matrix, Result, Value, interactive::fields::Edit,

@@ -156,3 +156,70 @@ fn protected_copy_keeps_content_and_applies_the_requested_permissions() {
         assert!(admin.protected_copy(owner, user, true, true).is_err());
     }
 }
+
+#[cfg(all(feature = "passwords", feature = "write", feature = "fonts"))]
+#[test]
+fn incremental_owner_edits_preserve_encryption_and_permissions() {
+    use centollo_pdf::write::Style;
+    let original = Document::blank(180., 150.).unwrap();
+    assert!(original.edit_protected().is_err());
+    let owner = "owner-example";
+    let reader = "reader-example";
+    let input = original.protected_copy(owner, reader, true, false).unwrap();
+    let user = Document::from_bytes_with_password(input.clone(), reader).unwrap();
+    assert!(user.edit_protected().is_err());
+    let doc = Document::from_bytes_with_password(input.clone(), owner).unwrap();
+    assert!(doc.edit().is_err());
+    let mut editor = doc.edit_protected().unwrap();
+    editor
+        .note(1, [10., 10., 20., 20.], "Nueva revision", Style::default())
+        .unwrap();
+    editor
+        .draw_text(1, [12., 89.], "Texto editado", 16., [254, 0, 0])
+        .unwrap();
+    assert!(editor.undo() && editor.redo());
+    assert!(editor.to_bytes("incorrecta").is_err());
+    assert!(editor.to_bytes(reader).is_err());
+    let bytes = editor.to_bytes(owner).unwrap();
+    assert!(bytes.starts_with(&input));
+    assert!(Document::from_bytes(bytes.clone()).is_err());
+    let copy = Document::from_bytes_with_password(bytes.clone(), reader).unwrap();
+    assert_eq!(copy.access(), user.access());
+    assert!(copy.text(1).is_err());
+    assert!(copy.edit_protected().is_err());
+    let verify = Document::from_bytes_with_password(bytes, owner).unwrap();
+    assert_eq!(
+        verify.annotations(1).unwrap()[0].contents.as_deref(),
+        Some("Nueva revision")
+    );
+    assert_eq!(verify.text(1).unwrap().trim(), "Texto editado");
+    assert_eq!(
+        verify.renderer().render(1, 180).unwrap(),
+        copy.renderer().render(1, 180).unwrap()
+    );
+    assert!(doc.annotations(1).unwrap().is_empty());
+}
+
+#[cfg(all(feature = "passwords", feature = "write", feature = "flate"))]
+#[test]
+fn annotation_permission_does_not_authorize_content_changes() {
+    use centollo_pdf::write::{Image, Style};
+    for (input, password) in [(OPEN, ""), (LOCKED, "lector-demo")] {
+        let doc = Document::from_bytes_with_password(input.to_vec(), password).unwrap();
+        let access = doc.access().unwrap();
+        assert!(access.annotate && !access.modify && !access.owner);
+        let mut edit = doc.edit_protected().unwrap();
+        edit.note(1, [2., 3., 15., 18.], "Comentario", Style::default())
+            .unwrap();
+        let pixel = Image::rgb(1, 1, vec![255; 3]).unwrap();
+        assert!(matches!(
+            edit.image(1, [0., 0., 12., 12.], pixel, 0.),
+            Err(Error::CopyRestricted)
+        ));
+        let bytes = edit.to_bytes(password).unwrap();
+        assert!(bytes.starts_with(input));
+        let copy = Document::from_bytes_with_password(bytes, password).unwrap();
+        assert_eq!(copy.access(), Some(access));
+        assert_eq!(copy.annotations(1).unwrap().len(), 1);
+    }
+}

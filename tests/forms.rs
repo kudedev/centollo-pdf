@@ -262,3 +262,56 @@ fn multi_and_rich_fields_survive_both_save_modes() {
             .is_empty()
     );
 }
+
+#[cfg(all(feature = "write", feature = "fonts"))]
+#[test]
+fn rich_text_lines_keep_styles_and_widget_flags() {
+    use centollo_pdf::write::{RichRun, SaveMode};
+    let doc = form(
+        vec![
+            b"<< /Subtype /Widget /Rect [2 2 150 66] /T (multi) /FT /Tx /Ff 33558528 >>".to_vec(),
+            b"<< /Subtype /Widget /Rect [2 67 150 79] /T (single) /FT /Tx /Ff 33554432 >>".to_vec(),
+        ],
+        2,
+    );
+    let runs = [
+        RichRun {
+            text: "Arriba <&>\r".into(),
+            bold: true,
+            color: [255, 0, 0],
+            ..Default::default()
+        },
+        RichRun {
+            text: "\nAbajo".into(),
+            italic: true,
+            color: [0, 0, 255],
+            ..Default::default()
+        },
+    ];
+    let mut e = doc.edit().unwrap();
+    let overflow = RichRun {
+        text: "\n".repeat(64),
+        ..Default::default()
+    };
+    assert!(e.set_rich_text(1, 0, &[overflow]).is_err());
+    assert!(e.set_rich_text(1, 1, &runs).is_err());
+    e.set_rich_text(1, 0, &runs).unwrap();
+    for mode in [SaveMode::Full, SaveMode::Incremental] {
+        let d = Document::from_bytes(e.to_bytes(mode).unwrap()).unwrap();
+        assert_eq!(d.form_fields(1).unwrap()[0].values, ["Arriba <&>\nAbajo"]);
+        let im = d.renderer().render(1, 480).unwrap();
+        let red = im
+            .enumerate_pixels()
+            .filter(|(_, _, p)| p.0[0] > 210 && p.0[1] < 40)
+            .map(|(_, y, _)| y)
+            .max()
+            .unwrap();
+        let blue = im
+            .enumerate_pixels()
+            .filter(|(_, _, p)| p.0[2] > 210 && p.0[1] < 40)
+            .map(|(_, y, _)| y)
+            .min()
+            .unwrap();
+        assert!(red < blue);
+    }
+}

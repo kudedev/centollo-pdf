@@ -138,7 +138,22 @@ fn staggered(runs: &[Run], section: &mut [Range<usize>]) -> bool {
         right = right.max(r.bounds[2]);
         unit = unit.max(r.pos.em);
     }
-    let split = (left + right) * 0.5;
+    // El canal entre columnas asimétricas puede quedar lejos del centro.
+    let mut boxes: Vec<_> = section.iter().map(|s| runs[s.start].bounds).collect();
+    boxes.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut end = left;
+    let mut widest = 2. * unit;
+    let mut split = None;
+    for b in boxes {
+        if b[0] - end > widest {
+            widest = b[0] - end;
+            split = Some((end + b[0]) * 0.5);
+        }
+        end = end.max(b[2]);
+    }
+    let Some(split) = split else {
+        return false;
+    };
     let mut first = [f64::INFINITY; 2];
     let mut last = [f64::NEG_INFINITY; 2];
     let mut count = [0; 2];
@@ -179,7 +194,26 @@ pub(super) fn sections(runs: &[Run], mut lines: Vec<Range<usize>>) -> Vec<Range<
         }
         let section = &mut lines[start..i];
         start = i;
-        if section.len() < 5 || staggered(runs, section) {
+        // Un encabezado o pie ancho no debe unir dos columnas escalonadas.
+        let wide = |line: &Range<usize>| {
+            let start = &runs[line.start];
+            let end = &runs[line.end - 1];
+            (start.bounds[0], end.bounds[2])
+        };
+        let (left, right) = section
+            .iter()
+            .map(wide)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, r), (a, b)| {
+                (l.min(a), r.max(b))
+            });
+        let spans = |line: &Range<usize>| {
+            let (a, b) = wide(line);
+            b - a > (right - left) * 0.75
+        };
+        let head = usize::from(section.first().is_some_and(spans));
+        let tail = usize::from(section.last().is_some_and(spans));
+        let end = section.len() - tail;
+        if section.len() < 5 || staggered(runs, &mut section[head..end]) {
             continue;
         }
         let mut text_end = f64::NEG_INFINITY;

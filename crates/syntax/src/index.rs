@@ -944,3 +944,25 @@ fn slot_limits() {
         Entry::Free
     ));
 }
+
+#[cfg(all(feature = "passwords", feature = "write"))]
+impl Index {
+    /// Referencia de la política original para una revisión incremental.
+    pub fn encryption_reference(&self) -> Result<Id> {
+        self.protection
+            .as_ref()
+            .ok_or(Invalid("sin cifrado"))?
+            .output_reference()
+    }
+    pub fn protect_change(
+        &self,
+        id: Id,
+        value: &mut Value,
+        data: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.protection
+            .as_ref()
+            .ok_or(Invalid("sin cifrado"))?
+            .protect_change(id, value, data)
+    }
+}

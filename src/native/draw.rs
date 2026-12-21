@@ -399,9 +399,6 @@ impl Draw<'_> {
                     pool.clear();
                 }
                 if word == b"BI" {
-                    if self.plate.is_some() {
-                        return Err(Error::Unsupported("imagen en plancha vectorial"));
-                    }
                     if self.recorded.is_some() {
                         return Err(Error::Unsupported("mosaico vectorial"));
                     }
@@ -416,15 +413,19 @@ impl Draw<'_> {
                     if !self.extracting() && self.visible() {
                         self.canvas.set_composite(self.state.composite.clone())?;
                         self.state.overprint.check_source()?;
-                        images::draw(
-                            self.doc,
-                            self.canvas,
-                            &dict,
-                            images::Input::Inline(data),
-                            (self.state.matrix, self.state.fill),
-                            self.cancelled,
-                            (self.stats, &mut self.images),
-                        )?;
+                        if self.plate.is_some() {
+                            self.plate_image(&dict, images::Input::Inline(data), res)?;
+                        } else {
+                            images::draw(
+                                self.doc,
+                                self.canvas,
+                                &dict,
+                                images::Input::Inline(data),
+                                (self.state.matrix, self.state.fill),
+                                self.cancelled,
+                                (self.stats, &mut self.images),
+                            )?;
+                        }
                     }
                 } else {
                     self.with_spare_workers(pool.len(), |draw| draw.operator(word, args, res))?;
@@ -769,7 +770,9 @@ impl Draw<'_> {
                         .is_some_and(colors::Space::non_marking)
                     && !matches!(op, b"n" | b"S" | b"s")
                 {
-                    if self.plate.as_ref().is_some_and(|p| p.omit(false)) {
+                    if self.state.pattern.is_none()
+                        && self.plate.as_ref().is_some_and(|p| p.omit(false))
+                    {
                         // Una tinta ajena con sobreimpresión conserva el fondo.
                     } else if let Some(id) = self.state.pattern {
                         self.pattern(id, op.ends_with(b"*"))?
@@ -815,6 +818,11 @@ impl Draw<'_> {
                             self.fonts.image_area += (a * d - b * c).abs();
                         }
                     }
+                    b"Image" if self.plate.is_some() => self.plate_image(
+                        d,
+                        images::Input::Object(id, object.stream.ok_or(Error::Pdf("imagen"))?),
+                        res,
+                    )?,
                     b"Image" => images::draw(
                         self.doc,
                         self.canvas,
@@ -858,7 +866,14 @@ impl Draw<'_> {
                         self.path.clear();
                         let parent = self.base;
                         self.base = self.state.matrix;
-                        self.form(id, res)?;
+                        if let Some(mut parent_plate) = self.plate.take() {
+                            self.plate = Some(parent_plate.child());
+                            self.execute(&[id], res)?;
+                            parent_plate.include(self.plate.as_ref().unwrap());
+                            self.plate = Some(parent_plate);
+                        } else {
+                            self.form(id, res)?;
+                        }
                         self.base = parent;
                         self.canvas.restore_clip(prev)?;
                         self.path = path;
@@ -985,11 +1000,12 @@ impl Draw<'_> {
                         };
                         let saved_mode = t.mode;
                         // Conservar el avance y el recorte aunque no se deposite tinta.
-                        if self
-                            .state
-                            .fill_space
-                            .as_ref()
-                            .is_some_and(colors::Space::non_marking)
+                        if self.plate.as_ref().is_some_and(|p| p.omit(false))
+                            || self
+                                .state
+                                .fill_space
+                                .as_ref()
+                                .is_some_and(colors::Space::non_marking)
                         {
                             t.mode = match saved_mode {
                                 0 | 4 => saved_mode + 3,
@@ -1006,6 +1022,9 @@ impl Draw<'_> {
                             t.font.and_then(|id| self.fonts.programs.get(&id)).cloned()
                         {
                             t.mode = saved_mode;
+                            if self.plate.is_some() {
+                                return Err(Error::Unsupported("Type3 en plancha"));
+                            }
                             return self.show_programs(&font, value, res);
                         }
                         self.fonts.show(

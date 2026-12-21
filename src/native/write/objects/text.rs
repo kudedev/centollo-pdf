@@ -73,7 +73,7 @@ pub(super) enum Encoding {
     Subset {
         wide: bool,
         vertical: bool,
-        codes: std::collections::BTreeMap<char, u16>,
+        codes: std::collections::BTreeMap<char, u32>,
     },
 }
 impl Encoding {
@@ -88,8 +88,10 @@ impl Encoding {
                     let code = codes
                         .get(&ch)
                         .ok_or(Error::Unsupported("glifo ausente del fragmento"))?;
-                    if *wide {
+                    if *code > u16::MAX as u32 {
                         bytes.extend_from_slice(&code.to_be_bytes());
+                    } else if *wide {
+                        bytes.extend_from_slice(&(*code as u16).to_be_bytes());
                     } else {
                         bytes.push(*code as u8);
                     }
@@ -116,6 +118,22 @@ impl Encoding {
 }
 pub(super) fn base_font(d: &Dict) -> Option<(&str, Encoding)> {
     let font = std::str::from_utf8(d.req("BaseFont").ok()?.name().ok()?).ok()?;
+    #[cfg(feature = "cjk")]
+    if d.req("Subtype").ok()?.name().ok()? == b"Type0"
+        && let Ok(cmap) = d.req("Encoding").ok()?.name()
+        && cmap.starts_with(b"Uni")
+        && (cmap.ends_with(b"-V") || cmap.ends_with(b"-H"))
+    {
+        // Fonts::select valida el mapa nombrado y carga las métricas CID.
+        return Some((
+            font,
+            Encoding::Subset {
+                wide: true,
+                vertical: cmap.ends_with(b"-V"),
+                codes: Default::default(),
+            },
+        ));
+    }
     if d.opt("ToUnicode").is_some() {
         let wide = match d.req("Subtype").ok()?.name().ok()? {
             b"Type1" | b"TrueType" => false,
@@ -286,7 +304,12 @@ impl Lines {
                     if wide && !bytes.len().is_multiple_of(2) {
                         return Ok(None);
                     }
-                    for glyph in bytes.chunks(if wide { 2 } else { 1 }) {
+                    let mut rest = bytes.as_slice();
+                    while !rest.is_empty() {
+                        let head = rest;
+                        let glyph = rest
+                            .split_off(..if wide { 2 } else { 1 })
+                            .ok_or(Error::Pdf("cadena de edición"))?;
                         if value.len() >= 4096 {
                             return Ok(None);
                         }
@@ -295,7 +318,12 @@ impl Lines {
                         } else {
                             u16::from(glyph[0])
                         };
-                        let (mapped, mut width) = fonts.editing_glyph(id, code)?;
+                        let (code, mapped, mut width) = fonts.editing_glyph(id, code, &mut rest)?;
+                        // Conservar los bytes del CMap, no el CID interno. Un
+                        // carácter suplementario UTF-16 ocupa cuatro bytes.
+                        let raw = head[..head.len() - rest.len()]
+                            .iter()
+                            .fold(0u32, |n, &b| n << 8 | u32::from(b));
                         if vertical {
                             let [dy, vx, vy] = fonts.editing_vertical_metrics(id, code)?;
                             origin.get_or_insert([vx, vy]);
@@ -313,7 +341,7 @@ impl Lines {
                                 if ch.is_control()
                                     || ch == char::REPLACEMENT_CHARACTER
                                     || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                                    || codes.insert(ch, code).is_some_and(|v| v != code)
+                                    || codes.insert(ch, raw).is_some_and(|v| v != raw)
                                 {
                                     return Ok(None);
                                 }

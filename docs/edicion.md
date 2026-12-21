@@ -45,18 +45,28 @@ Las modificaciones locales crean un flujo de contenido para la página interveni
 
 Se admiten imágenes XObject directas y ciertas imágenes en línea con longitud comprobable. Se conserva el recorte rectangular aislado de una imagen. Se excluyen los elementos internos de formularios XObject, las máscaras de estarcido, contenido marcado y recortes complejos o compartidos. Si el final de una imagen en línea resulta ambiguo, la selección puede devolver un error. El reemplazo compartido se limita a recursos DeviceRGB o DeviceCMYK sin atributos especiales. Las imágenes en línea solo admiten cambios locales.
 
+## Trazados y formularios gráficos
+
+`documento.page_graphics(1)?` devuelve las apariciones editables en orden de pintura. Se puede cancelar la exploración con `page_graphics_with_cancel`. Cada selección informa del tipo `GraphicKind::Path` o `GraphicKind::Form`. La caja de un trazado incluye los puntos de control de las curvas. La de un formulario XObject usa su `BBox` y su matriz.
+
+`editor.transform_graphic(&seleccion, [12., 0.], [1., 1.], 15.)?` desplaza doce puntos hacia la derecha y gira quince grados en sentido horario alrededor del centro. `editor.remove_object(&seleccion)?` retira solo esa aparición. Las dos operaciones permiten deshacer y rehacer. El recurso compartido se conserva. Retirar una aparición no sirve para censurar información.
+
+Se excluyen recortes, secuencias marcadas, trazados interrumpidos por cambios de estado y formularios con estructura etiquetada o referencias externas. Los comandos internos de un formulario se mantienen unidos.
+
 ## Texto y anotaciones
 
 `replace_text(obj, "Revisado")` sustituye un fragmento horizontal independiente de tipo `Tj` o `TJ`. Mantiene la fuente, la matriz, el tamaño y el estado de pintura. Las fuentes latinas de base admiten un repertorio según su codificación. Con un mapa `ToUnicode` compatible, Centollo reutiliza únicamente caracteres cuya correspondencia con los códigos originales se ha comprobado en el fragmento. Esto incluye fuentes simples y CID con `Identity-H`. En Symbol y ZapfDingbats se pueden reutilizar los símbolos reconocidos del fragmento.
 
 `replace_text_block(objeto, texto, recurso, tamaño, interlineado)` usa una fuente de base latina que ya está en los recursos de la página. El identificador es el nombre local sin la barra. Acepta hasta 256 líneas separadas por LF y 4096 bytes en total. Si se añaden líneas, el siguiente operador de posición debe restaurar la matriz o terminar el bloque de texto. La operación conserva la pintura, restaura la fuente original y se deshace en un paso.
 
-Con `write`, `arabic` y `cjk` hay dos operaciones de recomposición.
+Con `write`, `arabic` y `cjk` hay tres operaciones de recomposición.
 
 - `editor.reflow_text(&objeto, texto, tamaño, ancho, interlineado)?` compone de nuevo cada línea. Usa HarfRust, el orden bidireccional del párrafo y los grupos de glifos para los cortes. Alinea a la derecha los párrafos de derecha a izquierda. Admite árabe con diacríticos, texto latino y los caracteres CJK disponibles en las fuentes incluidas.
 - `editor.reflow_vertical_text(&objeto, texto, tamaño, alto, separación)?` coloca caracteres CJK de arriba abajo. La primera columna empieza centrada en el origen del objeto. Las demás avanzan hacia la izquierda. Los glifos se guardan como texto seleccionable con `Identity-V` y un avance por celda igual al tamaño indicado. Admite letras y cifras ASCII en posición recta dentro de la columna. Cada cambio de fuente inicia otro fragmento seleccionable. Los cortes evitan separar espacios inseparables y dejar signos de cierre japoneses al principio de la columna. Si ninguna división válida cabe, la edición devuelve un error.
 
-Ambas devuelven el número de líneas o columnas. El origen, el color y la transformación se toman del fragmento seleccionado. Las medidas pertenecen al espacio de texto local. Se restauran la matriz de línea, la escala horizontal y la fuente de origen antes del siguiente fragmento. Los cambios se deshacen en un paso.
+- `editor.reflow_text_rotated(&objeto, texto, tamaño, ancho, interlineado, grados)?` añade un giro antihorario alrededor del origen local del texto. El giro no afecta al siguiente fragmento.
+
+Las tres devuelven el número de líneas o columnas. El origen, el color y la transformación se toman del fragmento seleccionado. Las medidas pertenecen al espacio de texto local. Se restauran la matriz de línea, la escala horizontal y la fuente de origen antes del siguiente fragmento. Los cambios se deshacen en un paso.
 
 El límite es de 16.384 bytes UTF-8, 16.384 glifos y 256 líneas o columnas. La recomposición busca cobertura en las familias incluidas y usa DejaVu Sans para símbolos compatibles. Incrusta subconjuntos TrueType con `subsetter` y conserva los mapas Unicode.
 

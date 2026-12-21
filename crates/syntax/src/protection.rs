@@ -187,3 +187,52 @@ impl Protection {
         Ok(plain.into())
     }
 }
+
+#[cfg(feature = "write")]
+impl Protection {
+    pub(super) fn output_reference(&self) -> Result<Id> {
+        let p = self.permissions();
+        if !(p.modify || p.fill_forms || p.annotate)
+            || !self.shared_file_filter
+            || !self.handler.encrypts_metadata()
+            || !matches!(self.handler.strings(), Method::Aes128 | Method::Aes256)
+            || self.handler.strings() != self.handler.streams()
+        {
+            return Err(Unsupported("protección no editable"));
+        }
+        self.dictionary
+            .ok_or(Unsupported("diccionario de cifrado directo"))
+    }
+    pub(super) fn protect_change(
+        &self,
+        id: Id,
+        value: &mut Value,
+        data: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.output_reference()? == id {
+            return Err(Unsupported("modificación de Encrypt"));
+        }
+        let ivs = pdf_crypt::Ivs::new();
+        super::protected_output::protect_value(&self.handler, &ivs, id, value)?;
+        let Some(data) = data else {
+            return Ok(None);
+        };
+        let Value::Dict(dict) = value else {
+            return Err(Invalid("flujo sin diccionario"));
+        };
+        // El escritor genera sus propios flujos. No aceptar una petición de
+        // filtro de cifrado distinta de la que autenticó el lector.
+        if dict
+            .opt("Filter")
+            .is_some_and(|v| !matches!(v.name().ok(), Some(b"FlateDecode" | b"DCTDecode")))
+        {
+            return Err(Unsupported("filtro de revisión protegida"));
+        }
+        let bytes = self
+            .handler
+            .encrypt_stream((id.0, id.1), data, None, &ivs)
+            .map_err(|_| Invalid("flujo protegido"))?;
+        dict.insert(b"Length".to_vec(), Value::Num(bytes.len() as f64));
+        Ok(Some(bytes))
+    }
+}

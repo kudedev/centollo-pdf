@@ -2869,3 +2869,94 @@ fn spot_tints_use_the_alternate_icc_before_rgb_conversion() {
         assert_eq!(direct.as_raw(), preview.as_raw());
     }
 }
+
+#[test]
+fn spot_samples_unpack_decode_and_pad_rows_without_rgb_conversion() {
+    let image = sample_image(
+        "/Width 2 /Height 2 /BitsPerComponent 2 /ColorSpace [/DeviceN [/Gold /Blue] /DeviceRGB 42 0 R] /Decode [0 1 1 0]",
+        &[0b0011_1100, 0b0101_1010],
+    );
+    for ink in ["Gold", "Blue"] {
+        let im = image.spot_plate(1, 16, ink.as_bytes()).unwrap();
+        assert_eq!(im[(2, 2)].0, [255; 3]);
+        assert_eq!(im[(13, 2)].0, [0; 3]);
+        assert_eq!(im[(2, 6)].0, if ink == "Gold" { [170; 3] } else { [85; 3] });
+    }
+    let dict =
+        "/Width 3 /Height 2 /BitsPerComponent 1 /ColorSpace [/Separation /Gold /DeviceGray 42 0 R]";
+    let image = sample_image(dict, &[0x80, 0x20]);
+    let im = image.spot_plate(1, 16, b"Gold").unwrap();
+    assert_eq!(im[(1, 1)].0, [0; 3]);
+    assert_eq!(im[(14, 6)].0, [0; 3]);
+    assert!(
+        sample_image(dict, &[0x80])
+            .spot_plate(1, 16, b"Gold")
+            .is_err()
+    );
+}
+#[test]
+fn spot_form_state_and_colored_patterns_preserve_knockout() {
+    let res = "/XObject << /F 5 0 R >> /ColorSpace << /G [/Separation /Gold /DeviceGray 7 0 R] >> /Pattern << /P 6 0 R >>";
+    let args = [
+        stream(
+            "/Subtype /Form /BBox [0 0 4 8] /Matrix [1 0 0 1 4 0] /Resources << /ColorSpace << /B [/Separation /Blue /DeviceGray 7 0 R] >> >>",
+            b"/B cs 1 scn 0 0 4 8 re f",
+        ),
+        stream(
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << /ColorSpace << /G [/Separation /Gold /DeviceGray 7 0 R] >> >>",
+            b"/G cs 1 scn 0 0 2 4 re f",
+        ),
+        b"<< /FunctionType 2 /Domain [0 1] /N 1 >>".to_vec(),
+    ];
+    let doc = resources(
+        res,
+        b"/G cs .5 scn 0 0 8 8 re f /F Do 1 scn 0 0 2 8 re f /Pattern cs /P scn 8 0 8 8 re f",
+        &args,
+    );
+    let gold = doc.spot_plate(1, 160, b"Gold").unwrap();
+    let blue = doc.spot_plate(1, 160, b"Blue").unwrap();
+    assert_eq!(gold[(10, 30)].0, [0; 3]);
+    assert_eq!(gold[(50, 30)].0, [255; 3]);
+    assert_eq!(blue[(50, 30)].0, [0; 3]);
+    for x in [90, 130] {
+        assert_eq!(gold[(x, 30)].0, [0; 3]);
+        assert_eq!(gold[(x + 20, 30)].0, [255; 3]);
+    }
+}
+#[cfg(feature = "fonts")]
+#[test]
+fn spot_text_color_and_overprint_use_glyph_coverage() {
+    let res = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ColorSpace << /S [/Separation /Ocean /DeviceGray 5 0 R] >> /ExtGState << /Ink << /op true >> >>";
+    let body = b"/S cs 1 scn BT /F 7 Tf 1 1 Td (Hi) Tj ET /Ink gs 1 0 0 rg 0 0 16 8 re f";
+    let doc = resources(
+        res,
+        body,
+        &[b"<< /FunctionType 2 /Domain [0 1] /N 1 >>".to_vec()],
+    );
+    let p = doc.spot_plate(1, 160, b"Ocean").unwrap();
+    assert!(p.as_raw().contains(&0));
+    assert_eq!(p[(148, 30)].0, [255; 3]);
+}
+
+#[test]
+fn gray_group_converts_marks_before_blending_and_restores_rgb() {
+    // Multiplicar rojo por verde en RGB daría negro. En gris se obtiene 0,30 × 0,59.
+    let doc = resources(
+        "/XObject << /F 5 0 R >>",
+        b"/F Do 0 0 1 rg 12 0 4 8 re f",
+        &[
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 12 8] /Group << /S /Transparency /I true /CS /DeviceGray >> /Resources << /ExtGState << /M << /BM /Multiply >> >> /XObject << /G 6 0 R >> >>",
+                b"1 0 0 rg 0 0 12 8 re f /M gs /G Do",
+            ),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 8 8] /Matrix [0 1 -1 0 12 0] /Group << /S /Transparency /I true /CS /DeviceRGB >> /Resources << >>",
+                b"0 1 0 rg 0 0 8 8 re f",
+            ),
+        ],
+    );
+    let im = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(im[(1, 3)].0, [77; 3]);
+    assert_eq!(im[(8, 3)].0, [45; 3]);
+    assert_eq!(im[(14, 3)].0, [0, 0, 255]);
+}

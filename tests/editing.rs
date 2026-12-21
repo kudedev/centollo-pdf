@@ -565,3 +565,128 @@ fn vertical_reflow_keeps_columns_selectable_from_right_to_left() {
         }
     }
 }
+
+#[cfg(feature = "cjk")]
+#[test]
+fn named_cmap_uses_original_codes_and_orientation_for_replacement() {
+    for family in ["UniGB", "UniCNS", "UniJIS", "UniKS"] {
+        for charset in ["UTF16", "UCS2"] {
+            for suffix in ["H", "V"] {
+                let d=Document::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 160 110] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /V 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("",b"BT /V 12 Tf 60 80 Td <67714EAC> Tj ET"),
+            format!("<< /BaseFont /SimSun /Subtype /Type0 /Encoding /{family}-{charset}-{suffix} /DescendantFonts [6 0 R] >>").into_bytes(),
+            b"<< /Subtype /CIDFontType2 /BaseFont /SimSun /DW 1000 >>".to_vec(),
+        ])).unwrap();
+                let objects = d.page_objects(1).unwrap();
+                let obj = &objects[0];
+                assert_eq!(obj.vertical_text(), suffix == "V");
+                let mut edit = d.edit().unwrap();
+                assert!(edit.replace_text(obj, "漢").is_err());
+                edit.replace_text(obj, "京東").unwrap();
+                for mode in MODES {
+                    let copy = Document::from_bytes(edit.to_bytes(mode).unwrap()).unwrap();
+                    assert_eq!(copy.text(1).unwrap().trim(), "京東");
+                    assert_eq!(
+                        copy.page_objects(1).unwrap()[0].vertical_text(),
+                        suffix == "V"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "arabic", feature = "cjk"))]
+#[test]
+fn rotated_recomposition_restores_the_original_baseline() {
+    let source = Document::from_bytes(pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 300 300] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream("", b"BT /F 10 Tf 100 100 Td (Old) Tj 0 -80 Td (Next) Tj ET"),
+        b"<< /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ]))
+    .unwrap();
+    let obj = &source.page_objects(1).unwrap()[0];
+    let last = source.text_page(1).unwrap().glyphs.last().unwrap().quad;
+    let mut e = source.edit().unwrap();
+    assert!(
+        e.reflow_text_rotated(obj, "ABC", 14., 120., 20., f64::NAN)
+            .is_err()
+    );
+    e.reflow_text_rotated(obj, "A東京", 14., 120., 20., 90.)
+        .unwrap();
+    let p = e.preview().unwrap().text_page(1).unwrap();
+    assert!(p.glyphs[0].quad[0][1] > p.glyphs[1].quad[0][1]);
+    assert_eq!(last, p.glyphs.last().unwrap().quad);
+    let mut e = source.edit().unwrap();
+    assert_eq!(
+        e.reflow_text_rotated(obj, "مَرْحَبًا ١٢٣\r\n東京", 11., 140., 18., -30.)
+            .unwrap(),
+        2
+    );
+    let copy = e.preview().unwrap();
+    assert_eq!(last, copy.text_page(1).unwrap().glyphs.last().unwrap().quad);
+    assert!(
+        e.reflow_text(obj, "123456789012345", 11., 25., 16.)
+            .unwrap()
+            > 1
+    );
+}
+
+#[test]
+fn graphic_edits_preserve_sibling_invocations_clips_and_following_state() {
+    use centollo_pdf::write::GraphicKind;
+    let input=pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Resources << /XObject << /F 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream("",b"q 1 0 0 1 10 0 cm /F Do Q q 1 0 0 1 90 0 cm /F Do Q 0 0 1 rg 20 30 m 40 30 l 40 50 l 20 50 l h f 110 30 20 20 re f q 0 0 10 10 re W n 0 0 100 100 re f /F Do Q /Artifact BMC 160 30 20 20 re f EMC 0 1 0 rg 60 60 m 70 60 80 70 90 80 c S"),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Matrix [2 0 0 1 0 90] /Resources << >>",b"1 0 0 rg 0 0 20 20 re f")
+    ]);
+    let doc = Document::from_bytes(input.clone()).unwrap();
+    assert!(matches!(
+        doc.page_graphics_with_cancel(1, || true),
+        Err(Error::Cancelled)
+    ));
+    let g = doc.page_graphics(1).unwrap();
+    assert_eq!(g.len(), 5);
+    assert_eq!(g[0].kind(), &GraphicKind::Form);
+    assert_eq!(g[0].bounds(), [10., 10., 50., 30.]);
+    assert_eq!(g[2].kind(), &GraphicKind::Path);
+    assert_eq!(g[2].bounds(), [20., 70., 40., 90.]);
+    let mut edit = doc.edit().unwrap();
+    let other = Document::from_bytes(input)
+        .unwrap()
+        .page_graphics(1)
+        .unwrap();
+    assert!(edit.remove_object(&other[0]).is_err());
+    edit.transform_graphic(&g[0], [40., 20.], [1., 1.], 90.)
+        .unwrap();
+    edit.transform_graphic(&g[2], [30., 0.], [1., 1.], 0.)
+        .unwrap();
+    edit.remove_object(&g[3]).unwrap();
+    assert!(edit.transform_graphic(&g[3], [0.; 2], [1.; 2], 0.).is_err());
+    assert!(edit.undo() && edit.redo());
+    for mode in MODES {
+        let copy = Document::from_bytes(edit.to_bytes(mode).unwrap()).unwrap();
+        let im = copy.renderer().render(1, 200).unwrap();
+        for (x, y, color) in [
+            (20, 20, WHITE),
+            (70, 55, RED),
+            (105, 20, RED),
+            (25, 80, WHITE),
+            (55, 80, BLUE),
+            (115, 80, WHITE),
+            (165, 80, BLUE),
+            (5, 115, BLUE),
+        ] {
+            assert_eq!(im[(x, y)].0, color, "({x},{y})");
+        }
+        assert_eq!(copy.page_graphics(1).unwrap().len(), 4);
+    }
+}

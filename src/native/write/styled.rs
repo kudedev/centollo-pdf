@@ -56,7 +56,7 @@ impl Editor {
         self.record_form(page, annotation, after)
     }
 
-    /// Texto latino de una sola línea en un campo con el indicador RichText.
+    /// Texto latino con estilos. Los saltos explícitos requieren MultiLine.
     pub fn set_rich_text(
         &mut self,
         page: usize,
@@ -72,13 +72,30 @@ impl Editor {
         {
             return Err(Error::Limit("tramos de texto enriquecido"));
         }
+        let mut runs = runs.to_vec();
+        // CRLF puede caer entre dos tramos de estilo.
+        let mut cr = false;
+        for run in &mut runs {
+            if run.text.is_empty() {
+                continue;
+            }
+            if cr && run.text.starts_with('\n') {
+                run.text.remove(0);
+            }
+            cr = run.text.ends_with('\r');
+            run.text = run.text.replace("\r\n", "\n").replace('\r', "\n");
+        }
         let value: String = runs.iter().map(|r| r.text.as_str()).collect();
-        if !value.chars().all(printable) {
+        if value.split('\n').count() > 64 {
+            return Err(Error::Limit("líneas de texto enriquecido"));
+        }
+        if !value.chars().all(|c| printable(c) || c == '\n') {
             return Err(Error::Unsupported("texto enriquecido latino"));
         }
         let after = self.view.change_widget(page, annotation, |w, widget| {
             if w.field.kind != FieldKind::Text
                 || w.field.password
+                || (!w.field.multiline && value.contains('\n'))
                 || w.flags & (1 << 25) == 0
                 || w.flags & ((1 << 20) | (1 << 24)) != 0
                 || self.view.access().is_some_and(|a| !a.copy)
@@ -91,7 +108,7 @@ impl Editor {
             Ok(Edit::Rich {
                 widget,
                 value,
-                runs: runs.to_vec(),
+                runs,
             })
         })?;
         self.record_form(page, annotation, after)
@@ -104,7 +121,8 @@ pub(super) fn xhtml(runs: &[RichRun]) -> String {
             .text
             .replace('&', "&amp;")
             .replace('<', "&lt;")
-            .replace('>', "&gt;");
+            .replace('>', "&gt;")
+            .replace('\n', "<br/>");
         let [red, g, b] = r.color;
         let weight = if r.bold { "bold" } else { "normal" };
         let style = if r.italic { "italic" } else { "normal" };
@@ -115,6 +133,31 @@ pub(super) fn xhtml(runs: &[RichRun]) -> String {
     body += "</p></body>";
     body
 }
+// Partir por palabras sin perder los límites de los tramos. La coordenada
+// horizontal se conserva entre cambios de fuente dentro de la misma línea.
+fn rows(runs: &[RichRun], columns: usize) -> Vec<Vec<(usize, u8)>> {
+    let mut result = Vec::new();
+    let mut row: Vec<(usize, u8)> = Vec::new();
+    for (i, r) in runs.iter().enumerate() {
+        for c in r.text.chars() {
+            if c == '\n' {
+                result.push(std::mem::take(&mut row));
+                continue;
+            }
+            if row.len() == columns {
+                let split = row
+                    .iter()
+                    .rposition(|(_, b)| *b == b' ')
+                    .map_or(columns, |i| i + 1);
+                let rest = row.split_off(split);
+                result.push(std::mem::replace(&mut row, rest));
+            }
+            row.push((i, c as u8));
+        }
+    }
+    result.push(row);
+    result
+}
 impl Revision<'_> {
     pub(super) fn rich_label(
         &mut self,
@@ -122,48 +165,73 @@ impl Revision<'_> {
         h: f64,
         rotation: i32,
         runs: &[RichRun],
+        multiline: bool,
     ) -> Result<Id> {
         let mut fonts = Dict::new();
-        let size = (h * 0.62).min(
-            w * 0.9
-                / runs
-                    .iter()
-                    .map(|r| r.text.chars().count())
-                    .sum::<usize>()
-                    .max(1) as f64,
-        );
-        let mut ops = format!(
-            "q 0 0 {w} {h} re W n BT {} {} Td\n",
-            w * 0.05,
-            h * 0.5 - size * 0.34
-        )
-        .into_bytes();
-        for r in runs {
-            let i = usize::from(r.bold) + 2 * usize::from(r.italic);
-            let font = [
-                "Helvetica",
-                "Helvetica-Bold",
-                "Helvetica-Oblique",
-                "Helvetica-BoldOblique",
-            ][i];
-            let key = format!("R{i}");
-            // Algunos lectores de apariencias identifican las fuentes por
-            // referencia. Compartir un recurso por estilo dentro del campo.
-            if fonts.opt(&key).is_none() {
-                let id = if i == 0 {
-                    self.font()?
+        let count = runs
+            .iter()
+            .map(|r| r.text.chars().count())
+            .sum::<usize>()
+            .max(1);
+        let mut size = (h * 0.62).min(w * 0.9 / count as f64);
+        let mut lines = rows(runs, count);
+        if multiline {
+            // Una eme por carácter cubre incluso Helvetica Bold. Acotar la
+            // búsqueda para que el coste no dependa de la escala del PDF.
+            let (mut lo, mut hi) = (0., (h * 0.8).min(12.));
+            for _ in 0..14 {
+                let trial = (lo + hi) * 0.5;
+                let columns = (w * 0.90 / trial) as usize;
+                if columns == 0 {
+                    hi = trial;
+                    continue;
+                }
+                let candidate = rows(runs, columns);
+                if trial * 1.2 * candidate.len() as f64 <= h * 0.92 {
+                    lo = trial;
+                    lines = candidate;
                 } else {
-                    self.base_font(font)?
-                };
-                put(&mut fonts, &key, Value::Ref(id));
+                    hi = trial;
+                }
             }
-            let [red, g, b] = r.color.map(|v| v as f64 / 255.);
-            write!(&mut ops, "/{key} {size} Tf {red} {g} {b} rg ")?;
-            encode::value(
-                &mut ops,
-                &Value::Bytes(r.text.chars().map(|c| c as u8).collect()),
-            )?;
-            writeln!(&mut ops, " Tj")?;
+            size = lo;
+        }
+        if size < 0.01 {
+            return Err(Error::Size);
+        }
+        let mut ops = format!("q 0 0 {w} {h} re W n BT\n").into_bytes();
+        for (line, row) in lines.iter().enumerate() {
+            let y = if multiline {
+                h * 0.96 - size * (0.9 + line as f64 * 1.2)
+            } else {
+                h * 0.5 - size * 0.34
+            };
+            writeln!(&mut ops, "1 0 0 1 {} {y} Tm", w * 0.05)?;
+            for slice in row.chunk_by(|a, b| a.0 == b.0) {
+                let r = &runs[slice[0].0];
+                let i = usize::from(r.bold) + 2 * usize::from(r.italic);
+                let font = [
+                    "Helvetica",
+                    "Helvetica-Bold",
+                    "Helvetica-Oblique",
+                    "Helvetica-BoldOblique",
+                ][i];
+                let key = format!("R{i}");
+                // Algunos lectores de apariencias identifican las fuentes por
+                // referencia. Compartir un recurso por estilo dentro del campo.
+                if fonts.opt(&key).is_none() {
+                    let id = if i == 0 {
+                        self.font()?
+                    } else {
+                        self.base_font(font)?
+                    };
+                    put(&mut fonts, &key, Value::Ref(id));
+                }
+                let [red, g, b] = r.color.map(|v| v as f64 / 255.);
+                write!(&mut ops, "/{key} {size} Tf {red} {g} {b} rg ")?;
+                encode::value(&mut ops, &Value::Bytes(slice.iter().map(|v| v.1).collect()))?;
+                writeln!(&mut ops, " Tj")?;
+            }
         }
         ops.extend_from_slice(b"ET Q\n");
         self.add(

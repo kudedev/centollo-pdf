@@ -82,39 +82,41 @@ impl ProtectedOutput {
         self.dictionary
     }
     pub fn protect(&self, id: Id, value: &mut Value) -> Result<()> {
-        match value {
-            Value::Bytes(b) => {
-                *b = self
-                    .handler
-                    .encrypt_string((id.0, id.1), b, &self.ivs)
-                    .map_err(|_| FAILED)?
-            }
-            Value::Array(values) => {
-                for v in values {
-                    self.protect(id, v)?;
-                }
-            }
-            Value::Dict(d) => {
-                if matches!(
-                    d.opt("Type").and_then(|v| v.name().ok()),
-                    Some(b"Sig" | b"DocTimeStamp" | b"XRef" | b"ObjStm")
-                ) || d.opt("ByteRange").is_some()
-                {
-                    return Err(Error::Unsupported(
-                        "objeto firmado o estructural en copia protegida",
-                    ));
-                }
-                for v in d.values_mut() {
-                    self.protect(id, v)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+        protect_value(&self.handler, &self.ivs, id, value)
     }
     pub fn stream(&self, id: Id, data: &[u8]) -> Result<Vec<u8>> {
         self.handler
             .encrypt_stream((id.0, id.1), data, None, &self.ivs)
             .map_err(|_| FAILED)
     }
+}
+pub(super) fn protect_value(handler: &Handler, ivs: &Ivs, id: Id, value: &mut Value) -> Result<()> {
+    match value {
+        Value::Bytes(b) => {
+            *b = handler
+                .encrypt_string((id.0, id.1), b, ivs)
+                .map_err(|_| FAILED)?
+        }
+        Value::Array(values) => {
+            for v in values {
+                protect_value(handler, ivs, id, v)?;
+            }
+        }
+        Value::Dict(d) => {
+            if matches!(
+                d.opt("Type").and_then(|v| v.name().ok()),
+                Some(b"Sig" | b"DocTimeStamp" | b"XRef" | b"ObjStm")
+            ) || d.opt("ByteRange").is_some()
+            {
+                return Err(Error::Unsupported(
+                    "objeto firmado o estructural en copia protegida",
+                ));
+            }
+            for v in d.values_mut() {
+                protect_value(handler, ivs, id, v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

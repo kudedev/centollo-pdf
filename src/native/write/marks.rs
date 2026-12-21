@@ -85,7 +85,7 @@ impl Image {
 
 pub(super) enum Mark {
     Existing(usize, annotations::ChangeAnnotation),
-    Object(PageObject, objects::Action),
+    Object(Arc<objects::Site>, objects::Action),
     Annotation(Rect, Annotation, Style),
     Image(Rect, Image, f64),
     Ocr(Vec<OcrWord>),

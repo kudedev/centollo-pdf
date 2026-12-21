@@ -9,6 +9,10 @@ pub(super) fn check_form(doc: &Document, synchronized_xfa: bool) -> Result<usize
     if doc.access().is_some() {
         return Err(Error::Unsupported("escritura de PDF cifrado"));
     }
+    check_structure(doc, synchronized_xfa)
+}
+
+pub(super) fn check_structure(doc: &Document, synchronized_xfa: bool) -> Result<usize> {
     if doc.0.repaired || doc.0.index.revision().repaired {
         return Err(Error::Unsupported("escritura tras reparación"));
     }
@@ -213,10 +217,20 @@ impl<'a> Revision<'a> {
             if cancel() {
                 return Err(Error::Cancelled);
             }
-            let obj = reopened.object(id)?;
-            if obj.value != pending.value
-                || obj.stream.map(|r| &reopened.0.bytes[r]) != self.raw(id)
+            let mut obj = reopened.object(id)?;
+            let data = if obj.stream.is_some() {
+                Some(reopened.stream(id, &obj, "flujo de salida")?)
+            } else {
+                None
+            };
+            if reopened.access().is_some()
+                && let Some(bytes) = &data
+                && let Value::Dict(d) = &mut obj.value
             {
+                // Length en disco incluye el relleno del flujo cifrado.
+                put(d, "Length", number(bytes.len()));
+            }
+            if obj.value != pending.value || data.as_deref() != self.raw(id) {
                 return Err(Error::Pdf("objeto distinto tras guardar"));
             }
         }

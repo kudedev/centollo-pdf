@@ -167,3 +167,38 @@ fn flowed_template_paginates_repeated_bindings_without_executing_logic() {
         );
     }
 }
+
+#[cfg(feature = "fonts")]
+#[test]
+fn absolute_rectangles_bind_indexed_records_and_reject_loss() {
+    let source = r#"<template><subform layout="position" name="form">
+      <field name="Right" x="260pt" y="12mm" w="250pt" h="22pt"><bind ref="$.row[1].item"/></field>
+      <field name="Left" x="0" y="12mm" w="250pt" h="22pt"><bind ref="$record.form[0].row[0].item"/></field>
+    </subform></template>"#;
+    let make = |t: &str| {
+        let data = packet("<row><item>Ana</item></row><row><item>Luis</item></row>");
+        form(
+            format!(r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">{t}{data}</xdp:xdp>"#)
+                .as_bytes(),
+            false,
+            "",
+            "",
+            "",
+        )
+    };
+    let copy = Document::from_bytes(make(source).xfa_flow_copy().unwrap()).unwrap();
+    let t = copy.text_page(1).unwrap();
+    let origin = |s: &str| t.selection(t.find(s)[0].clone()).next().unwrap().quad[0];
+    assert!((origin("Luis")[0] - origin("Ana")[0] - 260.).abs() < 0.1);
+    assert!((origin("Luis")[1] - origin("Ana")[1]).abs() < 0.1);
+    for bad in [
+        source.replace("row[1]", "row[2]"),
+        source.replace("row[1]", "row[*]"),
+        source.replace("260pt", "10pt"),
+        source.replace("12mm", "801pt"),
+        source.replace("260pt", "500pt"),
+        source.replace("row[1]", "row[-1]"),
+    ] {
+        assert!(!make(&bad).xfa_flow_supported());
+    }
+}

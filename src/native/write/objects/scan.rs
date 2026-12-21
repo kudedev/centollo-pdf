@@ -137,6 +137,7 @@ pub(super) fn objects(
     page: &Page,
     bytes: &[u8],
     cancel: &dyn Fn() -> bool,
+    mut graphics: Option<&mut Vec<GraphicObject>>,
 ) -> Result<Vec<PageObject>> {
     let source = Arc::downgrade(&doc.0);
     let mut out = Vec::new();
@@ -149,6 +150,8 @@ pub(super) fn objects(
     let mut stack = Vec::new();
     let mut crop: Option<Crop> = None;
     let mut path = false;
+    let mut contour: Option<Contour> = None;
+    let mut in_text = false;
     let mut marked = 0usize;
     let mut operations = 0u64;
     let mut start = 0;
@@ -187,7 +190,10 @@ pub(super) fn objects(
             return Err(Error::Cancelled);
         }
         operations += 1;
-        if operations > doc.0.options.operations || out.len() >= 65536 {
+        if operations > doc.0.options.operations
+            || out.len() >= 65536
+            || graphics.as_ref().is_some_and(|g| g.len() >= 65536)
+        {
             return Err(Error::Limit("objetos de página"));
         }
         if let Some(group) = crop.as_mut() {
@@ -199,6 +205,66 @@ pub(super) fn objects(
             None
         };
         let range = start..cur.pos;
+        if let Some(items) = graphics.as_mut() {
+            if op == b"BT" {
+                in_text = true;
+            }
+            if op == b"ET" {
+                in_text = false;
+            }
+            let eligible = !in_text && !state.clipped && marked == 0;
+            let mut selected = None;
+            match op {
+                b"re" | b"m" | b"l" | b"c" | b"v" | b"y" => {
+                    if !path && eligible && matches!(op, b"re" | b"m") {
+                        contour = Some(Contour::new(start));
+                    }
+                    if let Some(p) = &mut contour {
+                        p.extend(op, &args)?;
+                    }
+                }
+                b"h" if args.is_empty() => {}
+                b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*"
+                    if eligible && args.is_empty() =>
+                {
+                    if let Some(p) = contour.take() {
+                        selected = Some((GraphicKind::Path, p.start, p.matrix()));
+                    }
+                }
+                b"Do" if eligible && !path => {
+                    let [Value::Name(key)] = args.as_slice() else {
+                        return Err(Error::Pdf("nombre de objeto"));
+                    };
+                    let objects = xobjects.as_ref().ok_or(Error::Pdf("XObject"))?.dict()?;
+                    if let Some(m) = form(doc, objects, key)? {
+                        selected = Some((GraphicKind::Form, start, m));
+                    }
+                }
+                _ => contour = None,
+            }
+            if let Some((kind, from, local)) = selected {
+                let map = state.matrix.concat(local);
+                let paint = from..cur.pos;
+                if map.inverse().is_some()
+                    && map.0.iter().all(|v| v.is_finite() && v.abs() <= 1.1e9)
+                {
+                    items.push(PageObject(
+                        Arc::new(Site {
+                            source: source.clone(),
+                            page: n,
+                            map,
+                            range: paint.clone(),
+                            target: Target::Paint {
+                                resource: None,
+                                basis: state.matrix,
+                                paint,
+                            },
+                        }),
+                        kind,
+                    ));
+                }
+            }
+        }
         #[cfg(feature = "fonts")]
         if matches!(op, b"ET" | b"Td" | b"TD" | b"Tm" | b"T*" | b"'" | b"\"") {
             if let Some(mut item) = pending.take() {
@@ -244,7 +310,7 @@ pub(super) fn objects(
             b"W" | b"W*" => state.clipped = true,
             b"BDC" | b"BMC" => marked += 1,
             b"EMC" => marked = marked.checked_sub(1).ok_or(Error::Pdf("EMC sin grupo"))?,
-            b"Do" | b"BI" if marked == 0 && !path => {
+            b"Do" | b"BI" if marked == 0 && !path && graphics.is_none() => {
                 let info = if op == b"BI" {
                     inline.as_ref()
                 } else {
@@ -258,16 +324,16 @@ pub(super) fn objects(
                     cache[key].as_ref()
                 };
                 if let Some(info) = info {
+                    let kind = ObjectKind::Image {
+                        width: info.width,
+                        height: info.height,
+                    };
                     let mut site = Site {
                         source: source.clone(),
                         page: n,
-                        kind: ObjectKind::Image {
-                            width: info.width,
-                            height: info.height,
-                        },
                         map: state.matrix,
                         range: range.clone(),
-                        target: Target::Image {
+                        target: Target::Paint {
                             resource: info.id,
                             basis: state.matrix,
                             paint: range.clone(),
@@ -283,7 +349,7 @@ pub(super) fn objects(
                         {
                             site.range = group.start..cur.pos + look.pos;
                             site.map = map;
-                            site.target = Target::Image {
+                            site.target = Target::Paint {
                                 resource: info.id,
                                 basis: group.basis,
                                 paint: range,
@@ -292,7 +358,7 @@ pub(super) fn objects(
                         }
                     }
                     if safe && site.map.inverse().is_some() && state.matrix.inverse().is_some() {
-                        out.push(PageObject(Arc::new(site)));
+                        out.push(PageObject(Arc::new(site), kind));
                     }
                 }
             }
@@ -300,33 +366,41 @@ pub(super) fn objects(
             _ => {
                 let candidate = lines.step(&mut state.text, op, &args)?;
                 if candidate
+                    && graphics.is_none()
                     && marked == 0
                     && !state.clipped
                     && let Some((kind, map, encoding)) =
                         lines.describe(doc, page, &mut fonts, &state.text, state.matrix, &args)?
                 {
-                    pending = Some(PageObject(Arc::new(Site {
-                        source: source.clone(),
-                        page: n,
+                    pending = Some(PageObject(
+                        Arc::new(Site {
+                            source: source.clone(),
+                            page: n,
+                            map,
+                            range,
+                            target: Target::Text {
+                                #[cfg(all(feature = "arabic", feature = "cjk"))]
+                                size: match &kind {
+                                    ObjectKind::Text { size, .. } => *size,
+                                    _ => return Err(Error::Pdf("tipo de texto")),
+                                },
+                                encoding,
+                                key: state
+                                    .text
+                                    .font
+                                    .clone()
+                                    .ok_or(Error::Pdf("recurso de texto"))?,
+                                can_wrap: false,
+                                #[cfg(all(feature = "arabic", feature = "cjk"))]
+                                line: lines.line,
+                                #[cfg(all(feature = "arabic", feature = "cjk"))]
+                                horizontal: state.text.horizontal(),
+                                #[cfg(all(feature = "arabic", feature = "cjk"))]
+                                spacing: state.text.spacing(),
+                            },
+                        }),
                         kind,
-                        map,
-                        range,
-                        target: Target::Text {
-                            encoding,
-                            key: state
-                                .text
-                                .font
-                                .clone()
-                                .ok_or(Error::Pdf("recurso de texto"))?,
-                            can_wrap: false,
-                            #[cfg(all(feature = "arabic", feature = "cjk"))]
-                            line: lines.line,
-                            #[cfg(all(feature = "arabic", feature = "cjk"))]
-                            horizontal: state.text.horizontal(),
-                            #[cfg(all(feature = "arabic", feature = "cjk"))]
-                            spacing: state.text.spacing(),
-                        },
-                    })));
+                    ));
                 }
                 if op == b"ET" && state.text.clips() {
                     state.clipped = true;
@@ -345,9 +419,96 @@ pub(super) fn objects(
     if !args.is_empty() || !stack.is_empty() || marked != 0 {
         return Err(Error::Pdf("contenido incompleto"));
     }
-    out.retain(|obj| {
-        let [left, top, right, bottom] = obj.bounds();
-        right > 0. && bottom > 0. && left < page.size[0] && top < page.size[1]
-    });
+    if let Some(items) = graphics {
+        items.retain(|obj| visible(obj.bounds(), page));
+    }
+    out.retain(|obj| visible(obj.bounds(), page));
     Ok(out)
+}
+
+fn visible(bounds: [f64; 4], page: &Page) -> bool {
+    let [left, top, right, bottom] = bounds;
+    right > 0. && bottom > 0. && left < page.size[0] && top < page.size[1]
+}
+
+/// Los puntos de control acotan las curvas sin discretizarlas. El trazado
+/// solo puede moverse si todos sus comandos usan la misma transformación.
+struct Contour {
+    start: usize,
+    min: [f64; 2],
+    max: [f64; 2],
+}
+impl Contour {
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            min: [f64::INFINITY; 2],
+            max: [f64::NEG_INFINITY; 2],
+        }
+    }
+    fn point(&mut self, p: [f64; 2]) {
+        for (i, v) in p.into_iter().enumerate() {
+            self.min[i] = self.min[i].min(v);
+            self.max[i] = self.max[i].max(v);
+        }
+    }
+    fn extend(&mut self, op: &[u8], args: &[Value]) -> Result<()> {
+        if op == b"re" {
+            let [x, y, w, h] = numbers(args)?;
+            self.point([x, y]);
+            self.point([x + w, y + h]);
+        } else {
+            let n = match op {
+                b"c" => 6,
+                b"v" | b"y" => 4,
+                _ => 2,
+            };
+            if args.len() != n {
+                return Err(Error::Pdf("segmento de trazado"));
+            }
+            for pair in args.as_chunks::<2>().0 {
+                self.point(numbers(pair)?);
+            }
+        }
+        Ok(())
+    }
+    fn matrix(self) -> Matrix {
+        // Mantener el centro y un área seleccionable para líneas horizontales o verticales.
+        let axis = |min: f64, max: f64| {
+            if min == max {
+                (min - 0.5, 1.)
+            } else {
+                (min, max - min)
+            }
+        };
+        let (x, w) = axis(self.min[0], self.max[0]);
+        let (y, h) = axis(self.min[1], self.max[1]);
+        Matrix([w, 0., 0., h, x, y])
+    }
+}
+fn form(doc: &Document, objects: &Dict, key: &[u8]) -> Result<Option<Matrix>> {
+    let id = objects
+        .get(key)
+        .ok_or(Error::Pdf("XObject ausente"))?
+        .id()?;
+    let object = doc.object(id)?;
+    let d = object.value.dict()?;
+    if d.req("Subtype")?.name()? != b"Form"
+        || object.stream.is_none()
+        || ["OC", "StructParent", "StructParents", "Ref"]
+            .iter()
+            .any(|k| d.opt(k).is_some())
+        || !doc.object_visible(d)?
+    {
+        return Ok(None);
+    }
+    let [x, y, a, b] = doc.resolve(d.req("BBox")?)?.numbers()?;
+    if x >= a || y >= b {
+        return Ok(None);
+    }
+    let matrix = match d.opt("Matrix") {
+        Some(v) => Matrix(doc.resolve(v)?.numbers()?),
+        None => Matrix::default(),
+    };
+    Ok(Some(matrix.concat(Matrix([a - x, 0., 0., b - y, x, y]))))
 }

@@ -18,7 +18,7 @@ pub(super) struct Plate {
 }
 
 impl Document {
-    /// Separa una tinta directa de los trazos y rellenos de la página.
+    /// Separa una tinta directa en vectores, texto, imágenes y formas compatibles.
     /// El nombre se indica en bytes PDF sin la barra. Negro representa
     /// cobertura total. Se rechazan contenidos que requieren otra separación.
     pub fn spot_plate(&self, page: usize, side: u32, ink: &[u8]) -> Result<RgbImage> {
@@ -83,6 +83,20 @@ impl Document {
     }
 }
 impl Plate {
+    // Cada formulario y celda tiene su propia pila q/Q. Solo el indicador
+    // de presencia de la tinta puede volver al contexto padre.
+    pub(super) fn child(&self) -> Box<Self> {
+        Box::new(Self {
+            name: self.name.clone(),
+            inks: self.inks,
+            stack: Vec::new(),
+            found: false,
+        })
+    }
+    pub(super) fn include(&mut self, child: &Self) {
+        self.found |= child.found;
+    }
+
     pub fn omit(&self, stroke: bool) -> bool {
         let ink = self.inks[usize::from(stroke)];
         ink.invisible || (ink.index.is_none() && ink.overprint)
@@ -94,6 +108,15 @@ impl Plate {
         }
         let cs = doc.resolve(res.req("ColorSpace")?)?;
         let val = doc.resolve(cs.dict()?.get(key).ok_or(Error::Pdf("espacio de tinta"))?)?;
+        self.channel(doc, &val)
+    }
+    fn channel(&mut self, doc: &Document, val: &Value) -> Result<Channel> {
+        if matches!(
+            val.name().ok(),
+            Some(b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK")
+        ) {
+            return Ok(Channel::default());
+        }
         let items = val.array()?;
         let [kind, names, _, _, ..] = items else {
             return Err(Error::Unsupported("espacio de plancha"));
@@ -146,6 +169,17 @@ impl Plate {
                 return Ok(false);
             }
             b"cs" | b"CS" | b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" => {
+                if i == 0 {
+                    state.pattern = None;
+                }
+                if op == b"cs" && only(a)?.name()? == b"Pattern" {
+                    self.inks[0] = Channel {
+                        overprint: self.inks[0].overprint,
+                        ..Default::default()
+                    };
+                    state.fill_space = None;
+                    return Ok(true);
+                }
                 let mut ch = if matches!(op, b"cs" | b"CS") {
                     self.select(doc, res, only(a)?.name()?)?
                 } else {
@@ -160,6 +194,12 @@ impl Plate {
                 self.inks[i] = ch;
             }
             b"sc" | b"SC" | b"scn" | b"SCN" => {
+                if op == b"scn" && matches!(a, [Value::Name(_)]) {
+                    return Ok(false);
+                }
+                if i == 0 {
+                    state.pattern = None;
+                }
                 let ch = self.inks[i];
                 if ch.count != 0 && a.len() != ch.count {
                     return Err(Error::Pdf("componentes de tinta"));
@@ -199,9 +239,118 @@ impl Plate {
                     }
                 }
             }
-            b"Do" | b"sh" | b"BT" => return Err(Error::Unsupported("plancha solo de trazados")),
+            b"sh" => return Err(Error::Unsupported("sombreado en plancha")),
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+impl Draw<'_> {
+    /// Proyecta el canal requerido antes de la conversión a RGB, que
+    /// perdería la separación. Conserva la máscara y el remuestreo habituales.
+    pub(super) fn plate_image(
+        &mut self,
+        d: &Dict,
+        raw: images::Input<'_>,
+        res: &Dict,
+    ) -> Result<()> {
+        let plate = self.plate.as_mut().expect("plancha activa");
+        let matrix = self.state.matrix;
+        if d.opt("ImageMask") == Some(&Value::Bool(true)) {
+            if plate.omit(false) {
+                return Ok(());
+            }
+            return images::draw(
+                self.doc,
+                self.canvas,
+                d,
+                raw,
+                (matrix, self.state.fill),
+                self.cancelled,
+                (self.stats, &mut self.images),
+            );
+        }
+        let space = self.doc.resolve(d.req("ColorSpace")?)?;
+        let ch = if let Ok(name) = space.name() {
+            plate.select(self.doc, res, name)?
+        } else {
+            plate.channel(self.doc, &space)?
+        };
+        if ch.invisible || (ch.index.is_none() && plate.inks[0].overprint) {
+            return Ok(());
+        }
+        if d.opt("Mask").is_some_and(|v| !matches!(v, Value::Ref(_))) {
+            return Err(Error::Unsupported("máscara cromática en plancha"));
+        }
+        let w = self.doc.resolve(d.req("Width")?)?.uint()?;
+        let h = self.doc.resolve(d.req("Height")?)?.uint()?;
+        let limit = self.doc.0.options.surface_bytes;
+        let pixels = w
+            .checked_mul(h)
+            .filter(|n| *n > 0 && *n <= limit / 5 && w.max(h) <= 262144)
+            .ok_or(Error::Limit("imagen de plancha"))?;
+        let mut gray = vec![255u8; pixels];
+        if let Some(index) = ch.index {
+            let bits = self.doc.resolve(d.req("BitsPerComponent")?)?.uint()?;
+            if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+                return Err(Error::Unsupported("profundidad de plancha"));
+            }
+            let [lo, hi] = if let Some(v) = d.opt("Decode") {
+                let values = self.doc.resolve(v)?;
+                let a = values.array()?;
+                if a.len() != 2 * ch.count {
+                    return Err(Error::Pdf("Decode de plancha"));
+                }
+                [a[index * 2].number()?, a[index * 2 + 1].number()?]
+            } else {
+                [0., 1.]
+            };
+            let stride = (w * bits * ch.count).div_ceil(8);
+            let len = stride
+                .checked_mul(h)
+                .filter(|n| *n <= limit - pixels)
+                .ok_or(Error::Limit("imagen de plancha"))?;
+            let data = match raw {
+                images::Input::Object(id, range) => {
+                    self.doc
+                        .0
+                        .index
+                        .stream_data(&self.doc.0.bytes, id, d, range, limit)?
+                }
+                images::Input::Inline(bytes) => std::borrow::Cow::Borrowed(bytes),
+            };
+            let bytes = filters::decode(d, &data, len.saturating_add(h).min(limit - pixels))?;
+            if bytes.len() != len {
+                return Err(Error::Pdf("longitud de plancha"));
+            }
+            let max = (1u32 << bits) - 1;
+            for (row, target) in bytes.chunks_exact(stride).zip(gray.chunks_exact_mut(w)) {
+                for (x, p) in target.iter_mut().enumerate() {
+                    let bit = (x * ch.count + index) * bits;
+                    let v = if bits == 16 {
+                        u16::from_be_bytes([row[bit / 8], row[bit / 8 + 1]]) as u32
+                    } else {
+                        (row[bit / 8] >> (8 - bits - bit % 8)) as u32 & max
+                    };
+                    *p = 255 - channel(lo + (hi - lo) * v as f64 / max as f64).round() as u8;
+                }
+            }
+        }
+        let mut desc = d.clone();
+        for key in ["Filter", "DecodeParms", "Decode", "Length"] {
+            desc.remove(key.as_bytes());
+        }
+        desc.insert(b"BitsPerComponent".to_vec(), Value::Num(8.));
+        desc.insert(b"ColorSpace".to_vec(), Value::Name(b"DeviceGray".to_vec()));
+        images::draw(
+            self.doc,
+            self.canvas,
+            &desc,
+            images::Input::Inline(&gray),
+            (matrix, self.state.fill),
+            self.cancelled,
+            (self.stats, &mut self.images),
+        )
     }
 }

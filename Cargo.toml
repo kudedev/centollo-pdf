@@ -54,6 +54,11 @@ name = "advanced"
 required-features = ["write", "fonts","flate"]
 
 [[example]]
+name = "revision_probe"
+path = "checks/revision_probe.rs"
+required-features = ["write", "fonts", "passwords", "flate"]
+
+[[example]]
 name = "platform_probe"
 path = "checks/platform_probe.rs"
 required-features = ["arena", "write", "arabic", "cjk", "icc", "jpeg", "jpeg2000"]

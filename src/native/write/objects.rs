@@ -27,13 +27,23 @@ pub enum ObjectKind {
 
 /// Selección estable sobre el documento original, válida entre deshacer y rehacer.
 #[derive(Clone, Debug)]
-pub struct PageObject(Arc<Site>);
+pub struct PageObject<K = ObjectKind>(Arc<Site>, K);
+
+/// Gráficos editables sin modificar los recursos que comparten.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GraphicKind {
+    /// Trazado continuo delimitado por sus vértices y puntos de control.
+    Path,
+    /// Una invocación Do de un XObject Form, con su matriz y su BBox.
+    Form,
+}
+
+pub type GraphicObject = PageObject<GraphicKind>;
 
 #[derive(Debug)]
-struct Site {
+pub(in crate::native::write) struct Site {
     source: Weak<Inner>,
     page: usize,
-    kind: ObjectKind,
     // map transforma la caja unidad en el cuadrilátero visible.
     map: Matrix,
     range: Range<usize>,
@@ -41,7 +51,7 @@ struct Site {
 }
 #[derive(Debug)]
 enum Target {
-    Image {
+    Paint {
         resource: Option<Id>,
         // Incluye el recorte si pertenece exclusivamente a la imagen.
         basis: Matrix,
@@ -53,6 +63,8 @@ enum Target {
         key: Vec<u8>,
         can_wrap: bool,
         #[cfg(all(feature = "arabic", feature = "cjk"))]
+        size: f64,
+        #[cfg(all(feature = "arabic", feature = "cjk"))]
         line: Matrix,
         #[cfg(all(feature = "arabic", feature = "cjk"))]
         horizontal: f64,
@@ -62,7 +74,7 @@ enum Target {
 }
 
 impl PageObject {
-    /// Indica si el objeto de origen utiliza escritura vertical Identity-V.
+    /// Indica si el objeto de origen utiliza escritura vertical Identity-V o un CMap CJK compatible.
     #[cfg(feature = "fonts")]
     pub fn vertical_text(&self) -> bool {
         matches!(
@@ -73,11 +85,13 @@ impl PageObject {
             }
         )
     }
+}
+impl<K> PageObject<K> {
     pub fn page(&self) -> usize {
         self.0.page
     }
-    pub fn kind(&self) -> &ObjectKind {
-        &self.0.kind
+    pub fn kind(&self) -> &K {
+        &self.1
     }
     /// Esquinas de la caja en puntos de la página visible.
     pub fn corners(&self) -> [[f64; 2]; 4] {
@@ -94,9 +108,11 @@ impl PageObject {
             .inverse()
             .is_some_and(|m| m.map(point).into_iter().all(|v| (0.0..=1.0).contains(&v)))
     }
+}
+impl PageObject {
     fn image(&self) -> Result<Option<Id>> {
         match self.0.target {
-            Target::Image { resource, .. } => Ok(resource),
+            Target::Paint { resource, .. } => Ok(resource),
             #[cfg(feature = "fonts")]
             _ => Err(Error::Unsupported("se requiere una imagen")),
         }
@@ -131,7 +147,29 @@ impl Document {
         }
         let page = self.page(n)?;
         let bytes = decoded(self, &page, &cancel)?;
-        scan::objects(self, n, &page, &bytes, &cancel)
+        scan::objects(self, n, &page, &bytes, &cancel, None)
+    }
+    /// Trazados y formularios independientes en orden de pintura. Se excluyen
+    /// recortes, secuencias marcadas y trazados con cambios de estado internos.
+    pub fn page_graphics(&self, n: usize) -> Result<Vec<GraphicObject>> {
+        self.page_graphics_with_cancel(n, || false)
+    }
+    pub fn page_graphics_with_cancel(
+        &self,
+        n: usize,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Vec<GraphicObject>> {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        if self.access().is_some() {
+            return Err(Error::Unsupported("edición de PDF cifrado"));
+        }
+        let page = self.page(n)?;
+        let bytes = decoded(self, &page, &cancel)?;
+        let mut graphics = Vec::new();
+        scan::objects(self, n, &page, &bytes, &cancel, Some(&mut graphics))?;
+        Ok(graphics)
     }
 }
 
@@ -190,21 +228,24 @@ pub(super) enum Action {
 }
 
 impl Editor {
-    fn check_target(&self, obj: &PageObject) -> Result<()> {
+    fn check_target<K>(&self, obj: &PageObject<K>) -> Result<()> {
         if !obj.0.source.ptr_eq(&Arc::downgrade(&self.view.0)) {
             return Err(Error::Pdf("selección de otra revisión"));
         }
         if self.history[..self.cursor].iter().any(|change| {
             matches!(change, Change::Page(n, Mark::Object(other, Action::Remove))
-                if *n == obj.page() && other.0.range == obj.0.range)
+                if *n == obj.page() && other.range == obj.0.range)
         }) {
             return Err(Error::Pdf("objeto ya eliminado"));
         }
         self.room()
     }
-    fn modify(&mut self, obj: &PageObject, action: Action) -> Result<()> {
+    fn modify<K>(&mut self, obj: &PageObject<K>, action: Action) -> Result<()> {
         self.check_target(obj)?;
-        self.push(Change::Page(obj.page(), Mark::Object(obj.clone(), action)));
+        self.push(Change::Page(
+            obj.page(),
+            Mark::Object(obj.0.clone(), action),
+        ));
         Ok(())
     }
     /// Mueve en puntos, escala por los ejes visibles y gira en sentido horario
@@ -217,6 +258,25 @@ impl Editor {
         degrees: f64,
     ) -> Result<()> {
         obj.image()?;
+        self.transform_paint(obj, offset, scale, degrees)
+    }
+    /// Aplica una transformación local solo a la aparición seleccionada.
+    pub fn transform_graphic(
+        &mut self,
+        obj: &GraphicObject,
+        offset: [f64; 2],
+        scale: [f64; 2],
+        degrees: f64,
+    ) -> Result<()> {
+        self.transform_paint(obj, offset, scale, degrees)
+    }
+    fn transform_paint<K>(
+        &mut self,
+        obj: &PageObject<K>,
+        offset: [f64; 2],
+        scale: [f64; 2],
+        degrees: f64,
+    ) -> Result<()> {
         if !offset.iter().all(|v| v.is_finite() && v.abs() <= 1.1e9)
             || !scale.iter().all(|v| (0.0001..=10000.).contains(v))
             || !degrees.is_finite()
@@ -357,7 +417,7 @@ impl Editor {
         self.modify(obj, Action::Text(out))
     }
     /// Retira la aparición del dibujo. El historial y los recursos pueden conservarla.
-    pub fn remove_object(&mut self, obj: &PageObject) -> Result<()> {
+    pub fn remove_object<K>(&mut self, obj: &PageObject<K>) -> Result<()> {
         self.modify(obj, Action::Remove)
     }
 }
@@ -411,7 +471,7 @@ impl Revision<'_> {
         let mut edits = BTreeMap::new();
         for mark in marks {
             if let Mark::Object(obj, action) = mark {
-                let site = &*obj.0;
+                let site = obj.as_ref();
                 let (_, changes) = edits
                     .entry(site.range.start)
                     .or_insert((site, Changes::default()));
@@ -439,7 +499,7 @@ impl Revision<'_> {
                 continue;
             }
             match &site.target {
-                Target::Image { basis, paint, .. } => {
+                Target::Paint { basis, paint, .. } => {
                     let transform = changes.transform != Matrix::default();
                     if transform {
                         let local = basis

@@ -183,7 +183,8 @@ impl Revision<'_> {
                         } else {
                             (height, width)
                         };
-                        let appearance = self.rich_label(width, height, rotation, runs)?;
+                        let appearance =
+                            self.rich_label(width, height, rotation, runs, w.field.multiline)?;
                         put(&mut ap, "N", Value::Ref(appearance));
                     }
                     #[cfg(feature = "fonts")]

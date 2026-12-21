@@ -115,7 +115,7 @@ python3 -B checks/authoring.py target/release/examples/form_package
 Con `write` y `fonts`, consulta los indicadores `multi_select` y `rich_text` de cada campo devuelto por `form_fields(página)`. El índice de control es `campo.annotation`.
 
 - `editor.set_choices(página, índice, &["es", "en"])?` recibe valores de exportación. Ordena la selección según las opciones del PDF y actualiza la apariencia y los índices de selección. Admite hasta 256 valores y rechaza duplicados o nombres ambiguos.
-- `editor.set_rich_text(página, índice, &tramos)?` recibe una secuencia de `write::RichRun` con texto, negrita, cursiva y color RGB. Actualiza el texto simple, el XHTML escapado y la apariencia del control. Admite una línea de texto latino, hasta 128 tramos y 4096 bytes en total. Sustituye el valor completo del campo.
+- `editor.set_rich_text(página, índice, &tramos)?` recibe una secuencia de `write::RichRun` con texto, negrita, cursiva y color RGB. Actualiza el texto simple, el XHTML escapado y la apariencia del control. Admite texto latino, hasta 128 tramos y 4096 bytes en total. En campos `MultiLine` se conservan hasta 64 líneas explícitas y se ajusta el texto al ancho del control manteniendo los estilos. Los saltos CR, LF y CRLF se normalizan a LF y se representan con `<br/>` en XHTML. Sustituye el valor completo del campo.
 
 ## Datos XFA
 
@@ -141,4 +141,6 @@ El motor solo actualiza los paquetes de datos compatibles. La copia estática ad
 
 Con `write` y `fonts`, consulta `documento.needs_rendering()?` para distinguir el indicador del catálogo y `documento.xfa_flow_supported()` para verificar la disposición de la plantilla y sus vínculos. La operación `documento.xfa_flow_copy()?` genera un PDF A4 de lectura sin campos interactivos, adjuntos ni páginas heredadas. Conserva el original para seguir trabajando con su formulario.
 
-Se admiten subformularios de flujo vertical (`tb`), repeticiones con `occur`, vínculos por nombre, rutas relativas y rutas desde `$record`, etiquetas y saltos de página compatibles. Las etiquetas y los valores son de una línea en alfabeto latino. Los límites son 128 páginas y 2048 líneas. El motor rechaza los datos sin representar, la disposición absoluta, los subformularios ocultos, los controles de contraseña y las plantillas con scripts o cálculos. La composición utiliza dos columnas fijas y no reproduce el estilo original del formulario.
+Se admiten subformularios de flujo vertical (`tb`), repeticiones con `occur`, vínculos por nombre, rutas relativas y rutas desde `$record`, etiquetas y saltos de página compatibles. Las etiquetas y los valores son de una línea en alfabeto latino. Los límites son 128 páginas y 2048 líneas. Los vínculos permiten índices desde cero en cada nivel, como `$.row[1].item`. Un subformulario `position` puede situar campos directos con `x`, `y`, `w` y altura opcional `h`. La exportación distribuye etiqueta y valor dentro de cada rectángulo y conserva un margen de 36 puntos. No reproduce el estilo original.
+
+El motor rechaza los datos sin representar, los rectángulos superpuestos o fuera del área disponible, los subformularios ocultos, los controles de contraseña y las plantillas con scripts o cálculos.

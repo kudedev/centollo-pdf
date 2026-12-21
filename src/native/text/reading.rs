@@ -404,26 +404,40 @@ impl TextPage {
         if vertical.len() == self.glyphs.len() {
             return self.vertical_columns();
         }
-        // No separar un ActualText compartido por varios glifos.
-        if self.glyphs.windows(2).any(|p| p[0].range == p[1].range) {
-            return Ok(self);
+        // Mantener unidos los cuadriláteros de una sustitución ActualText.
+        // Las bandas horizontales que empiezan bajo la última columna son pies.
+        let mut bottom = f64::NEG_INFINITY;
+        for &i in vertical {
+            for p in self.glyphs[i].quad {
+                bottom = bottom.max(p[1]);
+            }
         }
-        let mut parts = [Self::default(), Self::default()];
+        let mut parts = [Self::default(), Self::default(), Self::default()];
+        let mut index = 0;
         let mut positions = vertical.iter().copied().peekable();
-        for (i, glyph) in self.glyphs.into_iter().enumerate() {
-            let is_vertical = positions.next_if_eq(&i).is_some();
-            let part = &mut parts[usize::from(is_vertical)];
-            let start = part.content.len();
-            part.content.push_str(&self.content[glyph.range]);
-            part.glyphs.push(TextSpan {
-                range: start..part.content.len(),
-                quad: glyph.quad,
-            });
+        for group in self.glyphs.chunk_by(|a, b| a.range == b.range) {
+            let first = &group[0];
+            let end = index + group.len();
+            let is_vertical = positions.peek().is_some_and(|&n| n < end);
+            while positions.peek().is_some_and(|&n| n < end) {
+                positions.next();
+            }
+            index = end;
+            let part = if is_vertical {
+                1
+            } else if first.quad.iter().all(|p| p[1] >= bottom) {
+                2
+            } else {
+                0
+            };
+            parts[part].append_group(&self, group);
         }
-        let [h, v] = parts;
-        let mut parts = [h.into_reading_order()?, v.vertical_columns()?];
-        // Las coordenadas de extracción crecen hacia abajo. Leer primero la
-        // banda que empieza más arriba, con desempate estable en horizontal.
+        let [h, v, foot] = parts;
+        let mut parts = [
+            h.into_reading_order()?,
+            v.vertical_columns()?,
+            foot.into_reading_order()?,
+        ];
         let top = |p: &Self| {
             p.glyphs
                 .iter()
@@ -433,21 +447,36 @@ impl TextPage {
         if top(&parts[1]) < top(&parts[0]) {
             parts.swap(0, 1);
         }
-        let [mut out, extra] = parts;
-        if !out.content.is_empty() && !out.content.ends_with('\n') {
-            out.content.push('\n');
-        }
-        let offset = out.content.len();
-        if offset + extra.content.len() > 32 << 20 {
-            return Err(Error::Limit("texto de lectura"));
-        }
-        out.content.push_str(&extra.content);
-        out.glyphs
-            .extend(extra.glyphs.into_iter().map(|g| TextSpan {
+        let mut out = Self::default();
+        for part in parts {
+            if part.content.is_empty() {
+                continue;
+            }
+            if !out.content.is_empty() && !out.content.ends_with('\n') {
+                out.content.push('\n');
+            }
+            let offset = out.content.len();
+            if offset + part.content.len() > 32 << 20 {
+                return Err(Error::Limit("texto de lectura"));
+            }
+            out.content.push_str(&part.content);
+            out.glyphs.extend(part.glyphs.into_iter().map(|g| TextSpan {
                 range: g.range.start + offset..g.range.end + offset,
                 quad: g.quad,
             }));
+        }
         Ok(out)
+    }
+
+    fn append_group(&mut self, source: &Self, group: &[TextSpan]) {
+        let start = self.content.len();
+        self.content
+            .push_str(&source.content[group[0].range.clone()]);
+        let range = start..self.content.len();
+        self.glyphs.extend(group.iter().map(|g| TextSpan {
+            range: range.clone(),
+            quad: g.quad,
+        }));
     }
     fn into_reading_order(self) -> Result<Self> {
         if self.glyphs.is_empty() {
@@ -595,15 +624,13 @@ impl TextPage {
     // Conservar los cuadriláteros originales de los glifos. El eje de avance
     // de una columna vertical sigue la dirección local de arriba hacia abajo.
     pub(in crate::native) fn vertical_columns(self) -> Result<Self> {
-        if self.glyphs.len() < 2
-            || self.glyphs.iter().any(|g| g.range.is_empty())
-            || self.glyphs.windows(2).any(|p| p[0].range == p[1].range)
-        {
+        if self.glyphs.len() < 2 || self.glyphs.iter().any(|g| g.range.is_empty()) {
             return Ok(self);
         }
         let axis = (direction(&self.glyphs[0].quad) + 1) % 4;
         let mut positions = Vec::with_capacity(self.glyphs.len());
-        for (i, g) in self.glyphs.iter().enumerate() {
+        for group in self.glyphs.chunk_by(|a, b| a.range == b.range) {
+            let g = &group[0];
             if (direction(&g.quad) + 1) % 4 != axis {
                 return Ok(self);
             }
@@ -612,7 +639,7 @@ impl TextPage {
             if ![x, y, em].into_iter().all(f64::is_finite) || em < 1e-6 {
                 return Ok(self);
             }
-            positions.push((y, x, em, i));
+            positions.push((y, x, em, group));
         }
         positions.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut i = 0;
@@ -625,14 +652,11 @@ impl TextPage {
                 i += 1;
             }
             positions[start..i].sort_by(|a, b| a.1.total_cmp(&b.1));
-            for &(_, _, _, j) in &positions[start..i] {
-                let g = &self.glyphs[j];
-                let start = out.content.len();
-                out.content.push_str(&self.content[g.range.clone()]);
-                out.glyphs.push(TextSpan {
-                    range: start..out.content.len(),
-                    quad: g.quad,
-                });
+            for &(_, _, _, group) in &positions[start..i] {
+                out.append_group(&self, group);
+            }
+            if out.content.len() >= 32 << 20 {
+                return Err(Error::Limit("texto de lectura"));
             }
             out.content.push('\n');
         }

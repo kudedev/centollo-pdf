@@ -83,6 +83,36 @@ El motor conserva los bytes de entrada y descifra las cadenas y los flujos que n
 
 Con `write` y `passwords` se pueden [crear copias protegidas](compatibilidad-1.1.md#recuperación-y-permisos) desde una revisión íntegra sin cifrar.
 
+Para editar un PDF ya protegido, abre una sesión autenticada y conserva la misma contraseña al verificar el resultado.
+
+```rust
+use centollo_pdf::{Document, write::Style};
+
+fn anotar(original: &std::path::Path, clave: &str) -> Result<Vec<u8>, centollo_pdf::Error> {
+    let documento = Document::open_with_password(original, clave)?;
+    let mut edicion = documento.edit_protected()?;
+    edicion.note(1, [12., 12., 28., 28.], "Revisar", Style::default())?;
+    edicion.to_bytes(clave)
+}
+```
+
+La copia conserva los bytes de origen y añade una revisión incremental. Se comprueban el acceso y los objetos modificados tras reabrirla. Guarda el resultado en otro archivo. El historial sigue presente, por lo que eliminar datos sensibles exige otro procedimiento.
+
+| Permiso efectivo | Operaciones de `ProtectedEditor` |
+| --- | --- |
+| Anotar | `note`, `highlight`, `ink` |
+| Modificar contenido | `image`, `draw_text` |
+| Rellenar | `set_button`, `set_text`, `set_choice`, `set_rich_text` |
+
+Los campos conservan sus propias restricciones de lectura y escritura. El texto y las listas necesitan `fonts`. Esta vía admite AES de 128 o 256 bits con diccionario indirecto, metadatos cifrados y el mismo método para cadenas y flujos. Los adjuntos deben usar el filtro de los flujos principales. Se excluyen firmas, XFA y archivos reparados.
+
+Para comprobar dos revisiones sucesivas con pikepdf, Pillow, Poppler y Ghostscript, ejecuta desde la raíz del proyecto los comandos siguientes. Las claves del ejemplo de prueba solo se usan con los archivos sintéticos que genera el guion.
+
+```sh
+cargo build --release --locked --example revision_probe
+python3 -B checks/revisions.py target/release/examples/revision_probe
+```
+
 ### Copiar y buscar en el orden de lectura
 
 `reading_page` se orienta por la dirección dominante. Agrupa líneas, infiere espacios por los avances, recupera superíndices, reconoce dos columnas con separación persistente, incluidas algunas con líneas desalineadas, y reúne algunas palabras partidas por guion. Elimina rótulos superpuestos cuando coincide su texto y cada esquina de cada glifo se desvía como máximo un 1 % de su altura, con un tope de 0,125 puntos. Una letra aislada exige una coincidencia exacta. En planos con muchas etiquetas cortas, separa bloques por franjas vacías entre cajas de texto, respeta la orientación de cada rótulo y conserva los espacios de búsqueda entre palabras próximas. Una leyenda o un número de pin pueden quedar separados del elemento que describen. Es una reconstrucción aproximada. Para preservar guiones literales, tablas complejas o el orden de dibujo de rótulos dispersos, consultar también `text_page`. Con texto vertical CID se conserva el orden del flujo. En líneas horizontales con árabe o hebreo se estima el orden lógico a partir de las posiciones y las clases bidireccionales de Unicode. Las cifras, marcas combinantes y sustituciones se tratan como parte de la misma línea. Puede haber ambigüedad en la dirección del párrafo y en la puntuación.

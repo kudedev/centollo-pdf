@@ -75,6 +75,7 @@ Los tres modos conservan el contenido de página como PDF. Si el tráiler contie
 - Se crea un temporal en el directorio de destino, se sincroniza y se reabre. Se comprueban el catálogo, el número de páginas, los objetos modificados y las páginas intervenidas. Solo entonces se publica sin reemplazar archivos existentes.
 - `save_copy_with_cancel(ruta, modo, || cancelar)` consulta la función durante la preparación, la copia, la validación y antes de publicar. La cancelación es cooperativa. Al devolver un error se descarta el temporal.
 - El máximo de operaciones por sesión es 4096. Las opciones de apertura acotan el tamaño de salida y la tabla de objetos. La suma de los flujos nuevos queda limitada por `surface_bytes` y el límite de archivo. El historial, las imágenes de entrada y los vectores devueltos también consumen memoria.
+- Para un PDF protegido compatible usa [`edit_protected()`](API.md#documentos-protegidos) y conserva el cifrado de origen.
 - `edit()` rechaza el cifrado aunque se haya abierto con contraseña, las reparaciones detectadas, XFA, `Perms`, los indicadores de firma y los campos de firma, incluidos los vacíos. Este filtro es conservador y carece de validación criptográfica de firmas.
 - La [edición de objetos existentes](edicion.md) permite modificar imágenes, texto sencillo y anotaciones compatibles. La [organización de páginas](paginas.md) permite extraer, ordenar y combinar documentos mediante una copia completa. Quedan pendientes la edición arbitraria de contenido y la escritura de documentos protegidos.
 
