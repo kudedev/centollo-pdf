@@ -98,7 +98,11 @@ impl Function {
             4 => {
                 let data = stream(doc, v, d, stats, &|| false)?;
                 let p = Program::parse(&data)?;
-                let repeated = super::calc::repeat::Repeated::compile(&p, inputs);
+                let repeated = if inputs <= 2 {
+                    super::calc::repeat::Repeated::compile(&p, inputs)
+                } else {
+                    None
+                };
                 Curve::Code(p, repeated)
             }
             _ => return Err(Error::Unsupported("tipo de función")),
@@ -112,15 +116,27 @@ impl Function {
     pub(super) fn cost(&self) -> usize {
         match &self.curve {
             Curve::Code(p, _) => p.len(),
-            Curve::Table(_) => self.range.len() * 4,
+            Curve::Table(_) => self.range.len() << self.domain.len().max(2),
             Curve::Segments(s) => s.cost(),
             _ => 1,
         }
     }
     pub(super) fn sample(&self, args: Point) -> Result<[u8; 4]> {
-        Ok(rgb(self.eval(args)?, self.range.len()))
+        rgb(self.eval(args)?, self.range.len())
+    }
+    pub(super) fn tint_components(&self, mut args: [f64; 8]) -> Result<[f64; 4]> {
+        self.evaluate(&mut args)
+    }
+    pub(super) fn tint(&self, args: [f64; 8]) -> Result<[u8; 4]> {
+        rgb(self.tint_components(args)?, self.range.len())
     }
     fn eval(&self, mut args: Point) -> Result<[f64; 4]> {
+        self.evaluate(&mut args)
+    }
+    fn evaluate(&self, args: &mut [f64]) -> Result<[f64; 4]> {
+        if self.domain.len() > args.len() || args.len() < 2 {
+            return Err(Error::Pdf("entradas de función"));
+        }
         for (x, &[a, b]) in args.iter_mut().zip(&self.domain) {
             *x = x.clamp(a, b)
         }
@@ -153,14 +169,20 @@ impl Function {
         Ok(c)
     }
 }
-fn rgb([r, g, b, k]: [f64; 4], channels: usize) -> [u8; 4] {
+fn rgb([r, g, b, k]: [f64; 4], channels: usize) -> Result<[u8; 4]> {
     let [r, g, b] = match channels {
         1 => [r; 3],
         3 => [r, g, b],
+        #[cfg(feature = "icc")]
+        _ => {
+            let [r, g, b] = super::images::icc::Profile::cmyk([r, g, b, k])?;
+            return Ok([r, g, b, 255]);
+        }
+        #[cfg(not(feature = "icc"))]
         _ => [r, g, b].map(|v| 1. - (v + k)),
     }
     .map(|v| (v * 255.).round() as u8);
-    [r, g, b, 255]
+    Ok([r, g, b, 255])
 }
 fn stream(
     doc: &Document,
@@ -178,11 +200,15 @@ fn stream(
         .object(v.id()?)?
         .stream
         .ok_or(Error::Pdf("flujo de sombreado"))?;
-    let encoded = &doc.0.bytes[range.clone()];
+    let source =
+        doc.0
+            .index
+            .stream_data(&doc.0.bytes, v.id()?, d, range.clone(), opts.surface_bytes)?;
+    let encoded = source.as_ref();
     #[cfg(not(feature = "flate"))]
     let decoded: Option<Vec<u8>> = None;
     #[cfg(feature = "flate")]
-    let decoded = if filters::flate_only(d) && d.opt("F").is_none() {
+    let decoded = if doc.access().is_none() && filters::flate_only(d) && d.opt("F").is_none() {
         // Hasta 2 MiB de salida y 1 MiB de entrada por trabajador.
         let workers = stats.max_workers.min(opts.surface_bytes / (6 << 20));
         let budget = (left as usize).min(opts.surface_bytes / 2);
@@ -210,7 +236,11 @@ fn stream(
     let data = match decoded {
         Some(bytes) => bytes,
         #[cfg(feature = "flate")]
-        None if encoded.len() >= 4 << 20 && filters::flate_only(d) && d.opt("F").is_none() => {
+        None if doc.access().is_none()
+            && encoded.len() >= 4 << 20
+            && filters::flate_only(d)
+            && d.opt("F").is_none() =>
+        {
             let mut out = Vec::new();
             filters::window(doc, range, left as usize, |part| {
                 if stop() {
@@ -435,7 +465,7 @@ pub(super) fn raster(
                             for (v, &[l, r]) in result[k].iter_mut().zip(&func.range) {
                                 *v = v.clamp(l, r)
                             }
-                            *c = rgb(result[k], channels)
+                            *c = rgb(result[k], channels)?
                         }
                     }
                 }

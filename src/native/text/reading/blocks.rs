@@ -66,12 +66,12 @@ fn cut(items: &mut [Run], em: f64, depth: u32) {
 
 // Usar la escala típica de la hoja. Un rótulo de tamaño minúsculo, por
 // ejemplo un número de pin invisible, no debe separar todo el esquema.
-pub(super) fn diagram(runs: &mut [Run]) -> bool {
+pub(super) fn diagram(page: &TextPage, runs: &mut [Run]) -> bool {
     if runs.len() < 16 {
         return false;
     }
     let short = runs.iter().filter(|r| r.spans.len() <= 12).count();
-    if short * 3 < runs.len() * 2 {
+    if short * 5 < runs.len() * 3 {
         return false;
     }
     let mut sizes: Vec<f64> = runs.iter().map(|r| r.pos.em).collect();
@@ -86,17 +86,23 @@ pub(super) fn diagram(runs: &mut [Run]) -> bool {
         .iter()
         .map(|r| r.bounds[2])
         .fold(f64::NEG_INFINITY, f64::max);
-    // Evitar los índices y formularios con una cabecera larga o una
-    // cuadrícula de claves y valores que se debe leer por filas.
+    // Las leyendas de un plano pueden ocupar buena parte del ancho.
+    // Una línea casi tan ancha como la página o una cuadrícula con pocas
+    // alineaciones en X favorecen la lectura normal por filas.
     if right - left < 20. * em
         || runs
             .iter()
-            .any(|r| r.bounds[2] - r.bounds[0] > (right - left) * 0.45)
+            .any(|r| r.bounds[2] - r.bounds[0] > (right - left) * 0.75)
     {
         return false;
     }
     let mut anchors = Vec::<f64>::new();
     for r in runs.iter() {
+        // Un formulario puede pintar aparte el signo que cierra cada
+        // etiqueta. Esos signos no constituyen columnas de contenido.
+        if !r.text(page).chars().any(char::is_alphanumeric) {
+            continue;
+        }
         let x = r.bounds[0];
         if anchors.iter().all(|l| (l - x).abs() > em) {
             anchors.push(x);

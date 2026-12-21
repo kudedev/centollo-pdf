@@ -1,4 +1,4 @@
-//! Lectura de documentos PDF y rasterización en CPU.
+//! Lectura y escritura de PDF con rasterización en CPU.
 //!
 //! Los números de página empiezan en 1. Un renderizador conserva su caché
 //! durante toda la sesión y nunca la comparte entre documentos.
@@ -25,6 +25,8 @@ mod macos;
 pub use native::{Document, Error, Renderer, RgbImage};
 
 pub mod native;
+#[cfg(feature = "write")]
+pub use native::write;
 mod source;
 mod workers;
 

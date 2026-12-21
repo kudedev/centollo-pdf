@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# Mismo perfil en todas las CPU. Evita repetir el enlace ThinLTO por cada
+# ejecutable de prueba y cada combinación de características de la biblioteca.
+env:
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  PYTHONUTF8: "1"
+
 jobs:
   native:
     name: ${{ matrix.os }} · ${{ matrix.rust }}
@@ -16,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15, macos-15-intel]
         rust: [stable]
         include:
           - os: ubuntu-24.04
@@ -29,9 +36,117 @@ jobs:
       - run: rustup override set ${{ matrix.rust }}
       - name: Probar biblioteca, consumidores y adaptador instalado
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} checks/local.py
+      - name: Verificar navegación prolongada y acceso más allá de 2 GiB
+        if: matrix.rust == 'stable'
+        run: cargo test --release --locked --test longevity --test large_document -- --ignored --nocapture
+      - name: Medir el motor y guardar las muestras RGB
+        if: matrix.rust == 'stable'
+        shell: bash
+        run: |
+          python_cmd=python3
+          exe=target/release/examples/platform_probe
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python_cmd=python
+            exe="$exe.exe"
+          fi
+          cargo build --locked --release --example platform_probe
+          "$python_cmd" -B checks/platform_check.py run "$exe" frames/default
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo build --locked --release --example platform_probe --no-default-features \
+              --features habitual,write,cjk,arabic,passwords,font-styles,jpeg2000,ccitt,jbig2,arena
+            "$python_cmd" -B checks/platform_check.py run "$exe" frames/off
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.rust == 'stable'
+        with:
+          name: rgb-${{ matrix.os }}
+          path: frames/
+          if-no-files-found: error
+          retention-days: 7
       - name: Compilación cruzada ARM64
         if: matrix.os == 'ubuntu-24.04' && matrix.rust == 'stable'
         run: |
           rustup target add aarch64-linux-android aarch64-apple-ios
           cargo check --release --target aarch64-linux-android --locked --no-default-features --features codecs
           cargo check --release --target aarch64-apple-ios --locked --no-default-features --features codecs
+
+  ios-simulator:
+    name: Pruebas en el simulador iOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-ios-sim --no-self-update
+      - name: Probar el motor en iOS
+        run: python3 -B checks/ios.py --probe frames/default
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rgb-ios-simulator
+          path: frames/
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: Pruebas en Android x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Preparar Android y Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-linux-android --no-self-update
+          rustup override set stable
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          sdkmanager 'ndk;28.2.13676358' 'emulator' 'platform-tools' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd --name centollo --package 'system-images;android-35;google_apis;x86_64'
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Arrancar el emulador y comprobar el motor
+        run: |
+          if [[ ! -w /dev/kvm ]]; then sudo chgrp "$(id -gn)" /dev/kvm && sudo chmod g+rw /dev/kvm; fi
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -avd centollo -port 5554 -accel on -gpu swiftshader \
+            -no-snapshot -no-boot-anim -no-audio -no-window -no-metrics > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 360 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' \
+            || { tail -60 "$RUNNER_TEMP/emulator.log"; exit 1; }
+          python3 -B checks/android.py --serial "$ANDROID_SERIAL" --probe frames/default
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rgb-android
+          path: frames/
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    name: Comparación de páginas y teselas
+    needs: [native, ios-simulator, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: rgb-*
+          path: results
+      - name: Probar el comparador con muestras incorrectas
+        run: python3 -B checks/test_platform_check.py
+      - name: Exigir todas las imágenes y comparar con Linux x86_64
+        shell: bash
+        run: |
+          python3 -B checks/platform_check.py compare \
+            results/rgb-ubuntu-24.04/{default,off} results/rgb-ubuntu-24.04-arm/{default,off} \
+            results/rgb-windows-2025/default results/rgb-macos-15/default results/rgb-macos-15-intel/default \
+            results/rgb-ios-simulator/default results/rgb-android/default \
+            --out results/compare.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: comparativa-plataformas
+          path: results/compare.json
+          if-no-files-found: error

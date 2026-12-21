@@ -147,7 +147,7 @@ pub(super) fn expand(
                 let obj = doc.object(g.id()?)?;
                 let data = super::filters::decode(
                     obj.value.dict()?,
-                    &doc.0.bytes[obj.stream.ok_or(Error::Pdf("JBIG2Globals"))?],
+                    &doc.stream(g.id()?, &obj, "JBIG2Globals")?,
                     limit,
                 )?;
                 Some(Globals::new(&data, &settings).map_err(|_| Error::Pdf("JBIG2Globals"))?)

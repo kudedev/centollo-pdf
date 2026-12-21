@@ -1,7 +1,15 @@
-//! Fuentes simples y CID horizontales o verticales. El contorno de cada glifo se carga una sola vez por página.
+//! Fuentes simples y CID horizontales o verticales. El lector secuencial comparte las fuentes simples de la misma revisión.
+#[cfg(feature = "arabic")]
+mod arabic;
+#[cfg(feature = "cjk")]
+mod cjk;
 mod cmap;
 mod encoding;
 mod reading;
+mod search;
+pub use search::{SearchIndex, SearchOptions};
+mod substitute;
+mod symbols;
 pub(super) mod type3;
 use super::{Document, Error, Result, filters};
 use centollo_raster::{Canvas, Ink, Matrix, Path, Point};
@@ -62,10 +70,16 @@ struct Glyph {
 struct Font {
     scaler: ScalerFont,
     embedded: bool,
+    #[cfg(feature = "arabic")]
+    arabic: Option<arabic::Fallback>,
     ids: HashMap<u16, GlyphId>,
     widths: Vec<f64>,
     first: usize,
-    glyphs: HashMap<u16, Glyph>,
+    glyphs: HashMap<u32, Glyph>,
+    #[cfg(feature = "cjk")]
+    cjk: Option<cjk::Map>,
+    #[cfg(feature = "cjk")]
+    substitute: std::sync::OnceLock<ScalerFont>,
     simple: Vec<Option<Glyph>>,
     cid: Option<cmap::Cid>,
     mapping: HashMap<u16, String>,
@@ -75,7 +89,7 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<HashMap<u16, String>> {
         let o = doc.object(v.id()?)?;
         let data = filters::decode(
             o.value.dict()?,
-            &doc.0.bytes[o.stream.ok_or(Error::Pdf("ToUnicode"))?],
+            &doc.stream(v.id()?, &o, "ToUnicode")?,
             8 << 20,
         )?;
         cmap::parse(&data)?
@@ -87,11 +101,20 @@ impl Font {
     fn load(doc: &Document, d: &Dict) -> Result<Self> {
         let mut mapping = unicode_mapping(doc, d)?;
         let child;
+        #[cfg(feature = "cjk")]
+        let mut cjk = None;
         let (d, cid) = match d.req("Subtype")?.name()? {
             b"Type0" => {
-                let vertical = match d.req("Encoding")?.name()? {
+                let encoding = doc.resolve(d.req("Encoding")?)?;
+                let vertical = match encoding.name()? {
                     b"Identity-H" => false,
                     b"Identity-V" => true,
+                    #[cfg(feature = "cjk")]
+                    name => {
+                        cjk = Some(cjk::Map::load(name)?);
+                        name.ends_with(b"-V")
+                    }
+                    #[cfg(not(feature = "cjk"))]
                     _ => return Err(Error::Unsupported("codificación CID")),
                 };
                 let descendants = doc.resolve(d.req("DescendantFonts")?)?;
@@ -115,22 +138,13 @@ impl Font {
                 .or_else(|| fd.opt("FontFile"))
             {
                 let obj = doc.object(file.id()?)?;
-                let src = &doc.0.bytes[obj.stream.ok_or(Error::Pdf("archivo de fuente"))?];
+                let src = &doc.stream(file.id()?, &obj, "archivo de fuente")?;
                 let buf = filters::decode(obj.value.dict()?, src, 32 << 20)?;
 
                 data = Some(buf)
             }
         }
-        if data.is_none() {
-            let name = d.req("BaseFont")?.name()?;
-            if ![b"Helvetica".as_slice(), b"Times", b"Courier", b"Arial"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-            {
-                return Err(Error::Unsupported("fuente sin sustituto"));
-            }
-        }
-        let first = d
+        let mut first = d
             .opt("FirstChar")
             .map(Value::uint)
             .transpose()?
@@ -142,26 +156,65 @@ impl Font {
             }
         }
         let embedded = data.is_some();
+        #[cfg(feature = "arabic")]
+        let arabic = if !embedded
+            && cid.as_ref().is_none_or(|c| c.vertical.is_none())
+            && mapping.values().any(|s| arabic::mapped(s))
+        {
+            Some(arabic::Fallback::new()?)
+        } else {
+            None
+        };
         let face = match data {
             Some(bytes) => skrifa::Font::new(bytes, 0),
-            None => skrifa::Font::new(
-                include_bytes!("../../vendor/tests/fonts/NotoSans-Regular.ttf").as_slice(),
-                0,
-            ),
+            None => {
+                let name = d.req("BaseFont")?.name()?;
+                let bytes = substitute::lookup(name);
+                #[cfg(feature = "arabic")]
+                let bytes = if arabic.is_some() && bytes.is_err() {
+                    substitute::lookup(b"Helvetica")
+                } else {
+                    bytes
+                };
+                #[cfg(feature = "cjk")]
+                let bytes = if cjk.is_some() && bytes.is_err() {
+                    substitute::lookup(b"Times-Roman")
+                } else {
+                    bytes
+                };
+                skrifa::Font::new(bytes?, 0)
+            }
         }
         .ok_or(Error::Unsupported("formato de fuente"))?;
         let ids = if cid.is_none() {
-            encoding::simple(doc, d, &face, &mut mapping)?
+            let mut ids = encoding::simple(doc, d, &face, &mut mapping)?;
+            if !embedded
+                && d.opt("Encoding").is_none_or(
+                    |v| matches!(v,Value::Dict(data) if data.opt("BaseEncoding").is_none()),
+                )
+            {
+                if widths.is_empty() {
+                    first = 0;
+                }
+                symbols::apply(d, &face, &mut widths, &mut mapping, &mut ids)?;
+            }
+            ids
         } else {
             HashMap::new()
         };
         Ok(Self {
             scaler: ScalerFont::force_unhinted(face, Some(1.)),
             embedded,
+            #[cfg(feature = "arabic")]
+            arabic,
             ids,
             first,
             widths,
             glyphs: HashMap::new(),
+            #[cfg(feature = "cjk")]
+            cjk,
+            #[cfg(feature = "cjk")]
+            substitute: Default::default(),
             simple: Vec::new(),
             cid,
             mapping,
@@ -176,27 +229,37 @@ impl Font {
                 .copied()
         }
     }
-    fn glyph(&mut self, code: u16) -> Result<&Glyph> {
+    fn plain_text_path(&self) -> bool {
+        #[cfg(feature = "arabic")]
+        if self.arabic.is_some() {
+            return false;
+        }
+        self.cid.is_none()
+    }
+    fn glyph(&mut self, code: u16, scalar: Option<char>) -> Result<&Glyph> {
         if self.cid.is_none() && code < 256 {
             if self.simple.is_empty() {
                 self.simple.resize_with(256, || None);
             }
             let i = code as usize;
             if self.simple[i].is_none() {
-                self.simple[i] = Some(self.load_glyph(code)?);
+                self.simple[i] = Some(self.load_glyph(code, scalar)?);
             }
             return self.simple[i].as_ref().ok_or(Error::Render);
         }
-        if !self.glyphs.contains_key(&code) {
-            let g = self.load_glyph(code)?;
-            self.glyphs.insert(code, g);
+        // Dos caracteres Unicode pueden compartir CID, especialmente el CID 0.
+        let key = scalar.map(u32::from).unwrap_or(u32::from(code));
+        if !self.glyphs.contains_key(&key) {
+            let g = self.load_glyph(code, scalar)?;
+            self.glyphs.insert(key, g);
         }
-        self.glyphs.get(&code).ok_or(Error::Render)
+        self.glyphs.get(&key).ok_or(Error::Render)
     }
-    fn load_glyph(&self, code: u16) -> Result<Glyph> {
+    fn load_glyph(&self, code: u16, scalar: Option<char>) -> Result<Glyph> {
         let width = self.width(code);
-        let font = self.scaler.font();
-        let ch = if self.cid.is_some() {
+        let ch = if let Some(ch) = scalar {
+            ch
+        } else if self.cid.is_some() {
             self.mapping
                 .get(&code)
                 .and_then(|s| s.chars().next())
@@ -204,6 +267,21 @@ impl Font {
         } else {
             unicode(code as u8, self.embedded)
         };
+        let scaler = &self.scaler;
+        #[cfg(feature = "cjk")]
+        let scaler = if !self.embedded
+            && self.cid.is_some()
+            && ch != char::REPLACEMENT_CHARACTER
+            && scaler.font().charmap().map_unicode(ch).is_none()
+        {
+            if self.substitute.get().is_none() {
+                let _ = self.substitute.set(cjk::fallback()?);
+            }
+            self.substitute.get().ok_or(Error::Render)?
+        } else {
+            scaler
+        };
+        let font = scaler.font();
         let id = if let Some(cid) = &self.cid
             && self.embedded
         {
@@ -218,15 +296,27 @@ impl Font {
                 return Err(Error::Unsupported("nombre de glifo"));
             }
             id
+        } else if !self.embedded && ch == char::REPLACEMENT_CHARACTER {
+            // Liberation carece de U+FFFD. El glifo .notdef mantiene el
+            // avance y la extracción conserva el carácter de sustitución.
+            font.charmap().map_unicode(ch).unwrap_or(GlyphId::NOTDEF)
         } else {
             font.charmap()
                 .map_unicode(ch)
                 .ok_or(Error::Unsupported("glifo sin correspondencia"))?
         };
-        let advance =
-            width.unwrap_or_else(|| f64::from(self.scaler.linear_glyph_metrics().h_advance(id)));
+        let advance = width.unwrap_or_else(|| {
+            let raw = f64::from(scaler.linear_glyph_metrics().h_advance(id));
+            // Las métricas de los tipos latinos de base se expresan en milésimas
+            // de em. Evitar la deriva acumulada al usar la cuadrícula del TTF.
+            if !self.embedded && self.cid.is_none() {
+                (raw * 1000.).round() / 1000.
+            } else {
+                raw
+            }
+        });
         let mut outline = Outline::default();
-        if let Some(shape) = self.scaler.outline(id) {
+        if let Some(shape) = scaler.outline(id) {
             shape
                 .draw(DrawMemory::Scratch, &mut outline)
                 .map_err(|_| Error::Pdf("contorno"))?;
@@ -258,7 +348,7 @@ impl Font {
         })
     }
 }
-fn unicode(c: u8, embedded: bool) -> char {
+pub(super) fn unicode(c: u8, embedded: bool) -> char {
     const C1: [char; 32] = [
         '€', '�', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '�', 'Ž', '�', '�', '‘',
         '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '�', 'ž', 'Ÿ',
@@ -273,6 +363,12 @@ fn unicode(c: u8, embedded: bool) -> char {
         char::from(c)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum FontKey {
+    Indirect(Id),
+    Direct(usize),
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Text {
     pub line: Matrix,
@@ -284,7 +380,7 @@ pub(super) struct Text {
     pub rise: f64,
     pub size: f64,
     pub mode: usize,
-    pub font: Option<Id>,
+    pub font: Option<FontKey>,
 }
 impl Default for Text {
     fn default() -> Self {
@@ -308,14 +404,43 @@ impl Text {
         self.cursor = self.line;
     }
 }
+/// Caché privada de una sola revisión. Los nombres locales y las fuentes
+/// directas no son identificadores válidos entre páginas.
+#[derive(Default)]
+pub(super) struct Reuse(HashMap<Id, Font>);
+
+/// Extracción secuencial con un máximo de cuatro fuentes simples reutilizadas.
+pub struct TextReader {
+    doc: Document,
+    cache: Reuse,
+}
+impl Document {
+    pub fn text_reader(&self) -> TextReader {
+        TextReader {
+            doc: self.clone(),
+            cache: Reuse::default(),
+        }
+    }
+}
+impl TextReader {
+    /// Número de página desde uno, tamaño en puntos y glifos en orden de contenido.
+    pub fn page(&mut self, n: usize) -> Result<([f32; 2], TextPage)> {
+        let page = self.doc.page(n)?;
+        let text = super::draw::extract_cached(&self.doc, &page, false, Some(&mut self.cache))?.0;
+        Ok((page.size.map(|x| x as f32), text))
+    }
+}
 #[derive(Default)]
 pub(super) struct Fonts {
-    fonts: HashMap<Id, Font>,
-    pub programs: HashMap<Id, std::sync::Arc<type3::Programs>>,
+    pub reuse: Reuse,
+    fonts: HashMap<FontKey, Font>,
+    direct: Vec<Dict>,
+    pub programs: HashMap<FontKey, std::sync::Arc<type3::Programs>>,
     path: Path,
     clip: Option<Path>,
     pub extracted: Option<TextPage>,
-    pub vertical_text: bool,
+    pub image_area: f64,
+    pub vertical_positions: Vec<usize>,
     pub marked: Vec<Option<Replacement>>,
 }
 /// ActualText describe el conjunto completo de glifos de una marca.
@@ -347,6 +472,24 @@ impl Replacement {
     }
 }
 impl Fonts {
+    pub fn retain_simple(&mut self, out: &mut Reuse) {
+        for (key, font) in self.fonts.drain() {
+            if out.0.len() == 4 {
+                break;
+            }
+            if let FontKey::Indirect(id) = key
+                && !font.embedded
+                && font.cid.is_none()
+                && font.widths.len() <= 256
+                && font.ids.len() <= 256
+                && font.mapping.len() <= 256
+                && font.mapping.values().all(|v| v.len() <= 32)
+            {
+                out.0.insert(id, font);
+            }
+        }
+    }
+
     pub fn end(&mut self, canvas: &mut Canvas) -> Result<()> {
         if let Some(path) = self.clip.take() {
             canvas.clip(&path, false)?
@@ -357,7 +500,33 @@ impl Fonts {
         std::mem::take(&mut self.path)
     }
 
-    pub fn select(&mut self, doc: &Document, res: &Dict, name: &[u8]) -> Result<Id> {
+    #[cfg(feature = "write")]
+    pub fn editing_glyph(&mut self, key: FontKey, code: u16) -> Result<(Option<char>, f64)> {
+        let font = self
+            .fonts
+            .get_mut(&key)
+            .ok_or(Error::Pdf("fuente de edición"))?;
+        let ch = font.mapping.get(&code).and_then(|s| {
+            let mut chars = s.chars();
+            let ch = chars.next()?;
+            chars.next().is_none().then_some(ch)
+        });
+        let advance = match font.width(code) {
+            Some(w) => w,
+            None => font.glyph(code, None)?.advance,
+        };
+        Ok((ch, advance))
+    }
+
+    #[cfg(feature = "write")]
+    pub fn editing_vertical_metrics(&self, key: FontKey, code: u16) -> Result<[f64; 3]> {
+        self.fonts
+            .get(&key)
+            .and_then(|f| f.cid.as_ref())
+            .and_then(|cid| cid.vertical_metrics(code))
+            .ok_or(Error::Pdf("métricas verticales de edición"))
+    }
+    pub fn select(&mut self, doc: &Document, res: &Dict, name: &[u8]) -> Result<FontKey> {
         let fonts = res.req("Font")?;
         let resolved;
         let dict = match fonts {
@@ -367,21 +536,49 @@ impl Fonts {
                 resolved.dict()?
             }
         };
-        let id = dict.get(name).ok_or(Error::Pdf("fuente ausente"))?.id()?;
-        if self.programs.contains_key(&id) {
+        let source = dict.get(name).ok_or(Error::Pdf("fuente ausente"))?;
+        let id = match source {
+            Value::Ref(id) => FontKey::Indirect(*id),
+            Value::Dict(desc) => {
+                // El nombre local puede reutilizarse en distintos formularios.
+                let index = self
+                    .direct
+                    .iter()
+                    .position(|v| v == desc)
+                    .unwrap_or(self.direct.len());
+                FontKey::Direct(index)
+            }
+            _ => return Err(Error::Pdf("diccionario de fuente")),
+        };
+        if self.programs.contains_key(&id) || self.fonts.contains_key(&id) {
             return Ok(id);
         }
-        if self.fonts.len() + self.programs.len() > 128 {
+        if self.fonts.len() + self.programs.len() >= 128 {
             return Err(Error::Limit("fuentes"));
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = self.fonts.entry(id) {
-            let obj = doc.object(id)?;
-            let desc = obj.value.dict()?;
+            if let FontKey::Indirect(key) = id
+                && let Some(font) = self.reuse.0.remove(&key)
+            {
+                slot.insert(font);
+                return Ok(id);
+            }
+            let resolved;
+            let desc = match source {
+                Value::Dict(desc) => desc,
+                _ => {
+                    resolved = doc.resolve(source)?;
+                    resolved.dict()?
+                }
+            };
             if desc.req("Subtype")?.name()? == b"Type3" {
                 self.programs
                     .insert(id, std::sync::Arc::new(type3::Programs::load(doc, desc)?));
             } else {
                 slot.insert(Font::load(doc, desc)?);
+            }
+            if matches!(id, FontKey::Direct(_)) {
+                self.direct.push(desc.clone());
             }
         }
         Ok(id)
@@ -403,7 +600,6 @@ impl Fonts {
             return Err(Error::Unsupported("modo de texto"));
         }
         let vertical = glyphs.cid.as_ref().is_some_and(|c| c.vertical.is_some());
-        self.vertical_text |= vertical && visible;
         let (mut x, mut y) = (0., 0.);
         let items = match v {
             Value::Array(a) => a.as_slice(),
@@ -422,11 +618,11 @@ impl Fonts {
             && t.mode == 0
             && visible
             && self.extracted.is_none()
-            && glyphs.cid.is_none()
+            && glyphs.plain_text_path()
             && let Value::Bytes(bytes) = v
         {
             for &code in bytes {
-                let g = glyphs.glyph(code.into())?;
+                let g = glyphs.glyph(code.into(), None)?;
                 let area = g.area * coverage;
                 if !g.outline.0.is_empty() && (threshold == 0. || area >= threshold) {
                     let [u, v] = base.map([x, t.rise]);
@@ -464,12 +660,40 @@ impl Fonts {
             } else {
                 None
             };
-            for item in bytes.chunks_exact(stride) {
-                let code = if stride == 2 {
+            let mut remaining = bytes.as_slice();
+            while !remaining.is_empty() {
+                #[cfg(feature = "arabic")]
+                if glyphs.arabic.is_some() && self.extracted.is_none() {
+                    let [u, v] = base.map([x, y + t.rise]);
+                    let transform = Matrix([a, b, c, d, u, v]);
+                    let target = arabic::Target {
+                        fill: (visible && t.mode % 4 != 3).then_some(&mut self.path),
+                        clip: (t.mode >= 4).then(|| self.clip.get_or_insert_with(Path::default)),
+                    };
+                    if let Some(dx) =
+                        glyphs.arabic_run(&mut remaining, stride, t, transform, target)?
+                    {
+                        x += dx;
+                        continue;
+                    }
+                }
+                let item = remaining
+                    .split_off(..stride)
+                    .ok_or(Error::Pdf("cadena CID"))?;
+                let source = if stride == 2 {
                     u16::from_be_bytes([item[0], item[1]])
                 } else {
                     u16::from(item[0])
                 };
+                #[cfg(feature = "cjk")]
+                let (code, scalar) = if let Some(map) = &glyphs.cjk {
+                    let (cid, ch) = map.decode(source, &mut remaining)?;
+                    (cid, Some(ch))
+                } else {
+                    (source, None)
+                };
+                #[cfg(not(feature = "cjk"))]
+                let (code, scalar) = (source, None);
                 let metrics = glyphs.cid.as_ref().and_then(|c| c.vertical_metrics(code));
                 let [_, vx, vy] = metrics.unwrap_or_default();
                 let [u, v] = base.map([x - vx * t.size * t.horizontal, y + t.rise - vy * t.size]);
@@ -478,7 +702,16 @@ impl Fonts {
                     // Con Widths o W la extracción no necesita rasterizar el glifo.
                     let advance = match glyphs.width(code) {
                         Some(w) => w,
-                        None => glyphs.glyph(code)?.advance,
+                        None => {
+                            #[cfg(feature = "arabic")]
+                            let arabic = glyphs.arabic_width(code);
+                            #[cfg(not(feature = "arabic"))]
+                            let arabic: Option<f64> = None;
+                            match arabic {
+                                Some(w) => w,
+                                None => glyphs.glyph(code, scalar)?.advance,
+                            }
+                        }
                     };
                     if visible {
                         let replacement =
@@ -493,17 +726,20 @@ impl Fonts {
                         } else if stride == 1 {
                             unicode(code as u8, glyphs.embedded)
                         } else {
-                            char::REPLACEMENT_CHARACTER
+                            scalar.unwrap_or(char::REPLACEMENT_CHARACTER)
                         };
                         let value = glyphs
                             .mapping
-                            .get(&code)
+                            .get(&source)
                             .map_or_else(|| &*fallback.encode_utf8(&mut buf), String::as_str);
+                        if vertical {
+                            self.vertical_positions.push(text.glyphs.len());
+                        }
                         text.record(value, replacement, advance, transform)?;
                     }
                     advance
                 } else {
-                    let g = glyphs.glyph(code)?;
+                    let g = glyphs.glyph(code, scalar)?;
                     if t.mode >= 4 {
                         g.outline
                             .append(self.clip.get_or_insert_with(Path::default), transform)?;
@@ -614,5 +850,60 @@ fn embedded_control_codes_are_preserved() {
     for c in [0, 3, 9, 13, 31, 127] {
         assert_eq!(unicode(c, true), char::from(c));
         assert_eq!(unicode(c, false), char::REPLACEMENT_CHARACTER);
+    }
+}
+
+/// Métricas de una fuente de página sin depender del rasterizador ni
+/// sustituir los códigos CID por sus índices de glifo.
+#[cfg(feature = "write")]
+pub struct PageFont {
+    fonts: Fonts,
+    key: FontKey,
+}
+#[cfg(feature = "write")]
+impl Document {
+    pub fn page_font(&self, n: usize, name: &[u8]) -> Result<PageFont> {
+        if self.access().is_some_and(|p| !p.copy) {
+            return Err(Error::CopyRestricted);
+        }
+        let page = self.page(n)?;
+        let mut fonts = Fonts::default();
+        let key = fonts.select(self, &page.resources, name)?;
+        let font = fonts
+            .fonts
+            .get(&key)
+            .ok_or(Error::Unsupported("tipo de fuente"))?;
+        if font.cid.as_ref().is_some_and(|c| c.vertical.is_some()) {
+            return Err(Error::Unsupported("edición vertical"));
+        }
+        #[cfg(feature = "cjk")]
+        if font.cjk.is_some() {
+            return Err(Error::Unsupported("edición CMap variable"));
+        }
+        Ok(PageFont { fonts, key })
+    }
+}
+#[cfg(feature = "write")]
+impl PageFont {
+    /// Devuelve la cadena Unicode completa y el avance normalizado en em.
+    pub fn metrics(&mut self, code: u16) -> Result<(String, f64)> {
+        let font = self
+            .fonts
+            .fonts
+            .get_mut(&self.key)
+            .ok_or(Error::Pdf("fuente"))?;
+        if font.cid.is_none() && code > 255 {
+            return Err(Error::Pdf("código simple"));
+        }
+        let value = match font.mapping.get(&code) {
+            Some(s) => s.clone(),
+            None if font.cid.is_none() => unicode(code as u8, font.embedded).to_string(),
+            _ => return Err(Error::Unsupported("código sin Unicode")),
+        };
+        let width = match font.width(code) {
+            Some(w) => w,
+            None => font.glyph(code, None)?.advance,
+        };
+        Ok((value, width))
     }
 }

@@ -19,7 +19,9 @@ impl Cache {
         points: Vec<(usize, Decoder)>,
         limit: usize,
     ) {
-        let Input::Object(range) = input else { return };
+        let Input::Object(_, range) = input else {
+            return;
+        };
         let count = (limit / 2 / STATE).min(points.len());
         if count == 0 {
             return;
@@ -56,7 +58,7 @@ impl Scan {
         inv: Matrix,
         ctx: (&mut Stats, &(dyn Fn() -> bool + Sync)),
     ) -> Result<bool> {
-        let Input::Object(range) = input else {
+        let Input::Object(_, range) = input else {
             return Ok(false);
         };
         let [w, h] = self.shape;
@@ -265,7 +267,7 @@ mod tests {
             .windows(32)
             .position(|v| v == &data[..32])
             .unwrap();
-        let input = Input::Object(start..start + data.len());
+        let input = Input::Object(centollo_syntax::Id(1, 0), start..start + data.len());
         let mut points = vec![];
         let mut decoder = Decoder::new().unwrap();
         let mut row = [0; 2003];

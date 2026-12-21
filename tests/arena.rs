@@ -5,11 +5,23 @@ use std::{env, fs, process::Command};
 const PROGRAM: &str = env!("CARGO_BIN_EXE_centollo-arena");
 const FILE: &str = "vendor/tests/pdfs/custom/text_with_rise.pdf";
 
+// En una compilación cruzada Cargo aplica el runner al test, pero los
+// procesos hijos que arranca el propio test también necesitan el emulador.
+fn adapter() -> Command {
+    if let Some(runner) = env::var_os("CENTOLLO_TEST_RUNNER") {
+        let mut command = Command::new(runner);
+        command.arg(PROGRAM);
+        command
+    } else {
+        Command::new(PROGRAM)
+    }
+}
+
 #[test]
 fn reports_missing_page_and_writes_next_page_as_binary_ppm() {
     let dir = env::temp_dir().join(format!("centollo-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let result = Command::new(PROGRAM)
+    let result = adapter()
         .args([FILE, "256"])
         .arg(dir.join("prueba"))
         .args(["2", "1"])
@@ -41,7 +53,7 @@ fn reports_missing_page_and_writes_next_page_as_binary_ppm() {
 
 #[test]
 fn reports_open_error_and_rejects_bad_arguments() {
-    let missing = Command::new(PROGRAM)
+    let missing = adapter()
         .args(["missing-file.pdf", "128", "test", "1"])
         .output()
         .unwrap();
@@ -50,10 +62,7 @@ fn reports_open_error_and_rejects_bad_arguments() {
     let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
     assert_eq!(last["paso"], "abrir");
     assert!(last["error"].is_string());
-    let invalid = Command::new(PROGRAM)
-        .args([FILE, "0", "test", "1"])
-        .output()
-        .unwrap();
+    let invalid = adapter().args([FILE, "0", "test", "1"]).output().unwrap();
     assert_eq!(invalid.status.code(), Some(2));
     assert!(invalid.stdout.is_empty());
 }

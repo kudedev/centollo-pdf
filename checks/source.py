@@ -7,7 +7,7 @@ import subprocess
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PATHS = ("Cargo.toml", "Cargo.lock", "LICENSE", "docs", "README.md", "src", "tests",
+PATHS = ("Cargo.toml", "Cargo.lock", "LICENSE", "NOTICE", "docs", "README.md", "src", "tests",
          "vendor", "examples", "checks", "crates", "arena", "assets", ".gitattributes")
 
 

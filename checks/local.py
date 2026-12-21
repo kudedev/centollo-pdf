@@ -7,7 +7,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ["-p", "centollo-syntax", "-p", "centollo-raster", "-p", "centollo-pdf"]
-PROFILES = ("default", "minimal", "flate", "habitual", "codecs", "codecs,arena")
+PROFILES = ("default", "minimal", "flate", "write", "habitual", "codecs", "codecs,arena")
 
 
 def run(*cmd):

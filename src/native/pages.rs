@@ -12,7 +12,32 @@ struct Inherited {
     resources: Option<Arc<Value>>,
 }
 
+struct Layout {
+    #[cfg(feature = "write")]
+    id: Id,
+    value: Value,
+    state: Inherited,
+    size: [f64; 2],
+    matrix: Matrix,
+    #[cfg(feature = "write")]
+    crop: [f64; 4],
+    #[cfg(feature = "write")]
+    unit: f64,
+}
+
 pub(crate) struct Page {
+    #[cfg(feature = "write")]
+    pub id: Id,
+    #[cfg(feature = "write")]
+    pub rotation: i32,
+    #[cfg(feature = "write")]
+    pub media: [f64; 4],
+    #[cfg(feature = "write")]
+    pub crop: [f64; 4],
+    #[cfg(feature = "write")]
+    pub unit: f64,
+    #[cfg(feature = "write")]
+    pub resource_source: Option<Arc<Value>>,
     pub size: [f64; 2],
     pub matrix: Matrix,
     pub resources: Dict,
@@ -28,6 +53,15 @@ struct Seen {
     count: usize,
 }
 impl Seen {
+    fn contains(&self, id: Id) -> bool {
+        let i = id.0 as usize;
+        (id.1 == 0
+            && self
+                .bits
+                .get(i / 64)
+                .is_some_and(|word| word & (1u64 << (i % 64)) != 0))
+            || self.other.contains(&id)
+    }
     fn insert(&mut self, id: Id, capacity: usize) -> bool {
         let i = id.0 as usize;
         let fresh = if id.1 == 0 && i < capacity {
@@ -56,6 +90,7 @@ pub(super) struct Tree {
     // índice guarda una referencia por cambio, no una por hoja.
     ranges: Vec<(usize, Arc<Inherited>)>,
     failed: bool,
+    pub(super) allow_repeated_tail: bool,
     compact: Option<Compact>,
 }
 impl Tree {
@@ -67,6 +102,7 @@ impl Tree {
             leaves: vec![],
             ranges: vec![],
             failed: false,
+            allow_repeated_tail: false,
             compact: None,
         }
     }
@@ -123,7 +159,9 @@ impl Tree {
         }
         Ok(())
     }
-    fn advance(&mut self, doc: &Document) -> Result<()> {
+    // Entregar el diccionario que acabamos de validar al consumidor de la
+    // hoja. El índice permanente conserva solo referencias e intervalos.
+    fn advance(&mut self, doc: &Document) -> Result<Option<(Id, Value)>> {
         let (id, mut inherited) = self.todo.pop().ok_or(Invalid("recuento de páginas"))?;
         if !self.seen.insert(id, doc.0.index.capacity()) {
             return Err(Invalid("árbol de páginas").into());
@@ -137,7 +175,7 @@ impl Tree {
                     return Err(Invalid("recuento de páginas").into());
                 }
                 self.leaf(id, inherited);
-                return Ok(());
+                return Ok(None);
             }
             if len & PAIR != 0 {
                 if self.todo.len() + self.seen.count + 2 > doc.0.options.objects {
@@ -145,7 +183,7 @@ impl Tree {
                 }
                 self.todo.push((Id(len ^ PAIR, 0), inherited.clone()));
                 self.todo.push((Id(start, 0), inherited));
-                return Ok(());
+                return Ok(None);
             }
             if len > 0 {
                 let len = if len & ATTRS != 0 {
@@ -160,15 +198,21 @@ impl Tree {
                 for child in map.kids[start as usize..][..len as usize].iter().rev() {
                     self.todo.push((*child, inherited.clone()))
                 }
-                return Ok(());
+                return Ok(None);
             }
         }
         let object = doc.object(id)?;
         let d = object.value.dict()?;
         match d.req("Type")?.name()? {
             b"Pages" => {
-                let children = doc.resolve(d.req("Kids")?)?;
-                let kids = children.array()?;
+                let indirect;
+                let kids = match d.req("Kids")? {
+                    Value::Array(children) => children.as_slice(),
+                    v => {
+                        indirect = doc.resolve(v)?;
+                        indirect.array()?
+                    }
+                };
                 if kids.is_empty()
                     || kids.len() + self.seen.count + self.todo.len() > doc.0.options.objects
                 {
@@ -184,10 +228,11 @@ impl Tree {
                     return Err(Invalid("recuento de páginas").into());
                 }
                 self.leaf(id, inherited);
+                return Ok(Some((id, object.value)));
             }
             _ => return Err(Invalid("tipo de página").into()),
         }
-        Ok(())
+        Ok(None)
     }
     pub fn locate(&mut self, doc: &Document, key: Id) -> Result<usize> {
         if self.failed {
@@ -210,13 +255,14 @@ impl Tree {
         }
         Err(Invalid("destino ajeno al árbol de páginas").into())
     }
-    pub fn page(&mut self, doc: &Document, n: usize) -> Result<Page> {
+    fn layout(&mut self, doc: &Document, n: usize) -> Result<Layout> {
         if self.failed {
             return Err(Invalid("árbol de páginas").into());
         }
         if n == 0 || n > self.count {
             return Err(Error::Page(n));
         }
+        let mut parsed = None;
         // Saltos intermedios en documentos grandes: si las hojas vecinas
         // comparten flujos, basta resolver lo que toca el recorrido. Pasar al
         // índice compacto si se dispersan. No usar /Count para saltar ramas.
@@ -228,10 +274,7 @@ impl Tree {
                 {
                     break;
                 }
-                if let Err(e) = self.advance(doc) {
-                    self.failed = true;
-                    return Err(e);
-                }
+                parsed = self.advance(doc).inspect_err(|_| self.failed = true)?;
                 probe += 1;
             }
         }
@@ -251,13 +294,14 @@ impl Tree {
             if self.leaves.len() == n {
                 break;
             }
-            if let Err(e) = self.advance(doc) {
-                self.failed = true;
-                return Err(e);
-            }
+            parsed = self.advance(doc).inspect_err(|_| self.failed = true)?;
         }
         if n == self.count && !self.todo.is_empty() {
-            return Err(Invalid("recuento de páginas").into());
+            if !self.allow_repeated_tail || self.todo.iter().any(|(id, _)| !self.seen.contains(*id))
+            {
+                return Err(Invalid("recuento de páginas").into());
+            }
+            self.todo.clear();
         }
         if self.todo.is_empty() && self.leaves.len() == self.count {
             self.compact = None;
@@ -265,11 +309,14 @@ impl Tree {
         }
         let id = self.leaves[n - 1];
         let index = self.ranges.partition_point(|(start, _)| *start < n);
-        let mut inherited = self.ranges[index - 1].1.clone();
-        let obj = doc.object(id)?;
-        let d = obj.value.dict()?;
-        inherit(doc, d, &mut inherited)?;
-        let state = &*inherited;
+        let mut state = self.ranges[index - 1].1.as_ref().clone();
+        let value = match parsed {
+            // Un salto puede haber terminado a través del índice compacto.
+            Some((leaf, value)) if leaf == id => value,
+            _ => doc.object(id)?.value,
+        };
+        let d = value.dict()?;
+        boxes(doc, d, &mut state)?;
         let [mut x, mut y, mut a, mut b] = state.media.ok_or(Invalid("MediaBox"))?;
         if let Some([l, t, r, h]) = state.crop {
             x = x.max(l);
@@ -282,20 +329,43 @@ impl Tree {
             .map(|v| doc.resolve(v)?.number().map_err(Error::from))
             .transpose()?
             .unwrap_or(1.);
-        if x >= a || y >= b || !(0.0..=75000.).contains(&scale) || scale == 0. {
-            return Err(Error::Size);
-        }
-        let w = (a - x) * scale;
-        let h = (b - y) * scale;
-        let (base, size) = match state.rotate.rem_euclid(360) {
-            0 => ([1., 0., 0., -1., -x, b], [w, h]),
-            90 => ([0., 1., 1., 0., -y, -x], [h, w]),
-            180 => ([-1., 0., 0., 1., a, -y], [w, h]),
-            270 => ([0., -1., -1., 0., b, a], [h, w]),
-            _ => return Err(Invalid("rotación").into()),
-        };
-        if !size.iter().all(|v| *v > 0. && *v <= 1.1e9) {
-            return Err(Error::Size);
+        let (matrix, size) = geometry([x, y, a, b], state.rotate, scale)?;
+        Ok(Layout {
+            #[cfg(feature = "write")]
+            id,
+            value,
+            state,
+            matrix,
+            size,
+            #[cfg(feature = "write")]
+            crop: [x, y, a, b],
+            #[cfg(feature = "write")]
+            unit: scale,
+        })
+    }
+
+    #[cfg(feature = "write")]
+    pub(super) fn page_info(
+        &mut self,
+        doc: &Document,
+        n: usize,
+    ) -> Result<super::structure::PageInfo> {
+        let p = self.layout(doc, n)?;
+        Ok(super::structure::PageInfo {
+            id: p.id,
+            unit: p.unit,
+            matrix: p.matrix.0,
+            size: p.size,
+            rotation: p.state.rotate.rem_euclid(360),
+        })
+    }
+
+    pub fn page(&mut self, doc: &Document, n: usize) -> Result<Page> {
+        let layout = self.layout(doc, n)?;
+        let d = layout.value.dict()?;
+        let mut state = layout.state;
+        if let Some(v) = d.opt("Resources") {
+            state.resources = Some(Arc::new(v.clone()));
         }
         let resources = if let Some(v) = state.resources.as_ref() {
             doc.resolve(v)?.dict()?.clone()
@@ -322,18 +392,65 @@ impl Tree {
             vec![]
         };
         Ok(Page {
-            size,
-            matrix: Matrix(base.map(|n| n * scale)),
+            #[cfg(feature = "write")]
+            id: layout.id,
+            #[cfg(feature = "write")]
+            rotation: state.rotate.rem_euclid(360),
+            size: layout.size,
+            matrix: layout.matrix,
+            #[cfg(feature = "write")]
+            media: state.media.ok_or(Invalid("MediaBox"))?,
+            #[cfg(feature = "write")]
+            crop: layout.crop,
+            #[cfg(feature = "write")]
+            unit: layout.unit,
+            #[cfg(feature = "write")]
+            resource_source: state.resources.clone(),
             resources,
             contents,
             annotations,
         })
     }
 }
+pub(super) fn geometry(
+    [x, y, a, b]: [f64; 4],
+    rotation: i32,
+    scale: f64,
+) -> Result<(Matrix, [f64; 2])> {
+    if x >= a || y >= b || !(0.0..=75000.).contains(&scale) || scale == 0. {
+        return Err(Error::Size);
+    }
+    let w = (a - x) * scale;
+    let h = (b - y) * scale;
+    let (base, size) = match rotation.rem_euclid(360) {
+        0 => ([1., 0., 0., -1., -x, b], [w, h]),
+        90 => ([0., 1., 1., 0., -y, -x], [h, w]),
+        180 => ([-1., 0., 0., 1., a, -y], [w, h]),
+        270 => ([0., -1., -1., 0., b, a], [h, w]),
+        _ => return Err(Invalid("rotación").into()),
+    };
+    if !size.iter().all(|v| *v > 0. && *v <= 1.1e9) {
+        return Err(Error::Size);
+    }
+    Ok((Matrix(base.map(|n| n * scale)), size))
+}
+
 fn inherit(doc: &Document, d: &Dict, base: &mut Arc<Inherited>) -> Result<()> {
-    for key in ["MediaBox", "CropBox", "Rotate", "Resources"] {
+    if let Some(v) = d.opt("Resources") {
+        Arc::make_mut(base).resources = Some(Arc::new(v.clone()));
+    }
+    if ["MediaBox", "CropBox", "Rotate"]
+        .iter()
+        .any(|k| d.opt(k).is_some())
+    {
+        boxes(doc, d, Arc::make_mut(base))?;
+    }
+    Ok(())
+}
+
+fn boxes(doc: &Document, d: &Dict, state: &mut Inherited) -> Result<()> {
+    for key in ["MediaBox", "CropBox", "Rotate"] {
         let Some(value) = d.opt(key) else { continue };
-        let state = Arc::make_mut(base);
         match key {
             "Rotate" => {
                 let v = doc.resolve(value)?.number()?;
@@ -342,9 +459,11 @@ fn inherit(doc: &Document, d: &Dict, base: &mut Arc<Inherited>) -> Result<()> {
                 }
                 state.rotate = v as i32
             }
-            "Resources" => state.resources = Some(Arc::new(value.clone())),
             _ => {
-                let [x, y, a, b] = doc.resolve(value)?.numbers()?;
+                let [x, y, a, b] = match value {
+                    Value::Array(_) => value.numbers()?,
+                    _ => doc.resolve(value)?.numbers()?,
+                };
                 let bounds = Some([x.min(a), y.min(b), x.max(a), y.max(b)]);
                 if key == "MediaBox" {
                     state.media = bounds

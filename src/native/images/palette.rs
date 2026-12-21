@@ -28,7 +28,7 @@ pub(in crate::native) fn indexed(
         Value::Bytes(b) => b,
         Value::Dict(dict) => {
             let o = doc.object(lookup.id()?)?;
-            let src = &doc.0.bytes[o.stream.ok_or(Error::Pdf("flujo de paleta"))?];
+            let src = &doc.stream(lookup.id()?, &o, "flujo de paleta")?;
             filters::decode(&dict, src, 1024)?
         }
         _ => return Err(Error::Pdf("datos de paleta")),
@@ -41,17 +41,20 @@ pub(in crate::native) fn indexed(
         .map(Value::numbers)
         .transpose()?
         .unwrap_or([0., ((1 << bits) - 1) as f64]);
-    Ok((0..256)
+    (0..256)
         .map(|key| {
             let index = (start + (end - start) * key as f64 / 255.)
                 .round()
                 .clamp(0., high as f64) as usize;
             let values = &data[index * channels..];
-            match channels {
+            Ok(match channels {
                 1 => [values[0]; 3],
                 3 => [values[0], values[1], values[2]],
+                #[cfg(feature = "icc")]
+                _ => super::icc::Profile::print()?.single(&values[..4])?,
+                #[cfg(not(feature = "icc"))]
                 _ => [values[0], values[1], values[2]].map(|v| 255 - v.saturating_add(values[3])),
-            }
+            })
         })
-        .collect())
+        .collect()
 }

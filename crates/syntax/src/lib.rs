@@ -2,12 +2,35 @@
 #![forbid(unsafe_code)]
 use std::{collections::BTreeMap, fmt};
 mod index;
+#[cfg(all(feature = "passwords", feature = "write"))]
+mod protected_output;
+#[cfg(feature = "passwords")]
+mod protection;
+#[cfg(all(feature = "passwords", feature = "write"))]
+pub use protected_output::ProtectedOutput;
+
+/// Permisos efectivos de la sesión autenticada.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub owner: bool,
+    pub copy: bool,
+    pub print: bool,
+    pub print_high_resolution: bool,
+    pub modify: bool,
+    pub annotate: bool,
+    pub fill_forms: bool,
+    pub assemble: bool,
+}
+
+#[cfg(feature = "write")]
+pub use index::Revision;
 pub use index::{Decode, Index, Object};
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Dict = BTreeMap<Vec<u8>, Value>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    Password,
     Invalid(&'static str),
     Unsupported(&'static str),
     Limit(&'static str),
@@ -16,6 +39,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Password => f.write_str("Contraseña necesaria o incorrecta"),
             Self::Invalid(s) => write!(f, "PDF incorrecto ({s})"),
             Self::Unsupported(s) => write!(f, "Capacidad pendiente ({s})"),
             Self::Limit(s) => write!(f, "Límite excedido ({s})"),
