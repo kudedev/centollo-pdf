@@ -1,0 +1,4 @@
+version,abrir_s,dibujo_s,real_s,cpu_s,rss_mib,max_mib,fidelidad_pct,conformidad,interactividad_pct,min_ronda_s,max_ronda_s
+aeecd5c,0.677608,5.238319,6.1235,73.818,140.789,141.816,99.4062,33,90.8039,6.082,6.166
+Códecs,0.664992,5.215195,6.0755,73.7475,141.066,141.742,99.4062,33,90.6431,5.951,6.176
+Códecs + Flate CGU1,0.672778,5.194229,6.071,73.4045,140.459,141.355,99.4062,33,90.9609,6.032,6.141

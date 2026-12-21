@@ -2,6 +2,8 @@ use super::{Document, Error, Result, Stats, filters};
 use centollo_raster::{Canvas, Matrix};
 use centollo_syntax::{Dict, Error as Syntax, Keys, Value};
 
+#[cfg(any(feature = "jpeg", feature = "jpeg2000"))]
+mod decoded;
 #[cfg(feature = "icc")]
 mod icc;
 pub(super) mod palette;
@@ -353,6 +355,47 @@ fn read(
     let mut data = Vec::new();
     data.try_reserve_exact(count)
         .map_err(|_| Error::Limit("imagen"))?;
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "jpeg2000",
+        feature = "ccitt",
+        feature = "jbig2"
+    ))]
+    let decoded = super::codecs::expand(
+        doc,
+        d,
+        raw.data(doc),
+        [w, h, channels, bits],
+        len,
+        stats,
+        cancelled,
+    )
+    .map_err(|e| if cancelled() { Error::Cancelled } else { e })?;
+    #[cfg(not(any(
+        feature = "jpeg",
+        feature = "jpeg2000",
+        feature = "ccitt",
+        feature = "jbig2"
+    )))]
+    let decoded: Option<Vec<u8>> = None;
+    // Los códecs ya entregan un búfer contiguo. Las imágenes RGB o grises
+    // con decodificación identidad no necesitan copiar ni transformar filas.
+    #[cfg(any(feature = "jpeg", feature = "jpeg2000"))]
+    if let Some(bytes) = decoded.as_deref()
+        && bits == 8
+        && matches!(d.opt("ColorSpace"), Some(Value::Name(n)) if matches!(n.as_slice(), b"DeviceRGB" | b"DeviceGray"))
+        && transparent.is_none()
+        && ranges == [[0., 1.]; 4]
+    {
+        data.resize(count, [0; 4]);
+        let dims = [w, h, tw, th];
+        if channels == 3 {
+            decoded::convert::<3>(bytes, &mut data, dims, stats.max_workers, cancelled)?;
+        } else {
+            decoded::convert::<1>(bytes, &mut data, dims, stats.max_workers, cancelled)?;
+        }
+        return Ok(Image { w: tw, h: th, data });
+    }
     let mut row = Vec::with_capacity(stride);
     let mut totals = vec![[0u64; 4]; tw];
     let (mut rows, mut base, mut y) = (0, 0, 0);
@@ -457,29 +500,6 @@ fn read(
         Ok(())
     };
 
-    #[cfg(any(
-        feature = "jpeg",
-        feature = "jpeg2000",
-        feature = "ccitt",
-        feature = "jbig2"
-    ))]
-    let decoded = super::codecs::expand(
-        doc,
-        d,
-        raw.data(doc),
-        [w, h, channels, bits],
-        len,
-        &mut stats.bytes_decoded,
-        cancelled,
-    )
-    .map_err(|e| if cancelled() { Error::Cancelled } else { e })?;
-    #[cfg(not(any(
-        feature = "jpeg",
-        feature = "jpeg2000",
-        feature = "ccitt",
-        feature = "jbig2"
-    )))]
-    let decoded: Option<Vec<u8>> = None;
     let result = if let Some(buf) = decoded {
         consume(&buf).map_err(Error::from)
     } else if bits == 8 {

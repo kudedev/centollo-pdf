@@ -1,0 +1,7 @@
+Infinito · 1 p. 1 · real_s · 0.2305 → 0.2465 · +6.94 %
+Babel p. 1 · real_s · 0.058 → 0.0615 · +6.03 %
+Oráculo p. 1 · real_s · 0.091 → 0.1035 · +13.74 %
+Oráculo p. 1 · dibujo_s · 0.0921511 → 0.105597 · +14.59 %
+Ovillo p. 1 · dibujo_s · 0.288315 → 0.303851 · +5.39 %
+Infinito · 999.999 p. 999999 · cpu_s · 2.1005 → 2.297 · +9.35 %
+6 avisos con tolerancia del 5 %

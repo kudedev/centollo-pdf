@@ -1951,3 +1951,46 @@ fn long_stored_stream_falls_back_without_replaying_marks() {
     let doc = Document::from_bytes(corrupt).unwrap();
     assert!(doc.renderer().render(1, 128).is_err());
 }
+
+#[cfg(feature = "jpeg2000")]
+#[test]
+fn jpeg2000_parallel_block_rows_match_the_lossless_samples() {
+    use hayro_jpeg2000::{DecoderContext, Image};
+    // Píxeles propios, Pillow 12.1.1 en gris sin pérdidas, num_resolutions=5.
+    // Los tamaños impares recortan los últimos bloques de ambas dimensiones.
+    let bytes = include_bytes!("data/bands.jp2");
+    let image = Image::new(bytes, &Default::default()).unwrap();
+    let expected: Vec<u8> = (0..521)
+        .flat_map(|y| (0..575).map(move |x| (((x / 19 + y / 23) * 13) % 256) as u8))
+        .collect();
+    let mut context = DecoderContext::default();
+    for workers in [1, 2, 3, 12, 0, usize::MAX] {
+        context.set_workers(workers);
+        let actual = image.decode(&mut context).unwrap().data_u8().unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(feature = "jpeg2000")]
+#[test]
+fn jpeg2000_can_cancel_in_a_worker_and_resume_with_a_clean_context() {
+    use hayro_jpeg2000::{CancelHandle, DecodeError, DecodeSettings, DecoderContext, Image};
+    let bytes = include_bytes!("data/bands.jp2");
+    let caller = std::thread::current().id();
+    let settings = DecodeSettings {
+        cancel: Some(CancelHandle::new(move || {
+            std::thread::current().id() != caller
+        })),
+        ..Default::default()
+    };
+    let image = Image::new(bytes, &settings).unwrap();
+    let mut context = DecoderContext::default();
+    context.set_workers(3);
+    assert!(matches!(
+        image.decode(&mut context),
+        Err(DecodeError::Cancelled)
+    ));
+    context.set_workers(1);
+    let pixels = image.decode(&mut context).unwrap().data_u8().unwrap();
+    assert_eq!(pixels.len(), 575 * 521);
+}

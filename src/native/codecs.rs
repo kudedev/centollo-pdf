@@ -7,7 +7,7 @@ pub(super) fn expand(
     source: &[u8],
     [w, h, channels, bits]: [usize; 4],
     len: usize,
-    decoded: &mut u64,
+    stats: &mut super::Stats,
     stop: &super::Cancel,
 ) -> Result<Option<Vec<u8>>> {
     let key = match d.opt("Filter") {
@@ -54,10 +54,14 @@ pub(super) fn expand(
                 b"Filter".to_vec(),
                 Value::Array(chain[..chain.len() - 1].to_vec()),
             );
-            let remaining = doc.0.options.decoded_bytes.saturating_sub(*decoded);
+            let remaining = doc
+                .0
+                .options
+                .decoded_bytes
+                .saturating_sub(stats.bytes_decoded);
             let budget = (limit - len).min(usize::try_from(remaining).unwrap_or(usize::MAX));
             prefix = super::filters::decode(&filters, source, budget)?;
-            *decoded += prefix.len() as u64;
+            stats.bytes_decoded += prefix.len() as u64;
             source = &prefix;
         }
     }
@@ -122,8 +126,10 @@ pub(super) fn expand(
             {
                 return Err(Error::Unsupported("componentes JPEG 2000"));
             }
+            let mut context = DecoderContext::default();
+            context.set_workers(stats.max_workers);
             image
-                .decode(&mut DecoderContext::default())
+                .decode(&mut context)
                 .map_err(|_| Error::Pdf("JPEG 2000"))?
                 .data_u8()
                 .map_err(|_| Error::Cancelled)?

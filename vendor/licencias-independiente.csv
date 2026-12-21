@@ -15,7 +15,7 @@ font-types,0.12.7,MIT OR Apache-2.0,835ae9d781464a79026cde387f9cbc650c9a4909d7cf
 getrandom,0.4.4,MIT OR Apache-2.0,5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f,https://github.com/rust-random/getrandom
 hayro-ccitt,0.6.0,Apache-2.0 OR MIT,7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833,https://github.com/LaurenzV/hayro
 hayro-jbig2,0.5.0,Apache-2.0 OR MIT,6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6,https://github.com/LaurenzV/hayro
-hayro-jpeg2000,0.6.0,Apache-2.0 OR MIT,a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776,https://github.com/LaurenzV/hayro
+hayro-jpeg2000,0.6.0,Apache-2.0 OR MIT,,https://github.com/LaurenzV/hayro
 itoa,1.0.19,MIT OR Apache-2.0,3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4,https://github.com/dtolnay/itoa
 libc,0.2.191,MIT OR Apache-2.0,65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a,https://github.com/rust-lang/libc
 libz-rs-sys,0.6.10,Zlib,ae1ae09f984d016f5437f7520c3b3f74347b5999396fd4aac1f6a64924b4eaea,https://github.com/trifectatechfoundation/zlib-rs

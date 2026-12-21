@@ -1,11 +1,13 @@
 # Componentes incluidos en centollo-pdf
 
-El repositorio incluye el siguiente componente local para procesar imágenes y flujos comprimidos.
+El repositorio incluye los siguientes componentes locales para procesar imágenes y flujos comprimidos.
 
 | Componente | Modificaciones o función en el motor | Licencia |
 | --- | --- | --- |
 | [scan-inflate 0.1.0](scan-inflate/) | Descompresión reanudable de flujos Flate mediante `libz-rs-sys` y reducción RGB con NEON en ARM64 | [Apache-2.0](scan-inflate/LICENSE-APACHE) |
+| [hayro-jpeg2000 0.6.0](hayro-jpeg2000/) | Decodificación paralela de filas de bloques JPEG 2000 en subbandas grandes | [MIT](hayro-jpeg2000/LICENSE-MIT) o [Apache-2.0](hayro-jpeg2000/LICENSE-APACHE) |
 
+El paquete base de [hayro-jpeg2000 0.6.0](https://crates.io/crates/hayro-jpeg2000/0.6.0) tiene SHA-256 `a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776` y corresponde a la revisión `3edadef18b22fa36c9e836306beac99282fa1ff7`. Se conservan las licencias y los dos [perfiles de color utilizados](hayro-jpeg2000/assets/README.md) con su [aviso CC0](hayro-jpeg2000/assets/LICENSE.txt). Se ha adaptado el manifiesto para incluir el decodificador sin el adaptador opcional para `image`, el ejemplo ni el perfil CMYK exclusivo del adaptador. Las modificaciones en `src/lib.rs`, `src/j2c/bitplane.rs` y `src/j2c/decode.rs` están marcadas en sus cabeceras.
 
 ## Recursos
 
@@ -23,7 +25,6 @@ Los paquetes locales `centollo-syntax` y `centollo-raster` se distribuyen con la
 | zune-jpeg 0.5.17 | JPEG | MIT, Apache-2.0 o Zlib |
 | hayro-ccitt 0.6.0 | CCITT | Apache-2.0 o MIT |
 | hayro-jbig2 0.5.0 | JBIG2 | Apache-2.0 o MIT |
-| hayro-jpeg2000 0.6.0 | JPEG 2000 | Apache-2.0 o MIT |
 | fearless_simd 1.3.0 | Evaluación por lotes de funciones | Apache-2.0 o MIT |
 | libz-rs-sys 0.6.10 | Interfaz de zlib-rs para scan-inflate | Zlib |
 

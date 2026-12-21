@@ -1,5 +1,13 @@
 # Rendimiento y memoria
 
+## JPEG y JPEG 2000
+
+Al activar `jpeg` y `simd`, `zune-jpeg` puede usar sus rutas x86 y NEON. El perfil `jpeg` aislado conserva la ruta escalar. Las imágenes RGB o grises de ocho bits con decodificación identidad y sin máscara de rango se reducen por área directamente desde la salida del códec. Las sumas se redondean una vez y las franjas se reparten entre un máximo de ocho hilos. Las paletas, los perfiles ICC y las transformaciones de color siguen el recorrido general.
+
+En JPEG 2000 el contexto de Centollo recibe el cupo de la vista, hasta doce hilos incluido el llamador. El contexto de la biblioteca por defecto usa un hilo. Con un solo recinto por subbanda, al menos 32.768 coeficientes y varias filas de bloques, se reparte el trabajo por filas completas. Cada hilo tiene su propio estado del decodificador y una zona exclusiva de salida. El control de cancelación se mantiene por bloque. La reconstrucción de la imagen sigue el orden original. Todas las fases comparten el cupo existente.
+
+El [ensayo de códecs](../arena/lectura-1.0.md) mide imágenes individuales y páginas PDF. En procesadores con muchos núcleos, reducir la latencia puede aumentar la CPU acumulada. Para equipos con un presupuesto de CPU reducido se puede limitar `Options::threads`.
+
 [Inicio](../README.md) · [Guía de la API](API.md) · [Formatos y límites](formatos.md) · [Resultados de PDF Arena](../arena/lectura-1.0.md)
 
 ## Apertura y límites de memoria

@@ -1,5 +1,62 @@
 # Centollo PDF 1.0.0 en Linux
 
+## JPEG 2000, JPEG y coste de los códecs
+
+[Medianas por imagen](lectura-1.0/codecs/imagenes.csv) · [180 muestras](lectura-1.0/codecs/muestras.csv) · [Rutas de Arena](lectura-1.0/codecs/rutas.csv) · [Tiempos de Arena](lectura-1.0/codecs/resumen.csv) · [Sesiones](lectura-1.0/codecs/sesiones.csv) · [Alertas](lectura-1.0/codecs/alertas.txt)
+
+En Linux x86-64, con un i9-14900K y Rust 1.97.0, se comparó el commit `aeecd5c` con las optimizaciones de los códecs y con el motor que además procesa directamente las filas RGB y grises. Los resultados del 21 de diciembre de 2026 corresponden a compilaciones release sin PGO ni instrucciones exclusivas de esta CPU.
+
+### Diez PDF con imágenes
+
+Se dibujó la primera página de cada PDF sintético con el lado mayor a 1.000 píxeles. Se alternaron los seis órdenes de los tres ejecutables. Cada cifra suma las medianas de las páginas indicadas. El tiempo de dibujo incluye la decodificación y la conversión al tamaño de salida. El de proceso incluye además el arranque, la apertura, la escritura del PPM y el cierre. La última columna compara la versión completa con el punto de partida.
+
+| Medida | Original | Solo códecs | Códecs y reducción | Cambio |
+| --- | ---: | ---: | ---: | ---: |
+| Dibujo de seis JPEG 2000 | 1.836,30 ms | 813,32 ms | 751,45 ms | −59,08 % |
+| Dibujo de cuatro JPEG | 200,15 ms | 170,94 ms | 123,81 ms | −38,14 % |
+| Dibujo de las diez páginas | 2.036,45 ms | 984,26 ms | 875,26 ms | −57,02 % |
+| Proceso completo | 2.077,56 ms | 1.024,96 ms | 914,95 ms | −55,96 % |
+| CPU acumulada de los procesos | 2.271,60 ms | 2.869,93 ms | 2.776,62 ms | +22,23 % |
+
+En los CSV de imágenes, `v2` identifica el original, `vendor` los códecs y `base` la versión completa. La página RGB con JPEG 2000 pasó de 682,54 a 171,37 ms. Nueve de los diez documentos mejoraron. La imagen de 101 × 77 pasó de 11,73 a 13,00 ms al ampliarla. Los diez PPM coinciden byte a byte entre versiones, también a [1.703 píxeles](lectura-1.0/codecs/extra.csv). Otras [60 combinaciones](lectura-1.0/codecs/variety.csv) dieron los mismos píxeles. Se probaron JPEG de grises, 4:2:0, 4:4:4, progresivo, JPEG 2000 con y sin pérdidas, codificación sin contenedor y mosaicos. El ahorro depende del tipo de documento.
+
+### Comparación del decodificador aislado
+
+Se midió desde la imagen comprimida en memoria hasta las muestras de ocho bits, sin abrir el PDF ni escribir el resultado. Se alternaron seis veces los tres participantes. OpenJPEG 2.5.4 se invocó con Pillow 12.1.1. Las cifras incluyen el coste de cada interfaz. El límite de 12 hilos de Centollo incluye al llamador. Para OpenJPEG se indica la configuración solicitada, sin asumir que distribuya el trabajo igual.
+
+| Serie de seis imágenes | Hayro 0.6.0 original | Variante local, hasta 12 hilos | OpenJPEG vía Pillow |
+| --- | ---: | ---: | ---: |
+| [OpenJPEG predeterminado](lectura-1.0/codecs/openjpeg.csv) | 1.738,09 ms | 698,43 ms | 1.711,45 ms |
+| [OPJ_NUM_THREADS=12](lectura-1.0/codecs/openjpeg12.csv) | 1.731,67 ms | 690,35 ms | 321,52 ms |
+
+Los dos decodificadores Rust coinciden en todas las muestras. La salida de OpenJPEG coincide exactamente en las cinco imágenes sin pérdidas. La diferencia máxima en la imagen con pérdidas es de una unidad sobre 255. En los mosaicos, la segunda serie arroja 319,19 ms para la variante local y 93,05 ms para OpenJPEG.
+
+Se midieron [seis límites de paralelismo](lectura-1.0/codecs/hilos_jpx.csv) en un prototipo antes de fijar el máximo en 12. Las trazas del proceso completo con [una](lectura-1.0/codecs/hilos1.csv), [cuatro](lectura-1.0/codecs/hilos4.csv) y [doce CPU](lectura-1.0/codecs/hilos12.csv) respetan el límite simultáneo. En el caso de mosaicos a doce CPU se registraron 222 altas y 222 salidas durante la página, incluido el trabajo ajeno al códec.
+
+### Efecto global en PDF Arena
+
+La traza independiente de la versión original registra uso de Flate en las 15 sesiones de tiempo de PDF Arena `e1f43df`. Ninguna llama a JPEG, JPEG 2000, CCITT ni JBIG2. En las 33 pruebas de conformidad se observó una llamada a JPEG y otra a CCITT. La columna de Flate cuenta entradas a las rutas instrumentadas, incluidas las tentativas que pueden volver al camino secuencial.
+
+| Compilación | Proceso | Dibujo | Pico RSS | Fidelidad | Conformidad |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 6,1235 s | 5,2383 s | 141,82 MiB | 99,4062 % | 33/33 |
+| Códecs y reducción | 6,0755 s | 5,2152 s | 141,74 MiB | 99,4062 % | 33/33 |
+| Además, una unidad de generación de código para Flate | 6,0710 s | 5,1942 s | 141,35 MiB | 99,4062 % | 33/33 |
+
+En [las seis tandas](lectura-1.0/codecs/tandas.csv) de Arena, `v2` es el original, `base` es la versión completa y `nuevo` añade el experimento de compilación con una unidad para `zlib-rs` y `scan-inflate`. Se usaron [los mismos 46 PDF y ocho referencias](lectura-1.0/codecs/huellas.txt) con semilla 836952754. Las salidas de las 270 sesiones y la navegación coinciden entre los tres binarios. La diferencia de 48 ms (−0,78 %) entre el primero y el segundo queda dentro de la variación de las tandas. La versión completa fue más rápida que la original en cuatro tandas y más lenta en dos. Los datos no demuestran una aceleración generalizable en Arena. Se conservan seis avisos superiores al 5 % y el perfil de compilación habitual.
+
+### Repetir la prueba de imágenes en Linux
+
+Los dos binarios han de tener nombres distintos y proceder de compilaciones release del mismo equipo. El [generador](../checks/codec_inputs.py) requiere NumPy y Pillow con JPEG y JPEG 2000. El [comparador](../checks/measure_codecs.py) necesita Python 3.11 o posterior. Se proporcionan las [huellas de las entradas](lectura-1.0/codecs/fixtures.sha256) para comprobar si se han generado los mismos PDF. Desde la raíz del proyecto, con un directorio de salida nuevo y el binario de `aeecd5c` guardado en la ruta indicada por `ANTERIOR`, se puede ejecutar lo siguiente.
+
+```bash
+cargo build --release --locked --bin centollo-arena
+salida=$(mktemp -d)
+python3 checks/codec_inputs.py "$salida/pdf"
+cp "$ANTERIOR" "$salida/anterior"
+python3 checks/measure_codecs.py "$salida/pdf" "$salida/tiempos.csv" "$salida/anterior" target/release/centollo-arena
+```
+
 ## Apertura, descompresión y recortes por franjas
 
 [Resumen](lectura-1.0/bloques/resumen.csv) · [Sesiones](lectura-1.0/bloques/sesiones.csv) · [Apertura y zoom](lectura-1.0/bloques/latencias.csv) · [Cambios de dibujo](lectura-1.0/bloques/cambios.csv) · [Tandas](lectura-1.0/bloques/tandas.csv) · [Controles](lectura-1.0/bloques/funciones.csv) · [Huellas](lectura-1.0/bloques/huellas.txt)
