@@ -311,6 +311,17 @@ impl Draw<'_> {
         self.bx_depth = prior;
         Ok(())
     }
+    #[inline]
+    fn step(&mut self) -> Result<()> {
+        self.stats.operations += 1;
+        if self.stats.operations > self.doc.0.options.operations {
+            return Err(Error::Limit("operaciones"));
+        }
+        if self.stats.operations.is_multiple_of(64) && (self.cancelled)() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
     // Guardar el último token incompleto incluso si su prefijo ya es un número válido.
     fn feed(
         &mut self,
@@ -376,13 +387,7 @@ impl Draw<'_> {
                 if !end && cur.rest().is_empty() {
                     return Ok(pos);
                 }
-                self.stats.operations += 1;
-                if self.stats.operations > self.doc.0.options.operations {
-                    return Err(Error::Limit("operaciones"));
-                }
-                if self.stats.operations.is_multiple_of(64) && (self.cancelled)() {
-                    return Err(Error::Cancelled);
-                }
+                self.step()?;
                 if self.active.is_empty()
                     && let Some(l) = &mut self.recording
                     && !l.record(word, args)?
@@ -434,6 +439,23 @@ impl Draw<'_> {
                 }
                 after_fill = matches!(word, b"f" | b"F" | b"f*");
                 args.clear();
+                if word == b"c" && !self.extracting() && self.plate.is_none() {
+                    let matrix = self.state.matrix;
+                    while let Some([a, b, c, d, e, f]) = segments::cubic(&mut cur) {
+                        self.step()?;
+                        if self.active.is_empty()
+                            && let Some(l) = &mut self.recording
+                            && !l.cubic([a, b, c, d, e, f])?
+                        {
+                            self.recording = None;
+                        }
+                        self.path.cubic(
+                            matrix.map([a, b]),
+                            matrix.map([c, d]),
+                            matrix.map([e, f]),
+                        )?;
+                    }
+                }
                 if word == b"S" && cur.pos >= attempt_dots && cur.rest().len() >= 2048 {
                     let consumed = self.dots(pool, data, cur.pos)?;
                     cur.pos += consumed;

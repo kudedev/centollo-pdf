@@ -85,6 +85,20 @@ impl Canvas {
         };
         self.flush();
         let col = rounded(ink);
+        // Cada subfila recibe la misma cobertura si comparten recorte.
+        // No aproximar el borde: las cuatro muestras deben coincidir.
+        let common = if self.samples == 4
+            && let Row::One(span) = self.clip.0[0]
+            && self
+                .clip
+                .0
+                .iter()
+                .all(|row| matches!(row, Row::One(s) if *s==span))
+        {
+            Some(span)
+        } else {
+            None
+        };
         let mut work = 0u64;
         for [x, y, r, b] in path
             .boxes
@@ -116,6 +130,24 @@ impl Canvas {
                     if alpha < 0.00195 {
                         continue;
                     }
+                    if let Some([l, h]) = common {
+                        let weight = alpha * overlap(l, h, i as f64);
+                        if weight > 0. {
+                            let w = self.width;
+                            let p = &mut self.pixels[(j * 4) * w + i..];
+                            if p[0] == p[w] && p[0] == p[w * 2] && p[0] == p[w * 3] {
+                                mix(&mut p[0], col, weight);
+                                p[w] = p[0];
+                                p[w * 2] = p[0];
+                                p[w * 3] = p[0];
+                            } else {
+                                for offset in [0, w, w * 2, w * 3] {
+                                    mix(&mut p[offset], col, weight);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     for row in j * self.samples..(j + 1) * self.samples {
                         for &[l, h] in self.clip.0[row].spans() {
                             let weight = alpha * overlap(l, h, i as f64);
@@ -129,6 +161,45 @@ impl Canvas {
         }
         Ok(true)
     }
+}
+#[test]
+fn shared_clip_matches_individual_subrows_over_existing_ink() {
+    let draw = |common: bool| {
+        let mut canvas = Canvas::new(73, 41, 4, 1 << 20).unwrap();
+        let mut path = Path::default();
+        for n in 0..230 {
+            let x = (n * 31 % 71) as f64;
+            let y = (n * 11 % 41) as f64;
+            path.rect(Matrix::default(), [x, y, 1.3, 1.25]).unwrap();
+        }
+        for (i, p) in canvas.pixels.iter_mut().enumerate().step_by(13) {
+            *p = [i as u8, 17, 190];
+        }
+        for row in Arc::make_mut(&mut canvas.clip.0) {
+            let span = [0.35, 70.63];
+            *row = if common {
+                Row::One(span)
+            } else {
+                Row::Many(vec![span])
+            };
+        }
+        let stroke = Stroke {
+            matrix: Matrix::default(),
+            width: 0.21,
+            cap: 0,
+            join: 0,
+            miter: 10.,
+            dash: &[],
+            phase: 0.,
+        };
+        assert!(
+            canvas
+                .stroke_boxes(&path, [57., 127., 222.], &stroke)
+                .unwrap()
+        );
+        canvas.pixels
+    };
+    assert_eq!(draw(true), draw(false));
 }
 #[test]
 fn accepts_reordered_and_split_edges() {

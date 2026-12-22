@@ -27,23 +27,29 @@ pub(super) fn scan(
             copies += 1
         }
         let mut last = points[points.len() - 1];
-        for &p in points {
-            let (a, b, sign) = if p[1] > last[1] {
-                (last, p, 1)
+        // Dos aristas consecutivas comparten una muestra extrema. Cuantizar
+        // cada vértice una sola vez y omitir aristas sin ninguna subfila.
+        let sample = |p: Point| {
+            let y = first_sample(p[1] * s).min(samples * height);
+            if samples == original {
+                y.clamp(band.start, band.end)
             } else {
-                (p, last, -1)
+                y
+            }
+        };
+        let mut previous = sample(last);
+        for &p in points {
+            let current = sample(p);
+            let (a, b, sign, start, end) = if current > previous {
+                (last, p, 1, previous, current)
+            } else if current < previous {
+                (p, last, -1, current, previous)
+            } else {
+                last = p;
+                continue;
             };
             last = p;
-            let start = first_sample(a[1] * s).min(samples * height);
-            let end = first_sample(b[1] * s).min(samples * height);
-            let (start, end) = if samples == original {
-                (start.max(band.start), end.min(band.end))
-            } else {
-                (start, end)
-            };
-            if start >= end {
-                continue;
-            }
+            previous = current;
             active = if active.is_empty() {
                 start..end
             } else {

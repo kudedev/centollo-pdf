@@ -106,6 +106,12 @@ impl List {
                 Command::Op(word.into(), args.into())
             }
         };
+        self.append(cmd, cost)
+    }
+    pub(super) fn cubic(&mut self, data: [f64; 6]) -> Result<bool> {
+        self.append(Command::Cubic(data), 2 * size_of::<Command>())
+    }
+    fn append(&mut self, cmd: Command, cost: usize) -> Result<bool> {
         if cost > self.limit - self.used || self.items.try_reserve(1).is_err() {
             return Ok(false);
         }
