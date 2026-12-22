@@ -423,3 +423,26 @@ fn asymmetric_staggered_columns_between_spanning_headings() {
     let s = d.reading_page(1).unwrap().content;
     assert!(s.find("L2").unwrap() < s.find("R0").unwrap(), "{s}");
 }
+
+#[cfg(feature = "cjk")]
+#[test]
+fn horizontal_divider_splits_interleaved_vertical_columns() {
+    let doc = Document::from_bytes(pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 240] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /V 5 0 R /H 7 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream("",b"BT /V 14 Tf 40 77 Td <67714EAC> Tj ET BT /V 14 Tf 40 195 Td <4E2D6587> Tj ET BT /H 10 Tf 12 135 Td (Second) Tj ET BT /V 14 Tf 75 195 Td <67714EAC> Tj ET BT /V 14 Tf 75 77 Td <4E2D6587> Tj ET BT /H 10 Tf 12 222 Td (First) Tj ET"),
+        b"<< /Subtype /Type0 /Encoding /UniJIS-UTF16-V /DescendantFonts [6 0 R] >>".to_vec(),
+        b"<< /Subtype /CIDFontType2 /BaseFont /SimSun /DW 1000 >>".to_vec(),
+        b"<< /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ])).unwrap();
+    let raw = doc.text_page(1).unwrap();
+    let t = doc.reading_page(1).unwrap();
+    assert_eq!(t.content, "First\n東京\n中文\nSecond\n中文\n東京\n");
+    assert_eq!(raw.glyphs.len(), t.glyphs.len());
+    for g in &t.glyphs {
+        assert!(raw.glyphs.iter().any(
+            |r| r.quad == g.quad && raw.content[r.range.clone()] == t.content[g.range.clone()]
+        ));
+    }
+}

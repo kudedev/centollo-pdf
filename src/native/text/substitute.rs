@@ -2,33 +2,78 @@
 //! No se consulta el sistema de fuentes del dispositivo.
 use super::{Error, Result};
 
+#[cfg(feature = "font-styles")]
+type Style = fn() -> Result<&'static [u8]>;
+
 struct Family {
     regular: &'static [u8],
     #[cfg(feature = "font-styles")]
-    bold: &'static [u8],
+    bold: Style,
     #[cfg(feature = "font-styles")]
-    italic: &'static [u8],
+    italic: Style,
     #[cfg(feature = "font-styles")]
-    bold_italic: &'static [u8],
+    bold_italic: Style,
 }
 
-macro_rules! family {
-    ($prefix:literal) => {
-        Family {
-            regular: include_bytes!(concat!($prefix, "-Regular.ttf")),
-            #[cfg(feature = "font-styles")]
-            bold: include_bytes!(concat!($prefix, "-Bold.ttf")),
-            #[cfg(feature = "font-styles")]
-            italic: include_bytes!(concat!($prefix, "-Italic.ttf")),
-            #[cfg(feature = "font-styles")]
-            bold_italic: include_bytes!(concat!($prefix, "-BoldItalic.ttf")),
+// Las caras menos frecuentes se expanden una sola vez, incluso si hay
+// varias pestañas solicitando el mismo estilo simultáneamente.
+#[cfg(feature = "font-styles")]
+macro_rules! style {
+    ($face:literal, $style:literal) => {
+        || {
+            #[cfg(feature = "flate")]
+            {
+                static DATA: std::sync::LazyLock<Option<Vec<u8>>> =
+                    std::sync::LazyLock::new(|| {
+                        let d = super::Dict::from([(
+                            b"Filter".to_vec(),
+                            super::Value::Name(b"FlateDecode".to_vec()),
+                        )]);
+                        let bytes = include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/",
+                            $face,
+                            "-",
+                            $style,
+                            ".ttf.z"
+                        ));
+                        super::filters::decode(&d, bytes, 512 << 10).ok()
+                    });
+                DATA.as_deref().ok_or(Error::Pdf("estilo de fuente"))
+            }
+            #[cfg(not(feature = "flate"))]
+            Ok(include_bytes!(concat!(
+                "../../../assets/liberation/",
+                $face,
+                "-",
+                $style,
+                ".ttf"
+            )))
         }
     };
 }
 
-const SANS: Family = family!("../../../assets/liberation/LiberationSans");
-const SERIF: Family = family!("../../../assets/liberation/LiberationSerif");
-const MONO: Family = family!("../../../assets/liberation/LiberationMono");
+macro_rules! family {
+    ($face:literal) => {
+        Family {
+            regular: include_bytes!(concat!(
+                "../../../assets/liberation/",
+                $face,
+                "-Regular.ttf"
+            )),
+            #[cfg(feature = "font-styles")]
+            bold: style!($face, "Bold"),
+            #[cfg(feature = "font-styles")]
+            italic: style!($face, "Italic"),
+            #[cfg(feature = "font-styles")]
+            bold_italic: style!($face, "BoldItalic"),
+        }
+    };
+}
+
+const SANS: Family = family!("LiberationSans");
+const SERIF: Family = family!("LiberationSerif");
+const MONO: Family = family!("LiberationMono");
 
 pub(super) fn lookup(name: &[u8]) -> Result<&'static [u8]> {
     // Etiqueta de subconjunto de seis mayúsculas seguida de '+'.
@@ -58,13 +103,34 @@ pub(super) fn lookup(name: &[u8]) -> Result<&'static [u8]> {
                 .windows(s.len())
                 .any(|part| part.eq_ignore_ascii_case(s))
         };
-        Ok(match (has(b"Bold"), has(b"Italic") || has(b"Oblique")) {
-            (true, true) => family.bold_italic,
-            (true, false) => family.bold,
-            (false, true) => family.italic,
-            (false, false) => family.regular,
-        })
+        match (has(b"Bold"), has(b"Italic") || has(b"Oblique")) {
+            (true, true) => (family.bold_italic)(),
+            (true, false) => (family.bold)(),
+            (false, true) => (family.italic)(),
+            (false, false) => Ok(family.regular),
+        }
     }
     #[cfg(not(feature = "font-styles"))]
     Ok(family.regular)
+}
+
+#[cfg(all(test, feature = "font-styles"))]
+#[test]
+fn names_resolve_to_the_original_faces() {
+    for (name, family) in [
+        ("Helvetica", "Sans"),
+        ("Times", "Serif"),
+        ("Courier", "Mono"),
+    ] {
+        for style in ["Bold", "Italic", "BoldItalic"] {
+            let bytes = lookup(format!("{name}-{style}").as_bytes()).unwrap();
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let file = root.join(format!("assets/liberation/Liberation{family}-{style}.ttf"));
+            assert!(bytes == std::fs::read(file).unwrap());
+            assert!(std::ptr::eq(
+                bytes,
+                lookup(format!("ABCXYZ+{name}-{style}").as_bytes()).unwrap()
+            ));
+        }
+    }
 }

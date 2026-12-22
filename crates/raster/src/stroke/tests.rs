@@ -123,3 +123,32 @@ fn discarding_offscreen_contours_preserves_crossings_and_wide_joins() {
             .is_err()
     );
 }
+
+#[test]
+fn dense_strokes_over_an_opaque_image_keep_every_row_of_the_backdrop() {
+    for samples in [1, 2, 3, 4, 8] {
+        let run = |expand| {
+            let mut canvas = Canvas::new(16, 16, samples, 1 << 20).unwrap();
+            let bg = [[240, 220, 200, 255]];
+            assert!(canvas.blit_nearest(&bg, 1, Matrix([1. / 16., 0., 0., 1. / 16., 0., 0.])));
+            if expand {
+                canvas.flush();
+            }
+            let mut style = stroke(2., 0, 0);
+            style.dash = &[0.0001, 0.0001];
+            for y in [4., 11.] {
+                canvas
+                    .stroke(&line(&[[2., y], [14., y]]), [0.; 3], &style)
+                    .unwrap();
+            }
+            if expand {
+                canvas.flush();
+            }
+            canvas.finish()
+        };
+        let pixels = run(false);
+        assert_eq!(pixels, run(true));
+        assert_eq!(pixels[11 * 16 + 8], [120, 110, 100]);
+        assert_eq!(pixels[15 * 16 + 8], [240, 220, 200]);
+    }
+}

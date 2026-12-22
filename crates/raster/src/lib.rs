@@ -625,7 +625,23 @@ impl Canvas {
         prepare: impl Fn(f64) -> T + Sync,
         color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
     ) {
+        self.shade_region([0, 0, self.width, self.height], prepare, color);
+    }
+
+    /// Limita el muestreo a una caja en coordenadas de la superficie.
+    /// El recorte siempre se conserva con la precisión de las subfilas.
+    pub fn shade_region<T>(
+        &mut self,
+        [left, top, right, bottom]: [usize; 4],
+        prepare: impl Fn(f64) -> T + Sync,
+        color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
+    ) {
         self.flush();
+        let bottom = bottom.min(self.height);
+        let right = right.min(self.width);
+        if left >= right || top >= bottom {
+            return;
+        }
         let Self {
             pixels,
             alpha,
@@ -636,19 +652,28 @@ impl Canvas {
             ..
         } = self;
         let (width, samples) = (*width, *samples);
-        let bands = self.threads.min((pixels.len() / 131072).max(1));
-        let stride = self.height.div_ceil(bands) * samples * width;
+        let start = top * samples;
+        let region = start * width..bottom * samples * width;
+        let pixels = &mut pixels[region.clone()];
+        let alpha = alpha.as_deref_mut().map(|a| &mut a[region]);
+        let bands = self
+            .threads
+            .min((((bottom - top) * samples * (right - left)) / 131072).max(1));
+        let stride = (bottom - top).div_ceil(bands) * samples * width;
         let paint = |base: usize, pixels: &mut [Color], mut opacity: Option<&mut [u8]>| {
             for (offset, row) in pixels.chunks_exact_mut(width).enumerate() {
-                let j = base + offset;
+                let j = start + base + offset;
                 let clip = &clip.0[j];
                 let row_state = prepare((j as f64 + 0.5) / samples as f64);
                 for [l, r] in clip.covered() {
                     if l >= r {
                         continue;
                     }
-                    let a = (l as usize).min(row.len());
-                    let b = (r.ceil() as usize).min(row.len());
+                    let a = (l as usize).max(left);
+                    let b = (r.ceil() as usize).min(right).min(row.len());
+                    if a >= b {
+                        continue;
+                    }
                     for (i, d) in row[a..b].iter_mut().enumerate() {
                         let x = (a + i) as f64;
                         if let Some([red, g, b, alpha]) = color(&row_state, x + 0.5) {
@@ -672,12 +697,12 @@ impl Canvas {
             }
         };
         if bands == 1 {
-            paint(0, pixels, alpha.as_deref_mut());
+            paint(0, pixels, alpha);
             return;
         }
         let paint = &paint;
         std::thread::scope(|scope| {
-            let mut a = alpha.as_deref_mut().map(|v| v.chunks_mut(stride));
+            let mut a = alpha.map(|v| v.chunks_mut(stride));
             let mut it = pixels.chunks_mut(stride);
             let first = it.next().unwrap();
             let head = a.as_mut().and_then(Iterator::next);
@@ -695,7 +720,11 @@ impl Canvas {
         });
     }
     fn integrate(&mut self) -> Result<()> {
+        // Una lista de rellenos vacía conserva el fondo blanco inicial.
+        let blank = self.runs.as_ref().is_some_and(Runs::is_empty);
         self.materialize();
+        // El fondo de una imagen opaca puede estar a una fila por píxel.
+        self.expand();
         if !self.integrated.is_empty() {
             return Ok(());
         }
@@ -704,6 +733,10 @@ impl Canvas {
             return Err(Limit);
         }
         self.integrated.try_reserve_exact(n).map_err(|_| Limit)?;
+        if blank {
+            self.integrated.resize(n, [255.; 3]);
+            return Ok(());
+        }
         self.integrated.resize(n, [0.; 3]);
         for (i, p) in self.pixels.chunks_exact(self.width).enumerate() {
             let y = i / self.samples;
@@ -716,7 +749,7 @@ impl Canvas {
         }
         Ok(())
     }
-    fn flush(&mut self) {
+    fn flush_pending(&mut self) {
         self.materialize();
         self.expand();
         if let Some(color) = self.pending.take() {
@@ -745,6 +778,9 @@ impl Canvas {
                 }
             }
         }
+    }
+    fn flush(&mut self) {
+        self.flush_pending();
         if !self.integrated.is_empty() {
             for (y, colors) in self.integrated.chunks_exact(self.width).enumerate() {
                 for j in 0..self.samples {
@@ -770,7 +806,16 @@ impl Canvas {
             self.pixels.truncate(self.width * self.height);
             return self.pixels;
         }
-        self.flush();
+        self.flush_pending();
+        // Cada entrada ya contiene el promedio de todas las subfilas.
+        // Al finalizar basta redondear una vez en la salida definitiva.
+        if !self.integrated.is_empty() {
+            self.pixels.truncate(self.width * self.height);
+            for (dst, &ink) in self.pixels.iter_mut().zip(&self.integrated) {
+                *dst = rounded(ink);
+            }
+            return self.pixels;
+        }
         if self.samples == 4 {
             // Trabajar por canales contiguos permite vectorizar la reducción.
             // La primera fila se resuelve en su propio lugar.
@@ -894,6 +939,27 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn regional_sampling_preserves_absolute_coordinates_and_clip() {
+        let run = |limited| {
+            let mut canvas = Canvas::new(515, 513, 3, 1 << 25).unwrap();
+            canvas.set_threads(4);
+            let mut path = Path::default();
+            path.rect(Matrix::default(), [7.6, 20.8, 380.4, 425.7])
+                .unwrap();
+            canvas.clip(&path, false).unwrap();
+            let color = |x: f64, y: f64| [(x * 0.4) as u8, (y * 0.3) as u8, 188, 144];
+            if limited {
+                canvas.shade_region([21, 31, usize::MAX, 381], |y| y, |&y, x| Some(color(x, y)));
+                canvas.shade_region([0, 513, 10, usize::MAX], |_| panic!(), |_, _| None);
+            } else {
+                canvas
+                    .shade(|[x, y]| (x >= 21. && (31.0..381.0).contains(&y)).then(|| color(x, y)));
+            }
+            canvas.finish()
+        };
+        assert_eq!(run(true), run(false));
+    }
     #[test]
     fn sample_centres_keep_exact_ties_and_limits() {
         let cap = 16384 * 64;

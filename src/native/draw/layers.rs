@@ -15,13 +15,10 @@ pub(super) struct Overprint {
 }
 impl Overprint {
     pub(super) fn process(args: &[Value], space: &Option<colors::Space>) -> Result<Option<Color>> {
-        if let Some(space) = space
-            && let [k] = args
-        {
-            return Ok(space.process(k.number()?));
+        if let Some(space) = space {
+            return Ok(space.process(Some(args)));
         }
-        if space.is_none()
-            && let [c, m, y, k] = args
+        if let [c, m, y, k] = args
             && c.number()? == 0.
             && m.number()? == 0.
             && y.number()? == 0.
@@ -77,6 +74,11 @@ impl Overprint {
     pub(super) fn check_source(self) -> Result<()> {
         self.check_fill(true)
     }
+}
+struct Group {
+    layer: Arc<Layer>,
+    inverse: Matrix,
+    bounds: [usize; 4],
 }
 pub(super) struct Layer {
     pub(super) size: [usize; 2],
@@ -255,20 +257,27 @@ impl Draw<'_> {
                             *dst = f.sample([i as f64 / 255., 0.])?[0];
                         }
                     }
-                    let (layer, inv) = self.group(id, dict, resources, true)?;
+                    let Group {
+                        layer,
+                        inverse: inv,
+                        bounds: [left, top, right, bottom],
+                    } = self.group(id, dict, resources, true)?;
                     let (w, h) = self.canvas.dimensions();
                     let mut buffer = vec![transfer[backdrop.round() as u8 as usize]; w * h];
-                    for (i, p) in buffer.iter_mut().enumerate() {
-                        if let Some([r, g, b, a]) =
-                            layer.at(inv.map([(i % w) as f64 + 0.5, (i / w) as f64 + 0.5]))
-                        {
-                            let level = if lum {
-                                let color = luminance([r, g, b].map(f32::from));
-                                (backdrop + (color - backdrop) * f32::from(a) / 255.).round() as u8
-                            } else {
-                                a
-                            };
-                            *p = transfer[usize::from(level)]
+                    for y in top..bottom {
+                        for x in left..right {
+                            if let Some([r, g, b, a]) =
+                                layer.at(inv.map([x as f64 + 0.5, y as f64 + 0.5]))
+                            {
+                                let level = if lum {
+                                    let color = luminance([r, g, b].map(f32::from));
+                                    (backdrop + (color - backdrop) * f32::from(a) / 255.).round()
+                                        as u8
+                                } else {
+                                    a
+                                };
+                                buffer[y * w + x] = transfer[usize::from(level)]
+                            }
                         }
                     }
                     self.state.composite.mask = Some(Arc::new(buffer))
@@ -311,11 +320,16 @@ impl Draw<'_> {
         {
             return Ok(false);
         }
-        let (layer, inv) = self.group(id, d, res, false)?;
-        self.canvas.shade(|p| layer.at(inv.map(p)));
+        let Group {
+            layer,
+            inverse: inv,
+            bounds,
+        } = self.group(id, d, res, false)?;
+        self.canvas
+            .shade_region(bounds, |y| y, |&y, x| layer.at(inv.map([x, y])));
         Ok(true)
     }
-    fn group(&mut self, id: Id, d: &Dict, res: &Dict, mask: bool) -> Result<(Arc<Layer>, Matrix)> {
+    fn group(&mut self, id: Id, d: &Dict, res: &Dict, mask: bool) -> Result<Group> {
         let mut matrix = self.state.matrix;
         if let Some(m) = d.opt("Matrix") {
             matrix = matrix.concat(Matrix(m.numbers()?))
@@ -345,7 +359,25 @@ impl Draw<'_> {
         let inv = matrix
             .inverse()
             .ok_or(Error::Pdf("transformación de grupo"))?;
-        Ok((layer, local.concat(inv)))
+        // Usar la matriz original, incluso en teselas rotadas. Un píxel
+        // adicional cubre el redondeo del muestreo inverso en los bordes.
+        let (w, h) = self.canvas.dimensions();
+        let [l, t, r, b] = crate::native::interactive::bounds(matrix, [x, y, a, b]);
+        let bounds = if [l, t, r, b].iter().all(|v| v.is_finite()) {
+            [
+                ((l - 1.) as usize).min(w),
+                ((t - 1.) as usize).min(h),
+                ((r + 1.).ceil() as usize).min(w),
+                ((b + 1.).ceil() as usize).min(h),
+            ]
+        } else {
+            [0, 0, w, h]
+        };
+        Ok(Group {
+            layer,
+            inverse: local.concat(inv),
+            bounds,
+        })
     }
     pub(super) fn layer(
         &mut self,

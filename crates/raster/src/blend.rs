@@ -147,6 +147,11 @@ impl Composite {
     ) {
         let sa =
             coverage * self.opacity * self.mask.as_ref().map_or(1., |m| m[index] as f32 / 255.);
+        // Una celda transparente no necesita evaluar el modo de mezcla.
+        // En grupos con calado la forma sí puede borrar la marca anterior.
+        if sa <= 0. && !self.knockout {
+            return;
+        }
         // El modo de mezcla de una marca ve el color real detrás de ella.
         // El fondo heredado no se vuelve a sumar al cerrar el grupo.
         let mut mode = self.blend;
@@ -190,6 +195,13 @@ impl Composite {
             return;
         }
         if sa <= 0. {
+            return;
+        }
+        if mode == Blend::Normal && sa == 1. {
+            *dst = src;
+            if let Some(a) = alpha {
+                *a = 255;
+            }
             return;
         }
         let da = alpha.as_deref().map_or(1., |a| *a as f32 / 255.);

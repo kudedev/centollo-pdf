@@ -92,6 +92,46 @@ impl ProtectedEditor {
         Self::require(self.access.fill_forms)?;
         self.inner.set_button(page, field, on)
     }
+    /// Las operaciones sobre objetos ya presentes exigen también permiso
+    /// de extracción. El editor verifica que la selección sea de esta revisión.
+    fn require_selection(&self) -> Result<()> {
+        Self::require(self.access.copy && self.access.modify)
+    }
+    #[cfg(feature = "fonts")]
+    pub fn replace_text(&mut self, obj: &PageObject, value: &str) -> Result<()> {
+        self.require_selection()?;
+        self.inner.replace_text(obj, value)
+    }
+    pub fn replace_image(&mut self, obj: &PageObject, image: Image) -> Result<()> {
+        self.require_selection()?;
+        self.inner.replace_image(obj, image)
+    }
+    pub fn transform_image(
+        &mut self,
+        obj: &PageObject,
+        offset: [f64; 2],
+        scale: [f64; 2],
+        degrees: f64,
+    ) -> Result<()> {
+        self.require_selection()?;
+        self.inner.transform_image(obj, offset, scale, degrees)
+    }
+    pub fn transform_graphic(
+        &mut self,
+        obj: &GraphicObject,
+        offset: [f64; 2],
+        scale: [f64; 2],
+        degrees: f64,
+    ) -> Result<()> {
+        self.require_selection()?;
+        self.inner.transform_graphic(obj, offset, scale, degrees)
+    }
+    /// Quita la aparición de la vista actual. Una revisión incremental
+    /// conserva los datos anteriores y no sirve como censura irreversible.
+    pub fn remove_object<K>(&mut self, obj: &PageObject<K>) -> Result<()> {
+        self.require_selection()?;
+        self.inner.remove_object(obj)
+    }
     pub fn undo(&mut self) -> bool {
         self.inner.undo()
     }

@@ -297,16 +297,13 @@ impl Canvas {
         }
         self.integrate()?;
         self.crossings_at(&outline, 1)?;
-        for (y, (target, line)) in self
-            .integrated
-            .chunks_exact_mut(self.width)
-            .zip(&mut self.rows)
-            .enumerate()
-        {
+        for y in self.active.clone() {
+            let line = &mut self.rows[y];
             let clip = &self.clip.0[y * self.samples + self.samples / 2];
+            let target = &mut self.integrated[y * self.width..(y + 1) * self.width];
             for &[l, r] in line.intersect(clip, false).spans() {
-                let start = (l - 0.5).ceil() as usize;
-                let end = (r - 0.5).ceil() as usize;
+                let start = first_sample(l);
+                let end = first_sample(r);
                 if start < end {
                     for p in &mut target[start..end] {
                         for i in 0..3 {

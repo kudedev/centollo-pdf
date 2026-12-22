@@ -49,6 +49,45 @@ fn binding<'a>(item: Node<'a, 'a>) -> Result<&'a str> {
     }
     Ok(item.attribute("name").unwrap_or(""))
 }
+// Coordenadas absolutas en puntos. Cada subformulario posicionado
+// reserva su rectángulo entre hermanos y limita a sus propios hijos.
+#[derive(Clone, Copy)]
+struct Frame {
+    x: f64,
+    y: f64,
+    right: f64,
+    bottom: f64,
+}
+impl Frame {
+    fn place(self, node: Node<'_, '_>, h: f64, siblings: &mut Vec<Frame>) -> Result<Self> {
+        let x = self.x + points(node.attribute("x").ok_or(UNSUPPORTED)?)?;
+        let y = self.y + points(node.attribute("y").ok_or(UNSUPPORTED)?)?;
+        let w = points(node.attribute("w").ok_or(UNSUPPORTED)?)?;
+        let right = x + w;
+        let bottom = y + h;
+        if w < 27.
+            || h < 17.
+            || right > self.right
+            || bottom > self.bottom
+            || node.attribute("rotate").is_some_and(|s| s != "0")
+            || node.attribute("anchorType").is_some_and(|s| s != "topLeft")
+            || siblings
+                .iter()
+                .any(|b| x < b.right && right > b.x && y < b.bottom && bottom > b.y)
+        {
+            return Err(UNSUPPORTED);
+        }
+        let rect = Self {
+            x,
+            y,
+            right,
+            bottom,
+        };
+        siblings.push(rect);
+        Ok(rect)
+    }
+}
+
 impl<'a> Flow<'a> {
     fn nodes(&mut self, context: Node<'a, 'a>, path: &str) -> Result<Vec<Node<'a, 'a>>> {
         if path.is_empty() {
@@ -104,7 +143,13 @@ impl<'a> Flow<'a> {
         self.y = 36.;
         Ok(())
     }
-    fn layout(&mut self, section: Node<'_, '_>, context: Node<'a, 'a>, depth: usize) -> Result<()> {
+    fn layout(
+        &mut self,
+        section: Node<'_, '_>,
+        context: Node<'a, 'a>,
+        depth: usize,
+        parent: Option<Frame>,
+    ) -> Result<()> {
         if depth > 32 {
             return Err(LIMIT);
         }
@@ -116,8 +161,13 @@ impl<'a> Flow<'a> {
             return Err(UNSUPPORTED);
         }
         let fixed = section.attribute("layout") == Some("position");
-        let origin = self.y;
-        let mut occupied: Vec<[f64; 4]> = Vec::new();
+        let frame = parent.unwrap_or(Frame {
+            x: 36.,
+            y: self.y,
+            right: 559.,
+            bottom: 806.,
+        });
+        let mut occupied = Vec::new();
         for part in section.children().filter(Node::is_element) {
             self.left = self.left.checked_sub(1).ok_or(LIMIT)?;
             match part.tag_name().name() {
@@ -127,7 +177,7 @@ impl<'a> Flow<'a> {
                         self.next_page()?
                     }
                 }
-                "subform" if !fixed => {
+                "subform" => {
                     let nodes = self.nodes(context, binding(part)?)?;
                     let occur = part.children().find(|c| c.has_tag_name("occur"));
                     let max = occur
@@ -143,8 +193,20 @@ impl<'a> Flow<'a> {
                     if nodes.len() < min || (max != -1 && (max < 0 || nodes.len() > max as usize)) {
                         return Err(UNSUPPORTED);
                     }
+                    if fixed && (nodes.len() > 1 || part.attribute("layout") != Some("position")) {
+                        return Err(UNSUPPORTED);
+                    }
                     for record in nodes {
-                        self.layout(part, record, depth + 1)?;
+                        let child = if fixed {
+                            let h = points(part.attribute("h").ok_or(UNSUPPORTED)?)?;
+                            Some(frame.place(part, h, &mut occupied)?)
+                        } else {
+                            None
+                        };
+                        self.layout(part, record, depth + 1, child)?;
+                        if let Some(rect) = child {
+                            self.y = self.y.max(rect.bottom);
+                        }
                     }
                 }
                 "field" => {
@@ -175,17 +237,19 @@ impl<'a> Flow<'a> {
                     if label.len() > 256 || value.len() > 4096 || self.lines.len() >= 2048 {
                         return Err(LIMIT);
                     }
-                    // A4 con 36 pt de margen. No desplazar ni recortar rectángulos
-                    // absolutos fuera del área de contenido para hacerlos encajar.
-                    let (x, width) = if fixed {
-                        let x = points(part.attribute("x").ok_or(UNSUPPORTED)?)?;
-                        let width = points(part.attribute("w").ok_or(UNSUPPORTED)?)?;
-                        if x + width > 523. || width < 27. {
+                    let h = part.attribute("h").map(points).transpose()?.unwrap_or(26.);
+                    let (x, width, top, h) = if fixed {
+                        let rect = frame.place(part, h, &mut occupied)?;
+                        (rect.x, rect.right - rect.x, rect.y, h)
+                    } else {
+                        let h = h.max(17.);
+                        if h > 770. {
                             return Err(UNSUPPORTED);
                         }
-                        (36. + x, width)
-                    } else {
-                        (36., 522.)
+                        if self.y + h > 806. {
+                            self.next_page()?;
+                        }
+                        (36., 522., self.y, h)
                     };
                     let col = (width - 15.) * 162. / 507.;
                     for (s, width) in [(label, col), (value.as_str(), width - col - 15.)] {
@@ -195,39 +259,6 @@ impl<'a> Flow<'a> {
                             return Err(UNSUPPORTED);
                         }
                     }
-                    let h = part
-                        .attribute("h")
-                        .map(points)
-                        .transpose()?
-                        .unwrap_or(26.)
-                        .max(17.);
-                    if h > 770. {
-                        return Err(UNSUPPORTED);
-                    }
-                    let top = if fixed {
-                        let y = origin + points(part.attribute("y").ok_or(UNSUPPORTED)?)?;
-                        if part.attribute("rotate").is_some_and(|s| s != "0")
-                            || part.attribute("anchorType").is_some_and(|s| s != "topLeft")
-                            || part
-                                .attribute("h")
-                                .map(points)
-                                .transpose()?
-                                .is_some_and(|v| v < 17.)
-                            || y + h > 806.
-                            || occupied
-                                .iter()
-                                .any(|b| x < b[2] && x + width > b[0] && y < b[3] && y + h > b[1])
-                        {
-                            return Err(UNSUPPORTED);
-                        }
-                        occupied.push([x, y, x + width, y + h]);
-                        y
-                    } else {
-                        if self.y + h > 806. {
-                            self.next_page()?;
-                        }
-                        self.y
-                    };
                     self.lines.push(Line {
                         page: self.page,
                         x,
@@ -316,7 +347,7 @@ impl Document {
             page: 1,
             lines: Vec::new(),
         };
-        flow.layout(top, root, 0)?;
+        flow.layout(top, root, 0, None)?;
         if flow.lines.is_empty()
             || fields
                 .values()

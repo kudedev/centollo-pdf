@@ -152,14 +152,17 @@ impl<'a> Cursor<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
+    #[inline]
     pub fn rest(&self) -> &'a [u8] {
         self.buf.get(self.pos..).unwrap_or_default()
     }
+    #[inline]
     pub fn byte(&mut self) -> Result<u8> {
         let b = *self.rest().first().ok_or(Incomplete)?;
         self.pos += 1;
         Ok(b)
     }
+    #[inline]
     pub fn skip(&mut self) {
         while let Some(&c) = self.rest().first() {
             if space(c) {
@@ -175,6 +178,7 @@ impl<'a> Cursor<'a> {
             }
         }
     }
+    #[inline]
     pub fn word(&mut self) -> Result<&'a [u8]> {
         self.skip();
         let r = self.rest();

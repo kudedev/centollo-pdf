@@ -11,6 +11,9 @@ mod symbols;
 use super::{Decoder, InflateFlush, adler32, adler32_combine};
 
 const WINDOW: usize = 32768;
+const PREFIX: usize = 4;
+const MAX_SEARCH: usize = 131072;
+const VALIDATION: usize = 16384;
 // Size thresholds of the parallel path. Fuzzing builds (`--cfg fuzzing`)
 // divide them by 16 so that one case takes milliseconds instead of seconds.
 // With 32, parts become shorter than one flate2 block and never split.
@@ -175,7 +178,7 @@ impl Part {
     ) -> Option<usize> {
         // Keep bit 16 reserved for the first block after rebasing.
         let origin = if read.is_some() {
-            range.start.saturating_sub(4)
+            range.start.saturating_sub(PREFIX)
         } else {
             0
         };
@@ -191,9 +194,12 @@ impl Part {
         let mut available = 0;
         // Only extend the overlap to the whole search distance if the
         // ordinary lookahead does not suffice for the trial decoder.
-        for search in [32768, 131072] {
+        for search in [32768, MAX_SEARCH] {
             let bytes = if let Some(load) = read {
-                let end = range.end.saturating_add(search + 16384).min(data.len());
+                let end = range
+                    .end
+                    .saturating_add(search + VALIDATION)
+                    .min(data.len());
                 let len = end.checked_sub(origin)?;
                 if len > limit || len == available {
                     return None;
@@ -551,10 +557,20 @@ fn decode_batches(
     if count > max_parts || (exact && data.len() / count < target / 8) {
         return None;
     }
+    // A small pipeline can afford a longer symbolic buffer per worker.
+    // Avoid decoding a whole block twice just because one part has a
+    // slightly higher expansion ratio. Reserve the full lookahead (four
+    // bytes of prefix, 128 KiB search and 16 KiB validation) inside the
+    // remaining MiB of the 10 MiB per-lane allowance for this path.
+    let roomy = exact
+        && !small
+        && run.is_none()
+        && lanes <= 12
+        && data.len().div_ceil(count) <= MIB.saturating_sub(PREFIX + MAX_SEARCH + VALIDATION);
     let mut parts = Vec::with_capacity(lanes);
     for _ in 0..lanes {
         let span = 2 * target
-            + if wide {
+            + if wide || roomy {
                 512 * KIB
             } else if exact && !small {
                 128 * KIB
@@ -614,7 +630,7 @@ fn decode_batches(
                 offset(at)..offset(at + 1),
                 read_at,
                 &mut window,
-                (64 << 20) / lanes,
+                if roomy { MIB } else { (64 << 20) / lanes },
             )
             .unwrap_or(0);
         p.window = window;

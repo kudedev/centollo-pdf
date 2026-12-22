@@ -63,6 +63,9 @@ name = "platform_probe"
 path = "checks/platform_probe.rs"
 required-features = ["arena", "write", "arabic", "cjk", "icc", "jpeg", "jpeg2000"]
 
+[build-dependencies]
+zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator"], optional = true }
+
 [dependencies]
 subsetter = {version = "0.2.6", default-features = false, optional = true}
 roxmltree = { version = "0.21.3", optional = true }

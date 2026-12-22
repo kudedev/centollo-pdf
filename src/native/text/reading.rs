@@ -404,66 +404,92 @@ impl TextPage {
         if vertical.len() == self.glyphs.len() {
             return self.vertical_columns();
         }
-        // Mantener unidos los cuadriláteros de una sustitución ActualText.
-        // Las bandas horizontales que empiezan bajo la última columna son pies.
-        let mut bottom = f64::NEG_INFINITY;
-        for &i in vertical {
-            for p in self.glyphs[i].quad {
-                bottom = bottom.max(p[1]);
-            }
+        // Mantener juntos los glifos que comparten un ActualText. Separar
+        // las orientaciones solo cuando hay un corte horizontal libre.
+        // Así un encabezado entre dos grupos de columnas no se desplaza
+        // al principio de la página. En bandas solapadas manda el primer
+        // glifo de cada orientación en orden visual.
+        struct Group {
+            top: f64,
+            bottom: f64,
+            spans: Range<usize>,
+            vertical: bool,
         }
-        let mut parts = [Self::default(), Self::default(), Self::default()];
+        let mut groups = Vec::new();
         let mut index = 0;
         let mut positions = vertical.iter().copied().peekable();
         for group in self.glyphs.chunk_by(|a, b| a.range == b.range) {
-            let first = &group[0];
             let end = index + group.len();
             let is_vertical = positions.peek().is_some_and(|&n| n < end);
             while positions.peek().is_some_and(|&n| n < end) {
                 positions.next();
             }
+            let mut top = f64::INFINITY;
+            let mut bottom = f64::NEG_INFINITY;
+            for g in group {
+                for [_, y] in g.quad {
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                }
+            }
+            groups.push(Group {
+                top,
+                bottom,
+                spans: index..end,
+                vertical: is_vertical,
+            });
             index = end;
-            let part = if is_vertical {
-                1
-            } else if first.quad.iter().all(|p| p[1] >= bottom) {
-                2
-            } else {
-                0
-            };
-            parts[part].append_group(&self, group);
         }
-        let [h, v, foot] = parts;
-        let mut parts = [
-            h.into_reading_order()?,
-            v.vertical_columns()?,
-            foot.into_reading_order()?,
-        ];
-        let top = |p: &Self| {
-            p.glyphs
-                .iter()
-                .flat_map(|g| g.quad.map(|p| p[1]))
-                .fold(f64::INFINITY, f64::min)
-        };
-        if top(&parts[1]) < top(&parts[0]) {
-            parts.swap(0, 1);
-        }
+        groups.sort_by(|a, b| a.top.total_cmp(&b.top));
         let mut out = Self::default();
-        for part in parts {
-            if part.content.is_empty() {
-                continue;
+        let mut start = 0;
+        while start < groups.len() {
+            let mut bottom = groups[start].bottom;
+            let mut end = start + 1;
+            let first = groups[start].vertical;
+            let mut mixed = false;
+            while let Some(g) = groups.get(end) {
+                if g.top >= bottom && (g.vertical != first || mixed) {
+                    break;
+                }
+                mixed |= g.vertical != first;
+                bottom = bottom.max(g.bottom);
+                end += 1;
             }
-            if !out.content.is_empty() && !out.content.ends_with('\n') {
-                out.content.push('\n');
+            // El algoritmo habitual necesita el orden de los operadores
+            // para reconocer direcciones y desplazamientos de línea.
+            groups[start..end].sort_unstable_by_key(|g| g.spans.start);
+            let mut parts = [Self::default(), Self::default()];
+            for g in &groups[start..end] {
+                parts[usize::from(g.vertical != first)]
+                    .append_group(&self, &self.glyphs[g.spans.clone()]);
             }
-            let offset = out.content.len();
-            if offset + part.content.len() > 32 << 20 {
-                return Err(Error::Limit("texto de lectura"));
+            for (part, is_vertical) in parts.into_iter().zip([first, !first]) {
+                if part.glyphs.is_empty() {
+                    continue;
+                }
+                let part = if is_vertical {
+                    part.vertical_columns()?
+                } else {
+                    part.into_reading_order()?
+                };
+                if part.content.is_empty() {
+                    continue;
+                }
+                if !out.content.is_empty() && !out.content.ends_with('\n') {
+                    out.content.push('\n');
+                }
+                let offset = out.content.len();
+                if offset + part.content.len() > 32 << 20 {
+                    return Err(Error::Limit("texto de lectura"));
+                }
+                out.content.push_str(&part.content);
+                out.glyphs.extend(part.glyphs.into_iter().map(|g| TextSpan {
+                    range: g.range.start + offset..g.range.end + offset,
+                    quad: g.quad,
+                }));
             }
-            out.content.push_str(&part.content);
-            out.glyphs.extend(part.glyphs.into_iter().map(|g| TextSpan {
-                range: g.range.start + offset..g.range.end + offset,
-                quad: g.quad,
-            }));
+            start = end;
         }
         Ok(out)
     }

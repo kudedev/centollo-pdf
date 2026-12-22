@@ -690,3 +690,124 @@ fn graphic_edits_preserve_sibling_invocations_clips_and_following_state() {
         assert_eq!(copy.page_graphics(1).unwrap().len(), 4);
     }
 }
+
+#[cfg(feature = "fonts")]
+#[test]
+fn embedded_encoding_keeps_source_codes_separate_from_cids() {
+    for wide in [false, true] {
+        for vertical in [false, true] {
+            let (lo, hi, a, b, c) = if wide {
+                ("0000", "FFFF", "1234", "1235", "1236")
+            } else {
+                ("00", "FF", "20", "21", "22")
+            };
+            let mode = usize::from(vertical);
+            let d = Document::from_bytes(pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 300 300] >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                stream("", format!("BT /F 20 Tf 100 180 Td <{a}{b}{c}> Tj ET").as_bytes()),
+                b"<< /Subtype /Type0 /BaseFont /Helvetica /Encoding 7 0 R /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>".to_vec(),
+                b"<< /Subtype /CIDFontType2 /BaseFont /Helvetica /DW 1000 /W [70 [600 700] 80 [800]] >>".to_vec(),
+                stream("/Type /CMap",format!("begincmap /WMode {mode} def 1 begincodespacerange <{lo}> <{hi}> endcodespacerange 1 begincidrange <{a}> <{b}> 70 endcidrange 1 begincidchar <{c}> 80 endcidchar endcmap").as_bytes()),
+                stream("",format!("1 beginbfrange <{a}> <{c}> <0041> endbfrange").as_bytes()),
+            ])).unwrap();
+            assert_eq!(d.text(1).unwrap().trim(), "ABC");
+            let before = d.renderer().render(1, 300).unwrap();
+            let obj = &d.page_objects(1).unwrap()[0];
+            assert_eq!(obj.vertical_text(), vertical);
+            if !vertical {
+                let mut font = d.page_font(1, b"F").unwrap();
+                assert_eq!(
+                    font.metrics(u16::from_str_radix(a, 16).unwrap()).unwrap(),
+                    ("A".into(), 0.6)
+                );
+            }
+            let mut editor = d.edit().unwrap();
+            assert!(editor.replace_text(obj, "Z").is_err());
+            editor.replace_text(obj, "CBA").unwrap();
+            for mode in MODES {
+                let copy = Document::from_bytes(editor.to_bytes(mode).unwrap()).unwrap();
+                assert_eq!(copy.text(1).unwrap().trim(), "CBA");
+                assert_eq!(copy.page_objects(1).unwrap()[0].vertical_text(), vertical);
+                assert!(before != copy.renderer().render(1, 300).unwrap());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "fonts")]
+fn mixed_selection() -> Document {
+    Document::from_bytes(pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 200 200] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> /XObject << /Im 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream("", b"1 0 0 rg 10 5 30 20 re f BT /F 14 Tf 50 110 Td (Before) Tj ET q 30 0 0 30 75 55 cm /Im Do Q"),
+        b"<< /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        stream("/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /Width 1 /Height 1 /BitsPerComponent 8", &[0,255,0]),
+    ])).unwrap()
+}
+
+#[cfg(feature = "fonts")]
+#[test]
+fn single_scan_returns_the_same_visible_selections() {
+    let d = mixed_selection();
+    assert!(matches!(
+        d.page_selections_with_cancel(1, || true),
+        Err(Error::Cancelled)
+    ));
+    let (content, graphics) = d.page_selections(1).unwrap();
+    assert_eq!((content.len(), graphics.len()), (2, 1));
+    let separate = d.page_objects(1).unwrap();
+    assert_eq!(separate.len(), content.len());
+    for (a, b) in separate.iter().zip(content.iter()) {
+        assert_eq!(a.kind(), b.kind());
+        assert_eq!(a.corners(), b.corners());
+    }
+    assert_eq!(
+        graphics[0].corners(),
+        d.page_graphics(1).unwrap()[0].corners()
+    );
+}
+
+#[cfg(all(feature = "fonts", feature = "passwords"))]
+#[test]
+fn protected_selection_edits_are_authorized_and_revision_bound() {
+    let owner = "owner-testing";
+    let reader = "reader-testing";
+    let source = mixed_selection();
+    let input = source.protected_copy(owner, reader, true, false).unwrap();
+    let user = Document::from_bytes_with_password(input.clone(), reader).unwrap();
+    assert!(matches!(
+        user.page_selections(1),
+        Err(Error::CopyRestricted)
+    ));
+    let doc = Document::from_bytes_with_password(input.clone(), owner).unwrap();
+    let (content, graphics) = doc.page_selections(1).unwrap();
+    let mut edit = doc.edit_protected().unwrap();
+    assert!(
+        edit.remove_object(&source.page_objects(1).unwrap()[0])
+            .is_err()
+    );
+    edit.replace_text(&content[0], "Revised").unwrap();
+    edit.replace_image(&content[1], solid(BLUE)).unwrap();
+    edit.transform_image(&content[1], [10., 0.], [1., 1.], 0.)
+        .unwrap();
+    edit.transform_graphic(&graphics[0], [5., 0.], [1., 1.], 0.)
+        .unwrap();
+    edit.remove_object(&graphics[0]).unwrap();
+    assert!(edit.undo());
+    assert!(edit.to_bytes(reader).is_err());
+    let saved = edit.to_bytes(owner).unwrap();
+    assert!(saved.starts_with(&input));
+    assert!(!saved.windows(7).any(|s| s == b"Revised"));
+    let copy = Document::from_bytes_with_password(saved.clone(), reader).unwrap();
+    assert_eq!(copy.access(), user.access());
+    assert!(copy.page_objects(1).is_err() && copy.page_graphics(1).is_err());
+    let verified = Document::from_bytes_with_password(saved, owner).unwrap();
+    assert_eq!(verified.text(1).unwrap().trim(), "Revised");
+    let (after, g) = verified.page_selections(1).unwrap();
+    assert_eq!(g[0].bounds()[0], graphics[0].bounds()[0] + 5.);
+    assert_eq!(after[1].bounds()[0], content[1].bounds()[0] + 10.);
+    assert_eq!(doc.text(1).unwrap().trim(), "Before");
+}

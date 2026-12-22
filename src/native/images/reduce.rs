@@ -159,26 +159,34 @@ impl Rows {
                 finish_row(sums, pixels, bottom - top);
             }
         };
-        std::thread::scope(|scope| {
-            let mut work = self
-                .scratch
-                .chunks_exact_mut(stride)
-                .zip(self.image.data[y * tw..stop * tw].chunks_mut(tw * grain));
-            let (sums, head) = work.next()?;
-            let draw = &band;
-            let mut jobs = Vec::new();
-            for (i, (sums, pixels)) in work.enumerate() {
-                let first = y + (i + 1) * grain;
-                jobs.push(scope.spawn(move || draw(first, sums, pixels)));
-            }
-            band(y, sums, head);
-            for job in jobs {
-                if let Err(e) = job.join() {
-                    std::panic::resume_unwind(e);
+        if last == 0 {
+            band(
+                y,
+                &mut self.scratch[..stride],
+                &mut self.image.data[y * tw..stop * tw],
+            );
+        } else {
+            std::thread::scope(|scope| {
+                let mut work = self
+                    .scratch
+                    .chunks_exact_mut(stride)
+                    .zip(self.image.data[y * tw..stop * tw].chunks_mut(tw * grain));
+                let (sums, head) = work.next()?;
+                let draw = &band;
+                let mut jobs = Vec::new();
+                for (i, (sums, pixels)) in work.enumerate() {
+                    let first = y + (i + 1) * grain;
+                    jobs.push(scope.spawn(move || draw(first, sums, pixels)));
                 }
-            }
-            Some(())
-        })?;
+                band(y, sums, head);
+                for job in jobs {
+                    if let Err(e) = job.join() {
+                        std::panic::resume_unwind(e);
+                    }
+                }
+                Some(())
+            })?;
+        }
         // Solo la última banda puede acabar en mitad de una celda.
         // La primera la continuará cuando llegue el siguiente lote.
         if partial && last > 0 {

@@ -69,6 +69,32 @@ impl Sliver {
         let (mut v, dv, sy, mut ty) = axis(y, dy);
         let mut t = 0.;
         let area = self.area.abs();
+        // Cuando los extremos están dentro, el segmento completo pertenece
+        // a la imagen. Se conserva el orden de los cruces y de las sumas.
+        if x.min(a) >= 1. && x.max(a) < w as f64 - 1. && y.min(b) >= 1. && y.max(b) < h as f64 - 1.
+        {
+            let mut k = v as usize * w + u as usize;
+            let dv = dv * w as isize;
+            loop {
+                let z = tx.min(ty).min(1.);
+                let value = (area * (z - t) * (2. - t - z)) as f32;
+                if let Some(cell) = dst.get_mut(k) {
+                    *cell += value;
+                }
+                if z >= 1. {
+                    return Ok(());
+                }
+                if tx <= z {
+                    tx += sx;
+                    k = k.wrapping_add_signed(du);
+                }
+                if ty <= z {
+                    ty += sy;
+                    k = k.wrapping_add_signed(dv);
+                }
+                t = z;
+            }
+        }
         loop {
             let z = tx.min(ty).min(1.);
             if (u as usize) < w && (v as usize) < h {

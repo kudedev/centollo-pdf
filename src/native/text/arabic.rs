@@ -150,8 +150,12 @@ impl Font {
             if visual.len() + s.len() > 16384 {
                 return Err(Error::Limit("tramo árabe"));
             }
+            let cid = match &self.custom {
+                Some(map) => map.cid(code)?,
+                None => code,
+            };
             let w = self
-                .width(code)
+                .width(cid)
                 .or_else(|| self.arabic_width(code))
                 .ok_or(Error::Render)?;
             width += w;

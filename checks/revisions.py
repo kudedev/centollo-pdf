@@ -58,6 +58,8 @@ def check(probe, work, revision):
     for reader in ("poppler", "gs"):
         with Image.open(work / f"{reader}.ppm") as image:
             assert image.size == (400, 300) and image.getpixel((200, 280)) == (0, 255, 0)
+            assert image.getpixel((8, 280)) == (255, 255, 255), reader
+            assert image.getpixel((28, 280)) == (0, 255, 0), reader
             pixels = list(zip(*[channel.tobytes() for channel in image.crop((20, 20, 304, 156)).split()]))
             assert any(r > 200 and b < 60 for r, _, b in pixels), reader
             assert any(b > 200 and r < 60 for r, _, b in pixels), reader

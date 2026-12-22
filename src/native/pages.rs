@@ -482,16 +482,35 @@ fn boxes(doc: &Document, d: &Dict, state: &mut Inherited) -> Result<()> {
 const PAIR: u32 = 1 << 30;
 const ATTRS: u32 = 1 << 31;
 fn links(mut c: centollo_syntax::Cursor<'_>) -> Option<[u32; 2]> {
+    // Consumir el entero y validar su terminador en una pasada. Dejar
+    // referencias y sintaxis no canónicas al lector general.
+    #[inline]
     fn number(c: &mut centollo_syntax::Cursor<'_>) -> Option<u32> {
-        let w = c.word().ok()?;
-        if w.len() > 9 || !w.iter().all(u8::is_ascii_digit) {
-            return None;
+        c.skip();
+        let mut value = 0;
+        for (i, &byte) in c.rest().iter().take(10).enumerate() {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
+                if i == 0 || !centollo_syntax::delimiter(byte) {
+                    return None;
+                }
+                c.pos += i;
+                return Some(value);
+            }
+            if i == 9 {
+                return None;
+            }
+            value = value * 10 + u32::from(digit);
         }
-        Some(w.iter().fold(0, |v, d| v * 10 + u32::from(*d - b'0')))
+        None
     }
     fn reference(c: &mut centollo_syntax::Cursor<'_>) -> Option<u32> {
         let n = number(c)?;
-        if c.word().ok()? != b"0" || c.word().ok()? != b"R" {
+        if let [b' ', b'0', b' ', b'R', end, ..] = c.rest()
+            && centollo_syntax::delimiter(*end)
+        {
+            c.pos += 4;
+        } else if c.word().ok()? != b"0" || c.word().ok()? != b"R" {
             return None;
         }
         Some(n)
@@ -703,6 +722,9 @@ mod tests {
             &b"<</Type/Pages/Kids[1 1 R 2 0 R]>>"[..],
             b"<</Type/Pages/Kids[1 0 R 2 0 R]/Rotate 90>>",
             b"<</Type/Pages/Kids[2 0 R]>>",
+            b"<</Type/Pages/Kids[2 0 Ref 3 0 R]>>",
+            b"<</Type/Pages/Kids[20R 3 0 R]>>",
+            b"<</Type/Pages/Kids[9999999999 0 R 3 0 R]>>",
             b"<</Ty#70e/Page>>",
             b"<</ Type/Page>>",
             b"<</Type/ Page>>",

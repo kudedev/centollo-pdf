@@ -40,17 +40,39 @@ fn load_font(doc: &Document, page: &Page, fonts: &mut Fonts, key: &[u8]) -> Resu
     let res = doc.resolve(page.resources.req("Font")?)?;
     let source = res.dict()?.get(key).ok_or(Error::Pdf("fuente"))?;
     let d = doc.resolve(source)?;
-    let Some((font, encoding)) = base_font(d.dict()?) else {
+    let dict = d.dict()?;
+    let standard = base_font(dict);
+    if standard.is_none()
+        && !(dict.opt("ToUnicode").is_some()
+            && dict.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Type0")
+            && matches!(dict.opt("Encoding"), Some(Value::Ref(_))))
+    {
         return Ok(None);
-    };
-    if font.len() > 512 {
-        return Err(Error::Limit("nombre de fuente"));
     }
     let id = match fonts.select(doc, &page.resources, key) {
         Ok(id) => id,
         Err(Error::Unsupported(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
+    let (font, encoding) = if let Some(known) = standard {
+        known
+    } else if let Some((wide, vertical)) = fonts.custom_format(id) {
+        let font = std::str::from_utf8(dict.req("BaseFont")?.name()?)
+            .map_err(|_| Error::Pdf("nombre de fuente"))?;
+        (
+            font,
+            Encoding::Subset {
+                wide,
+                vertical,
+                codes: Default::default(),
+            },
+        )
+    } else {
+        return Ok(None);
+    };
+    if font.len() > 512 {
+        return Err(Error::Limit("nombre de fuente"));
+    }
     Ok(Some(Source {
         name: font.to_owned(),
         id,
@@ -351,7 +373,7 @@ impl Lines {
                         value.push(ch);
                         advance += width * t.size
                             + t.spacing
-                            + if !wide && code == 32 { t.word } else { 0. };
+                            + if !wide && glyph[0] == 32 { t.word } else { 0. };
                     }
                 }
                 Value::Num(k) if !value.is_empty() || *k == 0. => advance -= k * t.size / 1000.,

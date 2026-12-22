@@ -16,18 +16,32 @@ impl Space {
     pub(super) fn non_marking(&self) -> bool {
         matches!(self.0.as_ref(), Conversion::Tint(_, _, Plate::None))
     }
-    pub(super) fn process(&self, tint: f64) -> Option<Color> {
-        let Conversion::Tint(1, _, plate) = self.0.as_ref() else {
+    pub(super) fn process(&self, args: Option<&[Value]>) -> Option<Color> {
+        let Conversion::Tint(count, _, plate) = self.0.as_ref() else {
             return None;
         };
-        let v = 255. - channel(tint);
-        Some(match plate {
-            Plate::Cyan => [v, 255., 255.],
-            Plate::Magenta => [255., v, 255.],
-            Plate::Yellow => [255., 255., v],
-            Plate::Black | Plate::All => [v; 3],
-            _ => return None,
-        })
+        if args.is_some_and(|v| v.len() != *count) {
+            return None;
+        }
+        let remaining = |i: usize| -> Option<f32> {
+            let v = match args {
+                Some(a) => a.get(i)?.number().ok()?,
+                None => 1.,
+            };
+            Some(255. - channel(v))
+        };
+        match plate {
+            Plate::All => Some([remaining(0)?; 3]),
+            Plate::Process(indices) => {
+                let mut cmyk = [255.; 4];
+                for (i, &channel) in indices[..*count].iter().enumerate() {
+                    cmyk[channel] = remaining(i)?;
+                }
+                let [c, m, y, k] = cmyk;
+                Some([c, m, y].map(|v| v * k / 255.))
+            }
+            _ => None,
+        }
     }
     pub(super) fn pattern_channels(&self) -> Option<usize> {
         if let Conversion::Pattern(n) = self.0.as_ref() {
@@ -40,11 +54,33 @@ impl Space {
 enum Plate {
     None,
     All,
-    Cyan,
-    Magenta,
-    Yellow,
-    Black,
+    Process([usize; 4]),
     Other,
+}
+
+impl Plate {
+    // Solo se pueden identificar las tintas de proceso por su nombre.
+    // Una tinta directa desconocida no se sustituye por un canal CMYK.
+    fn process(names: &[Value]) -> Self {
+        let mut order = [0; 4];
+        if names.len() > order.len() {
+            return Self::Other;
+        }
+        for (i, name) in names.iter().enumerate() {
+            let channel = match name.name() {
+                Ok(b"Cyan") => 0,
+                Ok(b"Magenta") => 1,
+                Ok(b"Yellow") => 2,
+                Ok(b"Black") => 3,
+                _ => return Self::Other,
+            };
+            if order[..i].contains(&channel) {
+                return Self::Other;
+            }
+            order[i] = channel;
+        }
+        Self::Process(order)
+    }
 }
 struct TintTransform {
     function: Function,
@@ -171,10 +207,7 @@ pub(super) fn select(
                 match names.name()? {
                     b"None" => Plate::None,
                     b"All" => Plate::All,
-                    b"Cyan" if channels == 4 => Plate::Cyan,
-                    b"Magenta" if channels == 4 => Plate::Magenta,
-                    b"Yellow" if channels == 4 => Plate::Yellow,
-                    b"Black" if channels == 4 => Plate::Black,
+                    _ if channels == 4 => Plate::process(std::slice::from_ref(&names)),
                     _ => Plate::Other,
                 }
             } else if names
@@ -183,6 +216,8 @@ pub(super) fn select(
                 .all(|n| n.name().ok() == Some(b"None"))
             {
                 Plate::None
+            } else if base.name().ok() == Some(b"DeviceCMYK") {
+                Plate::process(names.array()?)
             } else {
                 Plate::Other
             };

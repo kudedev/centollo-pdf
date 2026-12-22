@@ -127,6 +127,13 @@ impl PageObject {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Content,
+    Graphics,
+    All,
+}
+
 impl Document {
     /// Apariciones editables en orden de pintura. Las anotaciones se consultan aparte.
     /// No se descodifican los píxeles de las imágenes.
@@ -139,15 +146,7 @@ impl Document {
         n: usize,
         cancel: impl Fn() -> bool,
     ) -> Result<Vec<PageObject>> {
-        if cancel() {
-            return Err(Error::Cancelled);
-        }
-        if self.access().is_some() {
-            return Err(Error::Unsupported("edición de PDF cifrado"));
-        }
-        let page = self.page(n)?;
-        let bytes = decoded(self, &page, &cancel)?;
-        scan::objects(self, n, &page, &bytes, &cancel, None)
+        Ok(self.selections(n, &cancel, Selection::Content)?.0)
     }
     /// Trazados y formularios independientes en orden de pintura. Se excluyen
     /// recortes, secuencias marcadas y trazados con cambios de estado internos.
@@ -159,17 +158,49 @@ impl Document {
         n: usize,
         cancel: impl Fn() -> bool,
     ) -> Result<Vec<GraphicObject>> {
+        Ok(self.selections(n, &cancel, Selection::Graphics)?.1)
+    }
+    /// Obtiene texto e imágenes en el primer vector y trazados y formularios
+    /// en el segundo. Lee y descomprime el contenido de la página una sola vez.
+    pub fn page_selections(&self, n: usize) -> Result<(Vec<PageObject>, Vec<GraphicObject>)> {
+        self.page_selections_with_cancel(n, || false)
+    }
+    pub fn page_selections_with_cancel(
+        &self,
+        n: usize,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(Vec<PageObject>, Vec<GraphicObject>)> {
+        self.selections(n, &cancel, Selection::All)
+    }
+    fn selections(
+        &self,
+        n: usize,
+        cancel: &dyn Fn() -> bool,
+        mode: Selection,
+    ) -> Result<(Vec<PageObject>, Vec<GraphicObject>)> {
         if cancel() {
             return Err(Error::Cancelled);
         }
-        if self.access().is_some() {
-            return Err(Error::Unsupported("edición de PDF cifrado"));
+        // Las selecciones pueden exponer texto y tienen como finalidad la edición.
+        if self
+            .access()
+            .is_some_and(|access| !access.copy || !access.modify)
+        {
+            return Err(Error::CopyRestricted);
         }
         let page = self.page(n)?;
-        let bytes = decoded(self, &page, &cancel)?;
+        let bytes = decoded(self, &page, cancel)?;
         let mut graphics = Vec::new();
-        scan::objects(self, n, &page, &bytes, &cancel, Some(&mut graphics))?;
-        Ok(graphics)
+        let objects = scan::objects(
+            self,
+            n,
+            &page,
+            &bytes,
+            cancel,
+            mode != Selection::Graphics,
+            (mode != Selection::Content).then_some(&mut graphics),
+        )?;
+        Ok((objects, graphics))
     }
 }
 

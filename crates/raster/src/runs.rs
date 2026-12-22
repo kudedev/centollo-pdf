@@ -26,6 +26,10 @@ impl Runs {
         Some(Self { rows, remaining })
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.iter().all(Vec::is_empty)
+    }
+
     pub(super) fn push(&mut self, i: usize, span: Span, color: Color) -> bool {
         let row = &mut self.rows[i];
         if row.len() == row.capacity() {

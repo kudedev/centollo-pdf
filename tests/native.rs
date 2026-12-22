@@ -2960,3 +2960,27 @@ fn gray_group_converts_marks_before_blending_and_restores_rgb() {
     assert_eq!(im[(8, 3)].0, [45; 3]);
     assert_eq!(im[(14, 3)].0, [0, 0, 255]);
 }
+
+#[test]
+fn devicen_overprint_respects_named_process_channels_and_restores_state() {
+    let res = "/ExtGState << /Ink << /OP true /OPM 1 >> >> /ColorSpace << /N [/DeviceN [/Magenta /Cyan] /DeviceCMYK 5 0 R] >>";
+    let transform = stream(
+        "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]",
+        b"{ exch 0 0 }",
+    );
+    let paint = b"1 1 0 rg 0 0 16 8 re f q /Ink gs /N cs 0 1 scn 0 0 4 8 re f 1 0 scn 4 0 4 8 re f 0 0 scn 8 0 4 8 re f Q 0 0 1 rg 12 0 4 8 re f";
+    let doc = resources(res, paint, std::slice::from_ref(&transform));
+    let im = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(im[(2, 3)].0, [0, 255, 0]);
+    assert_eq!(im[(6, 3)].0, [255, 0, 0]);
+    assert_eq!(im[(10, 3)].0, [255, 255, 0]);
+    assert_eq!(im[(14, 3)].0, [0, 0, 255]);
+    for names in ["Magenta /Magenta", "Magenta /Varnish"] {
+        let other = resources(
+            &res.replace("Magenta /Cyan", names),
+            paint,
+            std::slice::from_ref(&transform),
+        );
+        assert!(other.renderer().render(1, 16).is_err());
+    }
+}

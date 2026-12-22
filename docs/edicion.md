@@ -70,7 +70,7 @@ Las tres devuelven el número de líneas o columnas. El origen, el color y la tr
 
 El límite es de 16.384 bytes UTF-8, 16.384 glifos y 256 líneas o columnas. La recomposición busca cobertura en las familias incluidas y usa DejaVu Sans para símbolos compatibles. Incrusta subconjuntos TrueType con `subsetter` y conserva los mapas Unicode.
 
-`objeto.vertical_text()` distingue un original vertical editable con `Identity-V`, correspondencia Unicode y métricas compatibles. También puedes volver a abrir y modificar las columnas que generó el editor. Quedan fuera la rotación tipográfica del alfabeto latino, las marcas verticales sin avance, la partición con diccionario, las fuentes arbitrarias y el desplazamiento del contenido cercano. Revisa la vista previa para evitar solapamientos.
+`objeto.vertical_text()` distingue un original vertical editable con `Identity-V`, mapas CJK compatibles o un CMap incrustado de longitud fija con `WMode 1`. Se necesitan correspondencia Unicode y métricas compatibles. La sustitución reutiliza exclusivamente códigos demostrados en la selección. También puedes volver a abrir y modificar las columnas que generó el editor. Quedan fuera la rotación tipográfica del alfabeto latino, las marcas verticales sin avance, la partición con diccionario, las fuentes arbitrarias y el desplazamiento del contenido cercano. Revisa la vista previa para evitar solapamientos.
 
 Las [pruebas de edición](../tests/editing.rs) verifican el orden del texto, el espacio entre caracteres y la posición del fragmento siguiente tras guardar y reabrir.
 

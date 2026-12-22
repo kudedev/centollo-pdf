@@ -10,6 +10,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("entrada y salida".into());
     };
     let reader = Document::open_with_password(source, "reader-demo")?;
+    assert!(matches!(
+        reader.page_selections(1),
+        Err(Error::CopyRestricted)
+    ));
     let mut edit = reader.edit_protected()?;
     assert!(matches!(
         edit.note(1, [2., 2., 20., 20.], "Nota", Style::default()),
@@ -40,6 +44,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let revision = edit.to_bytes("reader-demo")?;
     let owner = Document::from_bytes_with_password(revision.clone(), "owner-demo")?;
     let mut edit = owner.edit_protected()?;
+    let (_, graphics) = owner.page_selections(1)?;
+    edit.transform_graphic(&graphics[0], [12., 0.], [1., 1.], 0.)?;
     edit.note(1, [160., 60., 177., 77.], "Nota privada", Style::default())?;
     edit.draw_text(1, [20., 110.], "Cambio", 12., [0; 3])?;
     let result = edit.to_bytes("owner-demo")?;

@@ -671,13 +671,16 @@ impl Draw<'_> {
                     self.state.pattern = None;
                     self.state.fill_space = space;
                     self.state.overprint.fill_ink =
-                        self.state.fill_space.as_ref().and_then(|s| s.process(1.));
+                        self.state.fill_space.as_ref().and_then(|s| s.process(None));
                     self.state.overprint.fill_black = black_ink;
                     self.state.fill = c;
                 } else {
                     self.state.stroke_space = space;
-                    self.state.overprint.stroke_ink =
-                        self.state.stroke_space.as_ref().and_then(|s| s.process(1.));
+                    self.state.overprint.stroke_ink = self
+                        .state
+                        .stroke_space
+                        .as_ref()
+                        .and_then(|s| s.process(None));
                     self.state.overprint.stroke_black = black_ink;
                     self.state.stroke = c;
                 }

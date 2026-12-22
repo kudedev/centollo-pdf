@@ -170,8 +170,25 @@ impl<'a> Target<'a> {
             }
             if line > 0 {
                 for k in 1..n {
-                    self.cell([prev[k - 1], prev[k], row[k - 1]])?;
-                    self.cell([prev[k], row[k], row[k - 1]])?;
+                    // Ambas caras comparten la diagonal. Si el cuadrilátero
+                    // entero queda entre dos centros de muestra, ninguna
+                    // cara contribuye, aunque la rejilla esté plegada.
+                    let (a, b, c, d) = (&prev[k - 1], &prev[k], &row[k - 1], &row[k]);
+                    let empty = |axis: usize| {
+                        a.low[axis]
+                            .min(b.low[axis])
+                            .min(c.low[axis])
+                            .min(d.low[axis])
+                            >= a.high[axis]
+                                .max(b.high[axis])
+                                .max(c.high[axis])
+                                .max(d.high[axis])
+                    };
+                    if empty(1) || empty(0) {
+                        continue;
+                    }
+                    self.cell([*a, *b, *c])?;
+                    self.cell([*b, *d, *c])?;
                 }
             }
             std::mem::swap(&mut row, &mut prev);

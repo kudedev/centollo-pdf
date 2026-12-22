@@ -137,6 +137,7 @@ pub(super) fn objects(
     page: &Page,
     bytes: &[u8],
     cancel: &dyn Fn() -> bool,
+    content: bool,
     mut graphics: Option<&mut Vec<GraphicObject>>,
 ) -> Result<Vec<PageObject>> {
     let source = Arc::downgrade(&doc.0);
@@ -310,7 +311,7 @@ pub(super) fn objects(
             b"W" | b"W*" => state.clipped = true,
             b"BDC" | b"BMC" => marked += 1,
             b"EMC" => marked = marked.checked_sub(1).ok_or(Error::Pdf("EMC sin grupo"))?,
-            b"Do" | b"BI" if marked == 0 && !path && graphics.is_none() => {
+            b"Do" | b"BI" if marked == 0 && !path && content => {
                 let info = if op == b"BI" {
                     inline.as_ref()
                 } else {
@@ -366,7 +367,7 @@ pub(super) fn objects(
             _ => {
                 let candidate = lines.step(&mut state.text, op, &args)?;
                 if candidate
-                    && graphics.is_none()
+                    && content
                     && marked == 0
                     && !state.clipped
                     && let Some((kind, map, encoding)) =

@@ -102,6 +102,7 @@ La copia conserva los bytes de origen y añade una revisión incremental. Se com
 | --- | --- |
 | Anotar | `note`, `highlight`, `ink` |
 | Modificar contenido | `image`, `draw_text` |
+| Modificar contenido y copiar | `replace_text`, `replace_image`, `transform_image`, `transform_graphic`, `remove_object` |
 | Rellenar | `set_button`, `set_text`, `set_choice`, `set_rich_text` |
 
 Los campos conservan sus propias restricciones de lectura y escritura. El texto y las listas necesitan `fonts`. Esta vía admite AES de 128 o 256 bits con diccionario indirecto, metadatos cifrados y el mismo método para cadenas y flujos. Los adjuntos deben usar el filtro de los flujos principales. Se excluyen firmas, XFA y archivos reparados.
@@ -154,6 +155,8 @@ cargo run --release --locked --no-default-features --features habitual --example
 Con `write`, `Document::organize()` abre una sesión `write::PageEditor` con deshacer y rehacer. Las posiciones se cuentan desde 1 en el orden actual. `Document::extract_pages(&[3, 1])` crea un documento con la tercera página seguida de la primera. Consulta [operaciones, ejemplos y límites](paginas.md) antes de combinar archivos. La sesión guarda una copia completa en un destino nuevo.
 
 ## Objetos de una página
+
+Con `write`, `let (objetos, graficos) = documento.page_selections(n)?;` obtiene en un solo recorrido las dos listas que ofrecen `page_objects` y `page_graphics`. Cada lista mantiene su orden de pintura. Para interrumpir una selección larga se puede usar `page_selections_with_cancel(n, cancelar)`. En una sesión protegida, todas las consultas de selección necesitan permisos de modificación y de copia. Los cambios se aplican mediante `edit_protected()` sobre la misma revisión.
 
 Con `write`, `Document::page_objects(n)` enumera las apariciones editables de la página en orden de pintura. `PageObject::contains([x, y])` prueba la caja orientada. Los métodos de `Editor` reciben la selección de la instantánea original. Para editar texto se necesita también `fonts`. Consulta la [guía de edición](edicion.md) para el alcance local y compartido, las restricciones de fuente y la edición de anotaciones.
 

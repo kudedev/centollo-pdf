@@ -1,6 +1,8 @@
 //! CMap ToUnicode para códigos de uno y dos bytes.
+mod embedded;
 use super::*;
 use centollo_syntax::Cursor;
+pub(super) use embedded::Encoding;
 
 fn bytes(v: Value) -> Result<Vec<u8>> {
     if let Value::Bytes(b) = v

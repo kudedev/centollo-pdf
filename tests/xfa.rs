@@ -202,3 +202,38 @@ fn absolute_rectangles_bind_indexed_records_and_reject_loss() {
         assert!(!make(&bad).xfa_flow_supported());
     }
 }
+
+#[cfg(feature = "fonts")]
+#[test]
+fn nested_positioned_sections_use_local_origins_and_bounds() {
+    let source = r#"<template><subform layout="position" name="form">
+      <subform layout="position" x="30" y="12" w="230" h="70" name="row">
+        <field name="item" x="10" y="4" w="210" h="20"/>
+      </subform>
+      <field name="other" x="290" y="16" w="210" h="20"/>
+    </subform></template>"#;
+    let make = |t: &str| {
+        let data = packet("<row><item>Ana</item></row><other>Luis</other>");
+        form(
+            format!(r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">{t}{data}</xdp:xdp>"#)
+                .as_bytes(),
+            false,
+            "",
+            "",
+            "",
+        )
+    };
+    let copy = Document::from_bytes(make(source).xfa_flow_copy().unwrap()).unwrap();
+    let t = copy.text_page(1).unwrap();
+    let origin = |s: &str| t.selection(t.find(s)[0].clone()).next().unwrap().quad[0];
+    assert!((origin("Luis")[0] - origin("Ana")[0] - 250.).abs() < 0.1);
+    assert!((origin("Luis")[1] - origin("Ana")[1]).abs() < 0.1);
+    for bad in [
+        source.replace("290", "250"),
+        source.replace("230", "215"),
+        source.replace("h=\"70\"", "h=\"21\""),
+        source.replace("x=\"10\"", "rotate=\"30\" x=\"10\""),
+    ] {
+        assert!(!make(&bad).xfa_flow_supported());
+    }
+}

@@ -75,7 +75,8 @@ struct Font {
     ids: HashMap<u16, GlyphId>,
     widths: Vec<f64>,
     first: usize,
-    glyphs: HashMap<u32, Glyph>,
+    glyphs: HashMap<(u16, Option<char>), Glyph>,
+    custom: Option<cmap::Encoding>,
     #[cfg(feature = "cjk")]
     cjk: Option<cjk::Map>,
     #[cfg(feature = "cjk")]
@@ -100,22 +101,30 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<HashMap<u16, String>> {
 impl Font {
     fn load(doc: &Document, d: &Dict) -> Result<Self> {
         let mut mapping = unicode_mapping(doc, d)?;
+        let mut custom = None;
         let child;
         #[cfg(feature = "cjk")]
         let mut cjk = None;
         let (d, cid) = match d.req("Subtype")?.name()? {
             b"Type0" => {
                 let encoding = doc.resolve(d.req("Encoding")?)?;
-                let vertical = match encoding.name()? {
-                    b"Identity-H" => false,
-                    b"Identity-V" => true,
-                    #[cfg(feature = "cjk")]
-                    name => {
-                        cjk = Some(cjk::Map::load(name)?);
-                        name.ends_with(b"-V")
+                let vertical = if matches!(encoding, Value::Dict(_)) {
+                    let map = cmap::Encoding::load(doc, d.req("Encoding")?.id()?)?;
+                    let vertical = map.vertical;
+                    custom = Some(map);
+                    vertical
+                } else {
+                    match encoding.name()? {
+                        b"Identity-H" => false,
+                        b"Identity-V" => true,
+                        #[cfg(feature = "cjk")]
+                        name => {
+                            cjk = Some(cjk::Map::load(name)?);
+                            name.ends_with(b"-V")
+                        }
+                        #[cfg(not(feature = "cjk"))]
+                        _ => return Err(Error::Unsupported("codificación CID")),
                     }
-                    #[cfg(not(feature = "cjk"))]
-                    _ => return Err(Error::Unsupported("codificación CID")),
                 };
                 let descendants = doc.resolve(d.req("DescendantFonts")?)?;
                 let [v] = descendants.array()? else {
@@ -211,6 +220,7 @@ impl Font {
             first,
             widths,
             glyphs: HashMap::new(),
+            custom,
             #[cfg(feature = "cjk")]
             cjk,
             #[cfg(feature = "cjk")]
@@ -236,6 +246,23 @@ impl Font {
         }
         self.cid.is_none()
     }
+    fn decode_source(&self, source: u16, _remaining: &mut &[u8]) -> Result<(u16, Option<char>)> {
+        if let Some(map) = &self.custom {
+            let ch = self
+                .mapping
+                .get(&source)
+                .and_then(|s| s.chars().next())
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            return Ok((map.cid(source)?, Some(ch)));
+        }
+        #[cfg(feature = "cjk")]
+        if let Some(map) = &self.cjk {
+            let (cid, ch) = map.decode(source, _remaining)?;
+            return Ok((cid, Some(ch)));
+        }
+        Ok((source, None))
+    }
+
     fn glyph(&mut self, code: u16, scalar: Option<char>) -> Result<&Glyph> {
         if self.cid.is_none() && code < 256 {
             if self.simple.is_empty() {
@@ -248,7 +275,7 @@ impl Font {
             return self.simple[i].as_ref().ok_or(Error::Render);
         }
         // Dos caracteres Unicode pueden compartir CID, especialmente el CID 0.
-        let key = scalar.map(u32::from).unwrap_or(u32::from(code));
+        let key = (code, scalar);
         if !self.glyphs.contains_key(&key) {
             let g = self.load_glyph(code, scalar)?;
             self.glyphs.insert(key, g);
@@ -501,6 +528,12 @@ impl Fonts {
     }
 
     #[cfg(feature = "write")]
+    pub fn custom_format(&self, key: FontKey) -> Option<(bool, bool)> {
+        let map = self.fonts.get(&key)?.custom.as_ref()?;
+        Some((map.stride == 2, map.vertical))
+    }
+
+    #[cfg(feature = "write")]
     pub fn editing_glyph(
         &mut self,
         key: FontKey,
@@ -511,18 +544,7 @@ impl Fonts {
             .fonts
             .get_mut(&key)
             .ok_or(Error::Pdf("fuente de edición"))?;
-        #[cfg(feature = "cjk")]
-        let (code, scalar) = if let Some(map) = &font.cjk {
-            let (cid, ch) = map.decode(source, remaining)?;
-            (cid, Some(ch))
-        } else {
-            (source, None)
-        };
-        #[cfg(not(feature = "cjk"))]
-        let (code, scalar) = {
-            let _ = remaining;
-            (source, None)
-        };
+        let (code, scalar) = font.decode_source(source, remaining)?;
         let ch = font.mapping.get(&source).map_or(scalar, |s| {
             let mut chars = s.chars();
             let ch = chars.next()?;
@@ -663,7 +685,10 @@ impl Fonts {
             let Value::Bytes(bytes) = item else {
                 return Err(Error::Pdf("cadena de texto"));
             };
-            let stride = if glyphs.cid.is_some() { 2 } else { 1 };
+            let stride = glyphs
+                .custom
+                .as_ref()
+                .map_or(if glyphs.cid.is_some() { 2 } else { 1 }, |m| m.stride);
             if !bytes.len().is_multiple_of(stride) {
                 return Err(Error::Pdf("cadena CID"));
             }
@@ -671,6 +696,7 @@ impl Fonts {
                 && t.mode == 3
                 && !glyphs.embedded
                 && stride == 1
+                && glyphs.cid.is_none()
                 && glyphs.mapping.is_empty()
             {
                 Replacement::label(bytes)
@@ -702,15 +728,7 @@ impl Fonts {
                 } else {
                     u16::from(item[0])
                 };
-                #[cfg(feature = "cjk")]
-                let (code, scalar) = if let Some(map) = &glyphs.cjk {
-                    let (cid, ch) = map.decode(source, &mut remaining)?;
-                    (cid, Some(ch))
-                } else {
-                    (source, None)
-                };
-                #[cfg(not(feature = "cjk"))]
-                let (code, scalar) = (source, None);
+                let (code, scalar) = glyphs.decode_source(source, &mut remaining)?;
                 let metrics = glyphs.cid.as_ref().and_then(|c| c.vertical_metrics(code));
                 let [_, vx, vy] = metrics.unwrap_or_default();
                 let [u, v] = base.map([x - vx * t.size * t.horizontal, y + t.rise - vy * t.size]);
@@ -721,7 +739,7 @@ impl Fonts {
                         Some(w) => w,
                         None => {
                             #[cfg(feature = "arabic")]
-                            let arabic = glyphs.arabic_width(code);
+                            let arabic = glyphs.arabic_width(source);
                             #[cfg(not(feature = "arabic"))]
                             let arabic: Option<f64> = None;
                             match arabic {
@@ -737,10 +755,11 @@ impl Fonts {
                         let fallback = if t.mode == 3
                             && !glyphs.embedded
                             && stride == 1
+                            && glyphs.cid.is_none()
                             && matches!(code, 9 | 10 | 13)
                         {
                             char::from(code as u8)
-                        } else if stride == 1 {
+                        } else if glyphs.cid.is_none() {
                             unicode(code as u8, glyphs.embedded)
                         } else {
                             scalar.unwrap_or(char::REPLACEMENT_CHARACTER)
@@ -778,7 +797,7 @@ impl Fonts {
                 } else {
                     x += (advance * t.size
                         + t.spacing
-                        + if code == 32 && stride == 1 {
+                        + if source == 32 && stride == 1 {
                             t.word
                         } else {
                             0.
@@ -917,9 +936,10 @@ impl PageFont {
             None if font.cid.is_none() => unicode(code as u8, font.embedded).to_string(),
             _ => return Err(Error::Unsupported("código sin Unicode")),
         };
-        let width = match font.width(code) {
+        let (cid, scalar) = font.decode_source(code, &mut &[][..])?;
+        let width = match font.width(cid) {
             Some(w) => w,
-            None => font.glyph(code, None)?.advance,
+            None => font.glyph(cid, scalar)?.advance,
         };
         Ok((value, width))
     }
