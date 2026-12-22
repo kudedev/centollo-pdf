@@ -176,11 +176,12 @@ fn tables(bits: &mut Bits<'_>, lit: &mut Table<1024>, dist: &mut Table<512>) -> 
 fn repeat(buf: &mut [Symbol], pos: usize, dist: usize, len: usize) {
     let from = pos - dist;
     // El decodificador reserva al menos 259 símbolos. Si toda la
-    // coincidencia ya existe, se pueden copiar ocho de una vez incluso
-    // con distancias menores que ocho. Solo se consumen los primeros
+    // coincidencia ya existe, se pueden copiar dieciséis de una vez incluso
+    // con distancias menores que dieciséis. Solo se consumen los primeros
     // len símbolos y la siguiente operación sobrescribe el resto.
-    if len <= 8 && dist >= len {
-        buf.copy_within(from..from + 8, pos);
+    if len <= 16 && dist >= len {
+        let block = *buf[from..].first_chunk::<16>().unwrap();
+        *buf[pos..].first_chunk_mut::<16>().unwrap() = block;
     } else if len <= dist {
         buf.copy_within(from..from + len, pos);
     } else if dist == 1 {
@@ -189,6 +190,107 @@ fn repeat(buf: &mut [Symbol], pos: usize, dist: usize, len: usize) {
     } else {
         for i in 0..len {
             buf[pos + i] = buf[from + i];
+        }
+    }
+}
+
+// Una entrada combina un código de longitud con el prefijo de distancia
+// que lo sigue. La longitud ya incluye sus bits extra. Los de distancia
+// se toman de la palabra original. Una anchura cero exige la vía general.
+#[derive(Clone, Copy, Default)]
+struct Pair {
+    length: u16,
+    base: u16,
+    width: u8,
+    shift: u8,
+    mask: u16,
+}
+
+const PREFIX: usize = 10;
+const ENTRIES: usize = 1 << PREFIX;
+
+impl Pair {
+    #[inline]
+    fn new(index: usize, code: Code, dist: &Table<512>) -> Self {
+        if code.bits == 0 || code.width() > PREFIX || code.value == 256 {
+            return Self::default();
+        }
+        // Un literal no necesita segundo código.
+        if code.value < 256 {
+            return Self {
+                base: code.value,
+                width: code.bits,
+                ..Self::default()
+            };
+        }
+        let d = dist.first[(index >> code.width()) & 511];
+        let shift = code.width() + d.bits as usize;
+        if d.bits == 0 || shift > PREFIX {
+            return Self::default();
+        }
+        Self {
+            length: (code.read(index as u64) - 256) as u16,
+            base: d.value,
+            width: (shift + d.extra as usize) as u8,
+            shift: shift as u8,
+            mask: (1 << d.extra) - 1,
+        }
+    }
+}
+
+#[inline(always)]
+fn paired_block(
+    bits: &mut Bits<'_>,
+    end: usize,
+    lit: &Table<ENTRIES>,
+    dist: &Table<512>,
+    out: &mut [Symbol],
+    mut pos: usize,
+) -> Option<usize> {
+    let mut pairs = [Pair::default(); ENTRIES];
+    for (index, slot) in pairs.iter_mut().enumerate() {
+        *slot = Pair::new(index, lit.first[index], dist);
+    }
+    let token = |word: u64| pairs[word as usize & (ENTRIES - 1)];
+    let mut next = token(bits.word()?);
+    loop {
+        if out.len() - pos < 259 || bits.at >= end {
+            return None;
+        }
+        let word = bits.word()?;
+        let a = next;
+        if a.width == 0 {
+            let code = lit.lookup(word);
+            bits.at += code.width();
+            if code.value == 256 {
+                return Some(pos);
+            }
+            if code.value < 256 {
+                out[pos] = code.value.to_le_bytes();
+                pos += 1;
+            } else {
+                let tail = word >> code.width();
+                let b = dist.lookup(tail);
+                bits.at += b.width();
+                let len = code.read(word) - 256;
+                repeat(out, pos, b.read(tail), len);
+                pos += len;
+            }
+            next = token(bits.word()?);
+            continue;
+        }
+        // Hay al menos 57 bits disponibles. El par consume como máximo
+        // 10 + 13, por lo que también cabe el siguiente prefijo.
+        bits.at += a.width as usize;
+        next = token(word >> a.width);
+        if a.length == 0 {
+            out[pos] = a.base.to_le_bytes();
+            pos += 1;
+        } else {
+            let len = a.length as usize;
+            let distance = a.base as usize + ((word >> a.shift) as u16 & a.mask) as usize;
+            repeat(out, pos, distance, len);
+            pos += len;
         }
     }
 }
@@ -229,6 +331,18 @@ fn inner(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<usize>
             return None;
         }
         tables(&mut bits, &mut lit, &mut dist)?;
+        // Reservar la tabla conjunta para árboles dominados por
+        // coincidencias. En bloques de literales se conserva el bucle doble.
+        if lit
+            .first
+            .iter()
+            .filter(|c| c.value > 256 && c.bits != 0)
+            .count()
+            >= ENTRIES / 2
+        {
+            pos = paired_block(&mut bits, end, &lit, &dist, out, pos)?;
+            continue;
+        }
         let mut next = lit.lookup(bits.word()?);
         loop {
             if out.len() - pos < 259 || bits.at >= end {
@@ -313,8 +427,8 @@ mod tests {
 
     #[test]
     fn overlapping_matches_preserve_history_and_literals() {
-        for distance in (1..=9).chain([23, 127, 256, WINDOW]) {
-            for length in [3, 4, 8, 9, 16, 24, 128, 258] {
+        for distance in (1..=17).chain([23, 127, 256, WINDOW]) {
+            for length in [3, 4, 8, 9, 15, 16, 17, 24, 128, 258] {
                 let mut a: Vec<_> = (0..WINDOW + 258)
                     .map(|i| (i as u16).to_le_bytes())
                     .collect();
@@ -378,5 +492,144 @@ mod tests {
             assert!(expand(&data[..end / 8], start, end, &mut buf).is_none());
             start = end;
         }
+    }
+
+    #[test]
+    fn short_pairs_match_two_huffman_lookups() {
+        // Árboles completos, con un literal, fin de bloque, códigos
+        // secundarios y distancias tanto mínimas como máximas.
+        let widths: Vec<_> = (1..=15).chain([15]).collect();
+        let mut lit = Table::<ENTRIES>::new();
+        lit.build(&widths, |i| match i {
+            0 => (259, 0),
+            1 => (267, 1),
+            2 => (42, 0),
+            3 => (514, 0),
+            4 => (256, 0),
+            _ => (450, 5),
+        })
+        .unwrap();
+        let mut dist = Table::<512>::new();
+        dist.build(&widths, |i| match i {
+            0 => (24577, 13),
+            1 => (1, 0),
+            _ => (17, 3),
+        })
+        .unwrap();
+        for index in 0..ENTRIES {
+            let pair = Pair::new(index, lit.first[index], &dist);
+            for high in [0, 0x5a5a, u32::MAX as u64] {
+                let word = index as u64 | (high << PREFIX);
+                let a = lit.lookup(word);
+                let b = dist.lookup(word >> a.width());
+                if a.value == 256
+                    || a.width() > PREFIX
+                    || (a.value > 256 && a.width() + b.bits as usize > PREFIX)
+                {
+                    assert_eq!(pair.width, 0);
+                } else if a.value < 256 {
+                    assert_eq!((pair.width, pair.length, pair.base), (a.bits, 0, a.value));
+                } else {
+                    assert_eq!(pair.width as usize, a.width() + b.width());
+                    assert_eq!(pair.length as usize, a.read(word) - 256);
+                    let d = pair.base as usize + ((word >> pair.shift) as u16 & pair.mask) as usize;
+                    assert_eq!(d, b.read(word >> a.width()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_blocks_match_zlib_and_preserve_boundaries() {
+        // El compresor puede optar por códigos fijos. Construir un bloque
+        // dinámico con un literal, fin de bloque y longitudes de 3 y 11–12.
+        let mut wire = vec![false; 16];
+        let mut put = |v: u32, n: u32| {
+            wire.extend((0..n).map(|k| (v >> k) & 1 != 0));
+        };
+        put(4, 3);
+        put(9, 5);
+        put(29, 5);
+        put(14, 4);
+        for id in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1] {
+            put(if id <= 3 { 2 } else { 0 }, 3);
+        }
+        // El alfabeto de anchos usa dos bits, en orden inverso.
+        for id in 0..266 {
+            put(
+                match id {
+                    65 => 1,
+                    257 => 2,
+                    256 | 265 => 3,
+                    _ => 0,
+                },
+                2,
+            );
+        }
+        for id in 0..30 {
+            put(
+                match id {
+                    0 => 2,
+                    5 | 29 => 1,
+                    _ => 0,
+                },
+                2,
+            );
+        }
+        for _ in 0..24 {
+            put(1, 2); // literal
+            put(0, 2); // longitud 3, distancia 1 (solapamiento)
+            put(15, 4); // longitud 12
+            put(3, 2); // distancia 32768, con 13 bits extra
+            put(8191, 13);
+            put(7, 4); // longitud 11
+            put(5, 3); // distancia 8
+        }
+        put(3, 3); // fin
+        let end = wire.len();
+        let mut encoded = vec![0; end.div_ceil(8) + 8];
+        for (i, b) in wire.into_iter().enumerate() {
+            encoded[i / 8] |= u8::from(b) << (i % 8);
+        }
+        let mut bits = Bits {
+            src: &encoded,
+            at: 19,
+        };
+        let mut lit = Table::new();
+        let mut dist = Table::new();
+        tables(&mut bits, &mut lit, &mut dist).unwrap();
+        assert!(
+            lit.first
+                .iter()
+                .filter(|c| c.bits != 0 && c.value > 256)
+                .count()
+                >= ENTRIES / 2
+        );
+        let mut buf = vec![0; 2 * (WINDOW + 1024)];
+        let n = inner(&encoded, 16, end, &mut buf).unwrap();
+        assert_eq!(n, 24 * 27);
+        let mut simd = vec![0; buf.len()];
+        assert_eq!(expand(&encoded, 16, end, &mut simd), Some(n));
+        assert_eq!(simd[..2 * (WINDOW + n)], buf[..2 * (WINDOW + n)]);
+        let mut dict = vec![0; 65536];
+        for (i, b) in dict.iter_mut().enumerate() {
+            *b = if i < 256 { i as u8 } else { (i / 31) as u8 };
+        }
+        let mut reference = Part {
+            start: 16,
+            end,
+            bytes: vec![0; 1024],
+            maximum: 1024,
+            ..Part::default()
+        };
+        assert_eq!(
+            reference.decode(&encoded, &dict[256..256 + WINDOW]),
+            Some(n)
+        );
+        pack(&mut buf, n, dict.as_slice().try_into().unwrap());
+        assert_eq!(buf[..n], reference.bytes[..n]);
+        assert!(expand(&encoded, 16, end - 1, &mut buf).is_none());
+        assert!(expand(&encoded, 16, end + 1, &mut buf).is_none());
+        assert!(expand(&encoded, 16, end, &mut buf[..2 * (WINDOW + n - 1)]).is_none());
     }
 }

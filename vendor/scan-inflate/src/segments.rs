@@ -32,7 +32,6 @@ const HISTORY: &[u8; WINDOW] = &[0; WINDOW];
 #[derive(Default)]
 pub struct Part {
     bytes: Vec<u8>,
-    other: Vec<u8>,
     window: Vec<u8>,
     start: usize,
     end: usize,
@@ -115,6 +114,11 @@ impl Part {
     }
 
     fn decode(&mut self, data: &[u8], history: &[u8]) -> Option<usize> {
+        self.decode_at(data, history, 0)
+    }
+
+    fn decode_at(&mut self, data: &[u8], history: &[u8], base: usize) -> Option<usize> {
+        let limit = base + self.maximum;
         let mut decoder = Decoder::raw(data, self.start, history)?;
         let final_part = self.end == data.len() * 8;
         let stop = if final_part {
@@ -127,16 +131,16 @@ impl Part {
         }
         let mut written = 0;
         loop {
-            let (n, last) = decoder.read(&data[..stop], &mut self.bytes[written..])?;
+            let end = self.bytes.len().min(limit);
+            let (n, last) = decoder.read(&data[..stop], &mut self.bytes[base + written..end])?;
             written += n;
             if last {
                 return (final_part && decoder.consumed + 4 == data.len()).then_some(written);
             }
-            if self.bytes.len() - written >= 512 || self.bytes.len() >= self.maximum {
+            if end - (base + written) >= 512 || end == limit {
                 break;
             }
-            self.bytes
-                .resize((self.bytes.len() + 128 * KIB).min(self.maximum), 0);
+            self.bytes.resize((end + 128 * KIB).min(limit), 0);
             if decoder.consumed == stop {
                 break;
             }
@@ -144,18 +148,24 @@ impl Part {
         if final_part {
             return None;
         }
-        self.finish_block(data, decoder, written)
+        self.finish_block(data, decoder, written, base)
     }
     fn finish_block(
         &mut self,
         data: &[u8],
         mut decoder: Decoder,
         mut written: usize,
+        base: usize,
     ) -> Option<usize> {
         // A block boundary can fall between bytes. Verify the bit index
         // explicitly after the final byte has become available.
         for _ in 0..4 {
-            let (n, last) = decoder.pump(data, &mut self.bytes[written..], InflateFlush::Block)?;
+            let end = self.bytes.len().min(base + self.maximum);
+            let (n, last) = decoder.pump(
+                data,
+                &mut self.bytes[base + written..end],
+                InflateFlush::Block,
+            )?;
             written += n;
             let (pos, boundary) = decoder.position()?;
             if !boundary || last || pos > self.end {
@@ -265,19 +275,22 @@ impl Part {
         let count = self.decode(data, &history)?;
         // Both histories produce exactly the same number of symbols.
         // Leave enough slack for the decoder to finish the boundary read.
-        let need = (count + 512).min(self.bytes.len());
-        if self.other.len() < need {
-            self.other.resize(need, 0);
+        let need = self.maximum + (count + 512).min(self.maximum);
+        if self.bytes.len() < need {
+            self.bytes.resize(need, 0);
         }
-        std::mem::swap(&mut self.bytes, &mut self.other);
         for (i, p) in history.iter_mut().enumerate() {
             *p = 1 + (i >> 8) as u8;
             *p ^= i as u8;
         }
-        let second = self.decode(data, &history)?;
-        std::mem::swap(&mut self.bytes, &mut self.other);
+        let second = self.decode_at(data, &history, self.maximum)?;
         (count == second).then_some(count)
     }
+    fn patch_range(&mut self, range: std::ops::Range<usize>) {
+        let (first, second) = self.bytes.split_at_mut(self.maximum);
+        patch(&mut first[range.clone()], &second[range], &self.history);
+    }
+
     pub(super) fn repair(&mut self) {
         if self.symbolic {
             symbols::pack(
@@ -286,11 +299,7 @@ impl Part {
                 self.history.as_slice().try_into().unwrap(),
             );
         } else if self.start != 16 {
-            patch(
-                &mut self.bytes[..self.len - WINDOW],
-                &self.other[..self.len - WINDOW],
-                &self.history,
-            );
+            self.patch_range(0..self.len - WINDOW);
         }
         self.checksum = adler32(1, self.bytes());
     }
@@ -577,21 +586,19 @@ fn decode_batches(
             } else {
                 0
             };
-        let buffer = |primary| {
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(span).ok()?;
-            if primary {
-                buf.resize(
-                    if wide || kind == Stream::Content {
-                        target
-                    } else {
-                        span
-                    },
-                    0,
-                );
-            }
-            Some(buf)
-        };
+        // A symbolic expansion and the two synthetic histories are
+        // mutually exclusive. Share their allocation. In fallback mode
+        // each decoder remains confined to its own half, even on reuse.
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(2 * span).ok()?;
+        bytes.resize(
+            if wide || kind == Stream::Content {
+                target
+            } else {
+                span
+            },
+            0,
+        );
         let mut history = vec![0; 65536];
         for (i, x) in history[..256].iter_mut().enumerate() {
             *x = i as u8;
@@ -603,13 +610,16 @@ fn decode_batches(
             // the working set when the content length is unknown.
             symbol_limit: if exact && small {
                 0
+            } else if roomy {
+                // Use three quarters of the reserved space for symbols.
+                // Keep the remaining pages untouched unless zlib needs them.
+                span + span / 2
             } else if kind == Stream::Content {
                 3 * MIB
             } else {
                 span
             },
-            bytes: buffer(true)?,
-            other: buffer(false)?,
+            bytes,
             history,
             ..Default::default()
         });
@@ -651,11 +661,7 @@ fn decode_batches(
             return Some(());
         }
         if part.start != 16 {
-            patch(
-                &mut part.bytes[part.len - WINDOW..part.len],
-                &part.other[part.len - WINDOW..part.len],
-                &part.history,
-            );
+            part.patch_range(part.len - WINDOW..part.len);
         }
         prev.copy_from_slice(&part.bytes[part.len - WINDOW..part.len]);
 
@@ -958,5 +964,34 @@ mod tests {
         assert!(append_stream(&mut content, encoded, 4, serial).is_none());
         assert_eq!(content, b"previous stream ");
         assert!(parallel(encoded, input.len(), 4, serial, |_, _| Some(())).is_none());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "large stream")]
+    fn fallback_reuses_both_halves_without_overwriting_the_first() {
+        let input: Vec<_> = (0..100_003).map(|i| (i % 173) as u8).collect();
+        let mut buf = vec![0; zlib_rs::compress_bound(input.len())];
+        let (data, _) = zlib_rs::compress_slice(&mut buf, &input, Default::default());
+        let limit = input.len() + 512;
+        let mut p = Part {
+            start: 16,
+            end: data.len() * 8,
+            maximum: limit,
+            bytes: vec![0x5a; limit * 2],
+            ..Part::default()
+        };
+        let addr = p.bytes.as_ptr();
+        assert_eq!(p.decode_at(data, &[], limit), Some(input.len()));
+        assert!(p.bytes[..limit].iter().all(|&x| x == 0x5a));
+        assert_eq!(&p.bytes[limit..limit + input.len()], input);
+        assert_eq!(p.decode(data, &[]), Some(input.len()));
+        assert_eq!(&p.bytes[..input.len()], input);
+        assert_eq!(addr, p.bytes.as_ptr());
+
+        // Capacidad física de sobra, pero cada mitad tiene su propio límite.
+        p.maximum = input.len() - 1;
+        p.bytes.fill(0x5a);
+        assert_eq!(p.decode(data, &[]), None);
+        assert!(p.bytes[p.maximum..].iter().all(|&x| x == 0x5a));
     }
 }

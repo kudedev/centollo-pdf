@@ -4,6 +4,8 @@
 
 ## Motor nativo
 
+La [medición de Centollo 1.1.0](lectura-1.1.md) usa las 16 sesiones de PDF Arena `f7bdc97`. Incluye los resultados de conformidad, estabilidad y primera vista de imágenes grandes. Las instrucciones y tablas de las secciones siguientes corresponden a revisiones anteriores.
+
 En la [medición de 1.0.0](lectura-1.0.md) con PDF Arena 07684c8, la compilación portátil baja de 6,018 a 5,6885 s de proceso y de 67,324 a 62,983 s de CPU acumulada. Los tres binarios superan los 33 controles de conformidad. Conservamos también la [medición nativa anterior](motor-nativo.md).
 
 ### Medición anterior

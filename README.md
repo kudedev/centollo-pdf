@@ -1,5 +1,7 @@
 # CENTOLLO PDF
 
+**Versión 1.1.0** · [Conformidad y rendimiento](arena/lectura-1.1.md)
+
 Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos.
 
 [API](docs/API.md) · [Guardar una copia](docs/escritura.md) · [Escritura avanzada](docs/escritura-avanzada.md) · [Editar objetos](docs/edicion.md) · [Organizar páginas](docs/paginas.md) · [Formularios y adjuntos](docs/formularios.md) · [Formatos y límites](docs/formatos.md) · [Rendimiento](docs/rendimiento.md) · [PDF Arena](arena/README.md) · [Licencia Apache 2.0](LICENSE)
@@ -11,6 +13,8 @@ Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página 
 El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
 
 ## Novedades de 1.1.0
+
+El motor reutiliza el espacio de descompresión al mostrar por primera vez una imagen RGB grande con Flate. Al ampliar una región, el motor aprovecha los puntos de reanudación que conserva en caché.
 
 Centollo permite crear y editar PDF con el propio motor. La opción `write` incluye el [guardado incremental, completo y optimizado](docs/escritura.md#elegir-el-tipo-de-copia), la [organización de páginas](docs/paginas.md), la [edición de texto, imágenes y anotaciones](docs/edicion.md) y el [diseño de formularios AcroForm con adjuntos](docs/formularios.md). Consulta los [límites de la escritura](#alcance-y-límites) antes de guardar una copia.
 
