@@ -7,7 +7,7 @@ mod geometry;
 mod labels;
 mod layers;
 pub(super) mod list;
-mod parallel;
+pub(super) mod parallel;
 mod patterns;
 mod plate;
 mod segments;
@@ -73,23 +73,26 @@ pub(super) fn page(
     canvas: &mut Canvas,
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    (images, list, forms): (
+    (images, list, forms, parsers): (
         &mut images::Cache,
         &mut Option<list::List>,
         &mut forms::Forms,
+        &mut parallel::Pool,
     ),
 ) -> Result<()> {
     let prior = canvas.save_clip();
     let mut draw = setup(doc, matrix, canvas, cancelled, stats);
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
+    parsers.trim(draw.canvas.workers().saturating_sub(1));
     let result = if let Some(cached) = list.as_ref().filter(|l| l.matches(&page.contents)) {
+        parsers.clear();
         cached.replay(&mut draw, &page.resources)
     } else {
         *list = None;
         draw.recording =
             list::List::new(&page.contents, (doc.0.options.cache_bytes / 8).min(1 << 20));
-        let res = draw.execute(&page.contents, &page.resources);
+        let res = draw.execute_in(&page.contents, &page.resources, parsers);
         if res.is_ok() {
             *list = draw.recording.take();
             if let Some(l) = list {
@@ -100,6 +103,13 @@ pub(super) fn page(
     };
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
+    // Una cancelación puede interrumpir el flujo antes de reducir el grupo.
+    // Las anotaciones pueden necesitar todos los puestos de la superficie.
+    if result.is_err() || !page.annotations.is_empty() {
+        parsers.clear();
+    } else {
+        parsers.trim(3);
+    }
     result?;
     if !page.annotations.is_empty() {
         canvas.restore_clip(prior)?;
@@ -240,6 +250,14 @@ fn color(args: &[Value]) -> Result<Color> {
 }
 impl Draw<'_> {
     fn execute(&mut self, streams: &[Id], resources: &Dict) -> Result<()> {
+        self.execute_in(streams, resources, &mut parallel::Pool::default())
+    }
+    fn execute_in(
+        &mut self,
+        streams: &[Id],
+        resources: &Dict,
+        pool: &mut parallel::Pool,
+    ) -> Result<()> {
         let level = self.visibility.len();
         let prior = std::mem::take(&mut self.bx_depth);
         let mut tail = std::sync::Arc::new(Vec::new());
@@ -254,10 +272,10 @@ impl Draw<'_> {
                 .decoded_bytes
                 .saturating_sub(self.stats.bytes_decoded);
             let mut failed = None;
-            let mut pool = parallel::Pool::default();
             let dict = obj.value.dict()?;
             let workers = self.canvas.workers();
             let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
+            pool.trim(workers.saturating_sub(producers + 1));
             let result = self.with_spare_workers(producers, |draw| {
                 filters::content(
                     dict,
@@ -270,9 +288,9 @@ impl Draw<'_> {
                             failed = Some(Error::Cancelled);
                             return Err(centollo_syntax::Error::Incomplete);
                         }
-                        draw.stats.bytes_decoded += part.len() as u64;
-                        std::sync::Arc::make_mut(&mut tail).extend_from_slice(part);
-                        match draw.feed(&tail, &mut args, resources, false, &mut pool) {
+                        let (start, added) = part.append(std::sync::Arc::make_mut(&mut tail));
+                        draw.stats.bytes_decoded += added as u64;
+                        match draw.feed(&tail, start, &mut args, resources, false, pool) {
                             Ok(consumed) => {
                                 std::sync::Arc::make_mut(&mut tail).drain(..consumed);
                                 if tail.len() > 1 << 20 {
@@ -293,14 +311,9 @@ impl Draw<'_> {
                 return Err(e);
             }
             result?;
+            pool.trim(3);
         }
-        self.feed(
-            &tail,
-            &mut args,
-            resources,
-            true,
-            &mut parallel::Pool::default(),
-        )?;
+        self.feed(&tail, 0, &mut args, resources, true, pool)?;
         if !args.is_empty()
             || self.clip.is_some()
             || self.bx_depth != 0
@@ -326,6 +339,7 @@ impl Draw<'_> {
     fn feed(
         &mut self,
         data: &std::sync::Arc<Vec<u8>>,
+        offset: usize,
         args: &mut Vec<Value>,
         res: &Dict,
         end: bool,
@@ -333,6 +347,7 @@ impl Draw<'_> {
     ) -> Result<usize> {
         let bytes = data.as_slice();
         let mut cur = Cursor::new(bytes);
+        cur.pos = offset;
         let mut after_fill = false;
         let mut attempt_dots = 0;
         let mut attempt_lines = 0;
@@ -400,6 +415,7 @@ impl Draw<'_> {
                 // Estos operadores pueden iniciar otro flujo o trabajar
                 // sobre toda la superficie. Cederles el grupo completo.
                 if matches!(word, b"BI" | b"Do" | b"gs" | b"sh")
+                    || matches!(word, b"S" | b"s") && self.path.many_boxes()
                     || matches!(word, b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*")
                         && (!self.path.short_contour() || self.state.pattern.is_some())
                 {

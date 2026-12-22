@@ -2,7 +2,7 @@
 
 [Inicio](../README.md) · [API](API.md) · [Escritura avanzada](escritura-avanzada.md) · [Editar contenido existente](edicion.md) · [Organizar páginas](paginas.md) · [Formularios y adjuntos](formularios.md) · [Ejemplo en Rust](../examples/save_copy.rs) · [Pruebas](../tests/writing.rs)
 
-La escritura de `1.1.0` es experimental. La opción `write` está incluida en `codecs` y en la compilación predeterminada. Se puede combinar con `habitual` o compilar por separado. Los documentos comprimidos requieren los módulos de lectura correspondientes. Para escribir texto visible, listas y desplegables se necesita `fonts`.
+La escritura sigue siendo experimental en `1.2.0`. La opción `write` está incluida en `codecs` y en la compilación predeterminada. Se puede combinar con `habitual` o compilar por separado. Los documentos comprimidos requieren los módulos de lectura correspondientes. Para escribir texto visible, listas y desplegables se necesita `fonts`.
 
 ## Probarlo
 

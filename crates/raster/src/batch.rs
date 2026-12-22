@@ -13,7 +13,17 @@ pub(super) fn scan(
         return Err(Limit);
     }
     let s = samples as f64;
-    let mut active: std::ops::Range<usize> = 0..0;
+    let ceiling = samples * height;
+    let (lo, hi) = if samples == original {
+        (band.start, band.end)
+    } else {
+        (0, ceiling)
+    };
+    let sample = |p: Point| first_sample(p[1] * s).clamp(lo, hi);
+    let mut active = std::ops::Range {
+        start: ceiling,
+        end: 0,
+    };
     let mut total = 0usize;
     // Un mismo contorno puede aparecer miles de veces en la misma
     // operación. Acumular sus vueltas sin materializar los mismos cruces.
@@ -29,32 +39,20 @@ pub(super) fn scan(
         let mut last = points[points.len() - 1];
         // Dos aristas consecutivas comparten una muestra extrema. Cuantizar
         // cada vértice una sola vez y omitir aristas sin ninguna subfila.
-        let sample = |p: Point| {
-            let y = first_sample(p[1] * s).min(samples * height);
-            if samples == original {
-                y.clamp(band.start, band.end)
-            } else {
-                y
-            }
-        };
         let mut previous = sample(last);
-        for &p in points {
-            let current = sample(p);
+        let mut edge = |p: Point, current: usize| -> Result<()> {
             let (a, b, sign, start, end) = if current > previous {
                 (last, p, 1, previous, current)
             } else if current < previous {
                 (p, last, -1, current, previous)
             } else {
                 last = p;
-                continue;
+                return Ok(());
             };
             last = p;
             previous = current;
-            active = if active.is_empty() {
-                start..end
-            } else {
-                active.start.min(start)..active.end.max(end)
-            };
+            active.start = active.start.min(start);
+            active.end = active.end.max(end);
             total += end - start;
             if total > 4_000_000 {
                 return Err(Limit);
@@ -65,9 +63,22 @@ pub(super) fn scan(
                 line.push(x, sign * copies);
                 x += dx / s;
             }
+            Ok(())
+        };
+        // Desacoplar la cuantización de la escritura dispersa en las
+        // subfilas. El recorrido conserva el orden incluso al cerrar.
+        let (blocks, tail) = points.as_chunks::<64>();
+        for block in blocks {
+            let indices = block.map(sample);
+            for (&p, i) in block.iter().zip(indices) {
+                edge(p, i)?;
+            }
+        }
+        for &p in tail {
+            edge(p, sample(p))?;
         }
     }
-    Ok(active)
+    Ok(if total == 0 { 0..0 } else { active })
 }
 
 // El límite incluye las marcas por subfila o los contornos, nunca
@@ -222,6 +233,72 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn block_boundaries_keep_crossings_and_winding_in_order() {
+        for n in [63, 64, 65, 127, 128, 129] {
+            let mut path = Path::default();
+            for i in 0..n {
+                let p = [(i * 7 % 61) as f64, ((i * 17 % 213) as f64 - 27.5) / 4.];
+                if i == 0 {
+                    path.begin(p).unwrap();
+                } else {
+                    path.line(p).unwrap();
+                }
+            }
+            for (samples, original, clip) in [
+                (4, 4, 0..160),
+                (4, 4, 9..150),
+                (4, 4, 42..42),
+                (2, 4, 23..88),
+            ] {
+                let mut rows: Vec<_> = (0..samples * 40).map(|_| Crossings::default()).collect();
+                let active = scan(&path, samples, original, 40, &clip, &mut rows).unwrap();
+                let mut reference = vec![Vec::new(); samples * 40];
+                let s = samples as f64;
+                let mut a = *path.points.last().unwrap();
+                for &b in &path.points {
+                    let (u, v, sign) = if a[1] < b[1] { (a, b, 1) } else { (b, a, -1) };
+                    let sample = |p: Point| {
+                        let y = first_sample(p[1] * s).min(samples * 40);
+                        if original == samples {
+                            y.clamp(clip.start, clip.end)
+                        } else {
+                            y
+                        }
+                    };
+                    let start = sample(u);
+                    let end = sample(v);
+                    if start < end {
+                        let dx = (v[0] - u[0]) / (v[1] - u[1]);
+                        let mut x = u[0] + ((start as f64 + 0.5) / s - u[1]) * dx;
+                        for row in &mut reference[start..end] {
+                            row.push((x, sign));
+                            x += dx / s;
+                        }
+                    }
+                    a = b;
+                }
+                let first = reference
+                    .iter()
+                    .position(|v| !v.is_empty())
+                    .unwrap_or_default();
+                let end = reference
+                    .iter()
+                    .rposition(|v| !v.is_empty())
+                    .map_or(0, |i| i + 1);
+                assert_eq!(active, first..end);
+                for (line, expected) in rows.iter().zip(reference) {
+                    let actual = if line.len <= 2 {
+                        &line.first[..line.len]
+                    } else {
+                        &line.extra[..]
+                    };
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
     #[test]
     fn empty_stripes_relay_limits_beyond_the_channel_capacity() {
         let draw = |workers, parallel| {

@@ -459,6 +459,7 @@ impl Session {
             images: Default::default(),
             list: None,
             forms: Default::default(),
+            parsers: Default::default(),
             stats: Default::default(),
         }
     }
@@ -574,6 +575,7 @@ pub struct Renderer {
     images: images::Cache,
     list: Option<draw::list::List>,
     forms: draw::forms::Forms,
+    parsers: draw::parallel::Pool,
     stats: Stats,
 }
 impl Renderer {
@@ -592,6 +594,7 @@ impl Renderer {
     pub fn clear(&mut self) {
         self.list = None;
         self.forms = Default::default();
+        self.parsers.clear();
         self.cache.clear();
         self.images = Default::default();
         self.used = 0;
@@ -804,8 +807,15 @@ impl Renderer {
             &mut canvas,
             &stop,
             &mut stats,
-            (&mut self.images, &mut self.list, &mut self.forms),
+            (
+                &mut self.images,
+                &mut self.list,
+                &mut self.forms,
+                &mut self.parsers,
+            ),
         )?;
+        // Los analizadores retenidos también cuentan para el límite de hilos.
+        canvas.set_threads(workers.0.saturating_sub(self.parsers.len()));
         let data = canvas
             .finish()
             .into_iter()

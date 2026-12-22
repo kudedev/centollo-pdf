@@ -480,6 +480,29 @@ impl Canvas {
         Ok(())
     }
     pub fn clip(&mut self, path: &Path, odd: bool) -> Result<()> {
+        // Un recorte rectangular de altura completa es frecuente en los
+        // límites de página y de formularios. Evitar el barrido y la copia
+        // del recorte guardado si se conserva el intervalo visible.
+        if self.pending.is_none()
+            && self.runs.is_some()
+            && self.clip.2
+            && path.boxes.is_empty()
+            && let Some(([x, r], [y, b])) = path.rectangle()
+            && first_sample(y * self.samples as f64) <= self.clip.1.start
+            && first_sample(b * self.samples as f64) >= self.clip.1.end
+            && let Some(Row::One(span)) = self.clip.0[self.clip.1.clone()].first()
+            && self.clip.0[self.clip.1.clone()]
+                .iter()
+                .all(|row| matches!(row,Row::One(v) if v==span))
+        {
+            let new = [x.max(span[0]), r.min(span[1])];
+            if new[0] < new[1] {
+                if new != *span {
+                    Arc::make_mut(&mut self.clip.0)[self.clip.1.clone()].fill(Row::One(new));
+                }
+                return Ok(());
+            }
+        }
         if let Some(color) = self.pending
             && self.clip_band(path, color)?
         {
@@ -579,6 +602,9 @@ impl Canvas {
             return Ok(());
         }
         let color = rounded(color);
+        if self.runs.is_some() && self.initial_strip(path, color) {
+            return Ok(());
+        }
         self.crossings(path)?;
         let mut spans = Vec::new();
         for i in self.active.clone() {
@@ -856,9 +882,7 @@ impl Canvas {
                     }
                 } else {
                     let dst = &mut done[y * stride..(y + 1) * stride];
-                    for i in 0..stride {
-                        dst[i] = mean(a[i], b[i], c[i], d[i]);
-                    }
+                    runs::reduce(dst, a, b, c, d);
                 }
             }
             self.pixels.truncate(self.width * self.height);

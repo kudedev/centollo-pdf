@@ -1,4 +1,5 @@
-//! Un grupo por flujo, creado solo cuando se valida una partición.
+//! Grupo del renderizador, creado solo cuando se valida una partición.
+//! Entre flujos conserva hasta tres hilos dormidos sin datos del documento.
 //! El intérprete conserva el orden de pintura y procesa el primer fragmento.
 use std::ops::Range;
 use std::sync::{Arc, mpsc};
@@ -12,7 +13,7 @@ struct Lane {
 }
 
 #[derive(Default)]
-pub(super) struct Pool {
+pub(crate) struct Pool {
     lanes: Vec<Lane>,
 }
 impl Drop for Pool {
@@ -25,7 +26,11 @@ impl Pool {
         self.lanes.len()
     }
     pub fn clear(&mut self) {
-        for lane in self.lanes.drain(..) {
+        self.trim(0);
+    }
+    pub fn trim(&mut self, keep: usize) {
+        let start = keep.min(self.lanes.len());
+        for lane in self.lanes.drain(start..) {
             drop(lane.tx);
             let _ = lane.thread.join();
         }
@@ -105,6 +110,11 @@ mod tests {
             assert_eq!(pool.parse(&bytes, parts(), parse).unwrap(), first);
         }
         assert_eq!(pool.len(), 2);
+        pool.trim(1);
+        assert_eq!(pool.len(), 1);
+        let again = pool.parse(&bytes, parts(), parse).unwrap();
+        assert_eq!(again[..2], first[..2]);
+        assert_ne!(again[2].0, first[2].0);
         pool.clear();
         assert_eq!(pool.len(), 0);
     }

@@ -6,6 +6,15 @@ pub(super) fn bounds(path: &[Point]) -> Option<[f64; 4]> {
         return None;
     }
     let [mut x, mut y] = path[0];
+    if path.len() == 5 {
+        let [u, v] = path[2];
+        // Las cuatro esquinas deben ser distintas, sin saltos diagonales.
+        return (u != x
+            && v != y
+            && ((path[1] == [x, v] && path[3] == [u, y])
+                || (path[1] == [u, y] && path[3] == [x, v])))
+        .then(|| [x.min(u), y.min(v), x.max(u), y.max(v)]);
+    }
     let (mut r, mut b) = (x, y);
     let mut last = [0., 0.];
     let mut first = [0., 0.];
@@ -42,15 +51,27 @@ pub(super) fn bounds(path: &[Point]) -> Option<[f64; 4]> {
 }
 
 impl Path {
+    pub fn many_boxes(&self) -> bool {
+        self.boxes.len() >= 16 << 10
+    }
+
     pub(super) fn compact(&mut self) -> Result<()> {
         if self.boxes.len() + self.starts.len() > 2_000_000 {
             return Err(Limit);
         }
-        let Some(items) = self.contours().map(bounds).collect::<Option<Vec<_>>>() else {
-            self.mixed = true;
-            return Ok(());
-        };
-        self.boxes.extend(items);
+        let saved = self.boxes.len();
+        self.boxes
+            .try_reserve(self.starts.len())
+            .map_err(|_| Limit)?;
+        for (i, &start) in self.starts.iter().enumerate() {
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.points.len());
+            let Some(rect) = bounds(&self.points[start..end]) else {
+                self.boxes.truncate(saved);
+                self.mixed = true;
+                return Ok(());
+            };
+            self.boxes.push(rect);
+        }
         self.points.clear();
         self.starts.clear();
         Ok(())
@@ -99,68 +120,198 @@ impl Canvas {
         } else {
             None
         };
-        let mut work = 0u64;
-        for [x, y, r, b] in path
-            .boxes
-            .iter()
-            .copied()
-            .chain(path.contours().filter_map(bounds))
-        {
-            let top = ((y - ry).floor() as usize).min(self.height);
-            let bottom = ((b + ry).ceil() as usize).min(self.height);
-            let left = ((x - rx).floor() as usize).min(self.width);
-            let right = ((r + rx).ceil() as usize).min(self.width);
-            if top >= bottom || left >= right {
-                continue;
-            }
-            work += ((bottom - top) * (right - left)) as u64;
-            if work > 128_000_000 {
-                return Err(Limit);
-            }
-            for j in top..bottom {
-                let overlap = |a: f64, b: f64, y: f64| (b.min(y + 1.) - a.max(y)).max(0.);
-                let outer_y = overlap(y - ry, b + ry, j as f64);
-                let inner_y = overlap(y + ry, b - ry, j as f64);
-                for i in left..right {
-                    let outer_x = overlap(x - rx, r + rx, i as f64);
-                    let inner_x = overlap(x + rx, r - rx, i as f64);
-                    let alpha = outer_y * outer_x - inner_x * inner_y;
-                    // El recorte solo reduce la cobertura. Con canales de
-                    // ocho bits, ni un contraste de 255 cambia el redondeo.
-                    if alpha < 0.00195 {
-                        continue;
+        let (width, height, samples) = (self.width, self.height, self.samples);
+        let rows = &self.clip.0;
+        // Indexar grupos por altura sin reordenar el trazado. Cada banda
+        // escribe únicamente sus filas, también si se solapan rectángulos.
+        const GROUP: usize = 128;
+        let mut lanes = if path.many_boxes() {
+            self.threads.min(8).min(height.div_ceil(32))
+        } else {
+            1
+        };
+        let mut ranges = Vec::new();
+        if lanes > 1 {
+            let count = path.boxes.len().div_ceil(GROUP);
+            let spare = self
+                .limit
+                .saturating_sub(self.pixels.len() * size_of::<Color>());
+            if count * size_of::<[f64; 2]>() > spare || ranges.try_reserve_exact(count).is_err() {
+                lanes = 1;
+            } else {
+                for chunk in path.boxes.chunks(GROUP) {
+                    let mut lo = f64::INFINITY;
+                    let mut hi = f64::NEG_INFINITY;
+                    for p in chunk {
+                        lo = lo.min(p[1]);
+                        hi = hi.max(p[3]);
                     }
-                    if let Some([l, h]) = common {
-                        let weight = alpha * overlap(l, h, i as f64);
-                        if weight > 0. {
-                            let w = self.width;
-                            let p = &mut self.pixels[(j * 4) * w + i..];
-                            if p[0] == p[w] && p[0] == p[w * 2] && p[0] == p[w * 3] {
-                                mix(&mut p[0], col, weight);
-                                p[w] = p[0];
-                                p[w * 2] = p[0];
-                                p[w * 3] = p[0];
-                            } else {
-                                for offset in [0, w, w * 2, w * 3] {
-                                    mix(&mut p[offset], col, weight);
-                                }
-                            }
+                    ranges.push([lo - ry, hi + ry]);
+                }
+            }
+        }
+        let total = std::sync::atomic::AtomicU64::new(0);
+        let draw = |first: usize, pixels: &mut [Color]| -> Result<()> {
+            let last = first + pixels.len() / (width * samples);
+            let mut work = 0u64;
+            let items = path
+                .boxes
+                .chunks(GROUP)
+                .enumerate()
+                .filter(|(k, _)| {
+                    ranges.is_empty()
+                        || (ranges[*k][0] < last as f64 && ranges[*k][1] > first as f64)
+                })
+                .flat_map(|(_, chunk)| chunk)
+                .copied();
+            for [x, y, r, b] in items.chain(path.contours().filter_map(bounds)) {
+                let top = ((y - ry).floor() as usize).max(first);
+                let bottom = ((b + ry).ceil() as usize).min(last);
+                let left = ((x - rx).floor() as usize).min(width);
+                let right = ((r + rx).ceil() as usize).min(width);
+                if top >= bottom || left >= right {
+                    continue;
+                }
+                work += ((bottom - top) * (right - left)) as u64;
+                if work >= 32768 {
+                    if total.fetch_add(work, std::sync::atomic::Ordering::Relaxed) + work
+                        > 128_000_000
+                    {
+                        return Err(Limit);
+                    }
+                    work = 0;
+                }
+                for j in top..bottom {
+                    let overlap = |a: f64, b: f64, y: f64| (b.min(y + 1.) - a.max(y)).max(0.);
+                    let outer_y = overlap(y - ry, b + ry, j as f64);
+                    let inner_y = overlap(y + ry, b - ry, j as f64);
+                    // Cuando ambos intervalos verticales coinciden, las
+                    // columnas interiores tienen cobertura exactamente cero.
+                    let (end, resume) = if outer_y == inner_y && right - left > 3 {
+                        let end = ((x + rx).ceil() as usize).clamp(left, right);
+                        (end, ((r - rx).floor() as usize).clamp(end, right))
+                    } else {
+                        (right, right)
+                    };
+                    for i in (left..end).chain(resume..right) {
+                        let outer_x = overlap(x - rx, r + rx, i as f64);
+                        let inner_x = overlap(x + rx, r - rx, i as f64);
+                        let alpha = outer_y * outer_x - inner_x * inner_y;
+                        // El recorte solo reduce la cobertura. Con canales de
+                        // ocho bits, ni un contraste de 255 cambia el redondeo.
+                        if alpha < 0.00195 {
+                            continue;
                         }
-                        continue;
-                    }
-                    for row in j * self.samples..(j + 1) * self.samples {
-                        for &[l, h] in self.clip.0[row].spans() {
+                        if let Some([l, h]) = common {
                             let weight = alpha * overlap(l, h, i as f64);
                             if weight > 0. {
-                                mix(&mut self.pixels[row * self.width + i], col, weight)
+                                let w = width;
+                                let p = &mut pixels[((j - first) * 4) * w + i..];
+                                if p[0] == p[w] && p[0] == p[w * 2] && p[0] == p[w * 3] {
+                                    mix(&mut p[0], col, weight);
+                                    p[w] = p[0];
+                                    p[w * 2] = p[0];
+                                    p[w * 3] = p[0];
+                                } else {
+                                    for offset in [0, w, w * 2, w * 3] {
+                                        mix(&mut p[offset], col, weight);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        for row in j * samples..(j + 1) * samples {
+                            for &[l, h] in rows[row].spans() {
+                                let weight = alpha * overlap(l, h, i as f64);
+                                if weight > 0. {
+                                    mix(
+                                        &mut pixels[(row - first * samples) * width + i],
+                                        col,
+                                        weight,
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
+            if total.fetch_add(work, std::sync::atomic::Ordering::Relaxed) + work > 128_000_000 {
+                return Err(Limit);
+            }
+            Ok(())
+        };
+        if lanes == 1 {
+            draw(0, &mut self.pixels)?;
+        } else {
+            let h = height.div_ceil(lanes);
+            std::thread::scope(|scope| {
+                let mut bands = self.pixels.chunks_mut(h * width * samples);
+                let first = bands.next().unwrap();
+                let mut handles = Vec::new();
+                let draw = &draw;
+                for (n, band) in bands.enumerate() {
+                    handles.push(scope.spawn(move || draw((n + 1) * h, band)));
+                }
+                draw(0, first)?;
+                for job in handles {
+                    job.join().unwrap()?;
+                }
+                Ok(())
+            })?;
         }
         Ok(true)
     }
+}
+#[test]
+fn parallel_boxes_preserve_overlap_order_clip_and_trailing_contours() {
+    let mut path = Path::default();
+    for i in 0..16659 {
+        let (x, y) = ((i * 73 % 275) as f64 - 6.25, (i * 17 % 217) as f64 - 4.1);
+        path.rect(Matrix::default(), [x, y, 1.3, 3.8]).unwrap();
+    }
+    assert!(path.many_boxes());
+    let stroke = Stroke {
+        matrix: Matrix::default(),
+        width: 0.31,
+        cap: 0,
+        join: 0,
+        miter: 10.,
+        dash: &[],
+        phase: 0.,
+    };
+    for samples in [1, 4] {
+        for clip in [true, false] {
+            let draw = |threads, budget| {
+                let mut c = Canvas::new(267, 209, samples, budget).unwrap();
+                c.set_threads(threads);
+                if clip {
+                    let mut p = Path::default();
+                    p.rect(Matrix::default(), [0.1, 14.4, 251.2, 179.1])
+                        .unwrap();
+                    c.clip(&p, false).unwrap();
+                }
+                assert!(c.stroke_boxes(&path, [57., 127., 222.], &stroke).unwrap());
+                c.finish()
+            };
+            let single = draw(1, 8 << 20);
+            assert!(single.iter().any(|p| *p != [255; 3]));
+            assert!(single == draw(8, 8 << 20));
+            assert!(single == draw(8, 267 * 209 * samples * 3));
+        }
+    }
+}
+#[test]
+fn compact_rolls_back_after_a_non_rectangular_contour() {
+    let mut p = Path::default();
+    p.rect(Matrix::default(), [2., 3., 5., 4.]).unwrap();
+    p.compact().unwrap();
+    p.rect(Matrix::default(), [1., 2., 3., 4.]).unwrap();
+    p.begin([3., 7.]).unwrap();
+    p.line([4., 9.]).unwrap();
+    p.compact().unwrap();
+    assert!(p.mixed);
+    assert_eq!(p.boxes, [[2., 3., 7., 7.]]);
+    assert_eq!(p.contours().count(), 2);
 }
 #[test]
 fn shared_clip_matches_individual_subrows_over_existing_ink() {

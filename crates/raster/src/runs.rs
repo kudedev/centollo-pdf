@@ -8,6 +8,7 @@ use super::*;
 // mezcla una vez que se han pintado las cuatro subfilas.
 pub(super) struct Runs {
     background: Option<Mark>,
+    prefix: Option<Arc<Layer>>,
     rows: Vec<Vec<Mark>>,
     remaining: usize,
 }
@@ -27,11 +28,12 @@ impl Runs {
             rows,
             remaining,
             background: None,
+            prefix: None,
         })
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.background.is_none() && self.rows.iter().all(Vec::is_empty)
+        self.background.is_none() && self.prefix.is_none() && self.rows.iter().all(Vec::is_empty)
     }
 
     #[inline]
@@ -41,7 +43,13 @@ impl Runs {
         let dense = self.rows.len() * 64 * size_of::<Mark>();
         let row = &mut self.rows[i / 4];
         if row.len() == row.capacity() {
-            let first = if self.remaining >= dense { 64 } else { 4 };
+            let first = if self.prefix.is_some() {
+                16
+            } else if self.remaining >= dense {
+                64
+            } else {
+                4
+            };
             let count = row.len().max(first);
             let cost = count * size_of::<Mark>();
             if self.remaining < cost || row.try_reserve_exact(count).is_err() {
@@ -66,8 +74,11 @@ impl Runs {
         self.paint_marks(y, dst, w);
     }
 
+    fn prefix(&self, y: usize) -> &[Mark] {
+        self.prefix.as_deref().map_or(&[], |layer| layer.line(y))
+    }
     fn paint_marks(&self, y: usize, dst: &mut [Color], w: usize) {
-        for run in &self.rows[y] {
+        for run in self.prefix(y).iter().chain(&self.rows[y]) {
             let start = (run.row as usize % 4) * w;
             paint(
                 &mut dst[start..start + w],
@@ -99,8 +110,8 @@ impl Runs {
         // coste estimado y no solo por altura evita franjas muy desiguales.
         const EDGE_COST: usize = 32;
         const MIN_WORK: usize = 300_000;
-        let weight = |row: &Vec<Mark>| w + row.len() * EDGE_COST;
-        let total: usize = self.rows.iter().map(weight).sum();
+        let weight = |y: usize| w + (self.rows[y].len() + self.prefix(y).len()) * EDGE_COST;
+        let total: usize = (0..h).map(weight).sum();
         let jobs = threads
             .clamp(1, lanes)
             .min(h)
@@ -116,7 +127,7 @@ impl Runs {
                 let marks = &self.rows[y0 + i];
                 // Fuera de las marcas las cuatro subfilas son idénticas.
                 let (mut left, mut right) = (w as f64, 0.0_f64);
-                for run in marks {
+                for run in self.prefix(y0 + i).iter().chain(marks) {
                     left = left.min(run.span[0]);
                     right = right.max(run.span[1]);
                 }
@@ -138,15 +149,13 @@ impl Runs {
                 let (c, d) = rest.split_at(stride);
                 let part = left * 3..right * 3;
                 let dst = &mut dst.as_flattened_mut()[part.clone()];
-                for ((((o, a), b), c), d) in dst
-                    .iter_mut()
-                    .zip(&a[part.clone()])
-                    .zip(&b[part.clone()])
-                    .zip(&c[part.clone()])
-                    .zip(&d[part])
-                {
-                    *o = mean(*a, *b, *c, *d);
-                }
+                reduce(
+                    dst,
+                    &a[part.clone()],
+                    &b[part.clone()],
+                    &c[part.clone()],
+                    &d[part],
+                );
             }
         };
         std::thread::scope(|scope| {
@@ -154,21 +163,46 @@ impl Runs {
             let mut start = 0;
             let mut work = 0;
             let f = &draw;
+            // Esperar también la salida nativa antes de prestar los puestos
+            // a la siguiente página, incluso si la última banda acaba pronto.
+            let mut bands = Vec::with_capacity(jobs - 1);
             for k in 1..jobs {
                 let mut end = start;
                 let target = total / jobs * k;
                 while end < h - (jobs - k) && (end == start || work < target) {
-                    work += weight(&self.rows[end]);
+                    work += weight(end);
                     end += 1;
                 }
                 let (head, tail) = remaining.split_at_mut((end - start) * w);
                 remaining = tail;
-                scope.spawn(move || f(start, head));
+                bands.push(scope.spawn(move || f(start, head)));
                 start = end;
             }
             f(start, remaining);
+            for band in bands {
+                band.join().unwrap();
+            }
         });
         pixels
+    }
+}
+
+// Un grupo contiene 16 canales contiguos, incluso si termina a mitad de
+// un píxel. Ampliar a 16 bits antes de sumar evita el doble redondeo.
+pub(super) fn reduce(out: &mut [u8], a: &[u8], b: &[u8], c: &[u8], d: &[u8]) {
+    const N: usize = 16;
+    let (dst, tail) = out.as_chunks_mut::<N>();
+    let (aa, ta) = a.as_chunks::<N>();
+    let (bb, tb) = b.as_chunks::<N>();
+    let (cc, tc) = c.as_chunks::<N>();
+    let (dd, td) = d.as_chunks::<N>();
+    for ((((o, a), b), c), d) in dst.iter_mut().zip(aa).zip(bb).zip(cc).zip(dd) {
+        for i in 0..N {
+            o[i] = mean(a[i], b[i], c[i], d[i]);
+        }
+    }
+    for i in 0..tail.len() {
+        tail[i] = mean(ta[i], tb[i], tc[i], td[i]);
     }
 }
 pub(super) fn mean(a: u8, b: u8, c: u8, d: u8) -> u8 {
@@ -201,6 +235,7 @@ impl Window {
 }
 pub struct RunStart {
     had_background: bool,
+    had_prefix: bool,
     window: Window,
     lengths: Vec<usize>,
 }
@@ -212,11 +247,29 @@ struct Mark {
 }
 pub struct Fills {
     window: Window,
+    layer: Arc<Layer>,
+}
+struct Layer {
+    start: usize,
+    ends: Box<[usize]>,
     marks: Box<[Mark]>,
+}
+impl Layer {
+    fn line(&self, y: usize) -> &[Mark] {
+        if y < self.start || y - self.start >= self.ends.len() {
+            return &[];
+        }
+        let i = y - self.start;
+        let from = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.marks[from..self.ends[i]]
+    }
 }
 impl Fills {
     pub fn bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.marks)
+        std::mem::size_of_val(&*self.layer.marks)
+            + std::mem::size_of_val(&*self.layer.ends)
+            + size_of::<Layer>()
+            + 2 * size_of::<usize>()
     }
 }
 impl Canvas {
@@ -278,6 +331,49 @@ impl Canvas {
         }
     }
 
+    // Un rectángulo que cruza todas las subfilas del lienzo puede tener
+    // bordes horizontales fraccionarios. Con recorte uniforme el intervalo
+    // es idéntico en todas ellas, incluso si queda un margen sin pintar.
+    pub(super) fn initial_strip(&mut self, path: &Path, color: Color) -> bool {
+        if !path.boxes.is_empty() {
+            return false;
+        }
+        let Some(([x, r], [y, b])) = path.rectangle() else {
+            return false;
+        };
+        let Some(runs) = self.runs.as_mut() else {
+            return false;
+        };
+        if !self.clip.2
+            || self.clip.1 != (0..self.height * 4)
+            || first_sample(y * 4.) != 0
+            || first_sample(b * 4.) < self.height * 4
+            || !runs.is_empty()
+        {
+            return false;
+        }
+        let Row::One(span) = self.clip.0[0] else {
+            return false;
+        };
+        if !self
+            .clip
+            .0
+            .iter()
+            .all(|row| matches!(row, Row::One(v) if *v==span))
+        {
+            return false;
+        }
+        let span = [span[0].max(x), span[1].min(r)];
+        if span[0] < span[1] {
+            runs.background = Some(Mark {
+                span,
+                color,
+                row: 0,
+            });
+        }
+        true
+    }
+
     fn run_window(&self) -> Option<Window> {
         if self.pending.is_some() || !self.simple() || !self.clip.2 {
             return None;
@@ -309,11 +405,13 @@ impl Canvas {
         Some(RunStart {
             window,
             lengths,
+            had_prefix: self.runs.as_ref()?.prefix.is_some(),
             had_background: self.runs.as_ref()?.background.is_some(),
         })
     }
     pub fn end_fills(&self, start: RunStart, limit: usize) -> Option<Fills> {
         if self.run_window()? != start.window
+            || self.runs.as_ref()?.prefix.is_some() != start.had_prefix
             || self.runs.as_ref()?.background.is_some() != start.had_background
         {
             return None;
@@ -323,28 +421,48 @@ impl Canvas {
             .iter()
             .zip(&start.lengths)
             .try_fold(0usize, |s, (r, &i)| s.checked_add(r.len().checked_sub(i)?))?;
-        if count == 0 || count > limit / size_of::<Mark>() {
+        let overhead =
+            rows.len() * size_of::<usize>() + size_of::<Layer>() + 2 * size_of::<usize>();
+        if count == 0 || count > limit.checked_sub(overhead)? / size_of::<Mark>() {
             return None;
         }
         let mut marks = Vec::new();
         marks.try_reserve_exact(count).ok()?;
-        for (r, i) in rows.iter().zip(start.lengths) {
-            marks.extend_from_slice(&r[i..]);
+        let mut ends = start.lengths;
+        for (r, i) in rows.iter().zip(&mut ends) {
+            marks.extend_from_slice(&r[*i..]);
+            *i = marks.len();
         }
+        let layer = Arc::new(Layer {
+            start: start.window.lines().start,
+            marks: marks.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+        });
         Some(Fills {
             window: start.window,
-            marks: marks.into_boxed_slice(),
+            layer,
         })
     }
     pub fn replay_fills(&mut self, fills: &Fills) -> bool {
         if self.run_window().as_ref() != Some(&fills.window) {
             return false;
         }
+        // Si solo existe el fondo, compartir las marcas del formulario
+        // y superponer los rellenos posteriores sin copiar el contenido.
+        if let Some(runs) = &mut self.runs
+            && runs.prefix.is_none()
+            && runs.rows.iter().all(Vec::is_empty)
+            && runs.remaining >= fills.bytes()
+        {
+            runs.remaining -= fills.bytes();
+            runs.prefix = Some(fills.layer.clone());
+            return true;
+        }
         for &Mark {
             row,
             span: [a, b],
             color,
-        } in &fills.marks
+        } in &fills.layer.marks
         {
             let i = row as usize;
             self.paint_interval(i, [a, b], color);
@@ -356,6 +474,121 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uniform_rectangle_clip_preserves_saved_clip_and_subrow_edges() {
+        let (w, h) = (419, 261);
+        let draw = |defer| {
+            let mut c = Canvas::new(w, h, 4, if defer { 8 << 20 } else { w * h * 12 }).unwrap();
+            let saved = c.save_clip();
+            let mut clip = Path::default();
+            clip.rect(Matrix::default(), [41.19, 0.125, 291.7, h as f64])
+                .unwrap();
+            c.clip(&clip, true).unwrap();
+            let narrow = c.save_clip();
+            clip.clear();
+            clip.rect(Matrix::default(), [0., -90., 425., 380.])
+                .unwrap();
+            c.clip(&clip, false).unwrap();
+            if defer {
+                assert!(Arc::ptr_eq(&narrow.0, &c.clip.0));
+            }
+            c.fill(&clip, [18, 33, 78], false).unwrap();
+            c.restore_clip(saved).unwrap();
+            clip.clear();
+            clip.rect(Matrix::default(), [12.4, 87., 360.25, 76.8])
+                .unwrap();
+            c.fill(&clip, [218, 65, 123], false).unwrap();
+            c.finish()
+        };
+        assert!(draw(true) == draw(false));
+    }
+    #[test]
+    fn fractional_initial_strips_match_eager_rows() {
+        let (w, h) = (601, 337);
+        for (y, dy, shared) in [
+            (0., 337., true),
+            (-1., 340., true),
+            (0.125, 337., true),
+            (0.126, 337., false),
+            (0., 336.875, false),
+        ] {
+            let draw = |defer, force| {
+                let mut canvas =
+                    Canvas::new(w, h, 4, if defer { 16 << 20 } else { w * h * 12 }).unwrap();
+                canvas.set_threads(4);
+                let mut rect = Path::default();
+                rect.rect(Matrix::default(), [0.15, 0., 599.3, 337.])
+                    .unwrap();
+                canvas.clip(&rect, false).unwrap();
+                rect.clear();
+                rect.rect(Matrix::default(), [568.85, y, -520.6, dy])
+                    .unwrap();
+                canvas.fill(&rect, [21, 84, 219], true).unwrap();
+                if defer {
+                    assert_eq!(canvas.runs.as_ref().unwrap().background.is_some(), shared);
+                }
+                for i in (0..h * 4).step_by(5) {
+                    canvas.paint_interval(i, [12.2, 585.7], [137, 17, 65]);
+                }
+                if force {
+                    canvas.materialize();
+                }
+                canvas.finish()
+            };
+            let reference = draw(false, false);
+            assert!(reference == draw(true, false));
+            assert!(reference == draw(true, true));
+        }
+    }
+
+    #[test]
+    fn shared_form_preserves_order_on_top_of_background() {
+        let mut source = Canvas::new(401, 305, 4, 8 << 20).unwrap();
+        let start = source.begin_fills(1 << 20).unwrap();
+        for i in (0..305 * 4).step_by(7) {
+            source.paint_interval(i, [5.7, 396.8], [92, 138, 209]);
+        }
+        let fills = source.end_fills(start, 1 << 20).unwrap();
+        let draw = |shared, force| {
+            let mut c = Canvas::new(401, 305, 4, 8 << 20).unwrap();
+            c.background([10., 75., 154.]);
+            c.commit_background();
+            let start = c.begin_fills(1 << 20).unwrap();
+            if shared {
+                assert!(c.replay_fills(&fills));
+                assert!(c.runs.as_ref().unwrap().prefix.is_some());
+                assert!(c.end_fills(start, 1 << 20).is_none());
+            } else {
+                for i in (0..305 * 4).step_by(7) {
+                    c.paint_interval(i, [5.7, 396.8], [92, 138, 209]);
+                }
+            }
+            if force {
+                c.materialize();
+            }
+            c.paint_interval(0, [3.2, 45.8], [97, 0, 180]);
+            c.set_threads(4);
+            c.finish()
+        };
+        let single = draw(false, false);
+        assert!(single == draw(true, false));
+        assert!(single == draw(true, true));
+    }
+    #[test]
+    fn channel_reduction_matches_scalar_for_unaligned_tails() {
+        let input: Vec<u8> = (0..400).map(|i| (i * 79 + 14) as u8).collect();
+        for n in 0..96 {
+            let mut out = vec![0; n];
+            let line = |start: usize| &input[start..start + n];
+            reduce(&mut out, line(1), line(101), line(203), line(304));
+            for (i, &v) in out.iter().enumerate() {
+                assert_eq!(
+                    v,
+                    mean(input[1 + i], input[101 + i], input[203 + i], input[304 + i])
+                );
+            }
+        }
+    }
     #[test]
     fn replay_keeps_order_across_partial_rows_and_a_full_buffer() {
         let (w, h) = (601, 337);

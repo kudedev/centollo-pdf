@@ -423,13 +423,18 @@ pub(super) fn producers(
     }
     const SPACE: usize = 80 << 20;
     if (32 << 20..=128 << 20).contains(&len)
-        && workers >= 10
+        && workers >= 8
         && doc.0.options.surface_bytes >= SPACE
         && let Ok(space) = doc.reserve(SPACE)
     {
         // El decodificador paralelo necesita al menos cuatro puestos.
-        // Mantener seis o más para interpretar y dibujar al mismo tiempo.
-        return (workers.saturating_sub(10).clamp(4, 7), space);
+        // Mantener cuatro o más para interpretar y dibujar al mismo tiempo.
+        return (
+            workers
+                .saturating_sub(10)
+                .clamp(if workers >= 12 { 5 } else { 4 }, 7),
+            space,
+        );
     }
     (1, None)
 }
@@ -443,7 +448,7 @@ fn produce(
     range: std::ops::Range<usize>,
     limit: usize,
     threads: usize,
-    mut send: impl FnMut(&mut Vec<u8>) -> Result<()>,
+    mut send: impl FnMut(&mut Vec<u8>, usize) -> Result<()>,
 ) -> Result<()> {
     let mut sent = 0;
     if threads > 1 {
@@ -454,7 +459,11 @@ fn produce(
                 .ok()
         };
         let data = &doc.0.bytes[range.clone()];
-        let mut block = vec![0; BLOCK];
+        // Reservar el prefijo para el último token incompleto. El lector
+        // puede quedarse con este bloque sin desplazar su contenido.
+        const PREFIX: usize = 64;
+        let mut block = Vec::with_capacity(BLOCK + PREFIX);
+        block.resize(PREFIX, 0);
         let mut filled = 0;
         let mut failure = None;
         let complete = scan_inflate::content_at(data, threads, &read, |_, parts| {
@@ -466,16 +475,17 @@ fn produce(
                 }
                 while !bytes.is_empty() {
                     let n = (BLOCK - filled).min(bytes.len());
-                    block[filled..filled + n].copy_from_slice(&bytes[..n]);
+                    block.extend_from_slice(&bytes[..n]);
                     filled += n;
                     bytes = &bytes[n..];
                     if filled == BLOCK {
-                        if let Err(e) = send(&mut block) {
+                        if let Err(e) = send(&mut block, PREFIX) {
                             failure = Some(e);
                             return None;
                         }
                         sent += BLOCK;
-                        block.resize(BLOCK, 0);
+                        block.clear();
+                        block.resize(PREFIX, 0);
                         filled = 0;
                     }
                 }
@@ -487,8 +497,7 @@ fn produce(
         }
         if complete.is_some() {
             if filled > 0 {
-                block.truncate(filled);
-                send(&mut block)?;
+                send(&mut block, PREFIX)?;
             }
             return Ok(());
         }
@@ -504,12 +513,38 @@ fn produce(
             sent -= BLOCK;
             return Ok(());
         }
-        send(part)
+        send(part, 0)
     })?;
     if sent > 0 {
         return Err(Incomplete);
     }
     Ok(())
+}
+pub(super) enum Piece<'a> {
+    Slice(&'a [u8]),
+    #[cfg(feature = "flate")]
+    Block(&'a mut Vec<u8>, usize),
+}
+impl Piece<'_> {
+    /// Devolver dónde empieza el contenido unido y cuántos bytes nuevos
+    /// se leyeron. El prefijo de reserva nunca se interpreta como PDF.
+    pub fn append(self, tail: &mut Vec<u8>) -> (usize, usize) {
+        let data = match self {
+            Self::Slice(bytes) => bytes,
+            #[cfg(feature = "flate")]
+            Self::Block(block, head) => {
+                if let Some(start) = head.checked_sub(tail.len()) {
+                    let added = block.len() - head;
+                    block[start..head].copy_from_slice(tail);
+                    std::mem::swap(block, tail);
+                    return (start, added);
+                }
+                &block[head..]
+            }
+        };
+        tail.extend_from_slice(data);
+        (0, data.len())
+    }
 }
 /// Desacoplar la expansión de flujos largos del barrido de geometría.
 /// La cola tiene capacidad fija y el productor se detiene al cancelar.
@@ -519,42 +554,41 @@ pub(super) fn content(
     (id, range): (centollo_syntax::Id, std::ops::Range<usize>),
     limit: usize,
     workers: usize,
-    emit: impl FnMut(&[u8]) -> Result<()>,
+    mut emit: impl FnMut(Piece<'_>) -> Result<()>,
 ) -> Result<()> {
     if doc.access().is_some() {
         let clear =
             doc.0
                 .index
                 .stream_data(&doc.0.bytes, id, d, range, doc.0.options.surface_bytes)?;
-        return visit(d, &clear, limit, emit);
+        return visit(d, &clear, limit, |p| emit(Piece::Slice(p)));
     }
     let source = &doc.0.bytes[range.clone()];
     if workers == 0 {
         #[cfg(feature = "flate")]
         if source.len() >= 4 << 20 && flate_only(d) && d.opt("F").is_none() {
-            let mut emit = emit;
-            return window(doc, range, limit, |part| emit(part));
+            return window(doc, range, limit, |part| emit(Piece::Slice(part)));
         }
-        return visit(d, source, limit, emit);
+        return visit(d, source, limit, |part| emit(Piece::Slice(part)));
     }
     #[cfg(not(feature = "flate"))]
-    return visit(d, source, limit, emit);
+    return visit(d, source, limit, |part| emit(Piece::Slice(part)));
     #[cfg(feature = "flate")]
     std::thread::scope(|scope| {
-        let mut emit = emit;
         // El productor entrega el propio bloque de salida del decodificador.
         // Las lecturas posicionales evitan incorporar todo el PDF al RSS.
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let (recycle, free) = std::sync::mpsc::sync_channel(3);
         let producer = scope.spawn(move || {
-            produce(doc, range, limit, workers, |chunk| {
-                tx.send(std::mem::take(chunk)).map_err(|_| Incomplete)?;
+            produce(doc, range, limit, workers, |chunk, head| {
+                tx.send((std::mem::take(chunk), head))
+                    .map_err(|_| Incomplete)?;
                 *chunk = free.try_recv().unwrap_or_default();
                 Ok(())
             })
         });
-        for part in rx {
-            emit(&part)?;
+        for (mut part, head) in rx {
+            emit(Piece::Block(&mut part, head))?;
             let _ = recycle.try_send(part);
         }
         producer.join().map_err(|_| Incomplete)?
@@ -565,6 +599,20 @@ pub(super) fn content(
 mod tests {
     use super::*;
     use centollo_syntax::Cursor;
+    #[cfg(feature = "flate")]
+    #[test]
+    fn joined_blocks_keep_only_unfinished_tokens_and_never_count_padding() {
+        for n in [0, 1, 63, 64, 65, 1234] {
+            let mut old = vec![b'X'; n];
+            let mut block = vec![0; 64];
+            block.extend_from_slice(b"abc");
+            let (start, added) = Piece::Block(&mut block, 64).append(&mut old);
+            assert_eq!(added, 3);
+            assert_eq!(start, 64usize.saturating_sub(n));
+            assert_eq!(&old[start..start + n], vec![b'X'; n]);
+            assert_eq!(&old[start + n..], b"abc");
+        }
+    }
     #[cfg(feature = "flate")]
     #[test]
     fn large_streams_share_workers_and_respect_the_surface_budget() {
@@ -589,10 +637,14 @@ mod tests {
             (1, 0),
             (3, 0),
             (4, 1),
-            (8, 1),
-            (9, 1),
+            (7, 1),
+            (8, 4),
+            (9, 4),
             (10, 4),
-            (12, 4),
+            (11, 4),
+            (12, 5),
+            (13, 5),
+            (14, 5),
             (15, 5),
             (16, 6),
             (32, 7),
