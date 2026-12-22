@@ -423,11 +423,13 @@ pub(super) fn producers(
     }
     const SPACE: usize = 80 << 20;
     if (32 << 20..=128 << 20).contains(&len)
-        && workers >= 16
+        && workers >= 10
         && doc.0.options.surface_bytes >= SPACE
         && let Ok(space) = doc.reserve(SPACE)
     {
-        return ((workers - 10).min(7), space);
+        // El decodificador paralelo necesita al menos cuatro puestos.
+        // Mantener seis o más para interpretar y dibujar al mismo tiempo.
+        return (workers.saturating_sub(10).clamp(4, 7), space);
     }
     (1, None)
 }
@@ -563,6 +565,46 @@ pub(super) fn content(
 mod tests {
     use super::*;
     use centollo_syntax::Cursor;
+    #[cfg(feature = "flate")]
+    #[test]
+    fn large_streams_share_workers_and_respect_the_surface_budget() {
+        mod support {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+        }
+        use super::super::{Document, Options};
+        let filter = Cursor::new(b"<</Filter /FlateDecode>>").value().unwrap();
+        let dict = filter.dict().unwrap();
+        let doc = |surface_bytes| {
+            Document::from_bytes_with(
+                support::scene(&[support::PAINT], false),
+                Options {
+                    surface_bytes,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let normal = doc(80 << 20);
+        for (workers, expected) in [
+            (1, 0),
+            (3, 0),
+            (4, 1),
+            (8, 1),
+            (9, 1),
+            (10, 4),
+            (12, 4),
+            (15, 5),
+            (16, 6),
+            (32, 7),
+        ] {
+            let count = producers(dict, &normal, 32 << 20, workers).0;
+            assert_eq!(count, expected);
+            assert!(count < workers);
+        }
+        assert_eq!(producers(dict, &normal, (32 << 20) - 1, 12).0, 1);
+        assert_eq!(producers(dict, &normal, (128 << 20) + 1, 12).0, 1);
+        assert_eq!(producers(dict, &doc((80 << 20) - 1), 32 << 20, 12).0, 1);
+    }
     #[test]
     fn tiff_components_packing_and_padding() {
         for (bits, colors, width, from, to) in [

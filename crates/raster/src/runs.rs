@@ -3,14 +3,12 @@
 //! completas. Al cambiar de modo se materializan en el mismo orden.
 use super::*;
 
-struct Run {
-    span: Span,
-    color: Color,
-}
-
+// Los cuatro muestreos verticales de una línea comparten almacenamiento.
+// El orden entre marcas de una misma subfila no cambia y la línea se
+// mezcla una vez que se han pintado las cuatro subfilas.
 pub(super) struct Runs {
-    background: Option<Run>,
-    rows: Vec<Vec<Run>>,
+    background: Option<Mark>,
+    rows: Vec<Vec<Mark>>,
     remaining: usize,
 }
 
@@ -21,11 +19,10 @@ impl Runs {
         }
         let budget = spare.min(16 << 20);
         let lanes = if w * h >= 2 << 20 { 16 } else { 8 };
-        let remaining =
-            budget.checked_sub(h * 4 * size_of::<Vec<Run>>() + (lanes * 4 + 1) * w * 3)?;
+        let remaining = budget.checked_sub(h * size_of::<Vec<Mark>>() + (lanes * 4 + 1) * w * 3)?;
         let mut rows = Vec::new();
-        rows.try_reserve_exact(h * 4).ok()?;
-        rows.resize_with(h * 4, Vec::new);
+        rows.try_reserve_exact(h).ok()?;
+        rows.resize_with(h, Vec::new);
         Some(Self {
             rows,
             remaining,
@@ -37,40 +34,47 @@ impl Runs {
         self.background.is_none() && self.rows.iter().all(Vec::is_empty)
     }
 
+    #[inline]
     pub(super) fn push(&mut self, i: usize, span: Span, color: Color) -> bool {
-        let row = &mut self.rows[i];
+        // Reservar para dieciséis intervalos por subfila solo si queda
+        // espacio para todas las líneas, incluso en páginas estrechas.
+        let dense = self.rows.len() * 64 * size_of::<Mark>();
+        let row = &mut self.rows[i / 4];
         if row.len() == row.capacity() {
-            // En filas con varias figuras, evitar dos reasignaciones
-            // por subfila. Si hay poco presupuesto, mantener lotes pequeños.
-            let count = row.len().max(if self.remaining >= 16 * size_of::<Run>() {
-                16
-            } else {
-                4
-            });
-            let cost = count * size_of::<Run>();
+            let first = if self.remaining >= dense { 64 } else { 4 };
+            let count = row.len().max(first);
+            let cost = count * size_of::<Mark>();
             if self.remaining < cost || row.try_reserve_exact(count).is_err() {
                 return false;
             }
             self.remaining -= cost;
         }
-        row.push(Run { span, color });
+        row.push(Mark {
+            span,
+            color,
+            row: i as u32,
+        });
         true
     }
 
-    fn paint_row(&self, i: usize, dst: &mut [Color]) {
+    fn paint_row(&self, y: usize, dst: &mut [Color], w: usize) {
         if let Some(run) = &self.background {
-            paint(dst, run.span[0], run.span[1], run.color);
+            for sub in dst.chunks_exact_mut(w) {
+                paint(sub, run.span[0], run.span[1], run.color);
+            }
         }
-        self.paint_marks(i, dst);
+        self.paint_marks(y, dst, w);
     }
 
-    fn paint_marks(&self, i: usize, dst: &mut [Color]) {
-        for &Run {
-            span: [l, r],
-            color,
-        } in &self.rows[i]
-        {
-            paint(dst, l, r, color);
+    fn paint_marks(&self, y: usize, dst: &mut [Color], w: usize) {
+        for run in &self.rows[y] {
+            let start = (run.row as usize % 4) * w;
+            paint(
+                &mut dst[start..start + w],
+                run.span[0],
+                run.span[1],
+                run.color,
+            );
         }
     }
 
@@ -82,7 +86,7 @@ impl Runs {
         threads: usize,
     ) -> Vec<Color> {
         let large = w * h >= 2 << 20;
-        if large && threads >= 2 {
+        if threads >= 2 {
             drop(pixels);
             pixels = vec![[0; 3]; w * h];
         } else {
@@ -91,8 +95,16 @@ impl Runs {
         // En superficies grandes, repartir también la mezcla de subfilas.
         // Las teselas pequeñas mantienen el límite de ocho puestos.
         let lanes = if large { 16 } else { 8 };
-        let jobs = threads.clamp(1, lanes).min((w * h / 85000).max(1));
-        let height = h.div_ceil(jobs);
+        // Cada intervalo procesa dos bordes fraccionarios. Dividir por
+        // coste estimado y no solo por altura evita franjas muy desiguales.
+        const EDGE_COST: usize = 32;
+        const MIN_WORK: usize = 300_000;
+        let weight = |row: &Vec<Mark>| w + row.len() * EDGE_COST;
+        let total: usize = self.rows.iter().map(weight).sum();
+        let jobs = threads
+            .clamp(1, lanes)
+            .min(h)
+            .min((total / MIN_WORK).max(1));
         // El mismo fondo ya redondeado se comparte entre todas las bandas.
         let mut background = vec![[255; 3]; w];
         if let Some(run) = &self.background {
@@ -101,50 +113,60 @@ impl Runs {
         let draw = |y0: usize, out: &mut [Color]| {
             let mut line = vec![[255; 3]; 4 * w];
             for (i, dst) in out.chunks_exact_mut(w).enumerate() {
-                let first = 4 * (y0 + i);
-                let marks = &self.rows[first..first + 4];
+                let marks = &self.rows[y0 + i];
                 // Fuera de las marcas las cuatro subfilas son idénticas.
-                let (mut left, mut right) = (w, 0);
-                for run in marks.iter().flatten() {
-                    left = left.min(run.span[0] as usize);
-                    right = right.max(run.span[1].ceil() as usize);
+                let (mut left, mut right) = (w as f64, 0.0_f64);
+                for run in marks {
+                    left = left.min(run.span[0]);
+                    right = right.max(run.span[1]);
                 }
-                let right = right.min(w);
-                let left = left.min(right);
+                let right = (right.ceil() as usize).min(w);
+                let left = (left as usize).min(right);
                 dst[..left].copy_from_slice(&background[..left]);
                 dst[right..].copy_from_slice(&background[right..]);
                 if left == right {
                     continue;
                 }
-                for (j, sub) in line.chunks_exact_mut(w).enumerate() {
+                for sub in line.chunks_exact_mut(w) {
                     sub[left..right].copy_from_slice(&background[left..right]);
-                    self.paint_marks(first + j, sub);
                 }
+                self.paint_marks(y0 + i, &mut line, w);
                 // Dar al vectorizador cuatro tramos contiguos de igual longitud.
                 let stride = w * 3;
                 let (a, rest) = line.as_flattened().split_at(stride);
                 let (b, rest) = rest.split_at(stride);
                 let (c, d) = rest.split_at(stride);
-                let dst = dst.as_flattened_mut();
-                for k in left * 3..right * 3 {
-                    dst[k] = mean(a[k], b[k], c[k], d[k]);
+                let part = left * 3..right * 3;
+                let dst = &mut dst.as_flattened_mut()[part.clone()];
+                for ((((o, a), b), c), d) in dst
+                    .iter_mut()
+                    .zip(&a[part.clone()])
+                    .zip(&b[part.clone()])
+                    .zip(&c[part.clone()])
+                    .zip(&d[part])
+                {
+                    *o = mean(*a, *b, *c, *d);
                 }
             }
         };
         std::thread::scope(|scope| {
-            let mut bands = pixels.chunks_mut(w * height);
-            let first = bands.next().unwrap();
+            let mut remaining = pixels.as_mut_slice();
+            let mut start = 0;
+            let mut work = 0;
             let f = &draw;
-            let mut jobs = Vec::new();
-            for (i, band) in bands.enumerate() {
-                jobs.push(scope.spawn(move || f((i + 1) * height, band)));
-            }
-            f(0, first);
-            for job in jobs {
-                if let Err(e) = job.join() {
-                    std::panic::resume_unwind(e);
+            for k in 1..jobs {
+                let mut end = start;
+                let target = total / jobs * k;
+                while end < h - (jobs - k) && (end == start || work < target) {
+                    work += weight(&self.rows[end]);
+                    end += 1;
                 }
+                let (head, tail) = remaining.split_at_mut((end - start) * w);
+                remaining = tail;
+                scope.spawn(move || f(start, head));
+                start = end;
             }
+            f(start, remaining);
         });
         pixels
     }
@@ -157,8 +179,8 @@ impl Canvas {
         if let Some(runs) = self.runs.take() {
             self.pixels
                 .resize(self.width * self.height * self.samples, [255; 3]);
-            for (i, row) in self.pixels.chunks_exact_mut(self.width).enumerate() {
-                runs.paint_row(i, row);
+            for (i, row) in self.pixels.chunks_exact_mut(self.width * 4).enumerate() {
+                runs.paint_row(i, row, self.width);
             }
         }
     }
@@ -172,11 +194,17 @@ struct Window {
     rows: std::ops::Range<usize>,
     span: Span,
 }
+impl Window {
+    fn lines(&self) -> std::ops::Range<usize> {
+        self.rows.start / 4..self.rows.end.div_ceil(4)
+    }
+}
 pub struct RunStart {
     had_background: bool,
     window: Window,
     lengths: Vec<usize>,
 }
+#[derive(Clone, Copy)]
 struct Mark {
     span: Span,
     row: u32,
@@ -192,6 +220,7 @@ impl Fills {
     }
 }
 impl Canvas {
+    #[inline]
     pub(super) fn paint_interval(&mut self, i: usize, [a, b]: Span, color: Color) {
         if let Some(runs) = &mut self.runs {
             if runs.push(i, [a, b], color) {
@@ -219,7 +248,7 @@ impl Canvas {
             // Un fondo uniforme ocupa un solo intervalo para toda la
             // página. Con otro clip o marcas previas importa el orden.
             if let Some(runs) = self.runs.as_mut()
-                && self.clip.1 == (0..runs.rows.len())
+                && self.clip.1 == (0..runs.rows.len() * 4)
                 && let Row::One(span) = self.clip.0[0]
                 && span[0] < span[1]
                 && runs.is_empty()
@@ -229,7 +258,11 @@ impl Canvas {
                     .iter()
                     .all(|row| matches!(row, Row::One(v) if *v == span))
             {
-                runs.background = Some(Run { span, color });
+                runs.background = Some(Mark {
+                    span,
+                    color,
+                    row: 0,
+                });
                 return;
             }
             for i in self.clip.1.clone() {
@@ -266,10 +299,10 @@ impl Canvas {
     }
     pub fn begin_fills(&self, limit: usize) -> Option<RunStart> {
         let window = self.run_window()?;
-        if window.rows.len() * size_of::<usize>() > limit {
+        if window.lines().len() * size_of::<usize>() > limit {
             return None;
         }
-        let lengths = self.runs.as_ref()?.rows[window.rows.clone()]
+        let lengths = self.runs.as_ref()?.rows[window.lines()]
             .iter()
             .map(Vec::len)
             .collect();
@@ -285,7 +318,7 @@ impl Canvas {
         {
             return None;
         }
-        let rows = &self.runs.as_ref()?.rows[start.window.rows.clone()];
+        let rows = &self.runs.as_ref()?.rows[start.window.lines()];
         let count = rows
             .iter()
             .zip(&start.lengths)
@@ -295,16 +328,8 @@ impl Canvas {
         }
         let mut marks = Vec::new();
         marks.try_reserve_exact(count).ok()?;
-        for ((r, i), y) in rows
-            .iter()
-            .zip(start.lengths)
-            .zip(start.window.rows.clone())
-        {
-            marks.extend(r[i..].iter().map(|m| Mark {
-                row: y as u32,
-                span: m.span,
-                color: m.color,
-            }));
+        for (r, i) in rows.iter().zip(start.lengths) {
+            marks.extend_from_slice(&r[i..]);
         }
         Some(Fills {
             window: start.window,
@@ -331,6 +356,42 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_keeps_order_across_partial_rows_and_a_full_buffer() {
+        let (w, h) = (601, 337);
+        let mut canvas = Canvas::new(w, h, 4, 16 << 20).unwrap();
+        let mut clip = Path::default();
+        clip.rect(Matrix::default(), [0., 0.4, 600.6, 336.2])
+            .unwrap();
+        canvas.clip(&clip, false).unwrap();
+        let start = canvas.begin_fills(1 << 20).unwrap();
+        let paint = |c: &mut Canvas| {
+            for y in c.clip.1.clone() {
+                c.paint_interval(y, [12.2, 28.7], [y as u8, 16, 31]);
+                c.paint_interval(y, [15.3, 25.9], [7, 124, 201]);
+                c.paint_interval(y, [13.3, 17.9], [255, 24, 21]);
+            }
+        };
+        for _ in 0..3 {
+            paint(&mut canvas);
+        }
+        let fills = canvas.end_fills(start, 1 << 20).unwrap();
+        for _ in 0..3 {
+            paint(&mut canvas);
+        }
+        let expected = canvas.finish();
+        for n in [0, 2048, 1 << 20] {
+            let mut other = Canvas::new(w, h, 4, 16 << 20).unwrap();
+            other.clip(&clip, false).unwrap();
+            for _ in 0..3 {
+                paint(&mut other);
+            }
+            other.runs.as_mut().unwrap().remaining = n;
+            assert!(other.replay_fills(&fills));
+            assert_eq!(other.runs.is_some(), n == 1 << 20);
+            assert_eq!(other.finish(), expected);
+        }
+    }
     #[test]
     fn shared_background_matches_eager_paint_and_keeps_captures_independent() {
         let (w, h) = (601, 337);

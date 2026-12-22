@@ -275,6 +275,7 @@ impl Crossings {
     fn intersect(&mut self, row: &Row, odd: bool) -> Row {
         self.intersect_in(row, odd, &mut Vec::new())
     }
+    #[inline]
     fn intersect_in(&mut self, row: &Row, odd: bool, spans: &mut Vec<Span>) -> Row {
         let len = std::mem::take(&mut self.len);
         if len == 0 {
@@ -290,6 +291,9 @@ impl Crossings {
             let b = self.first[1].0;
             return Row::One([l.max(a.min(b)), r.min(a.max(b))]);
         }
+        self.intersect_many(row, odd, spans, len)
+    }
+    fn intersect_many(&mut self, row: &Row, odd: bool, spans: &mut Vec<Span>, len: usize) -> Row {
         let edges = if len <= 2 {
             &mut self.first[..len]
         } else {
@@ -581,11 +585,20 @@ impl Canvas {
             let line = &mut self.rows[i];
             let clip = &self.clip.0[i];
             let row = line.intersect_in(clip, odd, &mut spans);
-            for [a, b] in row.covered() {
-                self.paint_interval(i, [a, b], color);
-            }
-            if let Row::Many(buffer) = row {
-                spans = buffer;
+            match row {
+                Row::One([a, b]) => {
+                    if a < b {
+                        self.paint_interval(i, [a, b], color);
+                    }
+                }
+                Row::Many(_) => {
+                    for span in row.covered() {
+                        self.paint_interval(i, span, color);
+                    }
+                    if let Row::Many(buffer) = row {
+                        spans = buffer;
+                    }
+                }
             }
         }
         Ok(())
@@ -911,13 +924,13 @@ fn paint(p: &mut [Color], l: f64, r: f64, c: Color) {
     if l >= r {
         return;
     }
-    let first = l.floor() as usize;
-    let end = r.floor() as usize;
+    let first = l as usize;
+    let end = r as usize;
     if first == end {
         mix(&mut p[first], c, r - l);
         return;
     }
-    let start = l.ceil() as usize;
+    let start = first + usize::from(l > first as f64);
     if start != first {
         mix(&mut p[first], c, start as f64 - l)
     }

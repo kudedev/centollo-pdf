@@ -193,7 +193,11 @@ impl Draw<'_> {
         // El indicio solo determina el reparto. parse valida todos los
         // operadores antes de permitir que el lote cambie el recorte.
         let clips = bytes[..bytes.len().min(2048)].contains(&b'W');
-        let threads = (self.canvas.workers() - 1)
+        // El intérprete analiza el primer fragmento. Los otros puestos
+        // ya excluyen los reservados a la descompresión del flujo.
+        let threads = self
+            .canvas
+            .workers()
             .min(if clips { 12 } else { 10 })
             .min(bytes.len() / (48 << 10))
             .max(1);

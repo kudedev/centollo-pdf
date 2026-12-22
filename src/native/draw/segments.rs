@@ -3,6 +3,22 @@
 use super::*;
 use centollo_syntax::space;
 
+// En una serie de curvas, validar todos los operandos antes de consumirlos.
+// Un operador incompleto o distinto lo vuelve a leer el intérprete general.
+pub(super) fn cubic(input: &mut Cursor<'_>) -> Option<[f64; 6]> {
+    let mut c = Cursor::new(input.rest());
+    let mut values = [0.; 6];
+    for v in &mut values {
+        c.skip();
+        *v = c.short_number()?;
+    }
+    c.skip();
+    if c.byte().ok()? != b'c' || !centollo_syntax::delimiter(*c.rest().first()?) {
+        return None;
+    }
+    input.pos += c.pos;
+    Some(values)
+}
 enum Segment {
     Move([f64; 2]),
     Line([f64; 2]),

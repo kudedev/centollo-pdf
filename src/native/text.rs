@@ -414,6 +414,22 @@ pub(super) struct Text {
     pub mode: usize,
     pub font: Option<FontKey>,
 }
+impl Text {
+    fn glyph_transform(&self, base: Matrix) -> Matrix {
+        base.concat(Matrix([
+            self.horizontal * self.size,
+            0.,
+            0.,
+            self.size,
+            0.,
+            self.rise,
+        ]))
+    }
+    fn advance(&self, g: &Glyph, code: u8) -> f64 {
+        (g.advance * self.size + self.spacing + if code == 32 { self.word } else { 0. })
+            * self.horizontal
+    }
+}
 impl Default for Text {
     fn default() -> Self {
         Self {
@@ -631,6 +647,36 @@ impl Fonts {
         }
         Ok(id)
     }
+    // Para series de etiquetas con el mismo estilo. Solo se puede omitir
+    // un glifo ya resuelto si ni el canal de mayor contraste cambiaría.
+    pub fn blank_advances(&self, t: &Text, m: Matrix, canvas: &Canvas) -> Option<[f64; 256]> {
+        let font = self.fonts.get(&t.font?)?;
+        let threshold = canvas.speck_threshold();
+        if threshold == 0.
+            || !font.plain_text_path()
+            || font.simple.is_empty()
+            || t.mode != 0
+            || self.extracted.is_some()
+        {
+            return None;
+        }
+        let [a, b, c, d, ..] = t.glyph_transform(m.concat(t.cursor)).0;
+        if a.hypot(b).max(c.hypot(d)) >= 0.7 {
+            return None;
+        }
+        let coverage = (a * d - b * c).abs();
+        // Un código todavía desconocido o visible invalida la suma y
+        // obliga a mostrar la cadena completa por el recorrido normal.
+        let mut steps = [f64::NAN; 256];
+        for (code, glyph) in font.simple.iter().enumerate() {
+            if let Some(g) = glyph
+                && (g.outline.0.is_empty() || g.area * coverage < threshold)
+            {
+                steps[code] = t.advance(g, code as u8);
+            }
+        }
+        Some(steps)
+    }
     pub fn show(
         &mut self,
         t: &mut Text,
@@ -654,7 +700,7 @@ impl Fonts {
             _ => std::slice::from_ref(v),
         };
         let base = m.concat(t.cursor);
-        let mat = base.concat(Matrix([t.horizontal * t.size, 0., 0., t.size, 0., t.rise]));
+        let mat = t.glyph_transform(base);
         let [a, b, c, d, ..] = mat.0;
         let tiny = a.hypot(b).max(c.hypot(d)) < 0.7;
         self.path.clear();
@@ -676,8 +722,7 @@ impl Fonts {
                     let [u, v] = base.map([x, t.rise]);
                     canvas.speck(Matrix([a, b, c, d, u, v]).map(g.center), area, color);
                 }
-                x += (g.advance * t.size + t.spacing + if code == 32 { t.word } else { 0. })
-                    * t.horizontal;
+                x += t.advance(g, code);
             }
             t.cursor = t.cursor.concat(Matrix([1., 0., 0., 1., x, 0.]));
             return Ok(());

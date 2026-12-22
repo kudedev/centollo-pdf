@@ -318,6 +318,19 @@ impl<'a> Cursor<'a> {
     pub fn value(&mut self) -> Result<Value> {
         self.parse(0, true, &mut 1_000_000)
     }
+    // Leer cuatro cifras de una vez. Los bits altos de cada byte
+    // detectan signos, separadores y valores fuera de ASCII.
+    #[inline]
+    fn four_digits(bytes: &[u8]) -> Option<u64> {
+        let v = u32::from_le_bytes(*bytes.first_chunk::<4>()?);
+        if ((v.wrapping_add(0x46464646) | v.wrapping_sub(0x30303030)) & 0x80808080) != 0 {
+            return None;
+        }
+        let digits = v - 0x30303030;
+        let pairs = digits.wrapping_mul(10).wrapping_add(digits >> 8) & 0x00ff00ff;
+        Some(u64::from((pairs & 255) * 100 + (pairs >> 16)))
+    }
+
     /// Decimal corto de contenido. Numerador y potencia de diez son
     /// enteros representables exactamente. Solo la división redondea.
     /// No consume un prefijo si falta el delimitador del token.
@@ -328,6 +341,10 @@ impl<'a> Cursor<'a> {
         let mut i = usize::from(negative || bytes.first() == Some(&b'+'));
         let start = i;
         let mut value = 0u64;
+        if let Some(n) = Self::four_digits(&bytes[i..]) {
+            value = n;
+            i += 4;
+        }
         while let Some(&v @ b'0'..=b'9') = bytes.get(i) {
             if i - start >= 15 {
                 return None;
@@ -339,6 +356,12 @@ impl<'a> Cursor<'a> {
         if bytes.get(i) == Some(&b'.') {
             i += 1;
             let point = i;
+            if i - start <= 12
+                && let Some(n) = Self::four_digits(&bytes[i..])
+            {
+                value = value * 10_000 + n;
+                i += 4;
+            }
             while let Some(&v @ b'0'..=b'9') = bytes.get(i) {
                 if i - start > 15 {
                     return None;
@@ -447,6 +470,25 @@ pub fn number(w: &[u8]) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_decimals_validate_every_digit_and_preserve_rounding() {
+        for n in 0..10_000 {
+            let word = format!("{n:04}.{n:04} ");
+            let mut cursor = Cursor::new(word.as_bytes());
+            assert_eq!(
+                cursor.short_number().unwrap().to_bits(),
+                word.trim().parse::<f64>().unwrap().to_bits()
+            );
+            assert_eq!(cursor.rest(), b" ");
+        }
+        for i in 0..4 {
+            for b in 0..=u8::MAX {
+                let mut raw = *b"4321";
+                raw[i] = b;
+                assert_eq!(Cursor::four_digits(&raw).is_some(), b.is_ascii_digit());
+            }
+        }
+    }
     #[test]
     fn decimal_matches_standard_parser() {
         for raw in [

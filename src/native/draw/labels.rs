@@ -104,6 +104,8 @@ impl Draw<'_> {
             return Ok(0);
         }
         let mut used = 0;
+        let mut previous = None;
+        let mut blank = None;
         let mut cached = None;
         let mut text = Value::Bytes(Vec::new());
         let workers = self.canvas.workers().min(10).min(bytes.len() / (64 << 10));
@@ -165,6 +167,28 @@ impl Draw<'_> {
             t.font = Some(font);
             t.line = row.line;
             t.cursor = t.line;
+            let [a, b, c, d, ..] = t.line.0;
+            let style = (font, row.size, [a, b, c, d]);
+            // En esta serie no cambian el espaciado ni la escala horizontal.
+            // La traslación no afecta al área. Esperar una repetición evita
+            // calcular una tabla por etiqueta cuando se alternan los estilos.
+            if previous != Some(style) {
+                previous = Some(style);
+                blank = None;
+            } else if blank.is_none() {
+                blank = Some(self.fonts.blank_advances(t, self.state.matrix, self.canvas));
+            }
+            if let Some(Some(steps)) = &blank {
+                let mut dx = 0.;
+                for &code in &bytes[used..][row.text.clone()] {
+                    dx += steps[code as usize];
+                }
+                if dx.is_finite() {
+                    t.cursor = t.line.concat(Matrix([1., 0., 0., 1., dx, 0.]));
+                    used += row.len;
+                    continue;
+                }
+            }
             let Value::Bytes(buf) = &mut text else {
                 unreachable!()
             };

@@ -33,6 +33,34 @@ fn partition_invariance_and_known_pixels() {
     }
 }
 #[test]
+fn consecutive_curves_keep_stream_boundaries_replay_and_operator_limits() {
+    let path = b"0 0 1 rg 1 1 m 1 4 2 6 4 7 c % curve\n5 7 6 6 8 4 c 8 2 9 1 10 1 c 9 2 l h f";
+    let regular =
+        b"0 0 1 rg 1 1 m 1 4 2 6 4 7 c 0 0 1 rg 5 7 6 6 8 4 c 0 0 1 rg 8 2 9 1 10 1 c 9 2 l h f";
+    let mut baseline = Document::from_bytes(scene(&[regular], false))
+        .unwrap()
+        .renderer();
+    let expected = baseline.render(1, 63).unwrap();
+    let zoom = baseline.render(1, 121).unwrap();
+    for cut in 0..=path.len() {
+        let doc = Document::from_bytes(scene(&[&path[..cut], &path[cut..]], true)).unwrap();
+        let mut r = doc.renderer();
+        assert_eq!(r.render(1, 63).unwrap(), expected, "corte {cut}");
+        assert_eq!(r.stats().operations, 8);
+        assert_eq!(r.render(1, 121).unwrap(), zoom, "zoom {cut}");
+        assert_eq!(r.stats().list_hits, 1);
+    }
+    let options = Options {
+        operations: 3,
+        ..Default::default()
+    };
+    let doc = Document::from_bytes_with(scene(&[path], false), options).unwrap();
+    assert!(matches!(
+        doc.renderer().render(1, 63),
+        Err(Error::Limit("operaciones"))
+    ));
+}
+#[test]
 fn shared_surfaces_follow_document_lifetime_and_isolate_revisions() {
     let doc = Document::from_bytes(scene(&[PAINT], false)).unwrap();
     let barrier = std::sync::Barrier::new(8);
@@ -1723,6 +1751,41 @@ fn polygon_streams_keep_order_limits_and_fallback() {
     let single = render(1, 200_000).unwrap();
     assert_eq!(single, render(8, 200_000).unwrap());
     assert!(matches!(render(8, single.1 - 1), Err(Error::Limit(_))));
+}
+
+#[cfg(feature = "fonts")]
+#[test]
+fn tiny_labels_match_the_full_interpreter_when_the_style_changes() {
+    let run = |id: &str| {
+        let mut content = String::from("BT 70 Tz .12 Tc .13 Tw ET 0.1 0.4 0.2 rg ");
+        for i in 0..300 {
+            let code = if i == 200 { "Z" } else { "1 2" };
+            content.push_str(&format!("BT /{id} .001 Tf {} 2 Td ({code}) Tj ET ", i % 14));
+        }
+        content.push_str(&format!(
+            "BT /{id} .001 Tf 0 2200 -2200 0 7 3 Tm (1 2) Tj ET BT /{id} 2 Tf 2 3 Td (1 2) Tj ET "
+        ));
+        let doc = Document::from_bytes_with(
+            pdf(&[
+                b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+                b"<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 16 8]>>".to_vec(),
+                b"<</Type/Page/Parent 2 0 R/Resources<</Font<</F 4 0 R>>>>/Contents 5 0 R>>"
+                    .to_vec(),
+                b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec(),
+                stream("", content.as_bytes()),
+            ]),
+            Options {
+                cache_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut r = doc.renderer();
+        let image = r.render(1, 121).unwrap();
+        assert!(image.as_raw().iter().any(|&v| v != 255));
+        (image, r.stats().operations)
+    };
+    assert_eq!(run("F"), run("#46"));
 }
 
 #[cfg(feature = "fonts")]
