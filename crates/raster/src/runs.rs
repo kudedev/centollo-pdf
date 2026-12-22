@@ -9,6 +9,7 @@ struct Run {
 }
 
 pub(super) struct Runs {
+    background: Option<Run>,
     rows: Vec<Vec<Run>>,
     remaining: usize,
 }
@@ -19,15 +20,21 @@ impl Runs {
             return None;
         }
         let budget = spare.min(16 << 20);
-        let remaining = budget.checked_sub(h * 4 * size_of::<Vec<Run>>() + 8 * w * 4 * 3)?;
+        let lanes = if w * h >= 2 << 20 { 16 } else { 8 };
+        let remaining =
+            budget.checked_sub(h * 4 * size_of::<Vec<Run>>() + (lanes * 4 + 1) * w * 3)?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(h * 4).ok()?;
         rows.resize_with(h * 4, Vec::new);
-        Some(Self { rows, remaining })
+        Some(Self {
+            rows,
+            remaining,
+            background: None,
+        })
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.rows.iter().all(Vec::is_empty)
+        self.background.is_none() && self.rows.iter().all(Vec::is_empty)
     }
 
     pub(super) fn push(&mut self, i: usize, span: Span, color: Color) -> bool {
@@ -51,6 +58,13 @@ impl Runs {
     }
 
     fn paint_row(&self, i: usize, dst: &mut [Color]) {
+        if let Some(run) = &self.background {
+            paint(dst, run.span[0], run.span[1], run.color);
+        }
+        self.paint_marks(i, dst);
+    }
+
+    fn paint_marks(&self, i: usize, dst: &mut [Color]) {
         for &Run {
             span: [l, r],
             color,
@@ -79,27 +93,41 @@ impl Runs {
         let lanes = if large { 16 } else { 8 };
         let jobs = threads.clamp(1, lanes).min((w * h / 85000).max(1));
         let height = h.div_ceil(jobs);
+        // El mismo fondo ya redondeado se comparte entre todas las bandas.
+        let mut background = vec![[255; 3]; w];
+        if let Some(run) = &self.background {
+            paint(&mut background, run.span[0], run.span[1], run.color);
+        }
         let draw = |y0: usize, out: &mut [Color]| {
             let mut line = vec![[255; 3]; 4 * w];
             for (i, dst) in out.chunks_exact_mut(w).enumerate() {
                 let first = 4 * (y0 + i);
-                if self.rows[first..first + 4].iter().all(Vec::is_empty) {
-                    dst.fill([255; 3]);
+                let marks = &self.rows[first..first + 4];
+                // Fuera de las marcas las cuatro subfilas son idénticas.
+                let (mut left, mut right) = (w, 0);
+                for run in marks.iter().flatten() {
+                    left = left.min(run.span[0] as usize);
+                    right = right.max(run.span[1].ceil() as usize);
+                }
+                let right = right.min(w);
+                let left = left.min(right);
+                dst[..left].copy_from_slice(&background[..left]);
+                dst[right..].copy_from_slice(&background[right..]);
+                if left == right {
                     continue;
                 }
-                line.fill([255; 3]);
                 for (j, sub) in line.chunks_exact_mut(w).enumerate() {
-                    self.paint_row(first + j, sub);
+                    sub[left..right].copy_from_slice(&background[left..right]);
+                    self.paint_marks(first + j, sub);
                 }
-                let src = line.as_flattened();
+                // Dar al vectorizador cuatro tramos contiguos de igual longitud.
                 let stride = w * 3;
-                for (k, v) in dst.as_flattened_mut().iter_mut().enumerate() {
-                    *v = mean(
-                        src[k],
-                        src[k + stride],
-                        src[k + 2 * stride],
-                        src[k + 3 * stride],
-                    );
+                let (a, rest) = line.as_flattened().split_at(stride);
+                let (b, rest) = rest.split_at(stride);
+                let (c, d) = rest.split_at(stride);
+                let dst = dst.as_flattened_mut();
+                for k in left * 3..right * 3 {
+                    dst[k] = mean(a[k], b[k], c[k], d[k]);
                 }
             }
         };
@@ -145,6 +173,7 @@ struct Window {
     span: Span,
 }
 pub struct RunStart {
+    had_background: bool,
     window: Window,
     lengths: Vec<usize>,
 }
@@ -187,6 +216,22 @@ impl Canvas {
             && let Some(ink) = self.pending.take()
         {
             let color = rounded(ink);
+            // Un fondo uniforme ocupa un solo intervalo para toda la
+            // página. Con otro clip o marcas previas importa el orden.
+            if let Some(runs) = self.runs.as_mut()
+                && self.clip.1 == (0..runs.rows.len())
+                && let Row::One(span) = self.clip.0[0]
+                && span[0] < span[1]
+                && runs.is_empty()
+                && self
+                    .clip
+                    .0
+                    .iter()
+                    .all(|row| matches!(row, Row::One(v) if *v == span))
+            {
+                runs.background = Some(Run { span, color });
+                return;
+            }
             for i in self.clip.1.clone() {
                 let Row::One([a, b]) = self.clip.0[i] else {
                     unreachable!()
@@ -228,10 +273,16 @@ impl Canvas {
             .iter()
             .map(Vec::len)
             .collect();
-        Some(RunStart { window, lengths })
+        Some(RunStart {
+            window,
+            lengths,
+            had_background: self.runs.as_ref()?.background.is_some(),
+        })
     }
     pub fn end_fills(&self, start: RunStart, limit: usize) -> Option<Fills> {
-        if self.run_window()? != start.window {
+        if self.run_window()? != start.window
+            || self.runs.as_ref()?.background.is_some() != start.had_background
+        {
             return None;
         }
         let rows = &self.runs.as_ref()?.rows[start.window.rows.clone()];
@@ -280,6 +331,37 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_background_matches_eager_paint_and_keeps_captures_independent() {
+        let (w, h) = (601, 337);
+        let draw = |defer, force| {
+            let mut canvas =
+                Canvas::new(w, h, 4, if defer { 16 << 20 } else { w * h * 12 }).unwrap();
+            canvas.set_threads(4);
+            let mut path = Path::default();
+            path.rect(Matrix::default(), [0.1, 0., 600.75, h as f64])
+                .unwrap();
+            canvas.clip(&path, false).unwrap();
+            let start = canvas.begin_fills(1 << 20);
+            canvas.background([90., 160., 80.]);
+            canvas.commit_background();
+            if defer {
+                assert!(canvas.runs.as_ref().unwrap().background.is_some());
+                assert!(canvas.end_fills(start.unwrap(), 1 << 20).is_none());
+            }
+            for y in (0..h * 4).step_by(9) {
+                let x = (y % 580) as f64;
+                canvas.paint_interval(y, [x + 0.125, x + 14.75], [17, 91, 212]);
+            }
+            if force {
+                canvas.materialize();
+            }
+            canvas.finish()
+        };
+        let expected = draw(false, false);
+        assert!(expected == draw(true, false));
+        assert!(expected == draw(true, true));
+    }
     #[test]
     fn deferred_storage_grows_only_when_subrows_are_needed() {
         let (w, h) = (700, 301);

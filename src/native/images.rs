@@ -36,6 +36,8 @@ pub(super) struct Cache {
     scan: Option<window::Scan>,
     images: std::collections::VecDeque<(Key, Image)>,
     pub(super) bytes: usize,
+    // Parte de la cuota que ya está ocupada por otras escalas de la página.
+    pub(super) lent: usize,
 }
 impl Cache {
     fn take(&mut self, key: &Key) -> Option<Image> {
@@ -56,6 +58,7 @@ impl Cache {
         }
     }
     fn put(&mut self, key: Key, mut img: Image, limit: usize) {
+        let limit = limit.saturating_sub(self.lent);
         let cost = img.data.len() * 4;
         if cost > limit {
             return;

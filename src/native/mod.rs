@@ -714,8 +714,19 @@ impl Renderer {
             self.stats.cache_hits += 1;
             return Ok(hit.1);
         }
+        let capacity = self.session.document.0.options.pixel_capacity();
+        // Al cambiar de escala, una página sin imágenes decodificadas
+        // puede conservar las vistas anteriores con el espacio libre. Al
+        // cambiar de página se devuelve la cuota antes de decodificar.
+        let zoom = self.cache.front().is_some_and(|(previous, _)| {
+            previous.page == key.page
+                && previous.annotations == key.annotations
+                && previous.scale != key.scale
+        });
+        if !zoom && self.used > capacity {
+            self.evict_to(capacity);
+        }
         let doc = &self.session.document;
-        let capacity = doc.0.options.pixel_capacity();
         // La caché queda reservada al conservar las primeras entradas.
         let cache = if self.cache_funds.is_none() {
             doc.reserve(doc.0.options.cache_bytes)?
@@ -731,7 +742,7 @@ impl Renderer {
                     if cache.is_some() {
                         self.cache_funds = cache;
                     }
-                    self.remember(key, &image, capacity);
+                    self.remember(key, &image, capacity, zoom);
                     return Ok(image);
                 }
                 shared::Access::Draw(ticket) => Some(ticket),
@@ -785,6 +796,7 @@ impl Renderer {
         if cache.is_some() {
             self.cache_funds = cache;
         }
+        self.images.lent = self.used.saturating_sub(capacity);
         draw::page(
             doc,
             &page,
@@ -823,18 +835,30 @@ impl Renderer {
         if let Some(ticket) = ticket {
             ticket.publish(&image);
         }
-        self.remember(key, &image, capacity);
+        self.remember(key, &image, capacity, zoom);
         Ok(image)
     }
-    fn remember(&mut self, key: Key, image: &RgbImage, capacity: usize) {
+    fn evict_to(&mut self, limit: usize) {
+        while self.used > limit {
+            let Some((_, last)) = self.cache.pop_back() else {
+                break;
+            };
+            self.used -= last.data.len() * 3;
+        }
+    }
+    fn remember(&mut self, key: Key, image: &RgbImage, capacity: usize, zoom: bool) {
+        let capacity = if zoom && self.images.bytes == 0 {
+            capacity + self.session.document.0.options.cache_bytes / 3
+        } else {
+            capacity
+        };
         let cost = image.data.len() * 3;
         if cost <= capacity {
-            while self.used > capacity - cost || self.cache.len() >= 1024 {
-                if let Some((_, img)) = self.cache.pop_back() {
-                    self.used -= img.data.len() * 3
-                } else {
-                    break;
-                }
+            self.evict_to(capacity - cost);
+            if self.cache.len() >= 1024
+                && let Some((_, img)) = self.cache.pop_back()
+            {
+                self.used -= img.data.len() * 3;
             }
             self.cache.push_front((key, image.clone()));
             self.used += cost

@@ -51,7 +51,11 @@ use std::{
 };
 
 #[cfg(all(feature = "mapped", any(target_os = "linux", target_os = "macos")))]
-const MAP_FROM: u64 = 32 * 1024 * 1024;
+const MAP_FROM: u64 = if cfg!(target_os = "linux") {
+    16 << 20
+} else {
+    32 << 20
+};
 
 #[cfg(test)]
 pub(super) fn read(path: &Path, limit: u64) -> Result<Arc<Bytes>, Error> {
@@ -124,25 +128,34 @@ fn sealed_map(source: &File, size: u64, threads: usize) -> io::Result<(memmap2::
     )?);
     // Lectura posicional sobre descriptores privados. Cada tarea tiene una
     // zona de destino disjunta. El sello solo se aplica al terminar todas.
-    let tasks = threads.min(16).min(size.div_ceil(8 << 20) as usize);
+    // Las escrituras sobre el mismo inode compiten por sus páginas.
+    // Acotar las ventanas simultáneas a 56 MiB incluso en equipos grandes.
+    let tasks = threads.min(7).min(size.div_ceil(8 << 20) as usize);
     let quota = crate::workers::Workers::reserve(tasks);
     let tasks = quota.0;
     copy.set_len(size)?;
     fcntl_add_seals(&copy, SealFlags::SHRINK | SealFlags::GROW)?;
     use std::os::unix::fs::MetadataExt;
     let sparse = source.metadata()?.blocks().saturating_mul(512) < size;
+    // Evitar que dos ventanas toquen la misma página de destino. El
+    // último tramo conserva los bytes de la cola sin redondear el archivo.
+    let boundary = |i: usize| {
+        (size * i as u64 / tasks as u64)
+            .next_multiple_of(2 << 20)
+            .min(size)
+    };
     std::thread::scope(|scope| -> io::Result<()> {
         let mut jobs = Vec::new();
         let dst = &copy;
         for i in 1..tasks {
-            let start = size * i as u64 / tasks as u64;
-            let end = size * (i + 1) as u64 / tasks as u64;
+            let start = boundary(i);
+            let end = boundary(i + 1);
             jobs.push(
                 std::thread::Builder::new()
                     .spawn_scoped(scope, move || copy_extent(source, dst, start, end, sparse))?,
             );
         }
-        copy_extent(source, dst, 0, size / tasks as u64, sparse)?;
+        copy_extent(source, dst, 0, boundary(1), sparse)?;
         for job in jobs {
             job.join()
                 .map_err(|_| io::Error::other("Error al copiar el documento"))??;
@@ -242,6 +255,21 @@ mod tests {
         original.close()?;
         assert_eq!(&mapped[MAP_FROM as usize - 3..], b"PDF");
         verify_ranges(&Bytes::Mapped(mapped, file), MAP_FROM, b"PDF");
+        Ok(())
+    }
+
+    #[cfg(all(feature = "mapped", target_os = "linux"))]
+    #[test]
+    fn aligned_ranges_preserve_dense_input_with_an_odd_tail() -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        let mut bytes = vec![0u8; MAP_FROM as usize + 123];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i ^ (i >> 17)) as u8;
+        }
+        file.write_all(&bytes)?;
+        let (view, _) = sealed_map(file.as_file(), bytes.len() as u64, 3)?;
+        file.as_file().set_len(0)?;
+        assert!(view[..] == bytes);
         Ok(())
     }
 

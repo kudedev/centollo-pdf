@@ -147,18 +147,35 @@ impl Draw<'_> {
                     Axis::new(axis([x, 0.])[0], l, a, &node.columns, &node.x)
                 })
                 .collect();
+            let spare = (self.doc.0.options.cache_bytes / 8)
+                .saturating_sub(size_of_val(columns.as_slice()));
+            let (slots, count) = projected_columns(&columns, spare, self.canvas.workers());
             self.canvas.shade_rows(
-                |y| Axis::new(axis([0., y])[1], t, b, &node.rows, &node.y),
-                |row, x| {
+                |y| {
+                    let row = Axis::new(axis([0., y])[1], t, b, &node.rows, &node.y);
+                    let colors = vec![std::cell::Cell::new(None); count];
+                    (row, colors)
+                },
+                |(row, colors), x| {
                     let mut total = [0.; 3];
                     let start = x as usize * taps;
-                    for col in &columns[start..start + taps] {
-                        let k = usize::from(!col.inside || !row.inside);
-                        let (i, u) = col.slots[k];
-                        let (j, v) = row.slots[k];
+                    for (offset, col) in columns[start..start + taps].iter().enumerate() {
+                        let axis = usize::from(!col.inside || !row.inside);
+                        let (i, u) = col.slots[axis];
+                        let (j, v) = row.slots[axis];
                         let c = match &node.contents[j * node.x.len() + i] {
                             Paint::Flat(c) => *c,
-                            Paint::Nested(child) => child.sample([u, v], size),
+                            Paint::Nested(child) => {
+                                if let Some(slot) = slots.get(start + offset).map(|&s| &colors[s]) {
+                                    slot.get().unwrap_or_else(|| {
+                                        let c = child.sample([u, v], size);
+                                        slot.set(Some(c));
+                                        c
+                                    })
+                                } else {
+                                    child.sample([u, v], size)
+                                }
+                            }
                         };
                         for i in 0..3 {
                             total[i] += c[i]
@@ -168,6 +185,18 @@ impl Draw<'_> {
                     Some([r, g, b, 255])
                 },
             );
+            return Ok(true);
+        }
+        if taps == 4 {
+            self.canvas.shade(|[x, y]| {
+                let points = [-0.375, -0.125, 0.125, 0.375].map(|d| transform.map([x + d, y]));
+                let colors = node.four(points, resolution);
+                let [r, g, b] = std::array::from_fn(|i| {
+                    ((colors[0][i] + colors[1][i] + colors[2][i] + colors[3][i]) * 0.25).round()
+                        as u8
+                });
+                Some([r, g, b, 255])
+            });
             return Ok(true);
         }
         self.canvas.shade(|[x, y]| {
@@ -351,6 +380,33 @@ impl Grid {
         delta.rem_euclid(period)
     }
 }
+// Dos muestras de la misma subfila pueden compartir color solo si las
+// coordenadas proyectadas coinciden bit a bit en ambos modos de ajuste.
+fn projected_columns(columns: &[Axis], spare: usize, workers: usize) -> (Vec<usize>, usize) {
+    // El índice de claves se destruye antes de crear los colores por banda.
+    // Acotar también la construcción del árbol cuando hay poca repetición.
+    let budget = spare.saturating_sub(columns.len() * size_of::<usize>());
+    let cost = (workers * size_of::<Option<Color>>()).max(128);
+    let limit = (columns.len() * 2 / 3).min(2048).min(budget / cost);
+    if limit == 0 {
+        return (vec![], 0);
+    }
+    let mut keys = BTreeMap::new();
+    let mut slots = Vec::with_capacity(columns.len());
+    for axis in columns {
+        let key = (
+            axis.inside,
+            axis.slots[0].1.to_bits(),
+            axis.slots[1].1.to_bits(),
+        );
+        let count = keys.len();
+        slots.push(*keys.entry(key).or_insert(count));
+        if keys.len() > limit {
+            return (vec![], 0);
+        }
+    }
+    (slots, keys.len())
+}
 struct Axis {
     inside: bool,
     slots: [(usize, f64); 2],
@@ -387,6 +443,33 @@ impl Cell {
     fn indices(&self, [x, y]: Point) -> [usize; 2] {
         [self.columns.index(&self.x, x), self.rows.index(&self.y, y)]
     }
+    // Las cuatro muestras de un píxel pueden recorrer juntas las celdas
+    // grandes hasta que sus coordenadas caigan en regiones distintas.
+    fn four(&self, mut points: [Point; 4], mut scale: f64) -> [Color; 4] {
+        let mut node = self;
+        loop {
+            let next_scale = scale * node.factor;
+            if next_scale * node.period < 2. {
+                return [node.mean; 4];
+            }
+            let mapped = points.map(|p| node.inverse.map(p));
+            let [u, v] = mapped[0];
+            let [i, j] = node.indices([u, v]);
+            let [x, y, _, _] = node.bounds;
+            let l = if i == 0 { x } else { node.x[i - 1] };
+            let t = if j == 0 { y } else { node.y[j - 1] };
+            let region = [l, t, node.x[i], node.y[j]];
+            if !mapped.iter().all(|&p| contains(region, p)) {
+                return points.map(|p| node.sample(p, scale));
+            }
+            match &node.contents[j * node.x.len() + i] {
+                Paint::Flat(c) => return [*c; 4],
+                Paint::Nested(child) => node = child,
+            }
+            points = mapped;
+            scale = next_scale;
+        }
+    }
     fn sample(&self, mut p: Point, mut scale: f64) -> Color {
         let mut node = self;
         loop {
@@ -413,6 +496,53 @@ impl Cell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projected_samples_check_both_coordinates_and_memory() {
+        let grid = Grid::new(&[2., 4.], 0., 4.);
+        let axis = |p| Axis::new(p, 0., 4., &grid, &[2., 4.]);
+        let mut cols = vec![axis(1.), axis(5.), axis(-3.), axis(5.), axis(1.), axis(9.)];
+        assert_eq!(
+            projected_columns(&cols, usize::MAX, 4),
+            (vec![0, 1, 1, 1, 0, 1], 2)
+        );
+        cols[3].slots[1].1 = 1f64.next_up();
+        cols[4].slots[0].1 = 1f64.next_down();
+        assert_eq!(projected_columns(&cols, usize::MAX, 4).1, 4);
+        assert!(projected_columns(&cols, 0, 4).0.is_empty());
+        assert!(projected_columns(&cols, 256, 32).0.is_empty());
+    }
+    #[test]
+    fn rotated_samples_match_scalar_at_edges_and_different_scales() {
+        let cell = |inverse, paint| Cell {
+            columns: Grid::new(&[0., 2.], -2., 2.),
+            rows: Grid::new(&[2.], -2., 2.),
+            x: vec![0., 2.],
+            y: vec![2.],
+            bounds: [-2., -2., 2., 2.],
+            inverse,
+            factor: 0.5,
+            period: 4.,
+            mean: [8.; 3],
+            contents: vec![paint, Paint::Flat([37.; 3])],
+        };
+        let leaf = cell(Matrix([0., 2., -2., 0., 0., 0.]), Paint::Flat([12.; 3]));
+        let pattern = cell(
+            Matrix([1.2, -1.6, 1.6, 1.2, 0., 0.]),
+            Paint::Nested(Arc::new(leaf)),
+        );
+        for scale in [0.5, 1., 2., 8.] {
+            for y in -12..=12 {
+                for x in -18..=18 {
+                    let points =
+                        [-0.375, -0.125, 0.125, 0.375].map(|d| [x as f64 / 8. + d, y as f64 / 8.]);
+                    assert_eq!(
+                        pattern.four(points, scale),
+                        points.map(|p| pattern.sample(p, scale))
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn small_grid_preserves_half_open_edges_and_negative_remainders() {
         for cuts in [vec![-9., 0., 6., 11.], vec![-9., 0.125, 6., 11.]] {

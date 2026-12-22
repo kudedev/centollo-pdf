@@ -296,13 +296,7 @@ impl Renderer {
     pub fn trim_cache(&mut self, limit: usize) {
         let reserved = self.cached_list_bytes().saturating_add(self.images.bytes);
         let cap = limit.saturating_sub(reserved);
-        while self.used > cap {
-            if let Some((_, last)) = self.cache.pop_back() {
-                self.used -= last.data.len() * 3
-            } else {
-                break;
-            }
-        }
+        self.evict_to(cap);
         if self.cached_list_bytes() > limit {
             self.list = None;
             self.forms = Default::default();

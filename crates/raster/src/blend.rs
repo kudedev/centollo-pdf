@@ -205,6 +205,16 @@ impl Composite {
             return;
         }
         let da = alpha.as_deref().map_or(1., |a| *a as f32 / 255.);
+        // Sin pintura previa, el color de la primera marca es su color
+        // fuente incluso en modos de mezcla no separables. Conservar la
+        // vía general cuando el producto pueda ser subnormal.
+        if da == 0. && (f32::MIN_POSITIVE..=1.).contains(&sa) {
+            *dst = src;
+            if let Some(dest) = alpha {
+                *dest = (sa * 255.).round() as u8;
+            }
+            return;
+        }
         let a = sa + da * (1. - sa);
         let s = src.map(f32::from);
         let d = dst.map(f32::from);
@@ -308,27 +318,47 @@ impl Canvas {
     }
     pub fn rgba(mut self) -> Vec<[u8; 4]> {
         self.flush();
-        let mut out = Vec::with_capacity(self.width * self.height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let mut total = [0u32; 3];
-                let mut sum = 0;
-                for j in 0..self.samples {
-                    let i = (y * self.samples + j) * self.width + x;
-                    let a = self.alpha.as_ref().map_or(255, |alpha| alpha[i] as u32);
-                    for (t, c) in total.iter_mut().zip(self.pixels[i]) {
-                        *t += a * c as u32
+        let mut out = vec![[0; 4]; self.width * self.height];
+        let resolve = |base: usize, block: &mut [[u8; 4]]| {
+            for (row, line) in block.chunks_exact_mut(self.width).enumerate() {
+                let y = base + row;
+                for (x, pixel) in line.iter_mut().enumerate() {
+                    let mut total = [0u32; 3];
+                    let mut sum = 0;
+                    for j in 0..self.samples {
+                        let i = (y * self.samples + j) * self.width + x;
+                        let a = self.alpha.as_ref().map_or(255, |alpha| alpha[i] as u32);
+                        for (t, c) in total.iter_mut().zip(self.pixels[i]) {
+                            *t += a * c as u32
+                        }
+                        sum += a
                     }
-                    sum += a
+                    let [r, g, b] = total.map(|v| ((v + sum / 2) / sum.max(1)) as u8);
+                    *pixel = [
+                        r,
+                        g,
+                        b,
+                        ((sum as usize + self.samples / 2) / self.samples) as u8,
+                    ];
                 }
-                let [r, g, b] = total.map(|v| ((v + sum / 2) / sum.max(1)) as u8);
-                out.push([
-                    r,
-                    g,
-                    b,
-                    ((sum as usize + self.samples / 2) / self.samples) as u8,
-                ])
             }
+        };
+        let jobs = self.threads.min((out.len() / 65536).max(1));
+        if jobs <= 1 {
+            resolve(0, &mut out);
+        } else {
+            // El grupo ya está compuesto. Reducir las subfilas de cada banda
+            // sin cambiar el orden de las operaciones ni reservar otra capa.
+            let rows = self.height.div_ceil(jobs);
+            std::thread::scope(|scope| {
+                let mut bands = out.chunks_mut(rows * self.width);
+                let first = bands.next().unwrap();
+                for (i, band) in bands.enumerate() {
+                    let resolve = &resolve;
+                    scope.spawn(move || resolve((i + 1) * rows, band));
+                }
+                resolve(0, first);
+            });
         }
         out
     }
@@ -336,6 +366,28 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transparent_backdrop_and_parallel_resolution_preserve_rgba() {
+        let (w, h) = (601, 511);
+        let draw = |threads| {
+            let mut canvas = Canvas::isolated(w, h, 4, 16 << 20).unwrap();
+            canvas.set_threads(threads);
+            canvas
+                .set_composite(Composite {
+                    blend: Blend::Luminosity,
+                    opacity: 0.625,
+                    ..Default::default()
+                })
+                .unwrap();
+            canvas.shade(|[x, y]| Some([x as u8, y as u8, 17, ((x + y) as usize % 256) as u8]));
+            canvas.rgba()
+        };
+        let scalar = draw(1);
+        // Dos subfilas con alfa 144 y dos con 145. Al aplicar 5/8
+        // quedan 90, 90, 91 y 91, cuya media se redondea a 91.
+        assert_eq!(scalar[80 * w + 64], [64, 80, 17, 91]);
+        assert!(scalar == draw(4));
+    }
     #[test]
     fn isolated_and_masked() {
         let mut c = Canvas::isolated(2, 1, 2, 128).unwrap();

@@ -2,9 +2,15 @@
 use std::{fs::File, io, os::fd::AsRawFd};
 
 pub(super) fn direct(source: &File, copy: &File, mut start: u64, end: u64) -> io::Result<()> {
-    const BLOCK: u64 = 4 << 20;
+    // Amortizar las llamadas al sistema en copias largas. En tramos
+    // menores conviene mantener una ventana de trabajo más pequeña.
+    let window_size = if end - start >= 64 << 20 {
+        8 << 20
+    } else {
+        4 << 20
+    };
     while start < end {
-        let n = (end - start).min(BLOCK) as usize;
+        let n = (end - start).min(window_size) as usize;
         let window = memmap2::MmapOptions::new()
             .offset(start)
             .len(n)

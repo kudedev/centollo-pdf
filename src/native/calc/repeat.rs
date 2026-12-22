@@ -220,28 +220,35 @@ impl Quadratic {
         let (mut x, mut y) = (r[self.x], r[self.y]);
         let (tx, ty) = (r[self.tx], r[self.ty]);
         let mut i = 0;
-        let mut anchor = (x.to_bits(), y.to_bits());
-        let mut start = 0;
-        while i < times {
-            if i.is_power_of_two() {
-                anchor = (x.to_bits(), y.to_bits());
-                start = i;
-            }
-            let (xx, yy) = (x * x, y * y);
-            let norm = xx + yy;
-            if !norm.is_finite() {
-                return Err(Error::Pdf("número de función"));
-            }
-            if norm > self.bound || (!self.inclusive && norm == self.bound) {
-                break;
-            }
-            let next = tx + (xx - yy);
-            y = ty + self.factor * (x * y);
-            x = next;
-            i += 1;
-            if (x.to_bits(), y.to_bits()) == anchor {
-                let period = i - start;
-                i += (times - i) / period * period;
+        // Desplazar el extremo abierto una sola vez. Los cuadrados son
+        // no negativos y el umbral compilado siempre es finito.
+        let limit = if self.inclusive {
+            self.bound
+        } else {
+            self.bound.next_down()
+        };
+        'blocks: while i < times {
+            let start = i;
+            let end = (i * 2).max(1).min(times);
+            let anchor = (x.to_bits(), y.to_bits());
+            while i < end {
+                let (xx, yy) = (x * x, y * y);
+                let norm = xx + yy;
+                if norm <= limit {
+                    let next = tx + (xx - yy);
+                    y = ty + self.factor * (x * y);
+                    x = next;
+                } else if norm.is_finite() {
+                    break 'blocks;
+                } else {
+                    return Err(Error::Pdf("número de función"));
+                }
+                i += 1;
+                if (x.to_bits(), y.to_bits()) == anchor {
+                    let period = i - start;
+                    i += (times - i) / period * period;
+                    break;
+                }
             }
         }
         if !x.is_finite() || !y.is_finite() {
@@ -406,11 +413,11 @@ impl Quadratic {
 }
 impl Step {
     #[inline]
-    fn apply(&self, r: &mut Row, n: usize) -> Result<bool> {
+    fn apply(&self, r: &mut Row, n: usize, prefix: usize) -> Result<bool> {
         if let Some(map) = &self.quadratic {
             return map.apply(r);
         }
-        for (i, &Eval { op, a, b }) in self.code.iter().enumerate() {
+        for (i, &Eval { op, a, b }) in self.code.iter().enumerate().skip(prefix) {
             if i == self.start && r[self.guard] == 0. {
                 return Ok(false);
             }
@@ -500,6 +507,7 @@ struct Block {
     times: usize,
     steps: Vec<Step>,
     counters: [bool; WIDTH],
+    constants: Vec<f64>,
 }
 impl Block {
     fn run(&self, s: &mut Row, n: usize) -> Result<()> {
@@ -509,6 +517,11 @@ impl Block {
         {
             return q.repeat(s, self.times);
         }
+        // Los pasos cuadráticos no usan registros temporales. Si hay
+        // un único programa general, sus literales siguen vivos durante
+        // todas las iteraciones. No se comparten entre pasos distintos.
+        let prefix = self.constants.len();
+        s[n..n + prefix].copy_from_slice(&self.constants);
         let mut anchor = [0.; WIDTH];
         let mut start = 0;
         let mut i = 0;
@@ -519,7 +532,7 @@ impl Block {
             }
             let mut executed = false;
             for step in &self.steps {
-                executed |= step.apply(s, n)?;
+                executed |= step.apply(s, n, prefix)?;
             }
             if !executed {
                 break;
@@ -547,7 +560,74 @@ impl Block {
         Ok(())
     }
 }
+// Algunas funciones descartan todos los registros menos uno antes de
+// convertirlo a color. Seguir únicamente permutaciones de pila comprobadas.
+// La tabla pertenece a una función y se comparte entre sus bandas.
+struct Palette {
+    source: usize,
+    pc: usize,
+    colors: [std::sync::OnceLock<([f64; 4], usize)>; 128],
+}
+impl Palette {
+    fn compile(p: &Program, mut pc: usize, width: usize) -> Option<Box<Self>> {
+        let mut slots: Vec<_> = (0..width).collect();
+        while slots.len() > 1 {
+            let n = slots.len();
+            match &p.0[pc..] {
+                [Pop, ..] => {
+                    slots.pop();
+                    pc += 1;
+                }
+                [Swap, ..] => {
+                    slots.swap(n - 1, n - 2);
+                    pc += 1;
+                }
+                [Number(count), Number(turns), Roll, ..]
+                    if *count > 0.
+                        && *count <= n as f64
+                        && count.fract() == 0.
+                        && turns.is_finite()
+                        && n + 2 <= super::STACK =>
+                {
+                    slots[n - *count as usize..]
+                        .rotate_right((*turns as i64).rem_euclid(*count as i64) as usize);
+                    pc += 3;
+                }
+                _ => return None,
+            }
+        }
+        Some(Box::new(Self {
+            source: *slots.first()?,
+            pc,
+            colors: [const { std::sync::OnceLock::new() }; 128],
+        }))
+    }
+    fn finish(&self, p: &Program, r: &Row, out: &mut [f64]) -> Result<()> {
+        let v = r[self.source];
+        let index = v as usize;
+        // La comparación de bits distingue -0.0 de +0.0 y excluye
+        // valores fraccionarios, negativos o fuera de la tabla.
+        if let Some(slot) = self.colors.get(index)
+            && (index as f64).to_bits() == v.to_bits()
+            && out.len() <= 4
+        {
+            if let Some((color, len)) = slot.get()
+                && *len == out.len()
+            {
+                out.copy_from_slice(&color[..*len]);
+                return Ok(());
+            }
+            p.resume(self.pc, &[v], out)?;
+            let mut color = [0.; 4];
+            color[..out.len()].copy_from_slice(out);
+            let _ = slot.set((color, out.len()));
+            return Ok(());
+        }
+        p.resume(self.pc, &[v], out)
+    }
+}
 pub(in crate::native) struct Repeated {
+    palette: Option<Box<Palette>>,
     initial: Vec<f64>,
     blocks: Vec<Block>,
     end: usize,
@@ -611,7 +691,20 @@ impl Repeated {
                 *v = group.iter().all(|s| s.increment(k, width).is_some())
             }
 
+            let mut programs = group.iter().filter(|s| s.quadratic.is_none());
+            let constants = if let (Some(step), None) = (programs.next(), programs.next()) {
+                step.code[..step.start]
+                    .iter()
+                    .map_while(|eval| match eval.op {
+                        Number(v) if v.is_finite() => Some(v),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
             blocks.push(Block {
+                constants,
                 times,
                 steps: group,
                 counters,
@@ -620,10 +713,12 @@ impl Repeated {
                 return None;
             }
         }
+        let end = *ends.last()?;
         Some(Self {
+            palette: Palette::compile(p, end, width),
             initial,
             blocks,
-            end: *ends.last()?,
+            end,
         })
     }
     pub(in crate::native) fn run(&self, p: &Program, args: &[f64], out: &mut [f64]) -> Result<()> {
@@ -634,7 +729,10 @@ impl Repeated {
         for block in &self.blocks {
             block.run(&mut r, n)?
         }
-        p.resume(self.end, &r[..n], out)
+        match &self.palette {
+            Some(palette) => palette.finish(p, &r, out),
+            None => p.resume(self.end, &r[..n], out),
+        }
     }
 }
 impl Program {
@@ -687,7 +785,10 @@ mod tests {
                 a[..5].copy_from_slice(&[x, y, 0.12, -0.46, 7.]);
                 let mut b = a;
                 for _ in 0..40 {
-                    assert_eq!(step.apply(&mut a, 5).unwrap(), map.apply(&mut b).unwrap());
+                    assert_eq!(
+                        step.apply(&mut a, 5, 0).unwrap(),
+                        map.apply(&mut b).unwrap()
+                    );
                     assert!(
                         a[..5]
                             .iter()
@@ -719,6 +820,7 @@ mod tests {
             counter: Some((4, -3.)),
         };
         let mut block = Block {
+            constants: vec![],
             times: 0,
             steps: vec![],
             counters: [false; WIDTH],
@@ -769,6 +871,55 @@ mod tests {
         values[1] = 1.25;
         map.factor = f64::MAX;
         assert!(map.repeat(&mut values, 1).is_err());
+    }
+
+    #[test]
+    fn palette_preserves_stack_order_signed_zero_and_failures() {
+        let p = Program::parse(b"{ pop pop 3 -2 roll pop pop dup sin }").unwrap();
+        let palette = Palette::compile(&p, 0, 5).unwrap();
+        let mut r = [0.; MAX];
+        for v in [0., -0., 31., 31., 127., 128., 7.25, -8.] {
+            r[..5].copy_from_slice(&[42., 3., v, 1., 2.]);
+            let mut expected = [0.; 2];
+            let mut actual = [0.; 2];
+            p.run(&r[..5], &mut expected).unwrap();
+            palette.finish(&p, &r, &mut actual).unwrap();
+            assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            assert!(palette.finish(&p, &r, &mut [0.]).is_err());
+        }
+        assert!(palette.colors[31].get().is_some());
+        for body in [
+            b"{ 3 1 roll pop }".as_slice(),
+            b"{ add }",
+            b"{ 1.5 0 roll pop }",
+        ] {
+            assert!(Palette::compile(&Program::parse(body).unwrap(), 0, 2).is_none());
+        }
+        let p = Program::parse(b"{ exch pop 0 div }").unwrap();
+        let palette = Palette::compile(&p, 0, 2).unwrap();
+        assert!(palette.finish(&p, &r, &mut [0.]).is_err());
+        assert!(palette.colors.iter().all(|slot| slot.get().is_none()));
+    }
+
+    #[test]
+    fn literal_registers_are_private_to_one_repeated_program() {
+        for (step, saved) in [
+            ("dup 13 lt { 2 add } if ", true),
+            ("dup 13 lt { 2 add } if dup 7 gt { 3 sub } if ", false),
+        ] {
+            let code = format!("{{ {} }}", step.repeat(70));
+            let p = Program::parse(code.as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 1).unwrap();
+            assert_eq!(repeated.blocks.len(), 1);
+            assert_eq!(!repeated.blocks[0].constants.is_empty(), saved);
+            for v in [-20., 0., 12.99, 13., 96.] {
+                let mut expected = [0.];
+                let mut got = [0.];
+                p.run(&[v], &mut expected).unwrap();
+                repeated.run(&p, &[v], &mut got).unwrap();
+                assert_eq!(expected, got);
+            }
+        }
     }
 
     #[test]

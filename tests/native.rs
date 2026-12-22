@@ -1049,6 +1049,43 @@ fn indexed_fills_respect_state_clipping_and_curves() {
 }
 
 #[test]
+fn zoom_reuses_free_image_space_then_returns_it_on_page_change() {
+    const LIMIT: usize = 512 << 10;
+    let input = pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources << /XObject << /Im 7 0 R >> >> >>".to_vec(),
+        stream("", b"1 0 0 rg 0 0 16 8 re f"),
+        stream("", b"q 16 0 0 8 0 0 cm /Im Do Q"),
+        stream("/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /Width 200 /Height 200 /BitsPerComponent 8", &vec![27; 120_000]),
+    ]);
+    let doc = Document::from_bytes_with(
+        input,
+        Options {
+            cache_bytes: LIMIT,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut r = doc.renderer();
+    let bytes = |r: &centollo_pdf::native::Renderer| {
+        r.cached_pixel_bytes() + r.cached_image_bytes() + r.cached_list_bytes()
+    };
+    for side in [256, 400, 800, 400, 256] {
+        assert_eq!(r.render(1, side).unwrap()[(0, 0)].0, [255, 0, 0]);
+        assert!(bytes(&r) <= LIMIT);
+    }
+    assert_eq!(r.stats().cache_hits, 2);
+    assert_eq!(r.cached_pixel_bytes(), (256 * 128 + 400 * 200) * 3);
+    assert_eq!(r.render(2, 400).unwrap()[(0, 0)].0, [27; 3]);
+    assert_eq!(r.cached_image_bytes(), 200 * 200 * 4);
+    assert!(bytes(&r) <= LIMIT);
+    r.trim_cache(0);
+    assert_eq!(bytes(&r), 0);
+}
+
+#[test]
 fn shared_cache_budget_across_documents_and_sessions() {
     const PER_VIEW: usize = 512 << 10;
     let docs = [b"1 0 0 rg 0 0 16 8 re f", b"0 1 0 rg 0 0 16 8 re f"].map(|paint| {

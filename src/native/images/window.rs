@@ -22,6 +22,7 @@ impl Cache {
         let Input::Object(_, range) = input else {
             return;
         };
+        let limit = limit.saturating_sub(self.lent);
         let count = (limit / 2 / STATE).min(points.len());
         if count == 0 {
             return;
