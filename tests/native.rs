@@ -3021,3 +3021,92 @@ fn devicen_overprint_respects_named_process_channels_and_restores_state() {
         assert!(other.renderer().render(1, 16).is_err());
     }
 }
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn cmyk_decode_controls_inversion() {
+    // Un MCU de cuatro componentes, DC = -8 con cuantización 128 y AC nulas.
+    // Un único código de longitud uno para DC de categoría 4 y otro para EOB.
+    let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+    jpeg.extend([128; 64]);
+    jpeg.extend([0xff, 0xc0, 0, 20, 8, 0, 8, 0, 8, 4]);
+    for id in b"CMYK" {
+        jpeg.extend([*id, 0x11, 0]);
+    }
+    for (table, v) in [(0, 4), (16, 0)] {
+        jpeg.extend([0xff, 0xc4, 0, 20, table, 1]);
+        jpeg.extend([0; 15]);
+        jpeg.push(v);
+    }
+    jpeg.extend([0xff, 0xda, 0, 14, 4]);
+    for id in b"CMYK" {
+        jpeg.extend([*id, 0]);
+    }
+    jpeg.extend([0, 63, 0, 0x38, 0xe3, 0x8e, 0xff, 0xd9]);
+    let render = |decode: &str| {
+        let doc = sample_image(
+            &format!(
+                "/Width 8 /Height 8 /BitsPerComponent 8 /ColorSpace /DeviceCMYK /Filter /DCTDecode {decode}"
+            ),
+            &jpeg,
+        );
+        doc.renderer().render(1, 16).unwrap()[(6, 2)].0
+    };
+    assert!(render("").iter().all(|&x| x > 240));
+    assert!(render("/Decode [1 0 1 0 1 0 1 0]").iter().all(|&x| x < 30));
+}
+
+#[test]
+fn background_is_applied_only_in_a_shading_pattern() {
+    let doc=resources("/Pattern << /P 5 0 R >> /Shading << /G 6 0 R >>",
+    b"0 1 0 rg 0 0 16 8 re f /G sh /Pattern cs /P scn 4 0 8 8 re f",&[
+        b"<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>".to_vec(),
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Background [0 0 1] /Coords [0 0 6 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >>".to_vec()
+    ]);
+    let image = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(image[(5, 4)].0, [255, 0, 0]);
+    assert_eq!(image[(7, 4)].0, [0, 0, 255]);
+    assert_eq!(image[(13, 4)].0, [0, 255, 0]);
+}
+
+#[cfg(feature = "fonts")]
+#[test]
+fn pattern_is_clipped_to_glyphs_and_text_advance_is_preserved() {
+    let doc = resources(
+        "/Font << /F 5 0 R >> /Pattern << /P 6 0 R >>",
+        b"/Pattern cs /P scn BT /F 8 Tf 0 1 Td (H) Tj (H) Tj ET 0 0 1 rg 15 0 1 8 re f",
+        &[
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+            stream(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 /Resources << >>",
+                b"1 0 0 rg 0 0 2 2 re f",
+            ),
+        ],
+    );
+    let image = doc.renderer().render(1, 64).unwrap();
+    for lo in [0, 24] {
+        assert!((lo..lo + 22).any(|x| (4..28).any(|y| image[(x, y)].0 == [255, 0, 0])));
+    }
+    assert_eq!(image[(62, 16)].0, [0, 0, 255]);
+    assert_eq!(image[(56, 16)].0, [255; 3]);
+    assert_eq!(doc.text_page(1).unwrap().content, "HH\n");
+}
+
+#[cfg(feature = "fonts")]
+#[test]
+fn mixed_custom_cmap_respects_boundaries_and_rejects_truncation() {
+    let make = |body: &[u8]| {
+        resources("/Font << /F 5 0 R >>",body,&[
+        b"<< /Subtype /Type0 /Encoding 8 0 R /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>".to_vec(),
+        b"<< /Subtype /CIDFontType2 /BaseFont /Helvetica /W [1 [500 700]] >>".to_vec(),
+        stream("",b"2 beginbfchar <41> <0041> <8142> <0042> endbfchar"),
+        stream("",b"2 begincodespacerange <00> <7F> <8000> <FFFF> endcodespacerange 2 begincidchar <41> 1 <8142> 2 endcidchar")
+    ])
+    };
+    let page = make(b"BT /F 4 Tf 0 2 Td <41814241> Tj ET")
+        .text_page(1)
+        .unwrap();
+    assert_eq!(page.content, "ABA\n");
+    assert_eq!(page.glyphs.len(), 3);
+    assert!(make(b"BT /F 4 Tf <4181> Tj ET").text_page(1).is_err());
+}

@@ -85,6 +85,9 @@ pub(super) fn expand(
             let cs = match (channels, bits) {
                 (1, 8) => ColorSpace::Luma,
                 (3, 8) => ColorSpace::RGB,
+                // Conservar los cuatro canales. La inversión de muestras corresponde
+                // al Decode de la imagen, antes de la conversión del perfil de color.
+                (4, 8) => ColorSpace::CMYK,
                 _ => return Err(Error::Unsupported("color JPEG")),
             };
             if p.opt("ColorTransform").is_some() {

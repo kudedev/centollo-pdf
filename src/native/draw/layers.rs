@@ -546,7 +546,7 @@ impl Draw<'_> {
                     .map(Value::numbers)
                     .transpose()?
                     .map_or(self.base, |a| self.base.concat(Matrix(a)));
-                self.paint_shading(d.req("Shading")?, mat)?;
+                self.paint_shading(d.req("Shading")?, mat, true)?;
                 self.canvas.restore_clip(prior)?;
                 return Ok(());
             }

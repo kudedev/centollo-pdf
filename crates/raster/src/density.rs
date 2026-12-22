@@ -116,7 +116,16 @@ impl Sliver {
         Ok(())
     }
 }
-fn contours(path: &Path) -> Option<Vec<Sliver>> {
+// Los puentes de ida y vuelta no aportan vueltas. Separar también los
+// rectángulos independientes y conservar sus aristas para el barrido exacto.
+fn contours(path: &Path) -> Option<(Vec<Sliver>, Path)> {
+    if !path.boxes.is_empty() {
+        return None;
+    }
+    let mut solid = Path {
+        mixed: true,
+        ..Path::default()
+    };
     let mut list = Vec::new();
     let mut chain = Vec::new();
     let mut direction = 0.;
@@ -148,6 +157,30 @@ fn contours(path: &Path) -> Option<Vec<Sliver>> {
                     list.push(item)
                 }
                 chain.truncate(n - 2);
+            } else if n >= 4 && chain[n - 4] == p {
+                let [a, b, c, d] = [p, chain[n - 3], chain[n - 2], chain[n - 1]];
+                let axis = |p: Point, q: Point| (p[0] == q[0]) != (p[1] == q[1]);
+                if !axis(a, b)
+                    || !axis(b, c)
+                    || !axis(c, d)
+                    || !axis(d, a)
+                    || a[0] == c[0]
+                    || a[1] == c[1]
+                    || b == d
+                    || solid.starts.len() >= 65536
+                {
+                    return None;
+                }
+                let area = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]);
+                if area == 0. || area * direction < 0. {
+                    return None;
+                }
+                direction = area;
+                solid.begin(a).ok()?;
+                for v in [b, c, d] {
+                    solid.line(v).ok()?;
+                }
+                chain.truncate(n - 3);
             } else {
                 chain.push(p)
             }
@@ -156,14 +189,14 @@ fn contours(path: &Path) -> Option<Vec<Sliver>> {
             return None;
         }
     }
-    (list.len() > 1024).then_some(list)
+    (list.len() > 1024).then_some((list, solid))
 }
 impl Canvas {
     pub(super) fn density(&mut self, path: &Path, ink: Ink) -> Result<bool> {
         if path.points.len() < 50_000 {
             return Ok(false);
         }
-        let Some(slivers) = contours(path) else {
+        let Some((slivers, solid)) = contours(path) else {
             return Ok(false);
         };
         let (w, h) = (self.width, self.height);
@@ -219,6 +252,13 @@ impl Canvas {
         for v in sums.iter_mut() {
             *v = -(-*v).exp_m1()
         }
+        let mixed = !solid.points.is_empty();
+        let mut spans = Vec::new();
+        let mut coverage = Vec::new();
+        if mixed {
+            self.crossings(&solid)?;
+            coverage.resize(w, 0f32);
+        }
         for (i, (row, clip)) in self
             .pixels
             .chunks_exact_mut(w)
@@ -226,20 +266,48 @@ impl Canvas {
             .enumerate()
         {
             let start = i / self.samples * w;
+            if mixed && self.active.contains(&i) {
+                // Unión no nula de polígonos de igual orientación. Aplicar la
+                // densidad únicamente a la fracción de la celda que queda libre.
+                coverage.fill(0.);
+                let exact = self.rows[i].intersect_in(clip, false, &mut spans);
+                for (edges, flat) in [(clip.spans(), false), (exact.spans(), true)] {
+                    for &[l, r] in edges {
+                        for x in l as usize..(r.ceil() as usize).min(w) {
+                            let s = sums[start + x];
+                            let weight = if flat { 1. - s } else { s };
+                            coverage[x] += weight
+                                * ((x as f64 + 1.).min(r) - (x as f64).max(l)).max(0.) as f32;
+                        }
+                    }
+                }
+                if let Row::Many(buf) = exact {
+                    spans = buf
+                }
+                for (p, &a) in row.iter_mut().zip(&coverage) {
+                    if a > 0. {
+                        mix(p, ink, a.min(1.));
+                    }
+                }
+                continue;
+            }
             for &[l, r] in clip.spans() {
                 if l >= r {
                     continue;
                 }
                 for x in l as usize..(r.ceil() as usize).min(w) {
                     let a = sums[start + x] * ((x as f64 + 1.).min(r) - (x as f64).max(l)) as f32;
-                    let p = &mut row[x];
-                    for j in 0..3 {
-                        p[j] = (p[j] as f32 + (ink[j] - p[j] as f32) * a).round() as u8
-                    }
+                    mix(&mut row[x], ink, a);
                 }
             }
         }
         Ok(true)
+    }
+}
+
+fn mix(p: &mut Color, ink: Ink, a: f32) {
+    for j in 0..3 {
+        p[j] = (p[j] as f32 + (ink[j] - p[j] as f32) * a).round() as u8
     }
 }
 
@@ -296,5 +364,41 @@ mod tests {
         for n in [2, 3, 7, 10, 12] {
             assert_eq!(render(n), expected)
         }
+    }
+
+    #[test]
+    fn mixed_contours_keep_fractional_width_and_reject_holes() {
+        let mut path = Path::default();
+        for _ in 0..13000 {
+            path.begin([8., 1.]).unwrap();
+            path.line([9., 1.]).unwrap();
+            path.line([8., 1.001]).unwrap();
+            path.close().unwrap();
+        }
+        let mut reverse = path.clone();
+        reverse.rect(Matrix::default(), [5., 0., -3., 6.]).unwrap();
+        assert!(contours(&reverse).is_none());
+        path.begin([1.5, 0.]).unwrap();
+        for p in [
+            [3., 0.],
+            [3., 5.],
+            [1.5, 5.],
+            [1.5, 0.],
+            [4., 0.],
+            [5., 0.],
+            [5., 5.],
+            [4., 5.],
+            [4., 0.],
+            [1.5, 0.],
+        ] {
+            path.line(p).unwrap();
+        }
+        let mut c = Canvas::new(12, 6, 4, 1 << 20).unwrap();
+        assert!(c.density(&path, [0.; 3]).unwrap());
+        let img = c.finish();
+        assert_eq!(
+            &img[13..18],
+            &[[128; 3], [0; 3], [255; 3], [0; 3], [255; 3]]
+        );
     }
 }

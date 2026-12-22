@@ -39,15 +39,28 @@ fn parse(
             continue;
         }
         if c == b'/' {
-            if n != 0 || !cur.rest().starts_with(b"/DeviceRGB") {
+            if n != 0 {
                 return None;
             }
-            cur.pos += 1;
-            if cur.word().ok()? != b"DeviceRGB" || cur.word().ok()? != b"cs" {
+            let name = cur.name().ok()?;
+            cur.skip();
+            // Las marcas vacías se consumen completas. Evitar propiedades
+            // opcionales, referencias y cualquier cambio de visibilidad.
+            let props = cur.rest().starts_with(b"<<");
+            if props && !matches!(cur.operand().ok()?, Value::Dict(_)) {
                 return None;
             }
-            device = true;
-            ink = None;
+            match (cur.word().ok()?, props) {
+                (b"cs", false) if name == b"DeviceRGB" => {
+                    device = true;
+                    ink = None;
+                }
+                (b"ri", false) => {}
+                (b"BMC", false) | (b"BDC", true) if name != b"OC" && cur.word().ok()? == b"EMC" => {
+                    count += 1;
+                }
+                _ => return None,
+            }
             count += 1;
             closed = false;
             continue;
@@ -60,6 +73,8 @@ fn parse(
         closed = false;
         let pt = |i: usize| matrix.map([coords[i], coords[i + 1]]);
         match (op, n) {
+            (b"q", 0) if cur.word().ok()? == b"Q" => count += 1,
+            (b"cm", 6) if coords == [1., 0., 0., 1., 0., 0.] => {}
             (b"m", 2) => path.begin(pt(0)).ok()?,
             (b"l", 2) => path.line(pt(0)).ok()?,
             (b"v", 4) => path.cubic(path.current().ok()?, pt(0), pt(2)).ok()?,
@@ -107,9 +122,8 @@ fn split(bytes: &[u8], lanes: usize, base: usize) -> Option<Vec<std::ops::Range<
     let mut start = 0;
     let mut right = bytes.len().min(2 << 20);
     while right > 0 {
-        if matches!(bytes[right - 1], b'f' | b'F')
-            && right >= 2
-            && space(bytes[right - 2])
+        if ((right >= 2 && matches!(bytes[right - 1], b'f' | b'F') && space(bytes[right - 2]))
+            || (right >= 3 && &bytes[right - 2..right] == b"f*" && space(bytes[right - 3])))
             && bytes.get(right).copied().is_some_and(space)
         {
             break;
@@ -126,9 +140,24 @@ fn split(bytes: &[u8], lanes: usize, base: usize) -> Option<Vec<std::ops::Range<
         let n = right * i / lanes;
         let index = bytes
             .get(n..n + 2048)?
-            .windows(3)
-            .position(|w| space(w[0]) && matches!(w[1], b'f' | b'F') && space(w[2]))?;
-        let limit = n + index + 2;
+            .windows(4)
+            .enumerate()
+            .find_map(|(i, w)| {
+                if !space(w[0]) {
+                    return None;
+                }
+                if matches!(w[1], b'f' | b'F') && space(w[2]) {
+                    Some(i + 2)
+                } else if &w[1..3] == b"f*" && space(w[3]) {
+                    Some(i + 3)
+                } else {
+                    None
+                }
+            })?;
+        let limit = n + index;
+        if limit >= right || limit <= start {
+            return None;
+        }
         parts.push(base + start..base + limit);
         start = limit;
     }
@@ -145,6 +174,8 @@ impl Draw<'_> {
     ) -> Result<usize> {
         let bytes = &data[start..];
         if self.canvas.workers() < 4
+            || self.stack.len() >= 512
+            || self.visibility.len() >= 256
             || self.extracting()
             || !self.visible()
             || !self.active.is_empty()

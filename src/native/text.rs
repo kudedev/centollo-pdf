@@ -246,14 +246,19 @@ impl Font {
         }
         self.cid.is_none()
     }
-    fn decode_source(&self, source: u16, _remaining: &mut &[u8]) -> Result<(u16, Option<char>)> {
+    fn decode_source(
+        &self,
+        source: u16,
+        width: usize,
+        _remaining: &mut &[u8],
+    ) -> Result<(u16, Option<char>)> {
         if let Some(map) = &self.custom {
             let ch = self
                 .mapping
                 .get(&source)
                 .and_then(|s| s.chars().next())
                 .unwrap_or(char::REPLACEMENT_CHARACTER);
-            return Ok((map.cid(source)?, Some(ch)));
+            return Ok((map.cid(source, width)?, Some(ch)));
         }
         #[cfg(feature = "cjk")]
         if let Some(map) = &self.cjk {
@@ -530,7 +535,7 @@ impl Fonts {
     #[cfg(feature = "write")]
     pub fn custom_format(&self, key: FontKey) -> Option<(bool, bool)> {
         let map = self.fonts.get(&key)?.custom.as_ref()?;
-        Some((map.stride == 2, map.vertical))
+        Some((map.stride? == 2, map.vertical))
     }
 
     #[cfg(feature = "write")]
@@ -544,7 +549,11 @@ impl Fonts {
             .fonts
             .get_mut(&key)
             .ok_or(Error::Pdf("fuente de edición"))?;
-        let (code, scalar) = font.decode_source(source, remaining)?;
+        let (code, scalar) = font.decode_source(
+            source,
+            font.custom.as_ref().and_then(|m| m.stride).unwrap_or(1),
+            remaining,
+        )?;
         let ch = font.mapping.get(&source).map_or(scalar, |s| {
             let mut chars = s.chars();
             let ch = chars.next()?;
@@ -688,7 +697,9 @@ impl Fonts {
             let stride = glyphs
                 .custom
                 .as_ref()
-                .map_or(if glyphs.cid.is_some() { 2 } else { 1 }, |m| m.stride);
+                .map_or(if glyphs.cid.is_some() { 2 } else { 1 }, |m| {
+                    m.stride.unwrap_or(1)
+                });
             if !bytes.len().is_multiple_of(stride) {
                 return Err(Error::Pdf("cadena CID"));
             }
@@ -720,6 +731,10 @@ impl Fonts {
                         continue;
                     }
                 }
+                let stride = glyphs
+                    .custom
+                    .as_ref()
+                    .map_or(stride, |m| m.width(remaining[0]));
                 let item = remaining
                     .split_off(..stride)
                     .ok_or(Error::Pdf("cadena CID"))?;
@@ -728,7 +743,7 @@ impl Fonts {
                 } else {
                     u16::from(item[0])
                 };
-                let (code, scalar) = glyphs.decode_source(source, &mut remaining)?;
+                let (code, scalar) = glyphs.decode_source(source, stride, &mut remaining)?;
                 let metrics = glyphs.cid.as_ref().and_then(|c| c.vertical_metrics(code));
                 let [_, vx, vy] = metrics.unwrap_or_default();
                 let [u, v] = base.map([x - vx * t.size * t.horizontal, y + t.rise - vy * t.size]);
@@ -916,6 +931,9 @@ impl Document {
         if font.cjk.is_some() {
             return Err(Error::Unsupported("edición CMap variable"));
         }
+        if font.custom.as_ref().is_some_and(|m| m.stride.is_none()) {
+            return Err(Error::Unsupported("edición CMap variable"));
+        }
         Ok(PageFont { fonts, key })
     }
 }
@@ -936,7 +954,11 @@ impl PageFont {
             None if font.cid.is_none() => unicode(code as u8, font.embedded).to_string(),
             _ => return Err(Error::Unsupported("código sin Unicode")),
         };
-        let (cid, scalar) = font.decode_source(code, &mut &[][..])?;
+        let (cid, scalar) = font.decode_source(
+            code,
+            font.custom.as_ref().and_then(|m| m.stride).unwrap_or(1),
+            &mut &[][..],
+        )?;
         let width = match font.width(cid) {
             Some(w) => w,
             None => font.glyph(cid, scalar)?.advance,

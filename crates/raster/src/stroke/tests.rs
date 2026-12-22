@@ -152,3 +152,35 @@ fn dense_strokes_over_an_opaque_image_keep_every_row_of_the_backdrop() {
         assert_eq!(pixels[15 * 16 + 8], [240, 220, 200]);
     }
 }
+
+#[test]
+fn batched_round_caps_match_the_polygon_at_sample_edges() {
+    for cap in 0..=2 {
+        for sx in [-0.098, 0.1] {
+            let mut s = stroke(2., cap, 1);
+            s.matrix = Matrix([sx, 0., 0., -0.125, 7.25, 8.75]);
+            let points: Vec<_> = (0..400)
+                .map(|i| [f64::from(i % 37) * 0.46, f64::from(i / 37) * 0.875])
+                .collect();
+            let make = || {
+                let mut c = Canvas::new(16, 12, 4, 8 << 20).unwrap();
+                let mut clip = Path::default();
+                clip.rect(Matrix::default(), [1.2, 0.13, 13.2, 9.3])
+                    .unwrap();
+                c.clip(&clip, false).unwrap();
+                c
+            };
+            let mut plain = make();
+            let ink = [20., 37., 210.];
+            for &p in &points {
+                let mut path = Path::default();
+                path.begin(p).unwrap();
+                path.line(p).unwrap();
+                plain.stroke(&path, ink, &s).unwrap();
+            }
+            let mut fast = make();
+            assert!(fast.stroke_dots(&points, s.matrix, 2., cap, ink));
+            assert_eq!(fast.finish(), plain.finish());
+        }
+    }
+}

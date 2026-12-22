@@ -436,12 +436,22 @@ impl Canvas {
             .all(|row| row.spans().iter().all(|&[l, r]| l >= r))
     }
     pub fn save_clip(&mut self) -> Clip {
+        // Materializar antes de capturar los intervalos de un formulario.
         if self.pending.is_some() {
             self.commit_background();
         }
+        self.snapshot_clip()
+    }
+    /// Copia lógica para guardar el estado gráfico sin cerrar el relleno en curso.
+    pub fn snapshot_clip(&self) -> Clip {
+        // El recorte usa copia en escritura. Guardarlo no cambia la cobertura
+        // y no requiere redondear prematuramente el fondo pendiente.
         self.clip.clone()
     }
     pub fn restore_clip(&mut self, clip: Clip) -> Result<()> {
+        if Arc::ptr_eq(&clip.0, &self.clip.0) && clip.1 == self.clip.1 && clip.2 == self.clip.2 {
+            return Ok(());
+        }
         if clip.0.len() != self.rows.len() {
             return Err(Geometry);
         }

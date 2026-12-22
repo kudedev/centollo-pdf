@@ -315,6 +315,33 @@ pub(super) struct Surface {
     pub pixels: Pixels,
     pub mesh: bool,
 }
+fn components(d: &Dict) -> Result<usize> {
+    match d.req("ColorSpace")?.name()? {
+        b"DeviceGray" => Ok(1),
+        b"DeviceRGB" => Ok(3),
+        b"DeviceCMYK" => Ok(4),
+        _ => Err(Error::Unsupported("color de sombreado")),
+    }
+}
+
+pub(super) fn background(doc: &Document, v: &Value) -> Result<Option<[u8; 4]>> {
+    let value = doc.resolve(v)?;
+    let d = value.dict()?;
+    let Some(bg) = d.opt("Background") else {
+        return Ok(None);
+    };
+    let value = doc.resolve(bg)?;
+    let values = value.array()?;
+    if values.len() != components(d)? {
+        return Err(Error::Pdf("fondo de sombreado"));
+    }
+    let mut color = [0.; 4];
+    for (dst, src) in color.iter_mut().zip(values) {
+        *dst = src.number()?.clamp(0., 1.);
+    }
+    Ok(Some(rgb(color, values.len())?))
+}
+
 pub(super) fn raster(
     doc: &Document,
     v: &Value,
@@ -326,12 +353,7 @@ pub(super) fn raster(
     let value = doc.resolve(v)?;
     let d = value.dict()?;
     let ty = d.req("ShadingType")?.uint()?;
-    let channels = match d.req("ColorSpace")?.name()? {
-        b"DeviceGray" => 1,
-        b"DeviceRGB" => 3,
-        b"DeviceCMYK" => 4,
-        _ => return Err(Error::Unsupported("color de sombreado")),
-    };
+    let channels = components(d)?;
     if d.opt("BBox").is_some() {
         return Err(Error::Unsupported("BBox de sombreado"));
     }

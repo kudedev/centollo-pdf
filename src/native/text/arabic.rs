@@ -139,6 +139,10 @@ impl Font {
         let mut width = 0.;
         let mut advance = 0.;
         while bytes.len() >= stride {
+            let stride = self.custom.as_ref().map_or(stride, |m| m.width(bytes[0]));
+            if bytes.len() < stride {
+                return Err(Error::Pdf("cadena CID"));
+            }
             let code = if stride == 2 {
                 u16::from_be_bytes([bytes[0], bytes[1]])
             } else {
@@ -151,7 +155,7 @@ impl Font {
                 return Err(Error::Limit("tramo árabe"));
             }
             let cid = match &self.custom {
-                Some(map) => map.cid(code)?,
+                Some(map) => map.cid(code, stride)?,
                 None => code,
             };
             let w = self

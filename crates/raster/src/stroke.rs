@@ -1,3 +1,4 @@
+mod dots;
 mod horizontal;
 #[cfg(test)]
 mod tests;
@@ -20,13 +21,13 @@ fn direction(p: Point, q: Point) -> Option<(Point, f64)> {
     let length = x.hypot(y);
     (length > 0.).then_some(([x / length, y / length], length))
 }
+static UNIT: std::sync::LazyLock<[Point; 32]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let a = i as f64 * std::f64::consts::TAU / 32.;
+        [a.cos(), a.sin()]
+    })
+});
 fn disk(path: &mut Path, m: Matrix, p: Point, r: f64) -> Result<()> {
-    static UNIT: std::sync::LazyLock<[Point; 32]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|i| {
-            let a = i as f64 * std::f64::consts::TAU / 32.;
-            [a.cos(), a.sin()]
-        })
-    });
     for (i, &unit) in UNIT.iter().enumerate() {
         let v = m.map(shift(p, unit, r));
         if i == 0 {

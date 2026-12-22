@@ -1,5 +1,6 @@
 mod annotations;
 mod colors;
+mod dots;
 pub(super) mod forms;
 mod geometry;
 #[cfg(feature = "fonts")]
@@ -322,6 +323,7 @@ impl Draw<'_> {
         let bytes = data.as_slice();
         let mut cur = Cursor::new(bytes);
         let mut after_fill = false;
+        let mut attempt_dots = 0;
         let mut attempt_lines = 0;
         let mut attempt = 0;
         loop {
@@ -430,8 +432,15 @@ impl Draw<'_> {
                 } else {
                     self.with_spare_workers(pool.len(), |draw| draw.operator(word, args, res))?;
                 }
-                after_fill = matches!(word, b"f" | b"F");
+                after_fill = matches!(word, b"f" | b"F" | b"f*");
                 args.clear();
+                if word == b"S" && cur.pos >= attempt_dots && cur.rest().len() >= 2048 {
+                    let consumed = self.dots(pool, data, cur.pos)?;
+                    cur.pos += consumed;
+                    if consumed == 0 {
+                        attempt_dots = cur.pos + 4096;
+                    }
+                }
                 if self.plate.is_none()
                     && matches!(word, b"h" | b"re")
                     && cur.rest().len() >= 192 << 10
@@ -584,7 +593,7 @@ impl Draw<'_> {
                     return Err(Error::Limit("estado gráfico"));
                 }
                 self.stack
-                    .push((self.state.clone(), self.canvas.save_clip()))
+                    .push((self.state.clone(), self.canvas.snapshot_clip()))
             }
             b"Q" => {
                 let (s, c) = self.stack.pop().ok_or(Error::Pdf("Q sin q"))?;
@@ -1030,6 +1039,16 @@ impl Draw<'_> {
                             }
                             return self.show_programs(&font, value, res);
                         }
+                        // Pedir los contornos sin depositar el relleno plano.
+                        // El modo de trazo también conserva el recorte de texto.
+                        let fill_pattern = self
+                            .state
+                            .pattern
+                            .filter(|_| visible && t.mode.is_multiple_of(2) && t.mode <= 6);
+                        let stroke = visible && matches!(t.mode, 1 | 2 | 5 | 6);
+                        if fill_pattern.is_some() {
+                            t.mode = (t.mode & 4) | 1;
+                        }
                         self.fonts.show(
                             t,
                             value,
@@ -1039,11 +1058,18 @@ impl Draw<'_> {
                             visible,
                         )?;
                         t.mode = saved_mode;
-                        if visible && (t.mode % 4 == 1 || t.mode % 4 == 2) {
-                            let mut glyphs = self.fonts.take_path();
-                            std::mem::swap(&mut self.path, &mut glyphs);
-                            self.stroke()?;
-                            self.path = glyphs;
+                        if fill_pattern.is_some() || stroke {
+                            let glyphs = self.fonts.take_path();
+                            if glyphs.current().is_ok() {
+                                let saved = std::mem::replace(&mut self.path, glyphs);
+                                if let Some(id) = fill_pattern {
+                                    self.pattern(id, false)?;
+                                }
+                                if stroke {
+                                    self.stroke()?;
+                                }
+                                self.path = saved;
+                            }
                         }
                     }
                 }
@@ -1055,7 +1081,7 @@ impl Draw<'_> {
                     .dict()?
                     .get(only(a)?.name()?)
                     .ok_or(Error::Pdf("sombreado"))?;
-                self.paint_shading(v, m)?
+                self.paint_shading(v, m, false)?
             }
             b"gs" if self.extracting() => {}
             b"gs" => self.external(res, only(a)?.name()?)?,
@@ -1081,11 +1107,24 @@ impl Draw<'_> {
             false
         }
     }
-    fn paint_shading(&mut self, v: &Value, m: Matrix) -> Result<()> {
+    fn paint_shading(&mut self, v: &Value, m: Matrix, pattern: bool) -> Result<()> {
         let dim = self.canvas.dimensions();
         let px = self.shading(v, m)?;
-        self.canvas
-            .shade(|[x, y]| Some(px[y as usize * dim.0 + x as usize]));
+        // El operador sh ignora Background. La misma malla puede estar en
+        // caché y usarse con ambos métodos de pintado.
+        let background = if pattern {
+            super::shade::background(self.doc, v)?
+        } else {
+            None
+        };
+        self.canvas.shade(|[x, y]| {
+            let color = px[y as usize * dim.0 + x as usize];
+            if color[3] == 0 {
+                background
+            } else {
+                Some(color)
+            }
+        });
         Ok(())
     }
     fn stroke(&mut self) -> Result<()> {

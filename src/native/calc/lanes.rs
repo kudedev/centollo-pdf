@@ -56,44 +56,78 @@ pub(in crate::native) struct Batch {
 // No se aplica a prefijos parciales ni a temporales observables. Se guarda
 // el par de constantes de cada paso y se evitan las cargas de instrucciones.
 #[cfg(feature = "simd")]
+#[derive(Clone, Copy)]
+struct Term {
+    // Si no hay escala, el segundo factor es el propio registro.
+    scale: Option<f32>,
+    offset: f32,
+}
+
+#[cfg(feature = "simd")]
 struct PolynomialPairs {
     regs: [usize; 2],
-    pairs: Vec<[f32; 2]>,
+    pairs: Vec<[Term; 2]>,
     divisor: f32,
 }
 #[cfg(feature = "simd")]
 impl PolynomialPairs {
-    fn compile(code: &[(usize, Instr)], domain: &[[f64; 2]]) -> Option<Self> {
-        let &(a, Instr::Polynomial(b, _, _, _, m)) = code.first()? else {
-            return None;
+    fn compile(mut code: &[(usize, Instr)], domain: &[[f64; 2]]) -> Option<Self> {
+        use Instr::*;
+        let (a, b, m) = match *code {
+            [(a, Polynomial(b, _, _, _, m)), ..] => (a, b, m),
+            [(_, Scale(b, _)), _, _, (a, Rem(_, m, _)), ..] => (a, b, m),
+            _ => return None,
         };
         if !(16..=4095).contains(&m)
             || domain.iter().any(|d| d[1] > m as f64)
             || a == b
-            || !code.len().is_multiple_of(2)
+            || a >= 2
+            || b >= 2
         {
             return None;
         }
-        let mut pairs = Vec::with_capacity(code.len() / 2);
-        for pair in code.as_chunks::<2>().0 {
-            let mut k = [0.; 2];
-            for (i, &(dst, ins)) in pair.iter().enumerate() {
-                let Instr::Polynomial(x, y, z, c, d) = ins else {
-                    return None;
+        let mut pairs = Vec::with_capacity(code.len() / 4);
+        while !code.is_empty() {
+            let mut take = |u, v| {
+                let (scale, c) = match *code {
+                    [(dst, Polynomial(x, y, z, c, d)), ref rest @ ..]
+                        if dst == u && x == v && y == v && z == u && m == d =>
+                    {
+                        code = rest;
+                        (None, c)
+                    }
+                    // El temporal no puede ser una entrada ni escapar a la salida.
+                    [
+                        (t, Scale(x, k)),
+                        (t1, Offset(t2, c)),
+                        (dst, Add(l, r)),
+                        (dst1, Rem(z, d, _)),
+                        ref rest @ ..,
+                    ] if x == v
+                        && k <= m
+                        && t >= 2
+                        && t1 == t
+                        && t2 == t
+                        && dst == u
+                        && dst1 == u
+                        && z == u
+                        && ((l, r) == (t, u) || (l, r) == (u, t))
+                        && m == d =>
+                    {
+                        code = rest;
+                        (Some(k as f32), c)
+                    }
+                    _ => return None,
                 };
-                let (u, v) = if i == 0 { (a, b) } else { (b, a) };
-                if m * m + 2 * m + c >= (1 << 24)
-                    || dst != u
-                    || x != v
-                    || y != v
-                    || z != u
-                    || m != d
-                {
+                if c >= (1 << 24) - m * m - 2 * m {
                     return None;
                 }
-                k[i] = c as f32;
-            }
-            pairs.push(k);
+                Some(Term {
+                    scale,
+                    offset: c as f32,
+                })
+            };
+            pairs.push([take(a, b)?, take(b, a)?]);
         }
         Some(Self {
             regs: [a, b],
@@ -121,8 +155,9 @@ impl PolynomialPairs {
         // incluso sin FMA. Por inducción el resto cumple |v-q*m| < m.
         const BIAS: f32 = 12_582_912.;
         let bias = f32x8::splat(level, BIAS);
-        let next = |x: f32x8<S>, y: f32x8<S>, c: f32| {
-            let v = y.mul_add(y, x + c);
+        let next = |x: f32x8<S>, y: f32x8<S>, c: Term| {
+            let factor = c.scale.map_or(y, |k| f32x8::splat(level, k));
+            let v = y.mul_add(factor, x + c.offset);
             let q = v.mul_add(inv, bias) - bias;
             q.mul_add(-d, v)
         };
@@ -312,7 +347,7 @@ impl Batch {
         contract(&mut code, &stack);
         Some(Self {
             #[cfg(feature = "simd")]
-            polynomials: if narrow {
+            polynomials: if narrow && stack.iter().filter_map(|v| v.register()).all(|i| i < 2) {
                 PolynomialPairs::compile(&code, domain)
             } else {
                 None
@@ -555,6 +590,37 @@ mod tests {
             assert!(PolynomialPairs::compile(&mixed, &[[0., 1.]; 2]).is_none());
         }
     }
+    #[cfg(feature = "simd")]
+    #[test]
+    fn alternating_linear_and_quadratic_terms() {
+        for m in [17, 1009, 3833, 4093] {
+            let mut src = String::from("{ cvi exch cvi exch ");
+            for i in 0..130 {
+                if i % 3 == 1 {
+                    src.push_str("dup dup mul ");
+                } else {
+                    src.push_str(&format!("dup {} mul ", (97 * i) % m));
+                }
+                src.push_str(&format!("{} add 3 2 roll add {m} mod ", (919 * i) % m));
+            }
+            src.push('}');
+            let p = Program::parse(src.as_bytes()).unwrap();
+            let b = Batch::compile(&p, &[[0., m as f64]; 2]).unwrap();
+            assert!(b.polynomials.is_some());
+            let mut out = [[0.; 4]; LANES];
+            let points: Vec<_> = (0..LANES - 1)
+                .map(|i| [(i * 127 % m) as f64, (m - i * 17 % m) as f64])
+                .collect();
+            b.run(&p, &points, &mut out[..points.len()], 2, &|| false)
+                .unwrap();
+            for (xy, sample) in points.iter().zip(out.iter()) {
+                let mut expected = [0.; 2];
+                p.run(xy, &mut expected).unwrap();
+                assert_eq!(expected, sample[..2]);
+            }
+        }
+    }
+
     #[test]
     fn equals_scalar() {
         let mut src = String::from("{cvi exch cvi exch ");

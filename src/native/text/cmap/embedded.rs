@@ -1,15 +1,17 @@
-//! CMap incrustado de códigos de longitud fija a CID. Se conservan
+//! CMap incrustado de códigos de uno o dos bytes a CID. Se conservan
 //! intervalos ordenados sin materializar todos los códigos posibles.
 use super::*;
 
 struct Range {
+    width: usize,
     first: u16,
     last: u16,
     cid: u16,
 }
 
 pub(in crate::native::text) struct Encoding {
-    pub(in crate::native::text) stride: usize,
+    pub(in crate::native::text) stride: Option<usize>,
+    single: [bool; 256],
     pub(in crate::native::text) vertical: bool,
     ranges: Vec<Range>,
 }
@@ -17,7 +19,7 @@ pub(in crate::native::text) struct Encoding {
 fn read_code(cur: &mut Cursor, stride: &mut usize) -> Result<u16> {
     let v = bytes(cur.operand()?)?;
     if *stride != 0 && *stride != v.len() {
-        return Err(Error::Unsupported("CMap de longitud variable"));
+        return Err(Error::Pdf("longitudes distintas en intervalo CID"));
     }
     *stride = v.len();
     match v.as_slice() {
@@ -28,8 +30,11 @@ fn read_code(cur: &mut Cursor, stride: &mut usize) -> Result<u16> {
 }
 
 fn sorted(ranges: &mut [Range]) -> Result<()> {
-    ranges.sort_unstable_by_key(|r| r.first);
-    if ranges.windows(2).any(|p| p[0].last >= p[1].first) {
+    ranges.sort_unstable_by_key(|r| (r.width, r.first));
+    if ranges
+        .windows(2)
+        .any(|p| p[0].width == p[1].width && p[0].last >= p[1].first)
+    {
         return Err(Error::Pdf("intervalos CMap solapados"));
     }
     Ok(())
@@ -52,7 +57,6 @@ impl Encoding {
         let mut ranges = Vec::new();
         let mut spaces = Vec::new();
         let mut count = None;
-        let mut stride = 0;
         loop {
             c.skip();
             let Some(&next) = c.rest().first() else { break };
@@ -93,6 +97,7 @@ impl Encoding {
                 return Err(Error::Limit("intervalos CMap"));
             }
             for _ in 0..n {
+                let mut stride = 0;
                 let first = read_code(&mut c, &mut stride)?;
                 let last = if word == b"begincidchar" {
                     first
@@ -107,7 +112,12 @@ impl Encoding {
                 if last < first || cid.checked_add(last - first).is_none() {
                     return Err(Error::Pdf("intervalo CID"));
                 }
-                dest.push(Range { first, last, cid });
+                dest.push(Range {
+                    width: stride,
+                    first,
+                    last,
+                    cid,
+                });
             }
             c.expect(end)?;
         }
@@ -115,10 +125,10 @@ impl Encoding {
         sorted(&mut spaces)?;
         if ranges.is_empty()
             || ranges.iter().any(|r| {
-                let i = spaces.partition_point(|s| s.last < r.first);
+                let i = spaces.partition_point(|s| (s.width, s.last) < (r.width, r.first));
                 spaces
                     .get(i)
-                    .is_none_or(|s| s.first > r.first || s.last < r.last)
+                    .is_none_or(|s| s.width != r.width || s.first > r.first || s.last < r.last)
             })
         {
             return Err(Error::Pdf("código fuera del espacio CMap"));
@@ -128,19 +138,43 @@ impl Encoding {
             1 => true,
             _ => return Err(Error::Pdf("WMode")),
         };
+        // Una longitud fija evita consultar el prefijo en el caso habitual.
+        // Dos longitudes solo son válidas si el primer byte las distingue.
+        let mut single = [false; 256];
+        for s in spaces.iter().filter(|s| s.width == 1) {
+            single[s.first as usize..=s.last as usize].fill(true);
+        }
+        let mut prefix = [0u16; 257];
+        for (i, &used) in single.iter().enumerate() {
+            prefix[i + 1] = prefix[i] + u16::from(used);
+        }
+        for s in spaces.iter().filter(|s| s.width == 2) {
+            if prefix[(s.first >> 8) as usize] != prefix[(s.last >> 8) as usize + 1] {
+                return Err(Error::Pdf("prefijo CMap ambiguo"));
+            }
+        }
+        let width = spaces[0].width;
+        let stride = spaces.iter().all(|s| s.width == width).then_some(width);
         Ok(Self {
+            single,
             stride,
             vertical,
             ranges,
         })
     }
 
-    pub(in crate::native::text) fn cid(&self, source: u16) -> Result<u16> {
-        let i = self.ranges.partition_point(|r| r.last < source);
+    pub(in crate::native::text) fn width(&self, first: u8) -> usize {
+        self.stride
+            .unwrap_or_else(|| if self.single[first as usize] { 1 } else { 2 })
+    }
+    pub(in crate::native::text) fn cid(&self, source: u16, width: usize) -> Result<u16> {
+        let i = self
+            .ranges
+            .partition_point(|r| (r.width, r.last) < (width, source));
         let r = self
             .ranges
             .get(i)
-            .filter(|r| r.first <= source)
+            .filter(|r| r.width == width && r.first <= source)
             .ok_or(Error::Unsupported("código sin CID"))?;
         Ok(r.cid + (source - r.first))
     }
@@ -150,14 +184,24 @@ impl Encoding {
 mod tests {
     use super::*;
     #[test]
+    fn mixed_widths() {
+        let m=Encoding::parse(b"2 begincodespacerange <10> <40> <8000> <FFFF> endcodespacerange 2 begincidrange <20> <32> 1 <8000> <81FF> 54 endcidrange",None).unwrap();
+        assert_eq!(m.width(0x20), 1);
+        assert_eq!(m.width(0x80), 2);
+        assert_eq!(m.cid(0x20, 1).unwrap(), 1);
+        assert_eq!(m.cid(0x8101, 2).unwrap(), 311);
+        assert!(m.cid(0x20, 2).is_err());
+        assert!(Encoding::parse(b"2 begincodespacerange <20> <40> <3000> <4000> endcodespacerange 1 begincidchar <20> 1 endcidchar",None).is_err());
+    }
+    #[test]
     fn bounded_intervals_and_modes() {
         let header = "1 begincodespacerange <10> <40> endcodespacerange ";
         let read = |s: &str| Encoding::parse(format!("{header}{s}").as_bytes(), Some(1));
         let m = read("1 begincidchar <35> 8 endcidchar 1 begincidrange <10> <33> 42 endcidrange")
             .unwrap();
-        assert_eq!(m.cid(0x33).unwrap(), 77);
-        assert!(m.cid(0x34).is_err());
-        assert_eq!(m.cid(0x35).unwrap(), 8);
+        assert_eq!(m.cid(0x33, 1).unwrap(), 77);
+        assert!(m.cid(0x34, 1).is_err());
+        assert_eq!(m.cid(0x35, 1).unwrap(), 8);
         for bad in [
             "2 begincidrange <10> <18> 0 <18> <20> 8 endcidrange",
             "1 begincidrange <10> <18> 65535 endcidrange",

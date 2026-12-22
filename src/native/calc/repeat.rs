@@ -40,7 +40,23 @@ fn compile(code: &[Op], n: usize) -> Option<(Step, usize)> {
             Number(k) if k.fract() == 0. && k.abs() < 1e6 => Some(k as i32),
             _ => None,
         };
+        // Una comparación siempre deja 0 o -1. Su complemento es la
+        // comparación inversa para operandos finitos. Otros not son enteros.
+        let op = if code.get(i + 1) == Some(&Not) {
+            match op {
+                Lt => Ge,
+                Le => Gt,
+                Gt => Le,
+                Ge => Lt,
+                Eq => Ne,
+                Ne => Eq,
+                _ => op,
+            }
+        } else {
+            op
+        };
         match op {
+            Not if i > 0 && matches!(code[i - 1], Lt | Le | Gt | Ge | Eq | Ne) => {}
             Dup => s.push(*s.last()?),
             Swap if len >= 2 => s.swap(len - 2, len - 1),
             Copy | Index => {
@@ -326,13 +342,34 @@ impl Quadratic {
             if dst == src {
                 continue;
             }
-            let Eval { op: Add, a, b } = get(src)? else {
-                return None;
-            };
-            if a >= n {
+            let Eval { op, a, b } = get(src)?;
+            if op == Sub && dst == a && counter.is_none() {
+                let Number(delta) = get(b)?.op else {
+                    return None;
+                };
+                counter = Some((dst, -delta));
+                continue;
+            }
+            if op != Add || a >= n {
                 return None;
             }
-            match get(b)? {
+            let expression = match get(b)? {
+                Eval {
+                    op: Neg, a: inner, ..
+                } => {
+                    let Eval { op: Sub, a, b } = get(inner)? else {
+                        return None;
+                    };
+                    // La traslación se comprueba al entrar en Repeated.
+                    Eval {
+                        op: Sub,
+                        a: b,
+                        b: a,
+                    }
+                }
+                other => other,
+            };
+            match expression {
                 Eval {
                     op: Sub,
                     a: l,
@@ -341,12 +378,19 @@ impl Quadratic {
                     real = Some((dst, a));
                 }
                 Eval {
-                    op: Mul,
+                    op: product @ (Mul | Add),
                     a: k,
                     b: m,
                 } if dst == v || dst == u => {
-                    let Number(factor) = get(k)?.op else {
-                        return None;
+                    let factor = match product {
+                        Add if k == m => 2.,
+                        Mul => {
+                            let Number(factor) = get(k)?.op else {
+                                return None;
+                            };
+                            factor
+                        }
+                        _ => return None,
                     };
                     let Eval {
                         op: Mul,
@@ -412,6 +456,16 @@ impl Quadratic {
     }
 }
 impl Step {
+    fn equivalent(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (&self.quadratic, &other.quadratic) {
+            // El mapa recoge todas las operaciones, incluso las del contador.
+            return a == b
+                && a.factor.to_bits() == b.factor.to_bits()
+                && a.counter.map(|(_, v)| v.to_bits()) == b.counter.map(|(_, v)| v.to_bits());
+        }
+        self == other
+    }
+
     #[inline]
     fn apply(&self, r: &mut Row, n: usize, prefix: usize) -> Result<bool> {
         if let Some(map) = &self.quadratic {
@@ -629,6 +683,7 @@ impl Palette {
 pub(in crate::native) struct Repeated {
     palette: Option<Box<Palette>>,
     initial: Vec<f64>,
+    signed: u16,
     blocks: Vec<Block>,
     end: usize,
 }
@@ -668,19 +723,42 @@ impl Repeated {
             start += len;
             ends.push(start)
         }
+        // -(b-a) y a-b pueden diferir en el signo de un cero. La suma
+        // posterior lo elimina salvo al sumar -0. Si la traslación cambia
+        // o llega ese valor, conservar la ejecución original.
+        let mut signed = 0u16;
+        let mut changed = 0u16;
+        for step in &steps {
+            if let Some(q) = &step.quadratic
+                && step.code.iter().any(|e| e.op == Neg)
+            {
+                signed |= 1 << q.tx;
+            }
+            for (dst, &src) in step.results.iter().enumerate() {
+                if dst != src {
+                    changed |= 1 << dst;
+                }
+            }
+        }
+        if signed & changed != 0 {
+            return None;
+        }
+        let same = |a: &[Step], b: &[Step]| a.iter().zip(b).all(|(x, y)| x.equivalent(y));
         let mut blocks = vec![];
         let first = 0;
         while !steps.is_empty() {
             let period = (1..=4)
                 .find(|&k| {
                     first + 2 * k <= steps.len()
-                        && steps[first..first + k] == steps[first + k..first + 2 * k]
+                        && same(&steps[first..first + k], &steps[first + k..first + 2 * k])
                 })
                 .unwrap_or(1);
             let mut times = 1;
             while first + (times + 1) * period <= steps.len()
-                && steps[first..first + period]
-                    == steps[first + times * period..first + (times + 1) * period]
+                && same(
+                    &steps[first..first + period],
+                    &steps[first + times * period..first + (times + 1) * period],
+                )
             {
                 times += 1
             }
@@ -717,6 +795,7 @@ impl Repeated {
         Some(Self {
             palette: Palette::compile(p, end, width),
             initial,
+            signed,
             blocks,
             end,
         })
@@ -726,6 +805,14 @@ impl Repeated {
         let n = args.len() + self.initial.len();
         r[..args.len()].copy_from_slice(args);
         r[args.len()..n].copy_from_slice(&self.initial);
+        if self.signed != 0
+            && r[..n]
+                .iter()
+                .enumerate()
+                .any(|(i, x)| self.signed & (1 << i) != 0 && x.to_bits() == (-0.0f64).to_bits())
+        {
+            return p.run(args, out);
+        }
         for block in &self.blocks {
             block.run(&mut r, n)?
         }
@@ -937,5 +1024,33 @@ mod tests {
             b.run(&p, &[x], &mut r).unwrap();
             assert_eq!(a, r)
         }
+    }
+
+    #[test]
+    fn equivalent_steps_preserve_finite_inputs_and_signed_zero() {
+        let mut body = String::from("{ 0 0 0 ");
+        for i in 0..151 {
+            let comparison = if i % 3 == 0 { "3 ge not" } else { "3 lt" };
+            let double = if i % 5 == 0 { "dup add" } else { "2 mul" };
+            let diff = if i % 7 == 0 { "sub neg" } else { "exch sub" };
+            let advance = if i % 2 == 0 { "-2 sub" } else { "2 add" };
+            body.push_str(&format!("2 copy dup mul exch dup mul add {comparison} {{ 2 copy mul {double} 3 1 roll dup mul exch dup mul {diff} 4 index add exch 3 index add 3 2 roll {advance} 3 1 roll }} if "));
+        }
+        body.push('}');
+        let p = Program::parse(body.as_bytes()).unwrap();
+        let repeated = Repeated::compile(&p, 2).unwrap();
+        assert_eq!(repeated.blocks.len(), 1);
+        assert_eq!(repeated.blocks[0].times, 151);
+        for x in [-2., -0.1, -0., 0., 0.3, 1.] {
+            for y in [-1.25, -0., 0., 0.0007, 0.42] {
+                let mut expected = [0.; 5];
+                let mut actual = [0.; 5];
+                p.run(&[x, y], &mut expected).unwrap();
+                repeated.run(&p, &[x, y], &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
+        }
+        let code = format!("{{ {} }}", "dup not { 1 add } if ".repeat(81));
+        assert!(Repeated::compile(&Program::parse(code.as_bytes()).unwrap(), 1).is_none());
     }
 }
