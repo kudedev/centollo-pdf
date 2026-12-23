@@ -199,6 +199,11 @@ impl Draw<'_> {
         self.path.rect(self.base, rect)?;
         self.canvas.clip(&self.path, false)?;
         self.path.clear();
+        // En MK la ausencia de BC (o un array vacío) significa borde
+        // transparente. El valor y la marca del control siguen visibles.
+        // La vista editable conserva el marco de las apariencias que
+        // genera el escritor, también al cambiar y deshacer un valor.
+        let mut border = !self.doc.0.preview;
         self.state.stroke = [0.; 3];
         self.state.fill = [0.; 3];
         if field.kind != FieldKind::Unknown
@@ -216,12 +221,23 @@ impl Draw<'_> {
                             self.path.clear();
                         } else {
                             self.state.stroke = ink;
+                            border = true;
                         }
                     }
                 }
             }
         }
         self.state.width = (w.min(h) * 0.065).min(1.5);
+        if border
+            && self.doc.0.preview
+            && let Some(bs) = widget.opt("BS")
+        {
+            let style = self.doc.resolve(bs)?;
+            if let Some(width) = style.dict()?.opt("W") {
+                self.state.width = self.doc.resolve(width)?.number()?;
+                border = self.state.width > 0.;
+            }
+        }
         match field.kind {
             FieldKind::Checkbox | FieldKind::Radio => {
                 let side = w.min(h);
@@ -243,17 +259,21 @@ impl Draw<'_> {
                         p.close()?;
                         Ok(())
                     };
-                    circle(&mut self.path, 0.45)?;
-                    self.stroke()?;
-                    self.path.clear();
+                    if border {
+                        circle(&mut self.path, 0.45)?;
+                        self.stroke()?;
+                        self.path.clear();
+                    }
                     if field.checked {
                         circle(&mut self.path, 0.25)?;
                         self.canvas.fill(&self.path, [0; 3], false)?;
                     }
                 } else {
-                    self.path.rect(m, [0.05, 0.05, 0.9, 0.9])?;
-                    self.stroke()?;
-                    self.path.clear();
+                    if border {
+                        self.path.rect(m, [0.05, 0.05, 0.9, 0.9])?;
+                        self.stroke()?;
+                        self.path.clear();
+                    }
                     if field.checked {
                         self.state.width = side * 0.1;
                         self.path.begin(m.map([0.2, 0.5]))?;
@@ -264,9 +284,11 @@ impl Draw<'_> {
                 }
             }
             FieldKind::Text | FieldKind::Combo | FieldKind::List if !field.password => {
-                self.path.rect(self.base, rect)?;
-                self.stroke()?;
-                self.path.clear();
+                if border {
+                    self.path.rect(self.base, rect)?;
+                    self.stroke()?;
+                    self.path.clear();
+                }
                 #[cfg(feature = "fonts")]
                 if let Some(value) = field.values.first() {
                     use super::super::interactive::fields::{appearance_matrix, label_rows};

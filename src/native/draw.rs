@@ -12,6 +12,8 @@ mod markup;
 pub(super) mod parallel;
 mod patterns;
 mod plate;
+#[cfg(feature = "fonts")]
+mod recovery;
 mod segments;
 #[cfg(feature = "fonts")]
 mod type3;
@@ -63,6 +65,7 @@ struct Draw<'a> {
     pure_fills: bool,
     plate: Option<Box<plate::Plate>>,
     pattern_depth: usize,
+    page_objects: Option<&'a Value>,
     bx_depth: usize,
     visibility: Vec<bool>,
     recorded: Option<Vec<patterns::Command>>,
@@ -95,6 +98,9 @@ pub(super) fn page(
 ) -> Result<()> {
     let prior = canvas.save_clip();
     let mut draw = setup(doc, matrix, canvas, cancelled, stats, memory);
+    if doc.0.preview {
+        draw.page_objects = page.resources.opt("XObject");
+    }
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
     parsers.trim(draw.canvas.workers().saturating_sub(1));
@@ -152,6 +158,7 @@ fn setup<'a>(
         pure_fills: false,
         plate: None,
         pattern_depth: 0,
+        page_objects: None,
         bx_depth: 0,
         lost: 0,
         visibility: vec![],
@@ -457,6 +464,26 @@ impl Draw<'_> {
                 }
                 let val = match cur.operand() {
                     Ok(v) => v,
+                    #[cfg(feature = "fonts")]
+                    Err(centollo_syntax::Error::Invalid("número"))
+                        if self.doc.0.preview && c == b'[' && !self.extracting() =>
+                    {
+                        let input = &bytes[pos..];
+                        match recovery::text_array(input, self.state.text.spacing, end) {
+                            Ok((array, used, repeated)) => {
+                                // Contabilizar los Tc solo con el array completo.
+                                for _ in 0..repeated {
+                                    self.step()?;
+                                }
+                                cur.pos = pos + used;
+                                array
+                            }
+                            Err(Error::Pdf(_)) if !end && input.len() < recovery::MAX_TJ => {
+                                return Ok(pos);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     Err(centollo_syntax::Error::Invalid("número"))
                         if self.doc.0.preview
                             && matches!(c, b'0'..=b'9' | b'+' | b'-' | b'.')
@@ -472,6 +499,7 @@ impl Draw<'_> {
                             .filter(|n| n.is_finite());
                         match number {
                             Some(n) => Value::Num(n),
+                            None if raw == b"." => Value::Num(0.),
                             None if !end => return Ok(pos),
                             None => return Err(Error::Pdf("número")),
                         }
@@ -496,6 +524,16 @@ impl Draw<'_> {
                 } else {
                     word
                 };
+                #[cfg(feature = "fonts")]
+                let word = if word == b"inf" && self.charproc == Some(false) && self.doc.0.preview {
+                    if !end && bytes.len() - pos < 256 {
+                        return Ok(pos);
+                    }
+                    recovery::empty_glyph(&mut cur, args, end)?;
+                    b"d1".as_slice()
+                } else {
+                    word
+                };
                 self.step()?;
                 if self.active.is_empty()
                     && let Some(l) = &mut self.recording
@@ -512,7 +550,7 @@ impl Draw<'_> {
                     if self.recorded.is_some() {
                         return Err(Error::Unsupported("mosaico vectorial"));
                     }
-                    let (dict, data) = match images::inline(&mut cur, self.doc, res) {
+                    let (dict, data) = match images::inline(&mut cur, self.doc, res, end) {
                         Ok(x) => x,
                         Err(_) if !end => return Ok(pos),
                         Err(e) => return Err(e),
@@ -787,6 +825,8 @@ impl Draw<'_> {
                     self.state.pattern = Some(pattern);
                 }
             }
+            // Una selección vacía conserva el color del espacio actual.
+            b"SC" | b"SCN" | b"sc" | b"scn" if self.doc.0.preview && a.is_empty() => {}
             b"rg" | b"g" | b"k" | b"sc" | b"scn" => {
                 if !matches!(op, b"sc" | b"scn") {
                     self.state.fill_space = if res.opt("ColorSpace").is_some() {
@@ -884,7 +924,7 @@ impl Draw<'_> {
             b"h" => self.path.close()?,
             b"re" => self.path.rect(m, nums(a)?)?,
             b"W" | b"W*" => self.clip = Some(op == b"W*"),
-            b"w" => self.state.width = only(a)?.number()?,
+            b"w" => self.line_width(only(a)?.number()?),
             b"J" => {
                 self.state.cap = only(a)?
                     .uint()?
@@ -969,7 +1009,13 @@ impl Draw<'_> {
                 self.path.clear()
             }
             b"Do" => {
-                let objects = self.doc.resolve(res.req("XObject")?)?;
+                // En algunas celdas y formularios el productor dejó la
+                // categoría XObject solo en los recursos de la página.
+                let table = res
+                    .opt("XObject")
+                    .or(self.page_objects)
+                    .ok_or(Error::Pdf("XObject"))?;
+                let objects = self.doc.resolve(table)?;
                 let id = objects
                     .dict()?
                     .get(only(a)?.name()?)
@@ -994,8 +1040,24 @@ impl Draw<'_> {
                         }
                     }
                     b"Image" => {
+                        // Sin dimensiones no hay una cuadrícula que decodificar.
+                        // Una referencia indirecta sí puede ser una dimensión.
+                        if self.doc.0.preview
+                            && ["Width", "Height"]
+                                .iter()
+                                .all(|k| !matches!(d.opt(k), Some(Value::Num(_) | Value::Ref(_))))
+                        {
+                            return Ok(());
+                        }
                         let stream = object.stream.ok_or(Error::Pdf("imagen"))?;
                         self.image(d, images::Input::Object(id, stream), res)?
+                    }
+                    b"Form"
+                        if self.doc.0.preview
+                            && object.stream.is_none()
+                            && d.opt("Length").is_none() =>
+                    {
+                        return Ok(());
                     }
                     b"Form" => {
                         if d.opt("Group").is_some()
@@ -1272,6 +1334,13 @@ impl Draw<'_> {
         }
         Ok(())
     }
+    fn line_width(&mut self, width: f64) {
+        self.state.width = if self.doc.0.preview {
+            width.abs()
+        } else {
+            width
+        };
+    }
     fn extracting(&self) -> bool {
         #[cfg(feature = "fonts")]
         {
@@ -1291,7 +1360,18 @@ impl Draw<'_> {
         }
         // Las mallas se reutilizan con distintos recortes. Las funciones y
         // los degradados solo necesitan las muestras del recorte actual.
-        let bounds = if matches!(dict.req("ShadingType")?.uint()?, 1..=3) {
+        let kind = dict.req("ShadingType")?.uint()?;
+        // Una malla sin bits para coordenadas ni componentes no puede
+        // describir ningún vértice. No intentar leer el flujo sin avanzar.
+        if self.doc.0.preview
+            && !pattern
+            && matches!(kind, 4..=7)
+            && dict.opt("BitsPerCoordinate") == Some(&Value::Num(0.))
+            && dict.opt("BitsPerComponent") == Some(&Value::Num(0.))
+        {
+            return Ok(());
+        }
+        let bounds = if matches!(kind, 1..=3) {
             let Some(bounds) = self.canvas.clip_bounds() else {
                 return Ok(());
             };

@@ -247,9 +247,15 @@ Los identificadores corresponden a la revisión que los emitió. La vista interp
 
 Usa `Document::open_for_rendering(ruta, opciones)` o `Document::from_bytes_for_rendering(bytes, opciones)` si quieres mostrar la página aunque el PDF contenga errores. La vista es de solo lectura incluso cuando el archivo es válido. Para editarlo, abre el original con `Document::open_with`.
 
-El motor prueba primero la apertura normal. Si falla el índice, puede reconstruir en memoria una única revisión con tabla clásica, sin cifrado, de hasta 16 MiB y con números de objeto inferiores a 100 000. Si solo falla la longitud de un flujo, el recorrido de recuperación se hace bajo demanda y se reutiliza. Se conservan los límites de recursos y los bytes del archivo.
+Para archivos de hasta 16 MiB, el lector puede corregir la numeración de una tabla de origen si cada fila coincide con la cabecera y la generación de su objeto. En un índice híbrido, el tamaño del tráiler principal puede delimitar un suplemento que solo declara su número de filas. Las entradas de las revisiones posteriores conservan la prioridad.
 
-Esta vista puede sustituir una fuente dañada, usar la apariencia ya dibujada de un formulario u omitir una anotación sin posición. El resultado sirve para previsualizar. La fidelidad del texto y de la imagen puede variar respecto del original.
+Si el índice sigue sin poder leerse, la reconstrucción en memoria se limita a una sola revisión con tabla clásica, sin cifrado, de hasta 16 MiB y con números de objeto inferiores a 100 000. El recorrido para recuperar longitudes de flujos o el cierre del último diccionario se hace bajo demanda y se reutiliza. Se conservan los límites de recursos y los bytes del archivo.
+
+Esta vista puede sustituir una fuente dañada, usar la apariencia existente de un formulario u omitir una anotación sin posición, una imagen sin dimensiones o una malla sin bits para sus vértices. Si `MediaBox` tiene área cero, se usa un `CropBox` válido o, en su defecto, papel Carta de 612 × 792 puntos. Un recorte vacío o completamente fuera del papel se ignora al mostrar la página. La ausencia de `MediaBox` sigue siendo un error.
+
+En contenido Flate de menos de 4 MiB y en tablas de referencias pequeñas, la vista admite la falta del cierre de zlib cuando el decodificador confirma un bloque vacío de sincronización al final del flujo. Una secuencia parecida dentro de datos truncados no basta. Estas recuperaciones pueden producir una vista parcial. Para decidir si un documento se puede editar, utiliza la apertura normal.
+
+Al mostrar campos sin apariencia propia, la vista de lectura solo pinta el borde si el control declara un color de borde en `MK/BC`. El valor o la marca de la casilla siguen visibles. La vista editable conserva el marco que genera el escritor para mantener la misma apariencia al modificar, deshacer y guardar.
 
 ## Abrir una instantánea y corregir un desplazamiento
 

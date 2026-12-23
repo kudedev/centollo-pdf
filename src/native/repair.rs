@@ -20,7 +20,7 @@ impl Document {
     }
 
     fn view(bytes: Arc<Bytes>, options: Options) -> Result<Self> {
-        let mut doc = match Self::load(bytes.clone(), options.clone()) {
+        let mut doc = match Self::open_source(bytes.clone(), options.clone(), None, "", true) {
             Ok(doc) => doc,
             Err(error @ Error::Pdf(_)) => {
                 let index = Index::recover_classic(&bytes, filters::decode, options.objects)

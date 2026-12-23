@@ -113,7 +113,7 @@ impl Document {
                 left = left.checked_sub(1).ok_or(Error::Limit("operaciones"))?;
                 match cursor.word()? {
                     b"BI" => {
-                        super::super::images::inline(&mut cursor, self, &page.resources)?;
+                        super::super::images::inline(&mut cursor, self, &page.resources, true)?;
                     }
                     b"BDC" => {
                         if let [Value::Name(tag), Value::Name(key)] = operands.as_slice()

@@ -97,6 +97,31 @@ fn compressed_object_in_hybrid_or_stream_table() {
                 b"Catalog"
             );
         }
+        // Un suplemento de una fila puede declarar 1 como Size en vez
+        // del tamaño del documento. Solo el tráiler clásico lo delimita.
+        let pos = data.windows(7).position(|w| w == b"/Size 4").unwrap() + 6;
+        data[pos] = b'0' + count as u8;
+        assert!(Index::open(&data, decode, 32).is_err());
+        let preview = |bytes: &[u8]| {
+            Index::open_for_rendering(
+                bytes,
+                decode,
+                32,
+                |d, s, limit, _| decode(d, s, limit),
+                &|_, _, _, _| false,
+                "",
+            )
+        };
+        if hybrid {
+            let index = preview(&data).unwrap();
+            assert_eq!(index.packed_blocks(), vec![2]);
+            assert!(index.get(&data, index.root).is_ok());
+            let first = data.windows(9).position(|w| w == b"/Index [1").unwrap() + 8;
+            data[first] = b'4';
+            assert!(preview(&data).is_err());
+        } else {
+            assert!(preview(&data).is_err());
+        }
     }
 }
 

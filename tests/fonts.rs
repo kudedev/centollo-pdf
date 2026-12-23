@@ -309,3 +309,34 @@ fn type_3_text_can_be_invisible_and_lack_glyphs_or_widths() {
     let page = type3(expert, "BT /F 16 Tf <88> Tj ET", [red, glyph]);
     assert_eq!(at(&page, 12, 12), GREEN);
 }
+
+#[test]
+fn first_symbolic_glyph_needs_matching_width_and_visible_unicode() {
+    let font = truetype(&[(3, 0, &[(0xf020, 0), (0xf021, 1)])], ["a", "b"]);
+    let page = |width: usize, code: &str| {
+        pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream("", b"BT /F 16 Tf <20> Tj ET"),
+        format!("<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Box /FirstChar 32 /LastChar 33 /Widths [{width} 1000] /FontDescriptor 6 0 R /ToUnicode 8 0 R >>").into_bytes(),
+        b"<< /Type /FontDescriptor /FontName /ABCDEF+Box /Flags 4 /FontFile2 7 0 R >>".to_vec(),
+        stream("", &font),
+        stream("", format!("1 beginbfchar <20> <{code}> endbfchar").as_bytes()),
+    ])
+    };
+    let draw = |doc: Document| shape(&doc.renderer().render(1, 16).unwrap());
+    assert_eq!(
+        draw(Document::from_bytes(page(1000, "00E4")).unwrap()),
+        Shape::Blank
+    );
+    for (width, code, expected) in [
+        (1000, "00E4", Shape::Missing),
+        (800, "00E4", Shape::Blank),
+        (1000, "0020", Shape::Blank),
+    ] {
+        let doc =
+            Document::from_bytes_for_rendering(page(width, code), Default::default()).unwrap();
+        assert_eq!(draw(doc), expected);
+    }
+}

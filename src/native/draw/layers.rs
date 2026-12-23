@@ -255,7 +255,7 @@ impl Draw<'_> {
                 b"AIS" => self.state.composite.alpha_is_shape = v == Value::Bool(true),
                 b"CA" => self.state.stroke_opacity = v.number()?.clamp(0., 1.) as f32,
                 b"ca" => self.state.composite.opacity = v.number()?.clamp(0., 1.) as f32,
-                b"LW" => self.state.width = v.number()?,
+                b"LW" => self.line_width(v.number()?),
                 b"ML" => self.state.miter = v.number()?,
                 b"LC" => self.state.cap = v.uint()?.try_into().map_err(|_| Error::Pdf("LC"))?,
                 b"LJ" => self.state.join = v.uint()?.try_into().map_err(|_| Error::Pdf("LJ"))?,
@@ -645,6 +645,7 @@ impl Draw<'_> {
         child.state = state.clone();
         child.plate = self.plate.as_ref().map(|p| p.child());
         child.pattern_depth = self.pattern_depth;
+        child.page_objects = self.page_objects;
         std::mem::swap(&mut self.active, &mut child.active);
         std::mem::swap(&mut self.layers, &mut child.layers);
         #[cfg(feature = "fonts")]
@@ -699,6 +700,13 @@ impl State {
         }
         self.pattern = None;
         self.stroke_pattern = None;
+        self.width = 1.;
+        self.dash.clear();
+        self.phase = 0.;
+        self.cap = 0;
+        self.join = 0;
+        self.miter = 10.;
+        self.stroke_opacity = 1.;
     }
 }
 /// Producto de dos máscaras del mismo tamaño.
@@ -932,8 +940,10 @@ fn stacked(
     [columns, rows]: [i64; 2],
 ) -> Option<[u8; 4]> {
     let mut found: Option<[u8; 4]> = None;
-    for j in 0..rows {
-        for i in 0..columns {
+    // Desplazar el punto de muestreo equivale a desplazar la celda
+    // en sentido inverso. Conservar el orden de pintado directo.
+    for i in (0..columns).rev() {
+        for j in (0..rows).rev() {
             let p = local.map([x + i as f64 * dx, y + j as f64 * dy]);
             let Some(color) = layer.at(p).filter(|c| c[3] != 0) else {
                 continue;

@@ -109,7 +109,7 @@ fn inline_image(
     doc: &Document,
     resources: &Dict,
 ) -> Result<Option<ImageInfo>> {
-    let (d, raw) = super::super::super::images::inline(cur, doc, resources)?;
+    let (d, raw) = super::super::super::images::inline(cur, doc, resources, false)?;
     if let Some(filter) = d.opt("Filter") {
         let key = match filter {
             Value::Array(a) => a.first().ok_or(Error::Pdf("filtro en línea"))?.name()?,

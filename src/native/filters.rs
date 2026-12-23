@@ -45,6 +45,26 @@ pub fn flate_only(d: &Dict) -> bool {
             _ => false,
         }
 }
+// Algunos generadores terminan con Z_SYNC_FLUSH. En vista previa se permite
+// ese cierre solo si zlib confirma el bloque vacío completo. La tabla de
+// referencias sigue comprobando además el tamaño exacto de todas las filas.
+#[cfg(feature = "flate")]
+fn sync_end(d: &Dict, src: &[u8]) -> bool {
+    src.ends_with(&[0, 0, 255, 255]) && d.opt("F").is_none() && flate_only(d)
+}
+
+pub(super) fn preview_xref(d: &Dict, src: &[u8], limit: usize, expected: usize) -> Result<Vec<u8>> {
+    #[cfg(feature = "flate")]
+    if sync_end(d, src) {
+        let mut out = Vec::new();
+        let max = limit.min(expected);
+        inflate_stream(src, max, true, |part| extend(&mut out, part, max))?;
+        return Ok(out);
+    }
+    let _ = expected;
+    decode(d, src, limit)
+}
+
 pub fn visit(
     d: &Dict,
     source: &[u8],
@@ -212,13 +232,28 @@ pub(super) fn inflate(_: &[u8], _: usize, _: impl FnMut(&[u8]) -> Result<()>) ->
 #[cfg(feature = "flate")]
 pub(super) fn inflate(
     src: &[u8],
+    limit: usize,
+    emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    inflate_stream(src, limit, false, emit)
+}
+
+#[cfg(feature = "flate")]
+fn inflate_stream(
+    src: &[u8],
     mut limit: usize,
+    sync: bool,
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
     let mut block = vec![0; 65536];
     loop {
-        let (n, end) = decoder.read(src, &mut block).ok_or(Invalid("Flate"))?;
+        let (n, end) = if sync {
+            decoder.read_to_sync(src, &mut block)
+        } else {
+            decoder.read(src, &mut block)
+        }
+        .ok_or(Invalid("Flate"))?;
         limit = limit.checked_sub(n).ok_or(Limit("bytes decodificados"))?;
         if n > 0 {
             emit(&block[..n])?
@@ -710,6 +745,10 @@ pub(super) fn content(
         return visit(d, &clear, limit, |p| emit(Piece::Slice(p), false));
     }
     let source = &doc.0.bytes[range.clone()];
+    #[cfg(feature = "flate")]
+    if doc.0.preview && source.len() < 4 << 20 && sync_end(d, source) {
+        return inflate_stream(source, limit, true, |p| emit(Piece::Slice(p), false));
+    }
     if workers == 0 {
         #[cfg(feature = "flate")]
         if source.len() >= 4 << 20 && flate_only(d) && d.opt("F").is_none() {

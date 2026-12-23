@@ -8,17 +8,50 @@ const MAX_BYTES: usize = 16 << 20;
 const MAX_ENTRIES: usize = 100_000;
 const INVALID: Error = Invalid("estructura no recuperable");
 
-type Lengths = BTreeMap<usize, usize>;
+enum Repair {
+    Stream(usize),
+    FinalDictionary,
+}
+type Repairs = BTreeMap<usize, Repair>;
 
 pub(super) struct Recovery {
     limit: usize,
-    lengths: OnceLock<Result<Lengths>>,
+    repairs: OnceLock<Result<Repairs>>,
 }
 
 struct Layout {
     root: Id,
     entries: Vec<Slot>,
-    lengths: Lengths,
+    repairs: Repairs,
+}
+
+// Tabla de origen con numeración desde 1 que incluye también la fila libre
+// del objeto 0. Cada fila debe confirmar el número y la generación esperados.
+pub(super) fn align_rows(data: &[u8], trailer: &Dict, entries: &mut [(usize, Entry)]) {
+    if !matches!(entries.first(), Some((1, Entry::Free)))
+        || !(3..=MAX_ENTRIES).contains(&entries.len())
+        || trailer.opt("Size").and_then(|v| v.uint().ok()) != Some(entries.len())
+        || ["Prev", "XRefStm", "Encrypt"]
+            .iter()
+            .any(|k| trailer.opt(k).is_some())
+    {
+        return;
+    }
+    for (i, &(number, entry)) in entries.iter().enumerate().skip(1) {
+        let Entry::Plain(offset, generation) = entry else {
+            return;
+        };
+        let Some(slice) = data.get(offset..) else {
+            return;
+        };
+        let mut cur = Cursor::new(&slice[..slice.len().min(64)]);
+        if number != i + 1 || header(&mut cur).ok() != Some(Id(i as u32, generation)) {
+            return;
+        }
+    }
+    for (number, _) in entries {
+        *number -= 1;
+    }
 }
 
 impl Index {
@@ -42,7 +75,7 @@ impl Index {
         Cursor::new(digits).uint()
     }
 
-    /// Habilita exclusivamente la lectura de flujos con longitud dañada.
+    /// Habilita la recuperación de longitudes y del último diccionario.
     /// No hay coste de recorrido del fichero hasta el primer error.
     pub fn allow_stream_recovery(&mut self, size: usize, limit: usize) {
         if size > MAX_BYTES || !self.single_classic || self.access().is_some() {
@@ -50,7 +83,7 @@ impl Index {
         }
         self.recovery = Some(Box::new(Recovery {
             limit,
-            lengths: OnceLock::new(),
+            repairs: OnceLock::new(),
         }));
         #[cfg(feature = "write")]
         {
@@ -63,7 +96,7 @@ impl Index {
         let Layout {
             root,
             entries,
-            lengths,
+            repairs,
         } = scan(bytes, limit)?;
         Ok(Self {
             root,
@@ -74,7 +107,7 @@ impl Index {
             cache: Mutex::default(),
             recovery: Some(Box::new(Recovery {
                 limit,
-                lengths: OnceLock::from(Ok(lengths)),
+                repairs: OnceLock::from(Ok(repairs)),
             })),
             #[cfg(feature = "write")]
             revision: Revision {
@@ -87,7 +120,7 @@ impl Index {
         })
     }
 
-    pub(super) fn retry_stream(&self, bytes: &[u8], id: Id, error: Error) -> Result<Object> {
+    pub(super) fn retry_object(&self, bytes: &[u8], id: Id, error: Error) -> Result<Object> {
         let repair = self.recovery.as_ref().ok_or(error)?;
         let Some(Entry::Plain(offset, generation)) =
             self.entries.get(id.0 as usize).map(|s| s.entry())
@@ -97,14 +130,14 @@ impl Index {
         if generation != id.1 {
             return Err(error);
         }
-        let lengths = repair.lengths.get_or_init(|| {
+        let repairs = repair.repairs.get_or_init(|| {
             let layout = scan(bytes, repair.limit)?;
             if layout.root != self.root {
                 return Err(INVALID);
             }
-            Ok(layout.lengths)
+            Ok(layout.repairs)
         });
-        let Some(&len) = lengths.as_ref().ok().and_then(|l| l.get(&offset)) else {
+        let Some(repair) = repairs.as_ref().ok().and_then(|l| l.get(&offset)) else {
             return Err(error);
         };
         let mut cur = at(bytes, offset)?;
@@ -114,6 +147,13 @@ impl Index {
         let mut value = cur.value()?;
         let Value::Dict(ref mut dict) = value else {
             return Err(error);
+        };
+        let &Repair::Stream(len) = repair else {
+            return Ok(Object {
+                value,
+                stream: None,
+                source: Some(offset..cur.pos),
+            });
         };
         dict.insert(b"Length".to_vec(), Value::Num(len as f64));
         cur.expect(b"stream")?;
@@ -150,13 +190,24 @@ fn stream_length(cur: &mut Cursor<'_>) -> Result<usize> {
     Ok(len)
 }
 
+// Falta la palabra xref. Solo admitir filas que comienzan con la entrada
+// libre reservada para el objeto 0. La tabla completa se valida después.
+fn starts_rows(mut cur: Cursor<'_>) -> bool {
+    cur.rest().starts_with(b"0")
+        && cur.uint() == Ok(0)
+        && cur.uint().is_ok_and(|n| n > 0)
+        && cur.uint() == Ok(0)
+        && cur.uint() == Ok(65535)
+        && cur.expect(b"f").is_ok()
+}
+
 fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
     if bytes.len() > MAX_BYTES {
         return Err(INVALID);
     }
     let limit = limit.min(MAX_ENTRIES);
     let mut entries = Vec::<Slot>::new();
-    let mut lengths = Lengths::new();
+    let mut repairs = Repairs::new();
     let mut cur = Cursor::new(bytes);
     cur.pos = bytes[..bytes.len().min(1024)]
         .windows(5)
@@ -164,7 +215,8 @@ fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
         .ok_or(INVALID)?;
     loop {
         cur.skip();
-        if cur.rest().starts_with(b"xref") || cur.rest().starts_with(b"trailer") {
+        if cur.rest().starts_with(b"xref") || cur.rest().starts_with(b"trailer") || starts_rows(cur)
+        {
             break;
         }
         let offset = cur.pos;
@@ -184,6 +236,14 @@ fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
         entries[i] = Slot::new(Entry::Plain(offset, generation))?;
         let value = cur.value()?;
         cur.skip();
+        // El último diccionario puede terminar justo en la tabla. No se
+        // confunde con un flujo, cuyo cierre siempre se comprueba aparte.
+        if cur.rest().starts_with(b"xref")
+            && matches!(&value, Value::Dict(d) if d.opt("Length").is_none())
+        {
+            repairs.insert(offset, Repair::FinalDictionary);
+            break;
+        }
         if cur.rest().starts_with(b"stream") {
             let d = value.dict()?;
             if matches!(
@@ -198,13 +258,15 @@ fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
             if !declared.is_some_and(|len| stream(&mut cur, len).is_ok()) {
                 cur = start;
                 let len = stream_length(&mut cur)?;
-                lengths.insert(offset, len);
+                repairs.insert(offset, Repair::Stream(len));
             }
         }
         cur.expect(b"endobj")?;
     }
-    if cur.rest().starts_with(b"xref") {
-        cur.expect(b"xref")?;
+    if !cur.rest().starts_with(b"trailer") {
+        if !starts_rows(cur) {
+            cur.expect(b"xref")?;
+        }
         let mut rows = 0usize;
         loop {
             cur.skip();
@@ -261,6 +323,6 @@ fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
     Ok(Layout {
         root,
         entries,
-        lengths,
+        repairs,
     })
 }

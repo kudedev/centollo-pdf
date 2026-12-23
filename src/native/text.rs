@@ -72,6 +72,7 @@ struct Font {
     embedded: bool,
     /// Fuente simple con un archivo TrueType.
     sfnt: bool,
+    symbolic_subset: bool,
     /// Anchura de los códigos que no están en Widths.
     missing: Option<f64>,
     #[cfg(feature = "arabic")]
@@ -145,12 +146,28 @@ impl Font {
                     return Err(Error::Pdf("descendiente CID"));
                 };
                 child = doc.resolve(v)?;
-                let child = child.dict()?;
-                #[cfg(feature = "cjk")]
+                if doc.0.preview
+                    && matches!(child, Value::Null)
+                    && !mapping.is_empty()
+                    && encoding.name().ok() == Some(b"Identity-H")
                 {
-                    collection = cjk::Collection::find(doc, child);
+                    // Se perdió el descendiente. ToUnicode conserva los códigos
+                    // de dos bytes para la sustituta, sin métricas específicas.
+                    (
+                        d,
+                        Some(cmap::Cid {
+                            fallback: 1.,
+                            ..Default::default()
+                        }),
+                    )
+                } else {
+                    let child = child.dict()?;
+                    #[cfg(feature = "cjk")]
+                    {
+                        collection = cjk::Collection::find(doc, child);
+                    }
+                    (child, Some(cmap::Cid::load(doc, child, vertical)?))
                 }
-                (child, Some(cmap::Cid::load(doc, child, vertical)?))
             }
             b"Type1" | b"TrueType" | b"MMType1" => (d, None),
             _ => return Err(Error::Unsupported("tipo de fuente")),
@@ -266,6 +283,12 @@ impl Font {
             scaler: ScalerFont::force_unhinted(face, Some(1.)),
             embedded,
             sfnt,
+            symbolic_subset: doc.0.preview
+                && sfnt
+                && d.opt("Encoding").is_none()
+                && descriptor
+                    .and_then(|fd| fd.opt("Flags")?.uint().ok())
+                    .is_some_and(|flags| flags & 4 != 0),
             missing,
             #[cfg(feature = "arabic")]
             arabic,
@@ -470,7 +493,12 @@ impl Font {
         // deja libre y, como un espacio ausente, solo ocupa su anchura.
         let hidden = id == GlyphId::NOTDEF
             && self.cid.is_none()
-            && (self.sfnt || ch.is_whitespace() || ch == '\u{ad}');
+            && (self.sfnt || ch.is_whitespace() || ch == '\u{ad}')
+            // Algunas fuentes simbólicas empiezan el subconjunto en GID 0.
+            // Exigir carácter explícito y coincidencia de la anchura.
+            && !(self.symbolic_subset && !self.widths.is_empty() && usize::from(code) == self.first
+                && self.mapping.get(&u32::from(code)).is_some_and(|s| !s.trim().is_empty())
+                && (advance - f64::from(scaler.linear_glyph_metrics().h_advance(id))).abs() <= 0.0005);
         if hidden {
         } else if let Some(shape) = scaler.outline(id) {
             shape

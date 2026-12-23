@@ -280,13 +280,29 @@ impl Document {
         allocation: Option<budget::Reservation>,
         password: &str,
     ) -> Result<Self> {
+        Self::open_source(bytes, options, allocation, password, false)
+    }
+
+    fn open_source(
+        bytes: Arc<Bytes>,
+        options: Options,
+        allocation: Option<budget::Reservation>,
+        password: &str,
+        preview: bool,
+    ) -> Result<Self> {
         let _stage = stage(Stage::Index);
         let read_index = |bytes: &Bytes| {
-            Index::open_authenticated(
+            let recover = preview && bytes.len() <= 16 << 20;
+            let open = if recover {
+                Index::open_for_rendering
+            } else {
+                Index::open_authenticated
+            };
+            open(
                 bytes,
                 filters::decode,
                 options.objects,
-                |d, src, limit, _expected| {
+                |d: &centollo_syntax::Dict, src: &[u8], limit, _expected| {
                     #[cfg(feature = "flate")]
                     if _expected >= 16 << 20
                         && _expected <= options.surface_bytes / 2
@@ -316,7 +332,11 @@ impl Document {
                             return Ok(out);
                         }
                     }
-                    filters::decode(d, src, limit)
+                    if recover {
+                        filters::preview_xref(d, src, limit, _expected)
+                    } else {
+                        filters::decode(d, src, limit)
+                    }
                 },
                 &|_dict, _range, _size, _emit| {
                     #[cfg(feature = "flate")]

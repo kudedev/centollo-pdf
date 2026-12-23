@@ -283,7 +283,13 @@ pub(super) fn draw(
                 stats,
                 cache,
             )?;
-            if soft.is_none() {
+            // Algunos generadores guardan un canal gris en Mask en lugar
+            // de SMask. Solo una máscara de esténcil invierte la cobertura.
+            let gray = doc.0.preview
+                && dict.opt("ImageMask").is_none()
+                && dict.opt("ColorSpace").and_then(|v| v.name().ok()) == Some(b"DeviceGray")
+                && dict.opt("BitsPerComponent") == Some(&Value::Num(1.));
+            if soft.is_none() && !gray {
                 for p in &mut alpha.data {
                     p[0] = 255 - p[0]
                 }
@@ -897,6 +903,7 @@ pub(super) fn inline<'a>(
     cur: &mut centollo_syntax::Cursor<'a>,
     doc: &Document,
     resources: &Dict,
+    end: bool,
 ) -> Result<(Dict, &'a [u8])> {
     use centollo_syntax::space;
     let mut d = Dict::new();
@@ -960,6 +967,20 @@ pub(super) fn inline<'a>(
             .and_then(|v| v.checked_mul(bits))
             .and_then(|v| v.div_ceil(8).checked_mul(h))
             .ok_or(Error::TooLarge)?
+    // Solo al final del contenido. Una frontera del descompresor podría
+    // coincidir con una secuencia EI dentro del propio mapa de bits.
+    } else if end
+        && doc.0.preview
+        && matches!(
+            d.opt("Filter").and_then(|v| v.name().ok()),
+            Some(b"CCF" | b"CCITTFaxDecode")
+        )
+        && d.opt("ImageMask") == Some(&Value::Bool(true))
+        && let Some(data) = bytes.trim_ascii_end().strip_suffix(b"EI")
+        && data.last().is_some_and(|&b| !space(b))
+        && !data.windows(2).any(|p| p == b"EI")
+    {
+        data.len()
     } else {
         let i = bytes
             .windows(3)

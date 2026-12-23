@@ -8,7 +8,7 @@ use support::{pdf, stream};
 const PAPER: [u8; 3] = [200, 220, 240];
 const RED: [u8; 3] = [255, 0, 0];
 
-fn document(annotations: &[&str]) -> Document {
+fn source(annotations: &[&str]) -> Vec<u8> {
     let refs: Vec<_> = (0..annotations.len())
         .map(|i| format!("{} 0 R", i + 5))
         .collect();
@@ -27,7 +27,10 @@ fn document(annotations: &[&str]) -> Document {
             .iter()
             .map(|a| format!("<< {a} >>").into_bytes()),
     );
-    Document::from_bytes(pdf(&objects)).unwrap()
+    pdf(&objects)
+}
+fn document(annotations: &[&str]) -> Document {
+    Document::from_bytes(source(annotations)).unwrap()
 }
 fn draw(annotation: &str) -> RgbImage {
     document(&[annotation])
@@ -294,4 +297,36 @@ fn free_text_wraps_inside_the_box_and_is_never_read_as_operators() {
     };
     assert_eq!([gaps(""), gaps("/Cap true /CP /Top")], [0; 2]);
     assert!((4..12).contains(&gaps("/Cap true")));
+}
+
+#[test]
+fn widget_without_border_color_keeps_the_underlying_paper() {
+    let render = |data: &str| {
+        let bytes = source(&[&format!(
+            "/Subtype /Widget /T (Campo) /Rect [20 20 80 80] {data}"
+        )]);
+        Document::from_bytes_for_rendering(bytes, Default::default())
+            .unwrap()
+            .renderer()
+            .render(1, 100)
+            .unwrap()
+    };
+    for field in [
+        "/FT /Tx",
+        "/FT /Tx /MK << /BC [] >>",
+        "/FT /Btn /V /Off",
+        "/FT /Tx /MK << /BC [1 0 0] >> /BS << /W 0 >>",
+    ] {
+        assert!(
+            render(field)
+                .enumerate_pixels()
+                .all(|(_, _, p)| p.0 == PAPER),
+            "{field}"
+        );
+    }
+    let framed = render("/FT /Tx /MK << /BC [1 0 0] >> /BS << /W 4 >>");
+    assert_eq!(framed[(20, 50)].0, RED);
+    let checked = render("/FT /Btn /V /Yes /AS /Yes");
+    assert!(checked.enumerate_pixels().any(|(_, _, p)| p.0 == [0; 3]));
+    assert_eq!(checked[(23, 50)].0, PAPER);
 }

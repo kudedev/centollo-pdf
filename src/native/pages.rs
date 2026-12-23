@@ -319,19 +319,28 @@ impl Tree {
         };
         let d = value.dict()?;
         boxes(doc, d, &mut state)?;
-        let [mut x, mut y, mut a, mut b] = state.media.ok_or(Invalid("MediaBox"))?;
+        let mut media = state.media.ok_or(Invalid("MediaBox"))?;
+        let usable = |&[x, y, a, b]: &[f64; 4]| x < a && y < b;
+        if doc.0.preview && !usable(&media) {
+            // Si el productor dejó el papel a cero, conservar el recorte
+            // utilizable. Sin otra pista usar Carta (en puntos PDF).
+            media = state.crop.filter(usable).unwrap_or([0., 0., 612., 792.]);
+            state.media = Some(media);
+        }
+        let [x, y, a, b] = media;
+        let mut bounds = media;
         if let Some([l, t, r, h]) = state.crop {
-            x = x.max(l);
-            y = y.max(t);
-            a = a.min(r);
-            b = b.min(h)
+            let intersection = [x.max(l), y.max(t), a.min(r), b.min(h)];
+            if !doc.0.preview || usable(&intersection) {
+                bounds = intersection;
+            }
         }
         let scale = d
             .opt("UserUnit")
             .map(|v| doc.resolve(v)?.number().map_err(Error::from))
             .transpose()?
             .unwrap_or(1.);
-        let (matrix, size) = geometry([x, y, a, b], state.rotate, scale)?;
+        let (matrix, size) = geometry(bounds, state.rotate, scale)?;
         Ok(Layout {
             id,
             value,
@@ -339,7 +348,7 @@ impl Tree {
             matrix,
             size,
             #[cfg(feature = "write")]
-            crop: [x, y, a, b],
+            crop: bounds,
             #[cfg(feature = "write")]
             unit: scale,
         })

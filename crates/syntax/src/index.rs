@@ -284,6 +284,31 @@ impl Index {
         read: &StreamTable<'_>,
         _password: &str,
     ) -> Result<Self> {
+        Self::read_index(data, decode, limit, xref, read, _password, false)
+    }
+
+    /// La apertura de solo lectura puede reconocer errores de numeración
+    /// comprobables con las cabeceras reales de los objetos.
+    pub fn open_for_rendering(
+        data: &[u8],
+        decode: Decode,
+        limit: usize,
+        xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+        read: &StreamTable<'_>,
+        password: &str,
+    ) -> Result<Self> {
+        Self::read_index(data, decode, limit, xref, read, password, true)
+    }
+
+    fn read_index(
+        data: &[u8],
+        decode: Decode,
+        limit: usize,
+        xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+        read: &StreamTable<'_>,
+        _password: &str,
+        preview: bool,
+    ) -> Result<Self> {
         if !data
             .get(..data.len().min(1024))
             .unwrap_or_default()
@@ -310,7 +335,7 @@ impl Index {
                 startxref,
                 // El índice puede ser legible aun cuando se haya perdido
                 // el cierre. En ese caso no se puede ampliar esta revisión.
-                repaired: !tail[last + 9..].windows(5).any(|s| s == b"%%EOF"),
+                repaired: preview || !tail[last + 9..].windows(5).any(|s| s == b"%%EOF"),
                 ..Default::default()
             },
             decode,
@@ -362,11 +387,21 @@ impl Index {
                     }
                 }
                 let trailer = cur.value()?;
+                // Solo el tramo de origen coincide con todos sus objetos.
+                // put preserva las bajas y reemplazos de tramos más nuevos.
+                if preview {
+                    recovery::align_rows(data, trailer.dict()?, &mut entries);
+                }
                 empty_table = entries.is_empty() && trailer.dict()?.opt("XRefStm").is_none();
                 if let Some(hybrid) = trailer.dict()?.opt("XRefStm") {
                     me.single_classic = false;
                     let mut extra = at(data, hybrid.uint()?)?;
-                    me.xref_stream(&mut extra, limit, &xref, read)?;
+                    let size = if preview {
+                        trailer.dict()?.opt("Size").and_then(|v| v.uint().ok())
+                    } else {
+                        None
+                    };
+                    me.xref_stream(&mut extra, limit, &xref, read, size)?;
                 }
                 for (i, e) in entries {
                     me.put(i, e, limit)?
@@ -378,7 +413,7 @@ impl Index {
                 if visited.len() == 1 {
                     me.revision.stream = true;
                 }
-                me.xref_stream(&mut cur, limit, &xref, read)?
+                me.xref_stream(&mut cur, limit, &xref, read, None)?
             };
             let t = trailer.dict()?;
             #[cfg(feature = "write")]
@@ -530,6 +565,7 @@ impl Index {
         limit: usize,
         decode: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
         read: &StreamTable<'_>,
+        hybrid_size: Option<usize>,
     ) -> Result<Value> {
         header(cur)?;
         let obj = cur.value()?;
@@ -562,14 +598,26 @@ impl Index {
         if !remainder.is_empty() {
             return Err(Invalid("Index"));
         }
+        let count = pairs
+            .iter()
+            .try_fold(0usize, |sum, &[_, count]| sum.checked_add(count))
+            .ok_or(Limit("longitud de tabla"))?;
+        // En algunas tablas híbridas Size es el número de filas del
+        // suplemento. El tráiler principal delimita los números de objeto.
+        let size = match hybrid_size {
+            Some(full)
+                if full <= limit && full > size && count == size && d.opt("Index").is_some() =>
+            {
+                full
+            }
+            _ => size,
+        };
         cur.expect(b"stream")?;
         let range = stream(cur, d.req("Length")?.uint()?)?;
         let maximum = limit.saturating_mul(24).min(128 << 20);
         let stride = widths.iter().sum::<usize>();
-        let expected = pairs
-            .iter()
-            .try_fold(0usize, |sum, &[_, count]| sum.checked_add(count))
-            .and_then(|n| n.checked_mul(stride))
+        let expected = count
+            .checked_mul(stride)
             .filter(|&n| n <= maximum)
             .ok_or(Limit("longitud de tabla"))?;
         if self.entries.is_empty()
@@ -652,7 +700,7 @@ impl Index {
     pub fn get(&self, bytes: &[u8], id: Id) -> Result<Object> {
         match self.lookup(bytes, id, 0) {
             Err(error @ (Invalid(_) | Incomplete)) if self.recovery.is_some() => {
-                self.retry_stream(bytes, id, error)
+                self.retry_object(bytes, id, error)
             }
             result => result,
         }

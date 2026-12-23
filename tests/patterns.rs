@@ -212,3 +212,41 @@ fn indirect_stitching_arrays_skip_empty_segments_including_the_endpoint() {
         assert_eq!(at(&image, x, 8), GREEN);
     }
 }
+
+#[test]
+fn overlapping_cells_keep_the_same_order_at_both_rendering_scales() {
+    // La esquina roja de la copia siguiente tapa la azul de la anterior.
+    for scale in [1, 200] {
+        let tile = cell(
+            &format!(
+                "/PaintType 1 /BBox [0 0 16 16] /XStep 8 /YStep 8 /Matrix [{scale} 0 0 {scale} 0 0]"
+            ),
+            "1 0 0 rg 0 0 8 8 re f 0 0 1 rg 8 8 8 8 re f",
+        );
+        let image = render(
+            "/Pattern << /T 5 0 R >>",
+            "/Pattern cs /T scn 0 0 16 16 re f",
+            &[tile],
+        );
+        assert_eq!(at(&image, 2, 2), RED);
+        assert_eq!(at(&image, 11, 11), RED);
+    }
+}
+
+#[test]
+fn a_tile_starts_with_default_stroke_parameters() {
+    let paint = |style: &str| {
+        let tile = cell(
+            "/PaintType 1 /BBox [0 0 16 16] /XStep 16 /YStep 16",
+            "0 0 1 RG 0 8 m 16 8 l S",
+        );
+        render(
+            "/Pattern << /T 5 0 R >> /ExtGState << /G << /CA .3 >> >>",
+            &format!("/Pattern cs /T scn {style} 0 0 16 16 re f"),
+            &[tile],
+        )
+    };
+    let plain = paint("");
+    assert_ne!(at(&plain, 8, 8), WHITE);
+    assert_eq!(plain, paint("6 w [1 2] 0 d 2 J 2 j /G gs"));
+}
