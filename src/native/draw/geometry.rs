@@ -10,6 +10,7 @@ struct Chunk {
     count: u64,
     /// Rellenos anteriores al primer color del fragmento. Usan el vigente.
     inherited: usize,
+    intent: Option<colors::Intent>,
     color: Option<Color>,
     used: usize,
 }
@@ -37,6 +38,7 @@ fn parse(
         marks: view.chunk(budget),
         count: 0,
         inherited: 0,
+        intent: None,
         color: None,
         used: 0,
     };
@@ -63,6 +65,7 @@ fn read(
     let mut clip = None;
     let mut rule = None;
     let mut ink = None;
+    let mut intent = None;
     let mut mode = None;
     loop {
         cur.skip();
@@ -90,7 +93,7 @@ fn read(
                     // El espacio nuevo empieza en negro.
                     ink = Some([0.; 3]);
                 }
-                (b"ri", false) => {}
+                (b"ri", false) => intent = Some(colors::Intent::parse(&name)),
                 (b"BMC", false) | (b"BDC", true) if name != b"OC" && cur.word().ok()? == b"EMC" => {
                     count += 1;
                 }
@@ -137,6 +140,7 @@ fn read(
                     chunk.inherited = chunk.marks.len();
                 }
                 chunk.color = ink;
+                chunk.intent = intent;
                 chunk.count = count;
                 chunk.used = cur.pos;
             }
@@ -225,6 +229,49 @@ fn curved(bytes: &[u8]) -> bool {
     curves.count() >= 24
 }
 
+// En planos es frecuente que una serie corta de rectángulos del
+// mismo color se intercale entre trazos. Consumir solo figuras completas.
+fn rectangle(cur: &mut Cursor, matrix: Matrix) -> Option<([f64; 4], u64)> {
+    fn point(cur: &mut Cursor) -> Option<[f64; 2]> {
+        cur.skip();
+        let x = cur.short_number()?;
+        cur.skip();
+        Some([x, cur.short_number()?])
+    }
+    let [x, y] = point(cur)?;
+    cur.skip();
+    let (other, ops) = if cur.rest().starts_with(b"m") {
+        cur.expect(b"m").ok()?;
+        let mut line = || {
+            let p = point(cur)?;
+            cur.expect(b"l").ok()?;
+            Some(p)
+        };
+        let a = line()?;
+        let [u, v] = line()?;
+        let b = line()?;
+        if !((a == [x, v] && b == [u, y]) || (a == [u, y] && b == [x, v])) {
+            return None;
+        }
+        cur.skip();
+        let close = cur.rest().starts_with(b"h");
+        if close {
+            cur.expect(b"h").ok()?;
+        }
+        ([u, v], 5 + u64::from(close))
+    } else {
+        let [w, h] = point(cur)?;
+        cur.expect(b"re").ok()?;
+        ([x + w, y + h], 2)
+    };
+    if !matches!(cur.word().ok()?, b"f" | b"F" | b"f*") || cur.rest().is_empty() {
+        return None;
+    }
+    let [l, t] = matrix.map([x, y]);
+    let [r, b] = matrix.map(other);
+    Some(([l, t, r, b], ops))
+}
+
 impl Draw<'_> {
     pub(super) fn geometry(
         &mut self,
@@ -256,8 +303,44 @@ impl Draw<'_> {
             || self.state.composite != Default::default()
             || self.state.overprint != Default::default()
             || self.state.pattern.is_some()
-            || !long && !curved(bytes)
+            || self.state.fill_space.is_some()
         {
+            return Ok(none);
+        }
+        let matrix = self.state.matrix;
+        if matrix.0[1] == 0. && matrix.0[2] == 0. {
+            let mut cur = Cursor::new(bytes);
+            let mut used = 0;
+            let mut count = 0u64;
+            while let Some((rect, ops)) = rectangle(&mut cur, matrix) {
+                if !self.canvas.fill_small_rect(rect, self.state.fill) {
+                    break;
+                }
+                count += ops;
+                if count
+                    > self
+                        .doc
+                        .0
+                        .options
+                        .operations
+                        .saturating_sub(self.stats.operations)
+                {
+                    return Err(Error::Limit("operaciones"));
+                }
+                if (count - ops) / 256 != count / 256 && (self.cancelled)() {
+                    return Err(Error::Cancelled);
+                }
+                used = cur.pos;
+            }
+            if used != 0 {
+                // Como el operador f escalar, un relleno ligero termina la
+                // serie de contornos pesados sin liberar el grupo de hilos.
+                self.end_row(pool)?;
+                self.stats.operations += count;
+                return Ok(Batch { used, wait: 0 });
+            }
+        }
+        if !long && !curved(bytes) {
             return Ok(none);
         }
         // El indicio solo determina el reparto. parse valida todos los
@@ -284,9 +367,21 @@ impl Draw<'_> {
             usize::MAX
         };
         let bytes = &bytes[..bytes.len().min(most)];
-        let Some(parts) = split(bytes, threads, start, minimum) else {
-            return Ok(none);
+        // Los planos pueden alternar series largas de rellenos con trazos.
+        // Si un corte cae en una zona sin rellenos, intentar repartir solo
+        // el prefijo. Cada intento reduce a la mitad los bytes candidatos.
+        let mut size = bytes.len().min(2 << 20);
+        let parts = loop {
+            let lanes = threads.min(size / share).max(1);
+            if let Some(parts) = split(&bytes[..size], lanes, start, minimum) {
+                break parts;
+            }
+            if !long || size / 2 < minimum {
+                return Ok(none);
+            }
+            size /= 2;
         };
+        let threads = parts.len();
         let Some(view) = self.canvas.projection() else {
             return Ok(none);
         };
@@ -332,6 +427,9 @@ impl Draw<'_> {
             if let Some(color) = chunk.color {
                 self.state.fill_space = None;
                 self.state.fill = color;
+            }
+            if let Some(intent) = chunk.intent {
+                self.state.change_intent(intent)?;
             }
             groups.push(chunk.marks);
             batch.used = range.start - start + chunk.used;
@@ -442,6 +540,17 @@ mod tests {
         draw.end_row(&mut pool).unwrap();
         (canvas.finish(), stats.geometry_batches)
     }
+    #[test]
+    fn a_run_of_strokes_after_fills_keeps_the_prefix_parallel() {
+        let fills = "0 0 1 rg 0 0 .25 .25 re f\n".repeat(9000);
+        let strokes = "0 0 m .25 .25 l S\n".repeat(6500);
+        let mixed = fills + "1 0 0 RG .1 w\n" + &strokes;
+        let (expected, _) = draw_block(&mixed, 1);
+        let (image, batches) = draw_block(&mixed, 4);
+        assert!(batches > 0);
+        assert_eq!(image, expected);
+    }
+
     #[test]
     fn batches_become_rare_while_no_other_thread_helps() {
         let content = |every: usize| -> String {

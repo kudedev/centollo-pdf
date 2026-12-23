@@ -4,34 +4,29 @@ use super::*;
 
 const INDEX: [usize; 16] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4, 5, 6, 10, 9];
 
-#[derive(Default)]
-struct Patch {
+struct Patch<const N: usize> {
     pts: [Point; 16],
-    colors: [[f64; 3]; 4],
+    colors: [[f64; N]; 4],
 }
-
-fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
-    let (a, b) = data
-        .split_first_chunk()
-        .ok_or(Error::Pdf("parche incompleto"))?;
-    *data = b;
-    Ok(*a)
-}
+const SHORT: Error = Error::Pdf("parche incompleto");
 
 fn mix<const N: usize>(a: [f64; N], b: [f64; N], t: f64) -> [f64; N] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-impl Patch {
-    fn read(data: &mut &[u8], map: &Mapping, tensor: bool, prev: Option<&Self>) -> Result<Self> {
-        let [flag] = take(data)?;
-        let mut p = Self::default();
+impl<const N: usize> Patch<N> {
+    fn read(data: &mut &[u8], map: &General<N>, tensor: bool, prev: Option<&Self>) -> Result<Self> {
+        let mut bits = Bits { data, at: 0 };
+        // Solo cuentan los dos bits inferiores del indicador.
+        let flag = bits.take(map.flag).ok_or(SHORT)? & 3;
+        let mut p = Self {
+            pts: [[0.; 2]; 16],
+            colors: [[0.; N]; 4],
+        };
         let mut shared = 0;
         if flag != 0 {
-            let last = prev
-                .filter(|_| flag <= 3)
-                .ok_or(Error::Pdf("continuación de parche"))?;
-            let edge = usize::from(flag);
+            let last = prev.ok_or(Error::Pdf("continuación de parche"))?;
+            let edge = flag as usize;
             for j in 0..4 {
                 p.pts[j] = last.pts[INDEX[(edge * 3 + j) % 12]];
             }
@@ -41,13 +36,12 @@ impl Patch {
         }
         let count = if tensor { 16 } else { 12 };
         for &idx in &INDEX[shared..count] {
-            let [a, b, c, d] = take(data)?;
-            p.pts[idx] = map.vertex([a, b, c, d, 0, 0, 0]).p;
+            p.pts[idx] = map.point(&mut bits).ok_or(SHORT)?;
         }
         for color in &mut p.colors[shared / 2..] {
-            let [r, g, b] = take(data)?;
-            *color = map.vertex([0, 0, 0, 0, r, g, b]).c;
+            *color = map.color(&mut bits).ok_or(SHORT)?;
         }
+        *data = &data[bits.at.div_ceil(8)..];
         if !tensor {
             // Superficies regladas entre curvas opuestas menos el término
             // bilineal de las esquinas, en la misma base de Bernstein.
@@ -97,7 +91,7 @@ impl Patch {
         (4. * delta.sqrt()).ceil().clamp(n as f64, 128.) as usize
     }
 
-    fn at(&self, u: f64, v: f64) -> Vertex {
+    fn at(&self, u: f64, v: f64) -> Vertex<N> {
         let basis = |x: f64| {
             let a = 1. - x;
             [a * a * a, 3. * a * a * x, 3. * a * x * x, x * x * x]
@@ -119,12 +113,12 @@ impl Patch {
     }
 }
 
-fn visit(
+fn visit<const N: usize>(
     data: &[u8],
-    map: &Mapping,
+    map: &General<N>,
     tensor: bool,
     stop: &dyn Fn() -> bool,
-    mut f: impl FnMut(&Patch) -> Result<()>,
+    mut f: impl FnMut(&Patch<N>) -> Result<()>,
 ) -> Result<()> {
     let mut data = data;
     let mut prev = None;
@@ -139,9 +133,9 @@ fn visit(
     Ok(())
 }
 
-pub(super) fn draw(
-    dst: &mut Target<'_>,
-    map: &Mapping,
+pub(super) fn draw<const N: usize, P: Sample<N>>(
+    dst: &mut Target<'_, P>,
+    map: &General<N>,
     data: &[u8],
     tensor: bool,
     stop: &dyn Fn() -> bool,
@@ -164,12 +158,14 @@ pub(super) fn draw(
     let mut row = vec![Vertex::default(); n + 1];
     let mut prev = row.clone();
     visit(data, map, tensor, stop, |patch| {
+        // Donde el parche se pliega queda el punto con mayor v y, si coincide,
+        // con mayor u (ISO 32000-2, 8.7.4.5.7).
         for i in 0..=n {
             if stop() {
                 return Err(Error::Cancelled);
             }
             for j in 0..=n {
-                row[j] = patch.at(i as f64 / n as f64, j as f64 / n as f64);
+                row[j] = patch.at(j as f64 / n as f64, i as f64 / n as f64);
                 if i > 0 && j > 0 {
                     dst.triangle([prev[j - 1], prev[j], row[j - 1]])?;
                     dst.triangle([prev[j], row[j], row[j - 1]])?;

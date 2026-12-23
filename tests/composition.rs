@@ -49,3 +49,134 @@ fn blend_extremes_midtones_opacity_and_regions() {
         );
     }
 }
+
+// Un rectángulo puede dar dos esquinas opuestas cualesquiera (ISO 32000-2,
+// 7.9.5) y ser mucho mayor que la página.
+#[test]
+fn groups_accept_any_corners_and_any_extent() {
+    let render = |bbox: &str, matrix: &str| {
+        let content = "q /Half gs /G Do Q 0 0 1 rg 0 0 2 2 re f";
+        let group =
+            format!("/Type /XObject /Subtype /Form /BBox [{bbox}] /Group << /S /Transparency >>");
+        let doc = Document::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [16 16 0 0] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /ExtGState << /Half << /ca 0.5 >> >> /XObject << /G 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", content.as_bytes()),
+            stream(&format!("{group} {matrix}"), b"1 0 0 rg 4 4 8 8 re f"),
+        ]))
+        .unwrap();
+        doc.renderer().render(1, 16).unwrap()
+    };
+    let expected = render("0 0 16 16", "");
+    assert_eq!(expected[(8, 8)].0, [255, 128, 128]);
+    // Con la caja enorme los bordes siguen nítidos.
+    for bbox in ["16 0 0 16", "16 16 0 0", "-32768 32767 32767 -32768"] {
+        assert_eq!(render(bbox, "").as_raw(), expected.as_raw(), "{bbox}");
+    }
+    // Una caja vacía, fuera de la página o sin superficie no pinta nada.
+    let far = "/Matrix [1 0 0 1 90000 0]";
+    let flat = "/Matrix [0 0 0 0 8 8]";
+    for (bbox, matrix) in [
+        ("4 4 4 12", ""),
+        ("-32768 32767 32767 -32768", far),
+        ("0 0 16 16", flat),
+    ] {
+        let page = render(bbox, matrix);
+        assert_eq!(page[(8, 8)].0, [255; 3], "{bbox} {matrix}");
+        assert_eq!(page[(0, 15)].0, [0, 0, 255]);
+    }
+}
+
+// La misma equivalencia para formularios, máscaras, celdas y anotaciones.
+#[test]
+fn every_box_accepts_any_two_opposite_corners() {
+    let render = |bbox: &str, rect: &str| {
+        let content = "/Soft gs 1 0 0 rg 0 0 8 16 re f /None gs /F Do \
+            /Pattern cs /P scn 8 0 4 8 re f";
+        let form = format!("/Type /XObject /Subtype /Form /BBox [{bbox}]");
+        let doc = Document::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 16 16] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [9 0 R] /Resources << \
+              /ExtGState << /Soft << /SMask << /S /Luminosity /G 6 0 R >> >> /None << /SMask /None >> >> \
+              /XObject << /F 5 0 R >> /Pattern << /P 7 0 R >> >> >>".to_vec(),
+            stream("", content.as_bytes()),
+            stream(&form, b"0 1 0 rg 0 0 16 16 re f"),
+            stream(
+                &format!("{form} /Group << /S /Transparency /CS /DeviceGray >>"),
+                b"1 g 0 0 16 16 re f",
+            ),
+            stream(
+                &format!("/PatternType 1 /PaintType 1 /TilingType 1 /XStep 16 /YStep 16 /Resources << >> /BBox [{bbox}]"),
+                b"0 0 1 rg 0 0 16 16 re f",
+            ),
+            stream(&form, b"0 g 0 0 16 16 re f"),
+            format!("<< /Type /Annot /Subtype /Stamp /F 4 /Rect [{rect}] /AP << /N 8 0 R >> >>").into_bytes(),
+        ]))
+        .unwrap();
+        doc.renderer().render(1, 16).unwrap()
+    };
+    let expected = render("4 0 12 12", "12 12 16 16");
+    for (x, y, color) in [
+        (2, 8, [255; 3]),
+        (6, 2, [255; 3]),
+        (6, 8, [0, 255, 0]),
+        (10, 12, [0, 0, 255]),
+        (14, 2, [0; 3]),
+    ] {
+        assert_eq!(expected[(x, y)].0, color, "{x} {y}");
+    }
+    for (bbox, rect) in [
+        ("12 12 4 0", "16 16 12 12"),
+        ("4 12 12 0", "12 16 16 12"),
+        ("12 0 4 12", "16 12 12 16"),
+    ] {
+        assert!(render(bbox, rect).as_raw() == expected.as_raw(), "{bbox}");
+    }
+}
+
+// El fondo de una máscara de luminosidad va en el espacio de color de su grupo
+// (ISO 32000-2, tabla 142).
+#[test]
+fn mask_backdrops_use_any_color_space() {
+    let render = |space: &str, backdrop: &str| {
+        let doc = Document::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 16 16] >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R /BC [{backdrop}] >> >> >> >> >>"
+            )
+            .into_bytes(),
+            stream("", b"/M gs 1 0 0 rg 0 0 16 16 re f"),
+            stream(
+                &format!("/Type /XObject /Subtype /Form /BBox [0 0 8 16] /Group << /S /Transparency /CS {space} >>"),
+                b"0 g 0 0 8 16 re f",
+            ),
+        ]))
+        .unwrap();
+        doc.renderer().render(1, 16).map(|page| {
+            // Dentro del grupo la máscara es negra y no se pinta nada.
+            assert_eq!(page[(4, 8)].0, [255; 3], "{space}");
+            page[(12, 8)].0
+        })
+    };
+    let white = "/WhitePoint [0.9505 1 1.089]";
+    for (space, backdrop) in [
+        ("/DeviceGray".to_string(), "1"),
+        ("/DeviceCMYK".to_string(), "0 0 0 0"),
+        (format!("[/CalGray << {white} /Gamma 2.2 >>]"), "1"),
+        (
+            format!(
+                "[/CalRGB << {white} /Matrix [0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505] >>]"
+            ),
+            "1 1 1",
+        ),
+        (format!("[/Lab << {white} >>]"), "100 0 0"),
+    ] {
+        assert_eq!(render(&space, backdrop).unwrap(), [255, 0, 0], "{space}");
+    }
+    let dark = format!("[/Lab << {white} >>]");
+    assert_eq!(render(&dark, "0 0 0").unwrap(), [255; 3]);
+    assert!(render("/DeviceRGB", "1").is_err());
+}

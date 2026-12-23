@@ -1,6 +1,8 @@
 //! Sustitutos con métricas de las familias latinas de uso habitual en PDF.
 //! No se consulta el sistema de fuentes del dispositivo.
-use super::{Error, Result};
+#[cfg(all(feature = "font-styles", feature = "flate"))]
+use super::Error;
+use super::{Dict, Keys, Result};
 
 #[cfg(feature = "font-styles")]
 type Style = fn() -> Result<&'static [u8]>;
@@ -75,35 +77,76 @@ const SANS: Family = family!("LiberationSans");
 const SERIF: Family = family!("LiberationSerif");
 const MONO: Family = family!("LiberationMono");
 
-pub(super) fn lookup(name: &[u8]) -> Result<&'static [u8]> {
+fn base_name(name: &[u8]) -> &[u8] {
     // Etiqueta de subconjunto de seis mayúsculas seguida de '+'.
-    let name = match name.split_at_checked(7) {
+    match name.split_at_checked(7) {
         Some((tag, base)) if tag[6] == b'+' && tag[..6].iter().all(u8::is_ascii_uppercase) => base,
         _ => name,
-    };
+    }
+}
+
+/// La cara estándar y sus alias PostScript comparten métricas y contornos.
+/// Limitar este recurso a las fuentes simples de tipo 1 sin incrustar.
+pub(super) fn standard_roman(name: &[u8]) -> Option<&'static [u8]> {
+    match base_name(name) {
+        b"Times-Roman" | b"TimesNewRomanPSMT" | b"TimesNewRoman" | b"Times-Regular" => {
+            Some(include_bytes!("../../../assets/chromserif/ChromSerif.cff"))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn lookup(
+    name: &[u8],
+    descriptor: Option<&Dict>,
+    prefer_serif: bool,
+) -> Result<&'static [u8]> {
+    let name = base_name(name);
     if super::symbols::family(name).is_some() {
         return Ok(include_bytes!("../../../assets/symbols/DejaVuSans.ttf"));
     }
-    let (family, _style) = if let Some(style) = name
-        .strip_prefix(b"Helvetica")
-        .or_else(|| name.strip_prefix(b"Arial"))
-    {
-        (SANS, style)
-    } else if let Some(style) = name.strip_prefix(b"Times") {
-        (SERIF, style)
-    } else if let Some(style) = name.strip_prefix(b"Courier") {
-        (MONO, style)
+    // Las anchuras de la fuente de origen se conservan al avanzar el texto.
+    // Para el contorno, respetar primero las familias de métricas conocidas.
+    let flags = descriptor
+        .and_then(|d| d.opt("Flags"))
+        .and_then(|v| v.uint().ok())
+        .unwrap_or(0);
+    let has = |s: &[u8]| {
+        name.windows(s.len())
+            .any(|part| part.eq_ignore_ascii_case(s))
+    };
+    let family = if name.starts_with(b"Helvetica") || name.starts_with(b"Arial") {
+        SANS
+    } else if name.starts_with(b"Times") {
+        SERIF
+    } else if name.starts_with(b"Courier") {
+        MONO
+    } else if prefer_serif {
+        // Los CID usan sus propios contornos CJK. Mantener la cara de
+        // apoyo de métricas latinas, aunque el nombre CID incluya un estilo.
+        return Ok(SERIF.regular);
+    } else if flags & 1 != 0 || has(b"Mono") || has(b"Consolas") || has(b"Monaco") {
+        MONO
+    } else if flags & 2 != 0 || has(b"Minion") || has(b"Georgia") || has(b"Garamond") {
+        SERIF
     } else {
-        return Err(Error::Unsupported("fuente sin sustituto"));
+        SANS
     };
     #[cfg(feature = "font-styles")]
     {
-        let has = |s: &[u8]| {
-            _style
-                .windows(s.len())
-                .any(|part| part.eq_ignore_ascii_case(s))
+        let metric = |key| {
+            descriptor
+                .and_then(|d| d.opt(key))
+                .and_then(|v| v.number().ok())
         };
-        match (has(b"Bold"), has(b"Italic") || has(b"Oblique")) {
+        let bold = has(b"Bold")
+            || flags & (1 << 18) != 0
+            || metric("FontWeight").is_some_and(|v| v >= 700.);
+        let italic = has(b"Italic")
+            || has(b"Oblique")
+            || flags & 64 != 0
+            || metric("ItalicAngle").is_some_and(|v| v != 0.);
+        match (bold, italic) {
             (true, true) => (family.bold_italic)(),
             (true, false) => (family.bold)(),
             (false, true) => (family.italic)(),
@@ -123,14 +166,33 @@ fn names_resolve_to_the_original_faces() {
         ("Courier", "Mono"),
     ] {
         for style in ["Bold", "Italic", "BoldItalic"] {
-            let bytes = lookup(format!("{name}-{style}").as_bytes()).unwrap();
+            let bytes = lookup(format!("{name}-{style}").as_bytes(), None, false).unwrap();
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
             let file = root.join(format!("assets/liberation/Liberation{family}-{style}.ttf"));
             assert!(bytes == std::fs::read(file).unwrap());
             assert!(std::ptr::eq(
                 bytes,
-                lookup(format!("ABCXYZ+{name}-{style}").as_bytes()).unwrap()
+                lookup(format!("ABCXYZ+{name}-{style}").as_bytes(), None, false).unwrap()
             ));
         }
     }
+}
+
+#[cfg(all(test, feature = "font-styles"))]
+#[test]
+fn descriptor_drives_the_fallback_face() {
+    use centollo_syntax::Value;
+    let descriptor = Dict::from([(b"Flags".to_vec(), Value::Num(65.))]);
+    assert!(std::ptr::eq(
+        lookup(b"Unlisted", Some(&descriptor), false).unwrap(),
+        lookup(b"Courier-Italic", None, false).unwrap()
+    ));
+    let descriptor = Dict::from([
+        (b"Flags".to_vec(), Value::Num(2.)),
+        (b"FontWeight".to_vec(), Value::Num(700.)),
+    ]);
+    assert!(std::ptr::eq(
+        lookup(b"Unlisted", Some(&descriptor), false).unwrap(),
+        lookup(b"Times-Bold", None, false).unwrap()
+    ));
 }

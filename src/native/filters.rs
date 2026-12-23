@@ -45,6 +45,26 @@ pub fn flate_only(d: &Dict) -> bool {
             _ => false,
         }
 }
+// Algunos generadores terminan con Z_SYNC_FLUSH. En vista previa se permite
+// ese cierre solo si zlib confirma el bloque vacío completo. La tabla de
+// referencias sigue comprobando además el tamaño exacto de todas las filas.
+#[cfg(feature = "flate")]
+fn sync_end(d: &Dict, src: &[u8]) -> bool {
+    src.ends_with(&[0, 0, 255, 255]) && d.opt("F").is_none() && flate_only(d)
+}
+
+pub(super) fn preview_xref(d: &Dict, src: &[u8], limit: usize, expected: usize) -> Result<Vec<u8>> {
+    #[cfg(feature = "flate")]
+    if sync_end(d, src) {
+        let mut out = Vec::new();
+        let max = limit.min(expected);
+        inflate_stream(src, max, true, |part| extend(&mut out, part, max))?;
+        return Ok(out);
+    }
+    let _ = expected;
+    decode(d, src, limit)
+}
+
 pub fn visit(
     d: &Dict,
     source: &[u8],
@@ -182,6 +202,8 @@ pub fn visit(
                 lzw(&buf, &mut out, param(p, "EarlyChange", 1)?, limit)?;
                 predict(&mut out, p)?
             }
+            // El índice ya ha entregado los datos descifrados.
+            b"Crypt" if i == 0 => continue,
             _ => return Err(Unsupported("filtro de flujo")),
         }
         buf = Cow::Owned(out);
@@ -210,13 +232,28 @@ pub(super) fn inflate(_: &[u8], _: usize, _: impl FnMut(&[u8]) -> Result<()>) ->
 #[cfg(feature = "flate")]
 pub(super) fn inflate(
     src: &[u8],
+    limit: usize,
+    emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    inflate_stream(src, limit, false, emit)
+}
+
+#[cfg(feature = "flate")]
+fn inflate_stream(
+    src: &[u8],
     mut limit: usize,
+    sync: bool,
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
     let mut block = vec![0; 65536];
     loop {
-        let (n, end) = decoder.read(src, &mut block).ok_or(Invalid("Flate"))?;
+        let (n, end) = if sync {
+            decoder.read_to_sync(src, &mut block)
+        } else {
+            decoder.read(src, &mut block)
+        }
+        .ok_or(Invalid("Flate"))?;
         limit = limit.checked_sub(n).ok_or(Limit("bytes decodificados"))?;
         if n > 0 {
             emit(&block[..n])?
@@ -224,7 +261,10 @@ pub(super) fn inflate(
         if end {
             break;
         }
-        if n == 0 {
+        // Z_OK sin más entrada y con espacio libre indica que se ha
+        // truncado el flujo. Un error de formato o de suma de control
+        // ya ha salido como Invalid. No confundirlo con este caso.
+        if n == 0 || (!sync && n < block.len() && decoder.input_offset() == src.len()) {
             return Err(Incomplete);
         }
     }
@@ -287,6 +327,53 @@ pub(super) struct Predictor {
     columns: usize,
     png: bool,
 }
+#[inline]
+fn paeth(left: u8, up: u8, diag: u8) -> u8 {
+    // Paeth elige el vecino más cercano a left + up - diag.
+    // El diagonal gana solo en el tercio central abierto entre los
+    // otros dos. Los extremos de ese intervalo favorecen al vecino.
+    let low = left.min(up);
+    let high = left.max(up);
+    let t = 3 * i16::from(diag) - i16::from(up) - i16::from(left);
+    if t <= i16::from(low) {
+        high
+    } else if t >= i16::from(high) {
+        low
+    } else {
+        diag
+    }
+}
+
+// Cada canal depende solo de su propio valor anterior. Con tres
+// acumuladores el bucle no vuelve a leer los bytes recién escritos.
+fn png_rgb(row: &mut [u8], previous: &[u8], filter: u8) {
+    let (pixels, _) = row.as_chunks_mut::<3>();
+    let mut left = [0u8; 3];
+    let mut diag = [0u8; 3];
+    if filter == 1 || previous.is_empty() {
+        for p in pixels {
+            for c in 0..3 {
+                let v = if filter == 3 { left[c] / 2 } else { left[c] };
+                left[c] = p[c].wrapping_add(v);
+            }
+            *p = left;
+        }
+    } else {
+        for (p, &up) in pixels.iter_mut().zip(previous.as_chunks::<3>().0) {
+            for c in 0..3 {
+                let v = if filter == 3 {
+                    ((u16::from(left[c]) + u16::from(up[c])) / 2) as u8
+                } else {
+                    paeth(left[c], up[c], diag[c])
+                };
+                left[c] = p[c].wrapping_add(v);
+            }
+            *p = left;
+            diag = up;
+        }
+    }
+}
+
 impl Predictor {
     fn parse(p: &Dict) -> Result<Option<Self>> {
         let kind = param(p, "Predictor", 1)?;
@@ -357,7 +444,11 @@ impl Predictor {
         self.encoded() * if self.png { 2 } else { 1 }
     }
 
-    fn restore(self, row: &mut [u8], previous: &[u8]) -> Result<()> {
+    #[cfg(feature = "flate")]
+    pub(super) fn png_rgb8(self, width: usize) -> bool {
+        self.png && self.bits == 8 && self.colors == 3 && self.columns == width
+    }
+    pub(super) fn restore(self, row: &mut [u8], previous: &[u8]) -> Result<()> {
         let Self {
             stride,
             bits,
@@ -396,6 +487,7 @@ impl Predictor {
         }
         let (&mut filter, row) = row.split_first_mut().ok_or(Incomplete)?;
         match filter {
+            1 | 3 | 4 if stride == 3 && line.is_multiple_of(3) => png_rgb(row, previous, filter),
             0 => (),
             1 => {
                 for i in stride..line {
@@ -419,15 +511,7 @@ impl Predictor {
                         } else {
                             0
                         };
-                        let x = left as i32 - diag as i32;
-                        let y = up as i32 - diag as i32;
-                        if y.abs() <= x.abs().min((x + y).abs()) {
-                            left
-                        } else if x.abs() <= (x + y).abs() {
-                            up
-                        } else {
-                            diag
-                        }
+                        paeth(left, up, diag)
                     };
                     row[i] = row[i].wrapping_add(value);
                 }
@@ -708,6 +792,10 @@ pub(super) fn content(
         return visit(d, &clear, limit, |p| emit(Piece::Slice(p), false));
     }
     let source = &doc.0.bytes[range.clone()];
+    #[cfg(feature = "flate")]
+    if doc.0.preview && source.len() < 4 << 20 && sync_end(d, source) {
+        return inflate_stream(source, limit, true, |p| emit(Piece::Slice(p), false));
+    }
     if workers == 0 {
         #[cfg(feature = "flate")]
         if source.len() >= 4 << 20 && flate_only(d) && d.opt("F").is_none() {
@@ -760,6 +848,26 @@ pub(super) fn content(
 mod tests {
     use super::*;
     use centollo_syntax::Cursor;
+
+    #[test]
+    fn paeth_thresholds_match_distances_and_ties() {
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                for c in [0, 1, 84, 85, 127, 170, 254, 255, a, b] {
+                    let p = i16::from(a) + i16::from(b) - i16::from(c);
+                    let distance = |v| (p - i16::from(v)).abs();
+                    let expected = if distance(a) <= distance(b).min(distance(c)) {
+                        a
+                    } else if distance(b) <= distance(c) {
+                        b
+                    } else {
+                        c
+                    };
+                    assert_eq!(paeth(a, b, c), expected);
+                }
+            }
+        }
+    }
     #[cfg(feature = "flate")]
     #[test]
     fn joined_blocks_keep_only_unfinished_tokens_and_never_count_padding() {

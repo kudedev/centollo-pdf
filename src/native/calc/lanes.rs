@@ -6,6 +6,8 @@ use super::{Error, Op::*, Program, Result, STACK};
 
 pub(in crate::native) const LANES: usize = 256;
 const REGISTERS: usize = 16;
+#[cfg(feature = "simd")]
+mod masked;
 #[derive(Clone, Copy)]
 enum Source {
     Raw(usize, u32),
@@ -55,6 +57,8 @@ pub(in crate::native) struct Batch {
     narrow: bool,
     #[cfg(any(feature = "simd", feature = "offload"))]
     polynomials: Option<PolynomialPairs>,
+    #[cfg(feature = "simd")]
+    masked: Option<masked::Masked>,
     result: Vec<Source>,
     end: usize,
     /// Lo que queda tras el prefijo, si no tiene saltos.
@@ -79,11 +83,14 @@ struct PolynomialPairs {
 }
 #[cfg(any(feature = "simd", feature = "offload"))]
 impl PolynomialPairs {
+    fn bytes(&self) -> usize {
+        self.pairs.capacity() * size_of::<[Term; 2]>()
+    }
     fn compile(mut code: &[(usize, Instr)], domain: &[[f64; 2]]) -> Option<Self> {
         use Instr::*;
         let (a, b, m) = match *code {
             [(a, Polynomial(b, _, _, _, m)), ..] => (a, b, m),
-            [(_, Scale(b, _)), _, _, (a, Rem(_, m, _)), ..] => (a, b, m),
+            [(_, Scale(b, _) | Mul(b, _)), _, _, (a, Rem(_, m, _)), ..] => (a, b, m),
             _ => return None,
         };
         if !(16..=4095).contains(&m)
@@ -106,14 +113,12 @@ impl PolynomialPairs {
                     }
                     // El temporal no puede ser una entrada ni escapar a la salida.
                     [
-                        (t, Scale(x, k)),
+                        (t, product),
                         (t1, Offset(t2, c)),
                         (dst, Add(l, r)),
                         (dst1, Rem(z, d, _)),
                         ref rest @ ..,
-                    ] if x == v
-                        && k <= m
-                        && t >= 2
+                    ] if t >= 2
                         && t1 == t
                         && t2 == t
                         && dst == u
@@ -123,7 +128,12 @@ impl PolynomialPairs {
                         && m == d =>
                     {
                         code = rest;
-                        (Some(k as f32), c)
+                        let scale = match product {
+                            Scale(x, k) if x == v && k <= m => Some(k as f32),
+                            Mul(x, y) if x == v && y == v => None,
+                            _ => return None,
+                        };
+                        (scale, c)
                     }
                     _ => return None,
                 };
@@ -150,7 +160,7 @@ impl PolynomialPairs {
     fn eval<S: fearless_simd::Simd>(
         &self,
         level: S,
-        regs: &mut [[fearless_simd::f32x8<S>; LANES / 8]; REGISTERS],
+        regs: &mut [[fearless_simd::f32x8<S>; LANES / 8]],
         stop: &dyn Fn() -> bool,
     ) -> Result<()> {
         use fearless_simd::{f32x8, prelude::*};
@@ -166,12 +176,26 @@ impl PolynomialPairs {
         // incluso sin FMA. Por inducción el resto cumple |v-q*m| < m.
         const BIAS: f32 = 12_582_912.;
         let bias = f32x8::splat(level, BIAS);
-        let next = |x: f32x8<S>, y: f32x8<S>, c: Term| {
-            let factor = c.scale.map_or(y, |k| f32x8::splat(level, k));
+        // Mantener las operaciones en el contexto SIMD que seleccionó
+        // el despachador, sin una llamada por vector y término.
+        #[inline(always)]
+        fn next<S: fearless_simd::Simd>(
+            level: S,
+            x: f32x8<S>,
+            y: f32x8<S>,
+            c: Term,
+            inv: f32x8<S>,
+            bias: f32x8<S>,
+            d: f32x8<S>,
+        ) -> f32x8<S> {
+            let factor = match c.scale {
+                None => y,
+                Some(k) => f32x8::splat(level, k),
+            };
             let v = y.mul_add(factor, x + c.offset);
             let q = v.mul_add(inv, bias) - bias;
             q.mul_add(-d, v)
-        };
+        }
         const N: usize = 8;
         const { assert!(LANES.is_multiple_of(8 * N)) };
         for base in (0..LANES / 8).step_by(N) {
@@ -183,10 +207,10 @@ impl PolynomialPairs {
                 }
                 for &[u, v] in batch {
                     for i in 0..N {
-                        x[i] = next(x[i], y[i], u)
+                        x[i] = next(level, x[i], y[i], u, inv, bias, d)
                     }
                     for i in 0..N {
-                        y[i] = next(y[i], x[i], v)
+                        y[i] = next(level, y[i], x[i], v, inv, bias, d)
                     }
                 }
             }
@@ -435,11 +459,19 @@ impl Batch {
         };
         let operands = stack.iter().enumerate().map(operand).collect();
         let tail = Tail::compile(program, end, operands);
+        #[cfg(any(feature = "simd", feature = "offload"))]
+        let two = stack.iter().filter_map(|v| v.register()).all(|i| i < 2);
         Some(Self {
             tail,
             #[cfg(any(feature = "simd", feature = "offload"))]
-            polynomials: if narrow && stack.iter().filter_map(|v| v.register()).all(|i| i < 2) {
+            polynomials: if narrow && two {
                 PolynomialPairs::compile(&code, domain)
+            } else {
+                None
+            },
+            #[cfg(feature = "simd")]
+            masked: if two && matches!(code.last(), Some((_, Instr::Mask(..)))) {
+                masked::Masked::compile(&code, domain)
             } else {
                 None
             },
@@ -457,16 +489,16 @@ impl Batch {
     pub(in crate::native) fn reduce(&mut self) {
         // Con SIMD solo se leen las constantes empaquetadas.
         #[cfg(feature = "simd")]
-        if self.polynomials.is_some() {
+        if self.polynomials.is_some() || self.masked.is_some() {
             self.code = vec![]
         }
     }
     pub(in crate::native) fn bytes(&self) -> usize {
         let code = self.code.capacity() * size_of::<(usize, Instr)>();
         #[cfg(any(feature = "simd", feature = "offload"))]
-        let pairs = self.polynomials.as_ref().map_or(0, |p| p.pairs.capacity());
-        #[cfg(any(feature = "simd", feature = "offload"))]
-        let code = code + pairs * size_of::<[Term; 2]>();
+        let code = code + self.polynomials.as_ref().map_or(0, PolynomialPairs::bytes);
+        #[cfg(feature = "simd")]
+        let code = code + self.masked.as_ref().map_or(0, masked::Masked::bytes);
         code + self.tail.as_ref().map_or(0, Tail::bytes)
     }
     pub(in crate::native) fn run(
@@ -481,6 +513,11 @@ impl Batch {
         for (i, pt) in points.iter().enumerate() {
             regs[0][i] = pt[0] as u32;
             regs[1][i] = pt[1] as u32
+        }
+        #[cfg(feature = "simd")]
+        if let Some(masked) = &self.masked {
+            fearless_simd::dispatch!(fearless_simd::Level::new(), level => masked.eval(level,&mut regs,stop))?;
+            return self.complete(p, dest, outputs, |r, i| regs[r][i]);
         }
         if self.narrow && cfg!(feature = "simd") {
             #[cfg(feature = "simd")]

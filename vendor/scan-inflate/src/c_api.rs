@@ -63,6 +63,31 @@ impl Decoder {
         self.pump(data, out, Flush::NoFlush)
     }
 
+    /// Also accept an omitted zlib trailer after a complete sync flush.
+    /// A matching byte suffix alone is insufficient. Verify both boundaries
+    /// of the final empty stored block with the decoder.
+    pub fn read_to_sync(&mut self, data: &[u8], out: &mut [u8]) -> Option<(usize, bool)> {
+        loop {
+            let (start, boundary) = self.position()?;
+            let (n, end) = self.pump(data, out, Flush::Block)?;
+            if end || n > 0 {
+                return Some((n, end));
+            }
+            let (next, between) = self.position()?;
+            if next <= start {
+                return None;
+            }
+            if boundary
+                && between
+                && next == data.len().checked_mul(8)?
+                && start.checked_add(3)?.div_ceil(8) + 4 == data.len()
+                && data.ends_with(&[0, 0, 255, 255])
+            {
+                return Some((0, true));
+            }
+        }
+    }
+
     /// First unread byte in the original compressed input.
     pub fn input_offset(&self) -> usize {
         self.consumed

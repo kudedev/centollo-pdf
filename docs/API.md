@@ -18,7 +18,7 @@ centollo-pdf = { path = "../centollo-pdf", default-features = false, features = 
 | Ninguna | Sintaxis y dibujo con `std`. Vectores, regiones e imágenes básicas sin Flate |
 | `flate` | Lectura de flujos comprimidos con `scan-inflate`. En combinación con `write` permite [optimizar la copia](escritura-avanzada.md#reducir-el-tamaño) |
 | `fonts`, `jpeg`, `mapped` | Texto, JPEG y mapas de archivos privados. Se pueden elegir por separado |
-| `cjk` | Activa `fonts` y `flate`. Incluye mapas Unicode de Adobe y una fuente de sustitución para caracteres asiáticos |
+| `cjk` | Activa `fonts` y `flate`. Incluye los CMap predefinidos de Adobe y una fuente de sustitución para caracteres asiáticos |
 | `arabic` | Activa `fonts` y añade Noto Sans Arabic y composición contextual con HarfRust |
 | `passwords` | Apertura con contraseña y consulta de permisos. Los flujos comprimidos necesitan su códec habitual |
 | `font-styles` | Activa `fonts` y añade negrita, cursiva y negrita cursiva a las tres familias de sustitución |
@@ -152,6 +152,25 @@ cargo run --release --locked --no-default-features --features habitual --example
 cargo run --release --locked --no-default-features --features habitual --example text_pages -- ejemplo.pdf flujo --raw
 ```
 
+## Estructura lógica y metadatos
+
+Con la característica `write`, las consultas siguientes devuelven datos de la instantánea actual. Los tipos públicos se encuentran en `centollo_pdf::native::structure`.
+
+| Método de `Document` | Resultado |
+| --- | --- |
+| `page_boxes(n)`, `thumbnail_size(n)` | Cajas de página en coordenadas PDF y dimensiones de la miniatura incrustada |
+| `language()`, `file_identifiers()`, `viewer_preferences()` | Idioma del catálogo, identificadores del archivo y preferencias declaradas |
+| `signature_info()` | Subfiltro, rangos y motivo declarados. La validez de la firma requiere una verificación independiente |
+| `structure_elements()` | Elementos en orden de lectura, roles, idioma efectivo, atributos y referencias de contenido |
+| `articles()`, `document_parts()` | Artículos con sus regiones de lectura y particiones con páginas y metadatos |
+| `associated_files()`, `page_associated_files(n)` | Asociaciones de documento y de página con su procedencia |
+| `related_files(clave)` | Nombres y referencias de los flujos relacionados con un adjunto |
+| `cid_descriptors(n)` | Clasificación Panose y métricas de los descriptores CID en los recursos de la página |
+
+Las páginas se numeran desde 1. Los índices de hijos y de propietarios de archivos remiten a la posición en el vector correspondiente, desde 0. En cada elemento, los atributos de clase preceden a los atributos propios. Los recorridos comprueban permisos de extracción y aplican límites de profundidad, número de objetos y memoria.
+
+Con `write` y `passwords`, `Document::rotate_protected_page(n, grados, modo, clave)` devuelve una copia en memoria. Requiere permiso de modificación y un giro múltiplo de 90 grados. Admite `SaveMode::Incremental` y `SaveMode::Full`. Conserva los bytes cifrados y los identificadores de objeto, y vuelve a abrir la copia para verificar el acceso y el giro. Rechaza documentos reparados, firmados, XFA y operaciones que exijan extraer objetos de un flujo cifrado para reescribirlos por separado.
+
 ## Organización de páginas
 
 Con `write`, `Document::organize()` abre una sesión `write::PageEditor` con deshacer y rehacer. Las posiciones se cuentan desde 1 en el orden actual. `Document::extract_pages(&[3, 1])` crea un documento con la tercera página seguida de la primera. Consulta [operaciones, ejemplos y límites](paginas.md) antes de combinar archivos. La sesión guarda una copia completa en un destino nuevo.
@@ -223,6 +242,20 @@ fn main() -> Result<(), Error> {
 ```
 
 Los identificadores corresponden a la revisión que los emitió. La vista interpreta `OCG`, `BaseState`, `ON`, `OFF` y los cuatro criterios de pertenencia de `OCMD`. Una capa oculta conserva los avances del texto pero se excluye de la búsqueda y el dibujo. La consulta de anotaciones devuelve la visibilidad efectiva. La API no admite expresiones `VE`, selección automática por intención de uso ni grupos de exclusión mutua.
+
+## Visualizar un PDF dañado
+
+Usa `Document::open_for_rendering(ruta, opciones)` o `Document::from_bytes_for_rendering(bytes, opciones)` si quieres mostrar la página aunque el PDF contenga errores. La vista es de solo lectura incluso cuando el archivo es válido. Para editarlo, abre el original con `Document::open_with`.
+
+Para archivos de hasta 16 MiB, el lector puede corregir la numeración de una tabla de origen si cada fila coincide con la cabecera y la generación de su objeto. En un índice híbrido, el tamaño del tráiler principal puede delimitar un suplemento que solo declara su número de filas. Las entradas de las revisiones posteriores conservan la prioridad.
+
+Si el índice sigue sin poder leerse, la reconstrucción en memoria se limita a una sola revisión con tabla clásica, sin cifrado, de hasta 16 MiB y con números de objeto inferiores a 100 000. El recorrido para recuperar longitudes de flujos o el cierre del último diccionario se hace bajo demanda y se reutiliza. Se conservan los límites de recursos y los bytes del archivo.
+
+Esta vista puede sustituir una fuente dañada, usar la apariencia existente de un formulario u omitir una anotación sin posición, una imagen sin dimensiones o una malla sin bits para sus vértices. Si `MediaBox` tiene área cero, se usa un `CropBox` válido o, en su defecto, papel Carta de 612 × 792 puntos. Un recorte vacío o completamente fuera del papel se ignora al mostrar la página. La ausencia de `MediaBox` sigue siendo un error.
+
+En contenido Flate de menos de 4 MiB y en tablas de referencias pequeñas, la vista admite la falta del cierre de zlib cuando el decodificador confirma un bloque vacío de sincronización al final del flujo. Una secuencia parecida dentro de datos truncados no basta. Estas recuperaciones pueden producir una vista parcial. Para decidir si un documento se puede editar, utiliza la apertura normal.
+
+Al mostrar campos sin apariencia propia, la vista de lectura solo pinta el borde si el control declara un color de borde en `MK/BC`. El valor o la marca de la casilla siguen visibles. La vista editable conserva el marco que genera el escritor para mantener la misma apariencia al modificar, deshacer y guardar.
 
 ## Abrir una instantánea y corregir un desplazamiento
 

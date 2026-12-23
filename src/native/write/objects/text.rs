@@ -329,18 +329,10 @@ impl Lines {
                     let mut rest = bytes.as_slice();
                     while !rest.is_empty() {
                         let head = rest;
-                        let glyph = rest
-                            .split_off(..if wide { 2 } else { 1 })
-                            .ok_or(Error::Pdf("cadena de edición"))?;
                         if value.len() >= 4096 {
                             return Ok(None);
                         }
-                        let code = if wide {
-                            u16::from_be_bytes([glyph[0], glyph[1]])
-                        } else {
-                            u16::from(glyph[0])
-                        };
-                        let (code, mapped, mut width) = fonts.editing_glyph(id, code, &mut rest)?;
+                        let (code, mapped, mut width) = fonts.editing_glyph(id, &mut rest)?;
                         // Conservar los bytes del CMap, no el CID interno. Un
                         // carácter suplementario UTF-16 ocupa cuatro bytes.
                         let raw = head[..head.len() - rest.len()]
@@ -352,8 +344,8 @@ impl Lines {
                             width = dy;
                         }
                         let ch = match &mut encoding {
-                            Encoding::Simple(win) if allowed(glyph[0], *win) => {
-                                unicode(glyph[0], false)
+                            Encoding::Simple(win) if allowed(head[0], *win) => {
+                                unicode(head[0], false)
                             }
                             Encoding::Simple(_) => return Ok(None),
                             Encoding::Subset { codes, .. } => {
@@ -373,7 +365,7 @@ impl Lines {
                         value.push(ch);
                         advance += width * t.size
                             + t.spacing
-                            + if !wide && glyph[0] == 32 { t.word } else { 0. };
+                            + if !wide && head[0] == 32 { t.word } else { 0. };
                     }
                 }
                 Value::Num(k) if !value.is_empty() || *k == 0. => advance -= k * t.size / 1000.,

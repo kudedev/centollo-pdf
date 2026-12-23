@@ -1,5 +1,5 @@
 mod annotations;
-mod colors;
+pub(super) mod colors;
 mod deferred;
 mod dots;
 pub(super) mod forms;
@@ -8,9 +8,12 @@ mod geometry;
 mod labels;
 mod layers;
 pub(super) mod list;
+mod markup;
 pub(super) mod parallel;
 mod patterns;
 mod plate;
+#[cfg(feature = "fonts")]
+mod recovery;
 mod segments;
 #[cfg(feature = "fonts")]
 mod type3;
@@ -22,6 +25,9 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, PartialEq)]
 struct State {
+    intent: colors::Intent,
+    #[cfg(feature = "icc")]
+    icc_samples: [[u8; 4]; 2],
     matrix: Matrix,
     fill: Color,
     fill_space: Option<colors::Space>,
@@ -29,7 +35,11 @@ struct State {
     overprint: layers::Overprint,
     composite: centollo_raster::Composite,
     stroke_opacity: f32,
-    pattern: Option<Id>,
+    /// El contenido solo aporta la forma: un glifo Type 3 con d1 o una celda
+    /// de mosaico sin color.
+    colorless: bool,
+    pattern: Option<patterns::Pattern>,
+    stroke_pattern: Option<patterns::Pattern>,
     stroke: Color,
     width: f64,
     cap: u8,
@@ -48,7 +58,6 @@ struct Draw<'a> {
     memory: &'a Memory,
     state: State,
     layers: layers::Layers,
-    #[cfg(feature = "icc")]
     last_profile: colors::LastProfile,
     images: images::Cache,
     recording: Option<list::List>,
@@ -56,6 +65,7 @@ struct Draw<'a> {
     pure_fills: bool,
     plate: Option<Box<plate::Plate>>,
     pattern_depth: usize,
+    page_objects: Option<&'a Value>,
     bx_depth: usize,
     visibility: Vec<bool>,
     recorded: Option<Vec<patterns::Command>>,
@@ -64,6 +74,7 @@ struct Draw<'a> {
     path: Path,
     clip: Option<bool>,
     active: BTreeSet<Id>,
+    first_form_op: Option<u64>,
     deferred: deferred::Deferred,
     /// Repartos seguidos de trazados en los que no ayudó ningún otro hilo.
     lost: u32,
@@ -88,6 +99,9 @@ pub(super) fn page(
 ) -> Result<()> {
     let prior = canvas.save_clip();
     let mut draw = setup(doc, matrix, canvas, cancelled, stats, memory);
+    if doc.0.preview {
+        draw.page_objects = page.resources.opt("XObject");
+    }
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
     parsers.trim(draw.canvas.workers().saturating_sub(1));
@@ -138,7 +152,6 @@ fn setup<'a>(
         stats,
         memory,
         layers: Default::default(),
-        #[cfg(feature = "icc")]
         last_profile: None,
         images: Default::default(),
         recording: None,
@@ -146,15 +159,21 @@ fn setup<'a>(
         pure_fills: false,
         plate: None,
         pattern_depth: 0,
+        page_objects: None,
         bx_depth: 0,
         lost: 0,
         visibility: vec![],
         recorded: None,
         base: matrix,
         state: State {
+            intent: Default::default(),
+            #[cfg(feature = "icc")]
+            icc_samples: [[0; 4]; 2],
             composite: Default::default(),
             stroke_opacity: 1.,
+            colorless: false,
             pattern: None,
+            stroke_pattern: None,
             matrix,
             fill: [0.; 3],
             fill_space: None,
@@ -174,6 +193,7 @@ fn setup<'a>(
         clip: None,
         stack: vec![],
         active: BTreeSet::new(),
+        first_form_op: None,
         deferred: Default::default(),
         #[cfg(feature = "fonts")]
         fonts: Default::default(),
@@ -299,6 +319,8 @@ impl Draw<'_> {
             let mut failed = None;
             let dict = obj.value.dict()?;
             let workers = self.canvas.workers();
+            let length = range.len();
+            let initial = self.stats.operations;
             let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
             pool.trim(workers.saturating_sub(producers + 1));
             let maximum = self.stats.max_workers;
@@ -318,21 +340,11 @@ impl Draw<'_> {
                             draw.canvas.set_threads(workers);
                             draw.stats.max_workers = maximum;
                         }
-                        let (start, added) = part.append(std::sync::Arc::make_mut(&mut tail));
-                        draw.stats.bytes_decoded += added as u64;
-                        match draw.feed(&tail, start, &mut args, resources, false, pool) {
-                            Ok(consumed) => {
-                                std::sync::Arc::make_mut(&mut tail).drain(..consumed);
-                                if tail.len() > 1 << 20 {
-                                    return Err(centollo_syntax::Error::Limit("operando"));
-                                }
-                                Ok(())
-                            }
-                            Err(e) => {
+                        draw.receive(part, &mut tail, &mut args, resources, pool)
+                            .map_err(|e| {
                                 failed = Some(e);
-                                Err(centollo_syntax::Error::Incomplete)
-                            }
-                        }
+                                centollo_syntax::Error::Incomplete
+                            })
                     },
                 )
                 .map_err(Error::from)
@@ -340,11 +352,44 @@ impl Draw<'_> {
             if let Some(e) = failed {
                 return Err(e);
             }
-            result?;
+            // Una previsualización puede conservar los operadores completos
+            // si el único flujo de la página se cortó entre los números de
+            // una instrucción. Nunca consumir el operando incompleto ni
+            // continuar en otro flujo con el estado a medias.
+            if matches!(result, Err(Error::Pdf("datos incompletos")))
+                && self.doc.0.preview
+                && !self.extracting()
+                && self.active.is_empty()
+                && streams.len() == 1
+                && self.doc.access().is_none()
+                && length < 4 << 20
+                && filters::flate_only(dict)
+                && self.stats.operations > initial
+                && !args.is_empty()
+                && args.iter().all(|arg| matches!(arg, Value::Num(_)))
+                && (tail.trim_ascii().is_empty()
+                    || centollo_syntax::number(tail.trim_ascii()).is_ok())
+            {
+                args.clear();
+                std::sync::Arc::make_mut(&mut tail).clear();
+            } else {
+                result?;
+            }
             pool.trim(3);
+            // Los flujos de Contents se unen con un blanco en medio: «10» al
+            // final de uno y «60» al principio del siguiente son dos números
+            // (ISO 32000-2, 7.7.3.3). Sin resto pendiente no hace falta.
+            if !tail.is_empty() {
+                std::sync::Arc::make_mut(&mut tail).push(b'\n');
+            }
         }
         self.feed(&tail, 0, &mut args, resources, true, pool)?;
         self.end_row(pool)?;
+        // Un grupo marcado sin EMC termina con su flujo. Nunca quitar los
+        // niveles heredados ni continuar una extracción con texto incompleto.
+        if self.doc.0.preview && !self.extracting() {
+            self.visibility.truncate(level);
+        }
         if !args.is_empty()
             || self.clip.is_some()
             || self.bx_depth != 0
@@ -353,6 +398,25 @@ impl Draw<'_> {
             return Err(Error::Pdf("contenido incompleto"));
         }
         self.bx_depth = prior;
+        Ok(())
+    }
+    // Un bloque del decodificador puede partir un token. Lo que falte por leer
+    // espera en `tail` y se une sin separación al bloque siguiente.
+    fn receive(
+        &mut self,
+        part: filters::Piece<'_>,
+        tail: &mut std::sync::Arc<Vec<u8>>,
+        args: &mut Vec<Value>,
+        resources: &Dict,
+        pool: &mut parallel::Pool,
+    ) -> Result<()> {
+        let (start, added) = part.append(std::sync::Arc::make_mut(tail));
+        self.stats.bytes_decoded += added as u64;
+        let consumed = self.feed(tail, start, args, resources, false, pool)?;
+        std::sync::Arc::make_mut(tail).drain(..consumed);
+        if tail.len() > 1 << 20 {
+            return Err(Error::Limit("operando"));
+        }
         Ok(())
     }
     #[inline]
@@ -388,6 +452,9 @@ impl Draw<'_> {
             if after_fill
                 && self.plate.is_none()
                 && cur.rest().len() >= geometry::SHORT
+                && res.opt("ColorSpace").is_none_or(
+                    |v| matches!(v,Value::Dict(spaces) if spaces.opt("DefaultRGB").is_none()),
+                )
                 && cur.pos >= attempt
                 && args.is_empty()
                 && self.path.is_empty()
@@ -423,6 +490,71 @@ impl Draw<'_> {
                 }
                 let val = match cur.operand() {
                     Ok(v) => v,
+                    #[cfg(feature = "fonts")]
+                    Err(centollo_syntax::Error::Invalid("número"))
+                        if self.doc.0.preview && c == b'[' && !self.extracting() =>
+                    {
+                        let input = &bytes[pos..];
+                        match recovery::text_array(input, self.state.text.spacing, end) {
+                            Ok((array, used, repeated)) => {
+                                // Contabilizar los Tc solo con el array completo.
+                                for _ in 0..repeated {
+                                    self.step()?;
+                                }
+                                cur.pos = pos + used;
+                                array
+                            }
+                            Err(Error::Pdf(_)) if !end && input.len() < recovery::MAX_TJ => {
+                                return Ok(pos);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Err(centollo_syntax::Error::Invalid("número"))
+                        if self.doc.0.preview
+                            && matches!(c, b'0'..=b'9' | b'+' | b'-' | b'.')
+                            && cur.pos - pos <= 128 =>
+                    {
+                        // Algunos exportadores imprimen exponentes en el
+                        // contenido. No aceptarlos en referencias ni índices.
+                        let raw = &bytes[pos..cur.pos];
+                        let number = std::str::from_utf8(raw)
+                            .ok()
+                            .filter(|s| s.contains(['e', 'E']))
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|n| n.is_finite());
+                        match number {
+                            // En un tamaño de fuente, un exponente positivo
+                            // ajeno a la sintaxis PDF puede magnificar una
+                            // línea hasta tapar la página. Conservar su parte
+                            // decimal, sin cambiar las coordenadas del dibujo.
+                            Some(n) if matches!(args.as_slice(), [Value::Name(_)]) => {
+                                let mut look = cur;
+                                let op = look.word();
+                                if !end && look.rest().is_empty() {
+                                    return Ok(pos);
+                                }
+                                let prefix = raw
+                                    .split(|b| matches!(b, b'e' | b'E'))
+                                    .next()
+                                    .unwrap_or(raw);
+                                Value::Num(
+                                    if op.ok() == Some(b"Tf")
+                                        && let Ok(mantissa) = centollo_syntax::number(prefix)
+                                        && n.abs() > mantissa.abs()
+                                    {
+                                        mantissa
+                                    } else {
+                                        n
+                                    },
+                                )
+                            }
+                            Some(n) => Value::Num(n),
+                            None if raw == b"." => Value::Num(0.),
+                            None if !end => return Ok(pos),
+                            None => return Err(Error::Pdf("número")),
+                        }
+                    }
                     Err(_) if !end => return Ok(pos),
                     Err(e) => return Err(e.into()),
                 };
@@ -435,6 +567,24 @@ impl Draw<'_> {
                 if !end && cur.rest().is_empty() {
                     return Ok(pos);
                 }
+                // Dos bloques de texto contiguos sin separador. Procesar
+                // ambos operadores normalmente, con su coste y estado.
+                let word = if word == b"ETBT" && self.doc.0.preview {
+                    cur.pos -= 2;
+                    &word[..2]
+                } else {
+                    word
+                };
+                #[cfg(feature = "fonts")]
+                let word = if word == b"inf" && self.charproc == Some(false) && self.doc.0.preview {
+                    if !end && bytes.len() - pos < 256 {
+                        return Ok(pos);
+                    }
+                    recovery::empty_glyph(&mut cur, args, end)?;
+                    b"d1".as_slice()
+                } else {
+                    word
+                };
                 self.step()?;
                 if self.active.is_empty()
                     && let Some(l) = &mut self.recording
@@ -451,7 +601,7 @@ impl Draw<'_> {
                     if self.recorded.is_some() {
                         return Err(Error::Unsupported("mosaico vectorial"));
                     }
-                    let (dict, data) = match images::inline(&mut cur) {
+                    let (dict, data) = match images::inline(&mut cur, self.doc, res, end) {
                         Ok(x) => x,
                         Err(_) if !end => return Ok(pos),
                         Err(e) => return Err(e),
@@ -461,20 +611,7 @@ impl Draw<'_> {
                     }
                     if !self.extracting() && self.visible() {
                         self.canvas.set_composite(self.state.composite.clone())?;
-                        self.state.overprint.check_source()?;
-                        if self.plate.is_some() {
-                            self.plate_image(&dict, images::Input::Inline(data), res)?;
-                        } else {
-                            images::draw(
-                                self.doc,
-                                self.canvas,
-                                &dict,
-                                images::Input::Inline(data),
-                                (self.state.matrix, self.state.fill),
-                                self.cancelled,
-                                (self.stats, &mut self.images),
-                            )?;
-                        }
+                        self.image(&dict, images::Input::Inline(data), res)?;
                     }
                 } else {
                     self.apply(pool, word, args, res)?;
@@ -544,6 +681,29 @@ impl Draw<'_> {
         self.visibility.last().copied().unwrap_or(true)
     }
     fn operator(&mut self, op: &[u8], a: &[Value], res: &Dict) -> Result<()> {
+        // Sin efecto en un contenido que solo aporta la forma (ISO 32000-2,
+        // 8.6.8).
+        if self.state.colorless
+            && matches!(
+                op,
+                b"CS"
+                    | b"cs"
+                    | b"SC"
+                    | b"SCN"
+                    | b"sc"
+                    | b"scn"
+                    | b"G"
+                    | b"g"
+                    | b"RG"
+                    | b"rg"
+                    | b"K"
+                    | b"k"
+                    | b"ri"
+                    | b"sh"
+            )
+        {
+            return Ok(());
+        }
         if let Some(plate) = self.plate.as_mut()
             && plate.process(self.doc, &mut self.state, op, a, res)?
         {
@@ -627,11 +787,14 @@ impl Draw<'_> {
                 | b"'"
                 | b"\""
         ) {
-            self.canvas.set_composite(
-                self.state
-                    .overprint
-                    .composite(self.state.composite.clone(), false)?,
-            )?
+            let composite = self.state.composite.clone();
+            // La sobreimpresión depende del color actual. No afecta a imágenes,
+            // formularios ni sombreados, que traen los suyos.
+            self.canvas.set_composite(if matches!(op, b"Do" | b"sh") {
+                composite
+            } else {
+                self.state.overprint.composite(composite, false)
+            })?
         }
         #[cfg(feature = "fonts")]
         if self.charproc == Some(false) {
@@ -641,6 +804,7 @@ impl Draw<'_> {
                 }
                 b"d1" => {
                     nums::<6>(a)?;
+                    self.state.colorless = true;
                 }
                 _ => return Err(Error::Pdf("operador inicial Type 3")),
             }
@@ -656,24 +820,31 @@ impl Draw<'_> {
                     .push((self.state.clone(), self.canvas.snapshot_clip()))
             }
             b"Q" => {
-                let (s, c) = self.stack.pop().ok_or(Error::Pdf("Q sin q"))?;
-                self.state = s;
-                self.canvas.restore_clip(c)?
+                // Un Q de más no puede restaurar el estado de quien llamó
+                // al formulario. Cada flujo anidado tiene su propia pila.
+                if let Some((s, c)) = self.stack.pop() {
+                    self.state = s;
+                    self.canvas.restore_clip(c)?
+                } else if !self.doc.0.preview {
+                    return Err(Error::Pdf("Q sin q"));
+                }
             }
             b"cm" => self.state.matrix = m.concat(Matrix(nums(a)?)),
-            b"scn" if matches!(a.last(), Some(Value::Name(_))) => {
+            b"scn" | b"SCN" if matches!(a.last(), Some(Value::Name(_))) => {
+                let stroke = op == b"SCN";
                 let (name, args) = a.split_last().ok_or(Error::Pdf("patrón"))?;
                 let patterns = self.doc.resolve(res.req("Pattern")?)?;
-                let id = patterns
+                let pattern = patterns
                     .dict()?
                     .get(name.name()?)
-                    .ok_or(Error::Pdf("patrón"))?
-                    .id()?;
-                let channels = self
-                    .state
-                    .fill_space
-                    .as_ref()
-                    .and_then(colors::Space::pattern_channels);
+                    .ok_or(Error::Pdf("patrón"))?;
+                let pattern = patterns::Pattern::new(pattern, self.base);
+                let space = if stroke {
+                    self.state.stroke_space.clone()
+                } else {
+                    self.state.fill_space.clone()
+                };
+                let channels = space.as_ref().and_then(colors::Space::pattern_channels);
                 if args.len() != channels.unwrap_or(0) {
                     return Err(Error::Pdf("componentes del patrón"));
                 }
@@ -681,60 +852,91 @@ impl Draw<'_> {
                     if self.recorded.is_some() {
                         return Err(patterns::FALLBACK);
                     }
-                    let obj = self.doc.object(id)?;
-                    let dict = obj.value.dict()?;
+                    let value = pattern.value(self.doc)?;
+                    let dict = value.dict()?;
                     if dict.req("PatternType")?.uint()? != 1 || dict.req("PaintType")?.uint()? != 2
                     {
                         return Err(Error::Pdf("tipo de pintura del patrón"));
                     }
-                    self.state.fill = color(args)?;
+                    let color = colors::paint(
+                        space.as_ref().map_or(&None, colors::Space::underlying),
+                        args,
+                        self.stats,
+                        self.doc.0.options.calculations,
+                    )?;
+                    if stroke {
+                        self.state.stroke = color;
+                    } else {
+                        self.state.fill = color;
+                    }
                 }
-                self.state.pattern = Some(id);
+                if stroke {
+                    self.state.stroke_pattern = Some(pattern);
+                } else {
+                    self.state.pattern = Some(pattern);
+                }
             }
+            // Una selección vacía conserva el color del espacio actual.
+            b"SC" | b"SCN" | b"sc" | b"scn" if self.doc.0.preview && a.is_empty() => {}
             b"rg" | b"g" | b"k" | b"sc" | b"scn" => {
                 if !matches!(op, b"sc" | b"scn") {
-                    self.state.fill_space = None;
+                    self.state.fill_space = if res.opt("ColorSpace").is_some() {
+                        let key: &[u8] = match op {
+                            b"g" | b"G" => b"DeviceGray",
+                            b"rg" | b"RG" => b"DeviceRGB",
+                            _ => b"DeviceCMYK",
+                        };
+                        colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?.0
+                    } else {
+                        None
+                    };
                 }
                 self.state.overprint.fill_ink =
                     layers::Overprint::process(a, &self.state.fill_space)?;
                 self.state.overprint.fill_black =
                     self.state.fill_space.is_none() && a.len() == 4 && a[3].number()? >= 1.;
-                self.state.fill = colors::paint(
-                    &self.state.fill_space,
-                    a,
-                    self.stats,
-                    self.doc.0.options.calculations,
-                )?;
+                self.state.fill =
+                    self.state
+                        .ink_color(false, a, self.stats, self.doc.0.options.calculations)?;
                 self.state.pattern = None
             }
             b"RG" | b"G" | b"K" | b"SC" | b"SCN" => {
                 if !matches!(op, b"SC" | b"SCN") {
-                    self.state.stroke_space = None;
+                    self.state.stroke_space = if res.opt("ColorSpace").is_some() {
+                        let key: &[u8] = match op {
+                            b"g" | b"G" => b"DeviceGray",
+                            b"rg" | b"RG" => b"DeviceRGB",
+                            _ => b"DeviceCMYK",
+                        };
+                        colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?.0
+                    } else {
+                        None
+                    };
                 }
                 self.state.overprint.stroke_ink =
                     layers::Overprint::process(a, &self.state.stroke_space)?;
                 self.state.overprint.stroke_black =
                     self.state.stroke_space.is_none() && a.len() == 4 && a[3].number()? >= 1.;
-                self.state.stroke = colors::paint(
-                    &self.state.stroke_space,
-                    a,
-                    self.stats,
-                    self.doc.0.options.calculations,
-                )?;
+                self.state.stroke =
+                    self.state
+                        .ink_color(true, a, self.stats, self.doc.0.options.calculations)?;
+                self.state.stroke_pattern = None;
             }
             b"cs" | b"CS" => {
                 let key = only(a)?.name()?;
-                let (space, c, black_ink) = if key == b"Pattern" && op == b"cs" {
+                let (space, c, black_ink) = if key == b"Pattern" {
                     (None, [0.; 3], false)
                 } else {
-                    colors::select(
-                        self.doc,
-                        res,
-                        key,
-                        self.stats,
-                        #[cfg(feature = "icc")]
-                        &mut self.last_profile,
-                    )?
+                    colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?
+                };
+                #[cfg(feature = "icc")]
+                {
+                    self.state.icc_samples[usize::from(op == b"CS")] = [0; 4];
+                }
+                #[cfg(feature = "icc")]
+                let c = match &space {
+                    Some(s) => s.initial(self.state.intent, c)?,
+                    None => c,
                 };
                 if op == b"cs" {
                     self.state.pattern = None;
@@ -744,6 +946,7 @@ impl Draw<'_> {
                     self.state.overprint.fill_black = black_ink;
                     self.state.fill = c;
                 } else {
+                    self.state.stroke_pattern = None;
                     self.state.stroke_space = space;
                     self.state.overprint.stroke_ink = self
                         .state
@@ -772,7 +975,7 @@ impl Draw<'_> {
             b"h" => self.path.close()?,
             b"re" => self.path.rect(m, nums(a)?)?,
             b"W" | b"W*" => self.clip = Some(op == b"W*"),
-            b"w" => self.state.width = only(a)?.number()?,
+            b"w" => self.line_width(only(a)?.number()?),
             b"J" => {
                 self.state.cap = only(a)?
                     .uint()?
@@ -804,18 +1007,6 @@ impl Draw<'_> {
                 if matches!(op, b"s" | b"b" | b"b*") {
                     self.path.close()?
                 }
-                if visible
-                    && !self
-                        .state
-                        .fill_space
-                        .as_ref()
-                        .is_some_and(colors::Space::non_marking)
-                    && !matches!(op, b"n" | b"S" | b"s")
-                {
-                    self.state
-                        .overprint
-                        .check_fill(self.state.pattern.is_some())?;
-                }
                 if self.recorded.is_some() {
                     if self
                         .state
@@ -832,30 +1023,69 @@ impl Draw<'_> {
                     }
                     return self.record(op);
                 }
-                if visible
-                    && !self
-                        .state
+                let state = &self.state;
+                let fill = visible
+                    && !matches!(op, b"n" | b"S" | b"s")
+                    && !state
                         .fill_space
                         .as_ref()
+                        .is_some_and(colors::Space::non_marking);
+                let stroke = visible && !matches!(op, b"n" | b"f" | b"F" | b"f*");
+                let combined = fill
+                    && stroke
+                    && state.stroke_opacity < 1.
+                    && !state.composite.alpha_is_shape
+                    && state.pattern.is_none()
+                    && state.stroke_pattern.is_none()
+                    && self.plate.is_none()
+                    && !state
+                        .stroke_space
+                        .as_ref()
                         .is_some_and(colors::Space::non_marking)
-                    && !matches!(op, b"n" | b"S" | b"s")
-                {
+                    && state
+                        .overprint
+                        .composite(state.composite.clone(), true)
+                        .blend
+                        == state
+                            .overprint
+                            .composite(state.composite.clone(), false)
+                            .blend;
+                if combined {
+                    let _stage = stage(Stage::Stroke);
+                    self.canvas.fill_stroke(
+                        &self.path,
+                        state
+                            .overprint
+                            .ink(state.fill, state.composite.blend, false),
+                        op.ends_with(b"*"),
+                        state
+                            .overprint
+                            .ink(state.stroke, state.composite.blend, true),
+                        state.stroke_opacity,
+                        &state.stroke_style(),
+                    )?;
+                }
+                if fill && !combined {
                     if self.state.pattern.is_none()
                         && self.plate.as_ref().is_some_and(|p| p.omit(false))
                     {
                         // Una tinta ajena con sobreimpresión conserva el fondo.
-                    } else if let Some(id) = self.state.pattern {
-                        self.pattern(id, op.ends_with(b"*"))?
+                    } else if let Some(pattern) = self.state.pattern.clone() {
+                        self.pattern(&pattern, op.ends_with(b"*"))?
                     } else {
                         let _stage = stage(Stage::Fill);
                         self.canvas.fill_ink(
                             &self.path,
-                            self.state.overprint.ink(self.state.fill, false),
+                            self.state.overprint.ink(
+                                self.state.fill,
+                                self.state.composite.blend,
+                                false,
+                            ),
                             op.ends_with(b"*"),
                         )?
                     }
                 }
-                if visible && !matches!(op, b"n" | b"f" | b"F" | b"f*") {
+                if stroke && !combined {
                     self.stroke()?
                 }
                 if let Some(odd) = self.clip.take() {
@@ -865,8 +1095,13 @@ impl Draw<'_> {
                 self.path.clear()
             }
             b"Do" => {
-                self.state.overprint.check_source()?;
-                let objects = self.doc.resolve(res.req("XObject")?)?;
+                // En algunas celdas y formularios el productor dejó la
+                // categoría XObject solo en los recursos de la página.
+                let table = res
+                    .opt("XObject")
+                    .or(self.page_objects)
+                    .ok_or(Error::Pdf("XObject"))?;
+                let objects = self.doc.resolve(table)?;
                 let id = objects
                     .dict()?
                     .get(only(a)?.name()?)
@@ -890,21 +1125,46 @@ impl Draw<'_> {
                             self.fonts.image_area += (a * d - b * c).abs();
                         }
                     }
-                    b"Image" if self.plate.is_some() => self.plate_image(
-                        d,
-                        images::Input::Object(id, object.stream.ok_or(Error::Pdf("imagen"))?),
-                        res,
-                    )?,
-                    b"Image" => images::draw(
-                        self.doc,
-                        self.canvas,
-                        d,
-                        images::Input::Object(id, object.stream.ok_or(Error::Pdf("imagen"))?),
-                        (m, self.state.fill),
-                        self.cancelled,
-                        (self.stats, &mut self.images),
-                    )?,
+                    b"Image" => {
+                        // Sin dimensiones no hay una cuadrícula que decodificar.
+                        // Una referencia indirecta sí puede ser una dimensión.
+                        if self.doc.0.preview
+                            && ["Width", "Height"]
+                                .iter()
+                                .all(|k| !matches!(d.opt(k), Some(Value::Num(_) | Value::Ref(_))))
+                        {
+                            return Ok(());
+                        }
+                        let stream = object.stream.ok_or(Error::Pdf("imagen"))?;
+                        self.image(d, images::Input::Object(id, stream), res)?
+                    }
+                    b"Form"
+                        if self.doc.0.preview
+                            && object.stream.is_none()
+                            && d.opt("Length").is_none() =>
+                    {
+                        return Ok(());
+                    }
                     b"Form" => {
+                        if self.doc.0.preview && !self.extracting() {
+                            // Conservar lo ya interpretado en un formulario
+                            // que vuelve a llamar a un antecesor. Si la propia
+                            // primera instrucción entra en ciclo, sigue siendo
+                            // un error de referencias sin contenido recuperable.
+                            if self
+                                .first_form_op
+                                .is_some_and(|first| self.stats.operations > first)
+                                && self.active.contains(&id)
+                            {
+                                return Ok(());
+                            }
+                            if let Some(bounds) = d.opt("BBox") {
+                                let [x, y, a, b] = bounds.rectangle()?;
+                                if x == a || y == b {
+                                    return Ok(());
+                                }
+                            }
+                        }
                         if d.opt("Group").is_some()
                             && !self.extracting()
                             && self.draw_group(id, d, res)?
@@ -932,12 +1192,18 @@ impl Draw<'_> {
                         if let Some(v) = d.opt("Matrix") {
                             self.state.matrix = m.concat(Matrix(v.numbers()?))
                         }
-                        let [x, y, a, b] = d.req("BBox")?.numbers()?;
-                        self.path.rect(self.state.matrix, [x, y, a - x, b - y])?;
-                        self.canvas.clip(&self.path, false)?;
-                        self.path.clear();
+                        // En una vista sin BBox se conserva el recorte padre.
+                        if d.opt("BBox").is_some() || !self.doc.0.preview {
+                            let [x, y, a, b] = d.req("BBox")?.rectangle()?;
+                            self.path.rect(self.state.matrix, [x, y, a - x, b - y])?;
+                            self.canvas.clip(&self.path, false)?;
+                            self.path.clear();
+                        }
                         let parent = self.base;
                         self.base = self.state.matrix;
+                        let first = self
+                            .first_form_op
+                            .replace(self.stats.operations.saturating_add(1));
                         if let Some(mut parent_plate) = self.plate.take() {
                             self.plate = Some(parent_plate.child());
                             self.execute(&[id], res)?;
@@ -946,6 +1212,7 @@ impl Draw<'_> {
                         } else {
                             self.form(id, res)?;
                         }
+                        self.first_form_op = first;
                         self.base = parent;
                         self.canvas.restore_clip(prev)?;
                         self.path = path;
@@ -957,24 +1224,31 @@ impl Draw<'_> {
                     _ => return Err(Error::Unsupported("XObject")),
                 }
             }
-            b"ri" | b"i" | b"MP" | b"DP" => {}
+            b"ri" => self.state.set_intent(only(a)?.name()?)?,
+            b"i" | b"MP" | b"DP" => {}
             b"BDC" | b"BMC" => {
-                let name = a.first().ok_or(Error::Pdf("marca de contenido"))?.name()?;
+                let tag = a.first().ok_or(Error::Pdf("marca de contenido"))?;
+                let name = match tag {
+                    Value::Num(_) if self.doc.0.preview && !self.extracting() => b"".as_slice(),
+                    _ => tag.name()?,
+                };
                 if self.visibility.len() >= 256 {
                     return Err(Error::Limit("marcas de contenido"));
                 }
                 let enabled = if name == b"OC" && visible {
-                    let property = a.get(1).ok_or(Error::Pdf("propiedad de capa"))?;
-                    if let Value::Name(key) = property {
-                        let props = self.doc.resolve(res.req("Properties")?)?;
-                        self.doc.property_visible(
-                            props
+                    // Sin una propiedad válida es una marca como las demás.
+                    match a.get(1) {
+                        Some(Value::Name(key)) => match res.opt("Properties") {
+                            Some(v) => self
+                                .doc
+                                .resolve(v)?
                                 .dict()?
                                 .get(key)
-                                .ok_or(Error::Pdf("propiedad de capa"))?,
-                        )?
-                    } else {
-                        self.doc.property_visible(property)?
+                                .map_or(Ok(true), |v| self.doc.property_visible(v))?,
+                            None => true,
+                        },
+                        Some(property) => self.doc.property_visible(property)?,
+                        None => true,
                     }
                 } else {
                     visible
@@ -1004,13 +1278,24 @@ impl Draw<'_> {
                         .map(|v| super::interactive::string(&self.doc.resolve(v)?))
                         .transpose()?
                         .map(super::text::Replacement::new);
+                    if name == b"ReversedChars" {
+                        self.fonts
+                            .reverse_depth
+                            .get_or_insert(self.fonts.marked.len());
+                    }
                     self.fonts.marked.push(replacement)
                 }
             }
             b"EMC" => {
+                if self.doc.0.preview && self.visibility.is_empty() {
+                    return Ok(());
+                }
                 #[cfg(feature = "fonts")]
                 if self.extracting() {
                     self.fonts.marked.pop().ok_or(Error::Pdf("EMC"))?;
+                    if self.fonts.reverse_depth == Some(self.fonts.marked.len()) {
+                        self.fonts.reverse_depth = None;
+                    }
                 }
                 self.visibility.pop().ok_or(Error::Pdf("EMC"))?;
             }
@@ -1019,18 +1304,23 @@ impl Draw<'_> {
             #[cfg(feature = "fonts")]
             b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"Tj" | b"TJ" | b"T*" | b"Tw"
             | b"Tc" | b"Ts" | b"Tz" | b"Tr" | b"TL" | b"'" | b"\"" => {
+                let recover = self.doc.0.preview && !self.extracting();
                 let t = &mut self.state.text;
                 match op {
                     b"BT" => {
                         t.line = Matrix::default();
-                        t.cursor = t.line
+                        t.cursor = t.line;
+                        t.open = true
                     }
                     b"ET" => {
+                        t.open = false;
                         self.fonts.end(self.canvas)?;
                         if visible && let Some(s) = &mut self.fonts.extracted {
                             s.content.push('\n')
                         }
                     }
+                    // Un tamaño suelto no selecciona ni sustituye una fuente.
+                    b"Tf" if recover && matches!(a, [Value::Num(_)]) => {}
                     b"Tf" => {
                         let [font, size] = a else {
                             return Err(Error::Pdf("Tf"));
@@ -1070,6 +1360,15 @@ impl Draw<'_> {
                         } else {
                             only(a)?
                         };
+                        // Un TJ de ajustes sin glifos puede preceder a la
+                        // primera fuente. Sin tamaño no aporta avance ni tinta.
+                        if recover
+                            && t.font.is_none()
+                            && t.size == 0.
+                            && matches!(value, Value::Array(items) if items.iter().all(|v|matches!(v,Value::Num(_))))
+                        {
+                            return Ok(());
+                        }
                         let saved_mode = t.mode;
                         // Conservar el avance y el recorte aunque no se deposite tinta.
                         if self.plate.as_ref().is_some_and(|p| p.omit(false))
@@ -1085,11 +1384,6 @@ impl Draw<'_> {
                                 _ => saved_mode,
                             };
                         }
-                        if visible && t.mode.is_multiple_of(2) {
-                            self.state
-                                .overprint
-                                .check_fill(self.state.pattern.is_some())?;
-                        }
                         if let Some(font) =
                             t.font.and_then(|id| self.fonts.programs.get(&id)).cloned()
                         {
@@ -1104,6 +1398,7 @@ impl Draw<'_> {
                         let fill_pattern = self
                             .state
                             .pattern
+                            .clone()
                             .filter(|_| visible && t.mode.is_multiple_of(2) && t.mode <= 6);
                         let stroke = visible && matches!(t.mode, 1 | 2 | 5 | 6);
                         if fill_pattern.is_some() {
@@ -1114,7 +1409,11 @@ impl Draw<'_> {
                             t,
                             value,
                             m,
-                            self.state.overprint.ink(self.state.fill, false),
+                            self.state.overprint.ink(
+                                self.state.fill,
+                                self.state.composite.blend,
+                                false,
+                            ),
                             self.canvas,
                             visible,
                         )?;
@@ -1124,8 +1423,8 @@ impl Draw<'_> {
                             let glyphs = self.fonts.take_path();
                             if glyphs.current().is_ok() {
                                 let saved = std::mem::replace(&mut self.path, glyphs);
-                                if let Some(id) = fill_pattern {
-                                    self.pattern(id, false)?;
+                                if let Some(pattern) = fill_pattern {
+                                    self.pattern(&pattern, false)?;
                                 }
                                 if stroke {
                                     self.stroke()?;
@@ -1137,7 +1436,6 @@ impl Draw<'_> {
                 }
             }
             b"sh" => {
-                self.state.overprint.check_source()?;
                 let objects = self.doc.resolve(res.req("Shading")?)?;
                 let v = objects
                     .dict()?
@@ -1145,8 +1443,14 @@ impl Draw<'_> {
                     .ok_or(Error::Pdf("sombreado"))?;
                 self.paint_shading(v, m, false)?
             }
-            b"gs" if self.extracting() => {}
-            b"gs" => self.external(res, only(a)?.name()?)?,
+            #[cfg(feature = "fonts")]
+            b"gs" if self.extracting() => self.extracted_state(res, only(a)?.name()?)?,
+            b"gs" => {
+                let name = only(a)?.name()?;
+                if res.opt("ExtGState").is_some() || !self.doc.0.preview {
+                    self.external(res, name)?;
+                }
+            }
             b"BX" => self.bx_depth += 1,
             b"EX" => {
                 self.bx_depth = self
@@ -1155,9 +1459,23 @@ impl Draw<'_> {
                     .ok_or(Error::Pdf("EX sin BX"))?
             }
             _ if self.bx_depth != 0 => {}
+            // En vista previa tolerar una palabra suelta sin operandos.
+            // No aplicar esta recuperación a delimitadores ni a datos binarios.
+            _ if self.doc.0.preview
+                && !self.extracting()
+                && a.is_empty()
+                && op.len() <= 32
+                && op.iter().all(u8::is_ascii_alphabetic) => {}
             _ => return Err(Error::Unsupported("operador de contenido")),
         }
         Ok(())
+    }
+    fn line_width(&mut self, width: f64) {
+        self.state.width = if self.doc.0.preview {
+            width.abs()
+        } else {
+            width
+        };
     }
     fn extracting(&self) -> bool {
         #[cfg(feature = "fonts")]
@@ -1170,28 +1488,88 @@ impl Draw<'_> {
         }
     }
     fn paint_shading(&mut self, v: &Value, m: Matrix, pattern: bool) -> Result<()> {
-        let dim = self.canvas.dimensions();
-        let px = self.shading(v, m)?;
+        let value = self.doc.resolve(v)?;
+        let dict = value.dict()?;
+        let space = self.shading_space(dict)?;
+        if space.as_ref().is_some_and(colors::Space::non_marking) {
+            return Ok(());
+        }
+        // Las mallas se reutilizan con distintos recortes. Las funciones y
+        // los degradados solo necesitan las muestras del recorte actual.
+        let kind = dict.req("ShadingType")?.uint()?;
+        // Una malla sin bits para coordenadas ni componentes no puede
+        // describir ningún vértice. No intentar leer el flujo sin avanzar.
+        if self.doc.0.preview
+            && !pattern
+            && matches!(kind, 4..=7)
+            && dict.opt("BitsPerCoordinate") == Some(&Value::Num(0.))
+            && dict.opt("BitsPerComponent") == Some(&Value::Num(0.))
+        {
+            return Ok(());
+        }
+        let bounds = if matches!(kind, 1..=3) {
+            let Some(bounds) = self.canvas.clip_bounds() else {
+                return Ok(());
+            };
+            bounds
+        } else {
+            let (w, h) = self.canvas.dimensions();
+            [0, 0, w, h]
+        };
+        let px = match self.shading(v, space.as_ref(), m, bounds) {
+            Err(Error::Pdf("dimensiones de función"))
+                if self.doc.0.preview && !pattern && matches!(kind, 1..=3) =>
+            {
+                return Ok(());
+            }
+            result => result?,
+        };
+        let area = dict.opt("BBox").map(Value::numbers).transpose()?;
         // El operador sh ignora Background. La misma malla puede estar en
         // caché y usarse con ambos métodos de pintado.
         let background = if pattern {
-            super::shade::background(self.doc, v)?
+            super::shade::background(self.doc, v, space.as_ref())?
         } else {
             None
         };
         let _stage = stage(Stage::Compose);
+        let prior = self.canvas.save_clip();
+        let mut inside = None;
+        if let Some([x, y, a, b]) = area {
+            // La caja limita el sombreado, pero no el fondo del patrón.
+            let (l, r, t, k) = (x.min(a), x.max(a), y.min(b), y.max(b));
+            if background.is_some() {
+                let inverse = m.inverse().ok_or(Error::Pdf("matriz de sombreado"))?;
+                inside = Some((inverse, l..=r, t..=k));
+            } else {
+                let mut path = Path::default();
+                path.rect(m, [l, t, r - l, k - t])?;
+                self.canvas.clip(&path, false)?;
+            }
+        }
+        let [left, top, right, _] = bounds;
         self.canvas.shade_lines(
-            [0, 0, dim.0, dim.1],
-            |y| y as usize * dim.0,
-            |&row, x| {
-                let color = px[row + x as usize];
-                if color[3] == 0 {
+            bounds,
+            |y| {
+                (
+                    (y as usize - top) * (right - left),
+                    inside.as_ref().map(|_| y),
+                )
+            },
+            |&(row, y), x| {
+                let color = px[row + (x as usize - left)];
+                let shown = inside.as_ref().is_none_or(|(inverse, columns, rows)| {
+                    let [x, y] = inverse.map([x, y.unwrap()]);
+                    columns.contains(&x) && rows.contains(&y)
+                });
+                if color[3] == 0 || !shown {
                     background
                 } else {
                     Some(color)
                 }
             },
         );
+        self.canvas.restore_clip(prior)?;
         Ok(())
     }
     fn cubic(&mut self, a: [f64; 2], b: [f64; 2], end: [f64; 2]) -> Result<()> {
@@ -1201,6 +1579,98 @@ impl Draw<'_> {
             self.path.cubic_in(self.canvas, a, b, end)?;
         }
         Ok(())
+    }
+    fn stencil_matrix(&self, d: &Dict) -> Result<Matrix> {
+        let m = self.state.matrix;
+        // En Type 3 los bordes de la máscara pertenecen al glifo. Expandir
+        // cada letra a píxeles enteros engrosaría el texto independientemente
+        // de su avance y de la posición fraccionaria de la línea base.
+        #[cfg(feature = "fonts")]
+        if self.charproc.is_some() {
+            return Ok(m);
+        }
+        if d.opt("Interpolate") == Some(&Value::Bool(true))
+            || self.canvas.outside(m, [0., 0., 1., 1.])
+        {
+            return Ok(m);
+        }
+        Ok(images::stencil_grid(
+            m,
+            self.doc.resolve(d.req("Width")?)?.uint()?,
+            self.doc.resolve(d.req("Height")?)?.uint()?,
+        ))
+    }
+
+    fn image(&mut self, d: &Dict, input: images::Input, res: &Dict) -> Result<()> {
+        if self.plate.is_some() {
+            return self.plate_image(d, input, res);
+        }
+        let stencil = d.opt("ImageMask") == Some(&Value::Bool(true));
+        if !stencil && self.state.colorless {
+            return Ok(());
+        }
+        let blank = |s: &colors::Space| s.non_marking();
+        if stencil && self.state.fill_space.as_ref().is_some_and(blank) {
+            return Ok(());
+        }
+        let matrix = if stencil {
+            self.stencil_matrix(d)?
+        } else {
+            self.state.matrix
+        };
+        let pattern = self.state.pattern.clone().filter(|_| stencil);
+        let Some(pattern) = pattern else {
+            // La máscara suave propia de la imagen sustituye a la del
+            // estado gráfico solo mientras se pinta esta imagen (8.9.5).
+            let replace_mask = self.state.composite.mask.is_some()
+                && matches!(d.opt("SMask"), Some(Value::Ref(_)));
+            if replace_mask {
+                self.canvas.set_composite(centollo_raster::Composite {
+                    mask: None,
+                    ..self.state.composite.clone()
+                })?;
+            }
+            let result = images::draw(
+                self.doc,
+                self.canvas,
+                d,
+                input,
+                (matrix, self.state.fill, self.state.intent),
+                self.cancelled,
+                (self.stats, &mut self.images),
+            );
+            if replace_mask {
+                self.canvas.set_composite(self.state.composite.clone())?;
+            }
+            return result;
+        };
+        // La máscara es un molde por el que pasa el patrón (8.9.6.2).
+        let (w, h) = self.canvas.dimensions();
+        let charge = self.doc.reserve(w.saturating_mul(h).saturating_mul(6))?;
+        let mut mold = Canvas::isolated(w, h, 1, self.doc.0.options.surface_bytes)?;
+        mold.set_threads(self.stats.max_workers);
+        images::draw(
+            self.doc,
+            &mut mold,
+            d,
+            input,
+            (matrix, [0.; 3], self.state.intent),
+            self.cancelled,
+            (self.stats, &mut self.images),
+        )?;
+        let mold = mold.rgba().iter().map(|p| p[3]).collect();
+        let saved = self.state.composite.mask.clone();
+        self.state.composite.mask = layers::product(&saved, &Some(std::sync::Arc::new(mold)));
+        self.canvas.set_composite(self.state.composite.clone())?;
+        let mut page = Path::default();
+        page.rect(Matrix::default(), [0., 0., w as f64, h as f64])?;
+        let path = std::mem::replace(&mut self.path, page);
+        let result = self.pattern(&pattern, false);
+        self.path = path;
+        self.state.composite.mask = saved;
+        self.canvas.set_composite(self.state.composite.clone())?;
+        drop(charge);
+        result
     }
     fn stroke(&mut self) -> Result<()> {
         let _stage = stage(Stage::Stroke);
@@ -1215,28 +1685,52 @@ impl Draw<'_> {
         {
             return Ok(());
         }
-        self.state.overprint.check_stroke()?;
         self.canvas.set_composite(centollo_raster::Composite {
             opacity: self.state.stroke_opacity,
             ..self
                 .state
                 .overprint
-                .composite(self.state.composite.clone(), true)?
+                .composite(self.state.composite.clone(), true)
         })?;
         let s = &self.state;
+        let stroke = s.stroke_style();
+        if let Some(pattern) = &s.stroke_pattern {
+            let Some((outline, ink)) = self.canvas.outline(&self.path, &stroke)? else {
+                return Ok(());
+            };
+            // El contorno del trazo se rellena con su color y su opacidad.
+            let pattern = pattern.clone();
+            let saved = self.state.clone();
+            self.state.fill = saved.stroke;
+            self.state.fill_space = saved.stroke_space.clone();
+            self.state.composite.opacity = saved.stroke_opacity * ink.unwrap_or(1.) as f32;
+            self.state.pattern = Some(pattern.clone());
+            self.canvas.set_composite(self.state.composite.clone())?;
+            let path = std::mem::replace(&mut self.path, outline);
+            let result = self.pattern(&pattern, false);
+            self.path = path;
+            self.state = saved;
+            return result;
+        }
         self.canvas.stroke(
             &self.path,
-            s.overprint.ink(s.stroke, true),
-            &centollo_raster::Stroke {
-                matrix: s.matrix,
-                width: s.width,
-                cap: s.cap,
-                join: s.join,
-                miter: s.miter,
-                dash: &s.dash,
-                phase: s.phase,
-            },
+            s.overprint.ink(s.stroke, s.composite.blend, true),
+            &stroke,
         )?;
         Ok(())
+    }
+}
+
+impl State {
+    fn stroke_style(&self) -> centollo_raster::Stroke<'_> {
+        centollo_raster::Stroke {
+            matrix: self.matrix,
+            width: self.width,
+            cap: self.cap,
+            join: self.join,
+            miter: self.miter,
+            dash: &self.dash,
+            phase: self.phase,
+        }
     }
 }

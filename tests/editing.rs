@@ -19,8 +19,8 @@ fn shared() -> Document {
         b"<< /Type /Page /Parent 2 0 R /Contents [7 0 R 8 0 R] >>".to_vec(),
         b"<< /XObject << /Mark 6 0 R /Alias 6 0 R >> >>".to_vec(),
         stream("/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /Width 1 /Height 1 /BitsPerComponent 8",&RED),
-        stream("",b"% /Mark Do Q\nq 40 0 0 20 10 90 cm /M#61rk D"),
-        stream("",b"o Q q 40 0 0 20 90 90 cm /Alias Do Q\n0 0 0 rg 165 10 20 20 re f\n")
+        stream("",b"% /Mark Do Q\nq 40 0 0 20 10 90 cm /M#61rk"),
+        stream("",b"Do Q q 40 0 0 20 90 90 cm /Alias Do Q\n0 0 0 rg 165 10 20 20 re f\n")
     ])).unwrap()
 }
 fn solid(rgb: [u8; 3]) -> Image {
@@ -357,7 +357,7 @@ fn a_repeated_stream_has_distinct_invocations_and_obeys_limits() {
 #[test]
 fn compressed_content_and_independent_changes_across_streams() {
     let data = support::encoded_scene(
-        &[b"q 3 0 0 3 1 1 cm /I", b"m Do Q q 2 0 0 2 9 2 cm /Im Do Q"],
+        &[b"q 3 0 0 3 1 1 cm /Im", b"Do Q q 2 0 0 2 9 2 cm /Im Do Q"],
         true,
         true,
     );

@@ -2,6 +2,7 @@ use super::*;
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+mod recovery;
 
 /// El proveedor debe respetar el máximo de bytes antes de reservar.
 pub type Decode = fn(&Dict, &[u8], usize) -> Result<Vec<u8>>;
@@ -106,6 +107,8 @@ pub struct Index {
     pub root: Id,
     pub info: Option<Value>,
     entries: Vec<Slot>,
+    single_classic: bool,
+    recovery: Option<Box<recovery::Recovery>>,
     #[cfg(feature = "write")]
     revision: Revision,
     decode: Decode,
@@ -196,7 +199,7 @@ impl Rows {
                 u32::try_from(pos).map_err(|_| Invalid("ObjStm"))?,
                 u32::from(both as u16),
             ),
-            _ => return Err(Unsupported("tipo de referencia")),
+            _ => Entry::Free, // ISO 32000-2, 7.5.8.3: los tipos desconocidos se leen como null.
         })?);
         Ok(())
     }
@@ -281,6 +284,31 @@ impl Index {
         read: &StreamTable<'_>,
         _password: &str,
     ) -> Result<Self> {
+        Self::read_index(data, decode, limit, xref, read, _password, false)
+    }
+
+    /// La apertura de solo lectura puede reconocer errores de numeración
+    /// comprobables con las cabeceras reales de los objetos.
+    pub fn open_for_rendering(
+        data: &[u8],
+        decode: Decode,
+        limit: usize,
+        xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+        read: &StreamTable<'_>,
+        password: &str,
+    ) -> Result<Self> {
+        Self::read_index(data, decode, limit, xref, read, password, true)
+    }
+
+    fn read_index(
+        data: &[u8],
+        decode: Decode,
+        limit: usize,
+        xref: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+        read: &StreamTable<'_>,
+        _password: &str,
+        preview: bool,
+    ) -> Result<Self> {
         if !data
             .get(..data.len().min(1024))
             .unwrap_or_default()
@@ -300,12 +328,14 @@ impl Index {
             root: Id::default(),
             info: None,
             entries: vec![],
+            single_classic: true,
+            recovery: None,
             #[cfg(feature = "write")]
             revision: Revision {
                 startxref,
                 // El índice puede ser legible aun cuando se haya perdido
                 // el cierre. En ese caso no se puede ampliar esta revisión.
-                repaired: !tail[last + 9..].windows(5).any(|s| s == b"%%EOF"),
+                repaired: preview || !tail[last + 9..].windows(5).any(|s| s == b"%%EOF"),
                 ..Default::default()
             },
             decode,
@@ -357,21 +387,33 @@ impl Index {
                     }
                 }
                 let trailer = cur.value()?;
+                // Solo el tramo de origen coincide con todos sus objetos.
+                // put preserva las bajas y reemplazos de tramos más nuevos.
+                if preview {
+                    recovery::align_rows(data, trailer.dict()?, &mut entries);
+                }
                 empty_table = entries.is_empty() && trailer.dict()?.opt("XRefStm").is_none();
                 if let Some(hybrid) = trailer.dict()?.opt("XRefStm") {
+                    me.single_classic = false;
                     let mut extra = at(data, hybrid.uint()?)?;
-                    me.xref_stream(&mut extra, limit, &xref, read)?;
+                    let size = if preview {
+                        trailer.dict()?.opt("Size").and_then(|v| v.uint().ok())
+                    } else {
+                        None
+                    };
+                    me.xref_stream(&mut extra, limit, &xref, read, size)?;
                 }
                 for (i, e) in entries {
                     me.put(i, e, limit)?
                 }
                 trailer
             } else {
+                me.single_classic = false;
                 #[cfg(feature = "write")]
                 if visited.len() == 1 {
                     me.revision.stream = true;
                 }
-                me.xref_stream(&mut cur, limit, &xref, read)?
+                me.xref_stream(&mut cur, limit, &xref, read, None)?
             };
             let t = trailer.dict()?;
             #[cfg(feature = "write")]
@@ -443,6 +485,7 @@ impl Index {
                 me.root = v.id()?
             }
             next = t.opt("Prev").map(Value::uint).transpose()?;
+            me.single_classic &= next.is_none();
             if empty_table
                 && visited.len() == 1
                 && let Some(prev) = next
@@ -522,6 +565,7 @@ impl Index {
         limit: usize,
         decode: impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
         read: &StreamTable<'_>,
+        hybrid_size: Option<usize>,
     ) -> Result<Value> {
         header(cur)?;
         let obj = cur.value()?;
@@ -554,14 +598,26 @@ impl Index {
         if !remainder.is_empty() {
             return Err(Invalid("Index"));
         }
+        let count = pairs
+            .iter()
+            .try_fold(0usize, |sum, &[_, count]| sum.checked_add(count))
+            .ok_or(Limit("longitud de tabla"))?;
+        // En algunas tablas híbridas Size es el número de filas del
+        // suplemento. El tráiler principal delimita los números de objeto.
+        let size = match hybrid_size {
+            Some(full)
+                if full <= limit && full > size && count == size && d.opt("Index").is_some() =>
+            {
+                full
+            }
+            _ => size,
+        };
         cur.expect(b"stream")?;
         let range = stream(cur, d.req("Length")?.uint()?)?;
         let maximum = limit.saturating_mul(24).min(128 << 20);
         let stride = widths.iter().sum::<usize>();
-        let expected = pairs
-            .iter()
-            .try_fold(0usize, |sum, &[_, count]| sum.checked_add(count))
-            .and_then(|n| n.checked_mul(stride))
+        let expected = count
+            .checked_mul(stride)
             .filter(|&n| n <= maximum)
             .ok_or(Limit("longitud de tabla"))?;
         if self.entries.is_empty()
@@ -631,7 +687,7 @@ impl Index {
                         u32::try_from(v[1]).map_err(|_| Invalid("ObjStm"))?,
                         u32::try_from(v[2]).map_err(|_| Invalid("ObjStm"))?,
                     ),
-                    _ => return Err(Unsupported("tipo de referencia")),
+                    _ => Entry::Free, // ISO 32000-2, 7.5.8.3: los tipos desconocidos se leen como null.
                 };
                 self.put(i, ent, limit)?;
             }
@@ -642,17 +698,48 @@ impl Index {
         Ok(obj)
     }
     pub fn get(&self, bytes: &[u8], id: Id) -> Result<Object> {
-        self.lookup(bytes, id, 0)
+        match self.lookup(bytes, id, 0) {
+            Err(error @ (Invalid(_) | Incomplete)) if self.recovery.is_some() => {
+                self.retry_object(bytes, id, error)
+            }
+            result => result,
+        }
+    }
+    // Las referencias indefinidas equivalen a null (7.3.10). Los accesos
+    // que requieren un objeto físico, como la escritura, siguen siendo estrictos.
+    pub(super) fn undefined(&self, id: Id) -> bool {
+        match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
+            Some(Entry::Plain(_, g)) => id.1 != g,
+            Some(Entry::Packed(..)) => id.1 != 0,
+            _ => true,
+        }
     }
     pub fn resolve(&self, bytes: &[u8], mut v: Value) -> Result<Value> {
         for _ in 0..32 {
             if let Value::Ref(id) = v {
+                if self.undefined(id) {
+                    return Ok(Value::Null);
+                }
                 v = self.get(bytes, id)?.value
             } else {
                 return Ok(v);
             }
         }
         Err(Limit("referencias encadenadas"))
+    }
+    /// Reconoce un diccionario sin interpretarlo.
+    pub(super) fn starts_dictionary(&self, bytes: &[u8], id: Id) -> bool {
+        let Some(Entry::Plain(offset, _)) =
+            self.entries.get(id.0 as usize).copied().map(Slot::entry)
+        else {
+            return false;
+        };
+        at(bytes, offset).is_ok_and(|mut cur| {
+            header(&mut cur).is_ok() && {
+                cur.skip();
+                cur.rest().starts_with(b"<<")
+            }
+        })
     }
     fn plain(
         bytes: &[u8],
@@ -691,7 +778,12 @@ impl Index {
         match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
             Some(Entry::Plain(offset, g)) if g == id.1 => {
                 let obj = Self::plain(bytes, offset, id, |child| {
-                    self.lookup(bytes, child, depth + 1)?.value.uint()
+                    match self.lookup(bytes, child, depth + 1) {
+                        Err(Invalid("número")) if self.recovery.is_some() => {
+                            self.joined_length(bytes, child)
+                        }
+                        result => result?.value.uint(),
+                    }
                 })?;
                 #[cfg(feature = "passwords")]
                 if let Some(p) = &self.protection {
@@ -947,6 +1039,27 @@ fn slot_limits() {
 
 #[cfg(all(feature = "passwords", feature = "write"))]
 impl Index {
+    /// Política para copiar objetos con su identificador y cifrado originales.
+    pub fn preserved_encryption(&self) -> Result<Id> {
+        self.protection
+            .as_ref()
+            .ok_or(Invalid("sin cifrado"))?
+            .preserved_reference()
+    }
+    /// Objeto independiente, sin descifrar las cadenas. No se puede extraer un
+    /// objeto empaquetado sin volver a cifrarlo fuera del flujo que lo contiene.
+    pub fn encrypted_object(&self, bytes: &[u8], id: Id) -> Result<Object> {
+        self.preserved_encryption()?;
+        match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
+            Some(Entry::Plain(offset, g)) if g == id.1 => Self::plain(bytes, offset, id, |child| {
+                self.lookup(bytes, child, 1)?.value.uint()
+            }),
+            Some(Entry::Packed(..)) => {
+                Err(Unsupported("reescritura de objeto cifrado empaquetado"))
+            }
+            _ => Err(Invalid("objeto ausente")),
+        }
+    }
     /// Referencia de la política original para una revisión incremental.
     pub fn encryption_reference(&self) -> Result<Id> {
         self.protection

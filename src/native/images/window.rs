@@ -276,6 +276,7 @@ mod tests {
         cache.save_scan(&input, [128, 128], points, 4 << 20);
         let scan = cache.scan.as_ref().unwrap();
         let key = Key {
+            intent: Default::default(),
             offset: start,
             size: [64, 64],
             tint: [0; 3],

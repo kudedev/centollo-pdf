@@ -346,3 +346,105 @@ fn external_curve_restores_length_before_dashed_stroke() {
     clipped.cubic_in(&canvas, a, b, z).unwrap();
     assert!(clipped.deferred.is_empty());
 }
+
+#[test]
+fn closing_a_moveto_marks_only_the_round_cap() {
+    let mut point = line(&[[8., 8.]]);
+    assert!(
+        draw(&point, &stroke(4., 1, 0))
+            .iter()
+            .all(|p| *p == [255; 3])
+    );
+    point.close().unwrap();
+    for cap in 0..=2 {
+        let pixels = draw(&point, &stroke(4., cap, 0));
+        assert_eq!(pixels[8 * 16 + 8], if cap == 1 { [0; 3] } else { [255; 3] });
+    }
+}
+
+#[test]
+fn combined_stroke_knocks_out_fill_before_blending() {
+    let mut path = Path::default();
+    path.rect(Matrix::default(), [3., 3., 10., 10.]).unwrap();
+    for opacity in [0., 0.5, 1.] {
+        let mut canvas = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+        canvas
+            .fill_stroke(
+                &path,
+                [255., 0., 0.],
+                false,
+                [0., 0., 255.],
+                opacity,
+                &stroke(4., 0, 0),
+            )
+            .unwrap();
+        let pixels = canvas.finish();
+        assert_eq!(pixels[8 * 16 + 8], [255, 0, 0]);
+        assert_eq!(pixels[8 * 16 + 3], pixels[8 * 16 + 2]);
+        assert_eq!(pixels[8 * 16 + 3][2], 255);
+        assert!(pixels[8 * 16 + 3][0].abs_diff(((1. - opacity) * 255.).round() as u8) <= 1);
+    }
+}
+
+#[test]
+fn mixed_short_strokes_match_individual_paths() {
+    let marks = [
+        [[3., 6.], [3., 6.]],
+        [[1., 7.25], [8., 7.25]],
+        [[8.5, 7.25], [2., 7.25]],
+        [[-2., 7.25], [3., 7.25]],
+        [[7., 7.25], [7., 7.25]],
+        [[-2., 1.], [-2., 7.]],
+        [[3.5, 1.], [3.5, 7.]],
+        [[4., 1.], [4., 7.]],
+        [[8., 13.], [8., 9.]],
+    ];
+    for samples in [1, 4] {
+        let mut batch = Canvas::new(16, 16, samples, 1 << 20).unwrap();
+        let mut single = Canvas::new(16, 16, samples, 1 << 20).unwrap();
+        let s = stroke(1.25, 1, 0);
+        assert!(batch.stroke_marks(&marks, [0.; 3], &s));
+        for pair in marks {
+            single.stroke(&line(&pair), [0.; 3], &s).unwrap();
+        }
+        assert_eq!(batch.finish(), single.finish());
+    }
+}
+
+#[test]
+fn small_rectangles_preserve_clipping_and_winding() {
+    let mut batch = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+    let mut single = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+    for [x, y, w, h] in [
+        [7.5, 3.2, -4., 6.],
+        [-1., 4.75, 3., 2.],
+        [12., 16.25, 8., -6.],
+    ] {
+        let mut path = Path::default();
+        path.rect(Matrix::default(), [x, y, w, h]).unwrap();
+        single.fill_ink(&path, [0.; 3], false).unwrap();
+        assert!(batch.fill_small_rect([x, y, x + w, y + h], [0.; 3]));
+    }
+    assert_eq!(batch.finish(), single.finish());
+}
+
+#[test]
+fn fill_and_line_share_subpixel_coverage_in_an_isolated_group() {
+    let mut path = Path::default();
+    path.rect(Matrix::default(), [3., 3., 10., 10.]).unwrap();
+    let mut canvas = Canvas::isolated(16, 16, 4, 1 << 20).unwrap();
+    canvas
+        .fill_stroke(
+            &path,
+            [255., 0., 0.],
+            false,
+            [0., 0., 255.],
+            0.5,
+            &stroke(1., 0, 0),
+        )
+        .unwrap();
+    let pixels = canvas.rgba();
+    let [red, green, blue, alpha] = pixels[8 * 16 + 3];
+    assert!(red.abs_diff(170) <= 1 && green == 0 && blue.abs_diff(85) <= 1);
+    assert!(alpha.abs_diff(191) <= 1);
+}

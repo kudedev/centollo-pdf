@@ -27,10 +27,7 @@ impl Draw<'_> {
                 if (self.cancelled)() {
                     return Err(Error::Cancelled);
                 }
-                let ch = font
-                    .chars
-                    .get(code)
-                    .ok_or(Error::Pdf("ancho Type 3 ausente"))?;
+                let ch = &font.chars[usize::from(*code)];
                 let transform =
                     base.concat(Matrix([t.size * t.horizontal, 0., 0., t.size, x, t.rise]));
                 if self.visible() {
@@ -41,7 +38,9 @@ impl Draw<'_> {
                             ch.width,
                             transform,
                         )?;
-                    } else if let Some(id) = ch.id {
+                    } else if let Some(id) = ch.id
+                        && !matches!(t.mode, 3 | 7)
+                    {
                         self.character(
                             id,
                             transform.concat(font.matrix),
@@ -57,6 +56,11 @@ impl Draw<'_> {
         Ok(())
     }
     fn character(&mut self, id: Id, transform: Matrix, res: &Dict) -> Result<()> {
+        // Cortar únicamente la llamada cíclica. Los demás glifos del
+        // texto conservan su avance y su programa.
+        if self.doc.0.preview && self.active.contains(&id) {
+            return Ok(());
+        }
         if self.active.len() >= 32 || self.active.contains(&id) {
             return Err(Error::Limit("recursión Type 3"));
         }

@@ -4,7 +4,7 @@ pub(super) mod repeat;
 mod tail;
 use super::{Error, Result};
 use centollo_syntax::Cursor;
-const STACK: usize = 96;
+const STACK: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     Number(f64),
@@ -43,6 +43,7 @@ enum Op {
     And,
     Or,
     Xor,
+    Shift,
     Jump(usize),
     Skip(usize),
 }
@@ -67,7 +68,7 @@ fn value(op: Op, a: f64, b: f64) -> f64 {
         Neg => -b,
         Abs => b.abs(),
         Trunc => b.trunc(),
-        Round => b.round(),
+        Round => b.floor() + f64::from(b - b.floor() >= 0.5),
         Ceil => b.ceil(),
         Floor => b.floor(),
         Sqrt => b.sqrt(),
@@ -93,6 +94,16 @@ fn value(op: Op, a: f64, b: f64) -> f64 {
         And => ((a as i32) & (b as i32)) as f64,
         Or => ((a as i32) | (b as i32)) as f64,
         Xor => ((a as i32) ^ (b as i32)) as f64,
+        Shift => {
+            let count = b.abs().min(32.) as u32;
+            let bits = a as i32 as u32;
+            let shifted = if b < 0. {
+                bits.checked_shr(count)
+            } else {
+                bits.checked_shl(count)
+            };
+            f64::from(shifted.unwrap_or(0) as i32)
+        }
         Number(_) | Pop | Dup | Swap | Index | Copy | Roll | Jump(_) | Skip(_) => f64::NAN,
     }
 }
@@ -136,6 +147,7 @@ fn word(w: &[u8]) -> Result<Op> {
         b"and" => And,
         b"or" => Or,
         b"xor" => Xor,
+        b"bitshift" => Shift,
         b"true" => Number(-1.),
         b"false" => Number(0.),
         _ => Number(
@@ -349,5 +361,22 @@ mod tests {
         let mut out = [0.];
         rest.resume(whole.len() - 2, &[7.], &mut out).unwrap();
         assert_eq!(out, [21.]);
+    }
+    #[test]
+    fn shifts_and_rounding_follow_postscript() {
+        for (code, expected) in [
+            ("7 3 bitshift", 56.),
+            ("142 -3 bitshift", 17.),
+            ("1 40 bitshift", 0.),
+            ("5 0 bitshift", 5.),
+            ("6.5 round", 7.),
+            ("-6.5 round", -6.),
+            ("-6.6 round", -7.),
+        ] {
+            let f = Program::parse(format!("{{ pop {code} }}").as_bytes()).unwrap();
+            let mut v = [0.];
+            f.run(&[0.], &mut v).unwrap();
+            assert_eq!(v, [expected], "{code}");
+        }
     }
 }

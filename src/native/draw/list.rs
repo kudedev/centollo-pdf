@@ -235,6 +235,8 @@ mod tests {
     }
     use support::*;
 
+    const TOKENS: &[u8] = b"q % primera linea\r\n /Sp#61n <</ActualText (a\\053(b\\)c)\\\r\n\\n) /Data [<1 a F> /#4eame true false null -12.75 +3 .5] >> BDC .5 g 0 0 4 5 re f EMC Q % fin";
+
     #[test]
     fn workers_release_document_and_keep_only_requested_pixels() {
         let doc = Document::from_bytes(scene(&[PAINT], false)).unwrap();
@@ -273,8 +275,13 @@ mod tests {
             (true, vec![21, 35, 48]),
             (true, vec![1, 23, PAINT.len() - 1]),
         ] {
+            let cuts = boundaries(PAINT);
             let spans: Vec<_> = std::iter::once(0)
-                .chain(offsets)
+                .chain(
+                    offsets
+                        .iter()
+                        .map(|&at| cuts[cuts.partition_point(|&c| c < at)]),
+                )
                 .chain([PAINT.len()])
                 .collect();
             let parts: Vec<_> = spans.windows(2).map(|p| &PAINT[p[0]..p[1]]).collect();
@@ -304,13 +311,14 @@ mod tests {
     }
     #[test]
     fn lexical_boundaries_preserve_the_operands_and_trace() {
-        let text=b"q % primera linea\r\n /Sp#61n <</ActualText (a\\053(b\\)c)\\\r\n\\n) /Data [<1 a F> /#4eame true false null -12.75 +3 .5] >> BDC .5 g 0 0 4 5 re f EMC Q % fin";
+        let text = TOKENS;
         let record = |parts: &[&[u8]]| {
             let mut r = Document::from_bytes(scene(parts, true)).unwrap().renderer();
             let image = r.render(1, 16).unwrap();
             (r.list.unwrap().items, image)
         };
         let single = record(&[text]);
+        assert_eq!(record(&[b"q", &text[1..]]), single);
         let Command::Op(op, values) = &single.0[1] else {
             panic!()
         };
@@ -334,9 +342,48 @@ mod tests {
                 Value::Num(0.5)
             ]
         );
-        for cut in 0..=text.len() {
-            assert_eq!(record(&[&text[..cut], &text[cut..]]), single, "corte {cut}");
+    }
+    // Dentro de un flujo, el decodificador sí puede partir cualquier token.
+    #[test]
+    fn decoded_blocks_may_split_any_token() {
+        let blocks = |text: &[u8], parts: &[&[u8]]| {
+            let doc = Document::from_bytes(scene(&[text], false)).unwrap();
+            let page = doc.page(1).unwrap();
+            let mut canvas = Canvas::new(16, 8, 4, 1 << 20).unwrap();
+            let mut stats = Stats::default();
+            let never: crate::native::Cancel = std::sync::Arc::new(|| false);
+            let memory = crate::native::shade::Memory::default();
+            let mut draw = setup(&doc, page.matrix, &mut canvas, &never, &mut stats, &memory);
+            draw.recording = List::new(&page.contents, 1 << 20);
+            let (mut tail, mut args) = Default::default();
+            let (res, pool) = (&page.resources, &mut parallel::Pool::default());
+            for part in parts {
+                draw.receive(filters::Piece::Slice(part), &mut tail, &mut args, res, pool)
+                    .unwrap();
+            }
+            draw.feed(&tail, 0, &mut args, res, true, pool).unwrap();
+            assert!(args.is_empty());
+            // Una imagen en línea no se guarda en la lista, y BI se vuelve a
+            // contar cada vez que hay que esperar al resto de sus datos.
+            let items = draw.recording.take().map(|l| l.items);
+            drop(draw);
+            (items.map(|i| (i, stats.operations)), canvas.finish())
+        };
+        for text in [
+            PAINT,
+            TOKENS,
+            b"0 0 1 rg 1 1 m 1 4 2 6 4 7 c % curve\n5 7 6 6 8 4 c 8 2 9 1 10 1 c 9 2 l h f",
+            b"q 0 0 1 rg 16 0 0 8 0 0 cm BI /W 2 /H 1 /IM true ID \x40 EI Q",
+        ] {
+            let whole = blocks(text, &[text]);
+            for cut in 0..=text.len() {
+                assert_eq!(
+                    blocks(text, &[&text[..cut], &text[cut..]]),
+                    whole,
+                    "corte {cut}"
+                );
+            }
+            assert_eq!(blocks(text, &text.chunks(1).collect::<Vec<_>>()), whole);
         }
-        assert_eq!(record(&text.chunks(1).collect::<Vec<_>>()), single);
     }
 }

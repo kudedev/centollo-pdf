@@ -5,14 +5,180 @@ use centollo_raster::byte64;
 mod patches;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Clone, Copy, Default)]
-struct Vertex {
-    p: Point,
-    c: [f64; 3],
+/// Valor interpolado que guarda cada píxel de una malla.
+pub(super) trait Sample<const N: usize>: Copy + Send + Sync {
+    const EMPTY: Self;
+    fn new(value: [f64; N]) -> Self;
+    fn painted(&self) -> bool;
 }
+impl Sample<3> for [u8; 4] {
+    const EMPTY: Self = [0; 4];
+    #[inline]
+    fn new([r, g, b]: [f64; 3]) -> Self {
+        [byte64(r), byte64(g), byte64(b), 255]
+    }
+    fn painted(&self) -> bool {
+        self[3] != 0
+    }
+}
+impl<const N: usize> Sample<N> for [f32; N] {
+    const EMPTY: Self = [f32::NAN; N];
+    #[inline]
+    fn new(value: [f64; N]) -> Self {
+        value.map(|v| v as f32)
+    }
+    fn painted(&self) -> bool {
+        !self[0].is_nan()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Vertex<const N: usize> {
+    p: Point,
+    c: [f64; N],
+}
+impl<const N: usize> Default for Vertex<N> {
+    fn default() -> Self {
+        Self {
+            p: [0.; 2],
+            c: [0.; N],
+        }
+    }
+}
+/// Disposición de los datos de cada vértice.
+trait Layout<const N: usize>: Sync {
+    fn stride(&self) -> usize;
+    fn position(&self, raw: &[u8]) -> Point {
+        self.vertex(raw).1.p
+    }
+    fn components(&self, raw: &[u8]) -> [f64; N] {
+        self.vertex(raw).1.c
+    }
+    /// Indicador de arista, si la malla lo lleva, y vértice.
+    fn vertex(&self, bytes: &[u8]) -> (u8, Vertex<N>);
+}
+/// Coordenadas de 16 bits y tres componentes de 8.
 struct Mapping {
     matrix: Matrix,
     decode: [f64; 10],
+}
+impl Layout<3> for Mapping {
+    #[inline]
+    fn position(&self, raw: &[u8]) -> Point {
+        self.point(*raw.first_chunk().unwrap())
+    }
+    #[inline]
+    fn components(&self, raw: &[u8]) -> [f64; 3] {
+        self.color(*raw[4..].first_chunk().unwrap())
+    }
+
+    #[inline]
+    fn stride(&self) -> usize {
+        7
+    }
+    #[inline]
+    fn vertex(&self, bytes: &[u8]) -> (u8, Vertex<3>) {
+        (0, self.decode(*bytes.first_chunk().unwrap()))
+    }
+}
+/// La misma disposición precedida de un indicador de 2, 4 u 8 bits.
+struct Flagged(Mapping, usize);
+impl Layout<3> for Flagged {
+    #[inline]
+    fn stride(&self) -> usize {
+        8
+    }
+    #[inline]
+    fn vertex(&self, bytes: &[u8]) -> (u8, Vertex<3>) {
+        let word = u64::from_be_bytes(*bytes.first_chunk().unwrap());
+        let flag = (word >> (64 - self.1)) as u8;
+        let data = (word << self.1).to_be_bytes();
+        (flag, self.0.decode(*data.first_chunk().unwrap()))
+    }
+}
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+impl Bits<'_> {
+    fn take(&mut self, count: usize) -> Option<u32> {
+        let end = self.at + count;
+        let bytes = self.data.get(self.at / 8..end.div_ceil(8))?;
+        let word = bytes.iter().fold(0, |w, &b| w << 8 | u64::from(b));
+        let value = word >> (bytes.len() * 8 - self.at % 8 - count);
+        self.at = end;
+        Some((value & ((1 << count) - 1)) as u32)
+    }
+}
+/// Cualquier precisión y hasta N componentes.
+struct General<const N: usize> {
+    matrix: Matrix,
+    flag: usize,
+    coordinate: usize,
+    component: usize,
+    axes: [[f64; 2]; 2],
+    /// Origen y paso de cada componente.
+    colors: Vec<[f64; 2]>,
+}
+impl<const N: usize> General<N> {
+    /// `scale` es el valor que representa un componente al máximo.
+    fn new(d: &Dict, matrix: Matrix, channels: usize, scale: f64) -> Result<Self> {
+        let bits = |key: &str, valid: &[usize]| -> Result<usize> {
+            let bits = d.req(key)?.uint()?;
+            let known = valid.contains(&bits);
+            known.then_some(bits).ok_or(Error::Pdf("bits de malla"))
+        };
+        let flag = match d.req("ShadingType")?.uint()? {
+            5 => 0,
+            _ => bits("BitsPerFlag", &[2, 4, 8])?,
+        };
+        let component = bits("BitsPerComponent", &[1, 2, 4, 8, 12, 16])?;
+        let decode = d.req("Decode")?.array()?;
+        let decode = decode.iter().map(Value::number);
+        let decode = decode.collect::<std::result::Result<Vec<_>, _>>()?;
+        let pairs = decode.as_chunks::<2>().0;
+        let (Some(axes), Some(colors)) = (pairs.first_chunk(), pairs.get(2..2 + channels)) else {
+            return Err(Error::Pdf("Decode de malla"));
+        };
+        let most = ((1u64 << component) - 1) as f64;
+        let step = |&[a, b]: &[f64; 2]| [a * scale, (b * scale - a * scale) / most];
+        Ok(Self {
+            matrix,
+            flag,
+            coordinate: bits("BitsPerCoordinate", &[1, 2, 4, 8, 12, 16, 24, 32])?,
+            component,
+            axes: *axes,
+            colors: colors.iter().map(step).collect(),
+        })
+    }
+    fn point(&self, bits: &mut Bits) -> Option<Point> {
+        let most = ((1u64 << self.coordinate) - 1) as f64;
+        let mut p = [0.; 2];
+        for (v, [a, b]) in p.iter_mut().zip(self.axes) {
+            *v = a + (b - a) * (f64::from(bits.take(self.coordinate)?) / most);
+        }
+        Some(self.matrix.map(p))
+    }
+    fn color(&self, bits: &mut Bits) -> Option<[f64; N]> {
+        let mut c = [0.; N];
+        for (v, [origin, step]) in c.iter_mut().zip(&self.colors) {
+            *v = origin + step * f64::from(bits.take(self.component)?);
+        }
+        Some(c)
+    }
+}
+impl<const N: usize> Layout<N> for General<N> {
+    fn stride(&self) -> usize {
+        // Los datos de un vértice ocupan un número entero de bytes.
+        (self.flag + 2 * self.coordinate + self.colors.len() * self.component).div_ceil(8)
+    }
+    fn vertex(&self, bytes: &[u8]) -> (u8, Vertex<N>) {
+        let mut bits = Bits { data: bytes, at: 0 };
+        let flag = bits.take(self.flag).unwrap_or(0) as u8;
+        let p = self.point(&mut bits).unwrap_or_default();
+        let c = self.color(&mut bits).unwrap_or([0.; N]);
+        (flag, Vertex { p, c })
+    }
 }
 impl Mapping {
     #[inline]
@@ -32,7 +198,7 @@ impl Mapping {
         ]
     }
     #[inline]
-    fn vertex(&self, [a, b, c, d, rgb @ ..]: [u8; 7]) -> Vertex {
+    fn decode(&self, [a, b, c, d, rgb @ ..]: [u8; 7]) -> Vertex<3> {
         Vertex {
             p: self.point([a, b, c, d]),
             c: self.color(rgb),
@@ -45,15 +211,15 @@ impl Mapping {
 // en el centro para respetar el orden de las caras solapadas. En una rejilla
 // densa casi ninguna cara toca una muestra, así que el color queda sin convertir.
 #[derive(Clone, Copy, Default)]
-struct GridVertex {
+struct GridVertex<'a> {
     p: Point,
-    color: [u8; 3],
+    raw: &'a [u8],
     low: [u32; 2],
     high: [u32; 2],
 }
-impl GridVertex {
+impl<'a> GridVertex<'a> {
     #[inline]
-    fn new(p: Point, color: [u8; 3]) -> Self {
+    fn new(p: Point, raw: &'a [u8]) -> Self {
         let low = p.map(|x| {
             let at = x - 0.5;
             let col = at as i32;
@@ -61,23 +227,23 @@ impl GridVertex {
         });
         Self {
             p,
-            color,
+            raw,
             low,
             high: p.map(|x| (x + 0.5) as u32),
         }
     }
 }
 
-struct Target<'a> {
-    out: &'a mut [[u8; 4]],
+struct Target<'a, P> {
+    out: &'a mut [P],
     width: usize,
     height: usize,
     budget: &'a AtomicU64,
     work: u64,
     touched: std::ops::Range<usize>,
 }
-impl<'a> Target<'a> {
-    fn new(out: &'a mut [[u8; 4]], width: usize, budget: &'a AtomicU64) -> Self {
+impl<'a, P> Target<'a, P> {
+    fn new(out: &'a mut [P], width: usize, budget: &'a AtomicU64) -> Self {
         Self {
             touched: out.len()..0,
             height: out.len() / width,
@@ -97,7 +263,10 @@ impl<'a> Target<'a> {
         Ok(())
     }
     #[inline]
-    fn triangle(&mut self, [a, b, c]: [Vertex; 3]) -> Result<()> {
+    fn triangle<const N: usize>(&mut self, [a, b, c]: [Vertex<N>; 3]) -> Result<()>
+    where
+        P: Sample<N>,
+    {
         let [x, y] = a.p;
         let [u, v] = b.p;
         let [i, j] = c.p;
@@ -123,7 +292,14 @@ impl<'a> Target<'a> {
         self.paint([a.p, b.p, c.p], [l, r, t, bottom], || [a.c, b.c, c.c])
     }
     #[inline]
-    fn cell(&mut self, map: &Mapping, [a, b, c]: [&GridVertex; 3]) -> Result<()> {
+    fn cell<const N: usize>(
+        &mut self,
+        map: &impl Layout<N>,
+        [a, b, c]: [&GridVertex<'_>; 3],
+    ) -> Result<()>
+    where
+        P: Sample<N>,
+    {
         let l = a.low[0].min(b.low[0]).min(c.low[0]) as usize;
         let r = (a.high[0].max(b.high[0]).max(c.high[0]) as usize).min(self.width);
         if l >= r {
@@ -135,17 +311,20 @@ impl<'a> Target<'a> {
             return Ok(());
         }
         self.paint([a.p, b.p, c.p], [l, r, t, bottom], || {
-            [a, b, c].map(|v| map.color(v.color))
+            [a, b, c].map(|v| map.components(v.raw))
         })
     }
     /// `colors` solo se llama si el triángulo cubre alguna muestra.
     #[inline]
-    fn paint(
+    fn paint<const N: usize>(
         &mut self,
         [[x, y], [u, v], [i, j]]: [Point; 3],
         [l, r, t, bottom]: [usize; 4],
-        colors: impl Fn() -> [[f64; 3]; 3],
-    ) -> Result<()> {
+        colors: impl Fn() -> [[f64; N]; 3],
+    ) -> Result<()>
+    where
+        P: Sample<N>,
+    {
         let w = self.width;
         self.touched.start = self.touched.start.min(t * w);
         self.touched.end = self.touched.end.max(bottom * w);
@@ -178,22 +357,32 @@ impl<'a> Target<'a> {
                 let wa = 1. - wb - wc;
                 if wa.min(wb).min(wc) >= -1e-10 {
                     let [a, b, c] = *known.get_or_insert_with(&colors);
-                    let mix = |k: usize| byte64(a[k] * wa + b[k] * wb + c[k] * wc);
-                    self.out[yy * w + xx] = [mix(0), mix(1), mix(2), 255];
+                    self.out[yy * w + xx] =
+                        P::new(std::array::from_fn(|k| a[k] * wa + b[k] * wb + c[k] * wc));
                 }
             }
         }
         Ok(())
     }
-    fn grid(&mut self, m: &Mapping, n: usize, bytes: &[u8], stop: &dyn Fn() -> bool) -> Result<()> {
+    fn grid<const N: usize>(
+        &mut self,
+        m: &impl Layout<N>,
+        n: usize,
+        bytes: &[u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()>
+    where
+        P: Sample<N>,
+    {
+        let stride = m.stride();
         let mut prev = vec![GridVertex::default(); n];
         let mut row = prev.clone();
-        for (line, stripe) in bytes.chunks_exact(7 * n).enumerate() {
+        for (line, stripe) in bytes.chunks_exact(stride * n).enumerate() {
             if stop() {
                 return Err(Error::Cancelled);
             }
-            for (dest, &[a, b, c, d, rgb @ ..]) in row.iter_mut().zip(stripe.as_chunks::<7>().0) {
-                *dest = GridVertex::new(m.point([a, b, c, d]), rgb);
+            for (dest, coords) in row.iter_mut().zip(stripe.chunks_exact(stride)) {
+                *dest = GridVertex::new(m.position(coords), coords);
             }
             if line > 0 {
                 for k in 1..n {
@@ -222,38 +411,32 @@ impl<'a> Target<'a> {
         }
         self.account()
     }
-    fn free(
+    fn free<const N: usize>(
         &mut self,
-        m: &Mapping,
-        bits: usize,
+        m: &impl Layout<N>,
         bytes: &[u8],
         stop: &dyn Fn() -> bool,
-    ) -> Result<()> {
-        if !matches!(bits, 2 | 4 | 8) {
-            return Err(Error::Unsupported("BitsPerFlag"));
-        }
-        let (points, rest) = bytes.as_chunks::<8>();
-        if !rest.is_empty() || points.len() < 3 {
+    ) -> Result<()>
+    where
+        P: Sample<N>,
+    {
+        let stride = m.stride();
+        if !bytes.len().is_multiple_of(stride) || bytes.len() < 3 * stride {
             return Err(Error::Pdf("malla libre incompleta"));
         }
-        let decode = |p: &[u8; 8]| {
-            let word = u64::from_be_bytes(*p);
-            let flag = (word >> (64 - bits)) as u8;
-            let data = (word << bits).to_be_bytes();
-            (flag, m.vertex(*data.first_chunk::<7>().unwrap()))
-        };
-        let mut points = points.iter();
-        let mut prev: Option<[Vertex; 3]> = None;
+        let mut points = bytes.chunks_exact(stride);
+        let mut prev: Option<[Vertex<N>; 3]> = None;
         while let Some(p) = points.next() {
             if stop() {
                 return Err(Error::Cancelled);
             }
-            let (flag, v) = decode(p);
-            let tri = match (flag, prev) {
+            // Solo cuentan los dos bits inferiores del indicador.
+            let (flag, v) = m.vertex(p);
+            let tri = match (flag & 3, prev) {
                 (0, _) => {
                     let b = points.next().ok_or(Error::Pdf("vértice B"))?;
                     let c = points.next().ok_or(Error::Pdf("vértice C"))?;
-                    [v, decode(b).1, decode(c).1]
+                    [v, m.vertex(b).1, m.vertex(c).1]
                 }
                 (1, Some([_, b, c])) => [b, c, v],
                 (2, Some([a, _, c])) => [a, c, v],
@@ -266,52 +449,87 @@ impl<'a> Target<'a> {
     }
 }
 
+/// Malla de tres componentes, que quedan de 0 a 255 en la superficie.
 pub(super) fn draw(
     out: &mut [[u8; 4]],
     w: usize,
     d: &Dict,
     matrix: Matrix,
     bytes: &[u8],
-    (workers, limit): (usize, usize),
+    limits: (usize, usize),
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<()> {
-    if d.req("BitsPerCoordinate")?.uint()? != 16 || d.req("BitsPerComponent")?.uint()? != 8 {
-        return Err(Error::Unsupported("precisión de malla"));
+    let kind = d.req("ShadingType")?.uint()?;
+    let bits = [
+        d.req("BitsPerCoordinate")?.uint()?,
+        d.req("BitsPerComponent")?.uint()?,
+    ];
+    if bits != [16, 8] || !matches!(kind, 4 | 5) {
+        return values::<3, _>(out, w, d, (matrix, 3, 255.), bytes, limits, stop);
     }
     let map = Mapping {
         matrix,
         decode: d.req("Decode")?.numbers()?,
     };
-    let budget = AtomicU64::new(500_000_000);
-    let kind = d.req("ShadingType")?.uint()?;
-    if matches!(kind, 6 | 7) {
-        if d.req("BitsPerFlag")?.uint()? != 8 {
-            return Err(Error::Unsupported("bandera de parche"));
+    if kind == 5 {
+        return lattice(out, w, d, &map, bytes, limits, stop);
+    }
+    let flag = d.req("BitsPerFlag")?.uint()?;
+    if !matches!(flag, 2 | 4 | 8) {
+        return Err(Error::Pdf("bits de malla"));
+    }
+    let budget = AtomicU64::new(BUDGET);
+    Target::new(out, w, &budget).free(&Flagged(map, flag), bytes, stop)
+}
+/// Malla de hasta N componentes con cualquier precisión.
+pub(super) fn values<const N: usize, P: Sample<N>>(
+    out: &mut [P],
+    w: usize,
+    d: &Dict,
+    (matrix, channels, scale): (Matrix, usize, f64),
+    bytes: &[u8],
+    limits: (usize, usize),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
+    let map = General::<N>::new(d, matrix, channels, scale)?;
+    let budget = AtomicU64::new(BUDGET);
+    match d.req("ShadingType")?.uint()? {
+        4 => Target::new(out, w, &budget).free(&map, bytes, stop),
+        5 => lattice(out, w, d, &map, bytes, limits, stop),
+        kind => {
+            let mut target = Target::new(out, w, &budget);
+            patches::draw(&mut target, &map, bytes, kind == 7, stop)
         }
-        return patches::draw(
-            &mut Target::new(out, w, &budget),
-            &map,
-            bytes,
-            kind == 7,
-            stop,
-        );
     }
-    if kind == 4 {
-        return Target::new(out, w, &budget).free(&map, d.req("BitsPerFlag")?.uint()?, bytes, stop);
-    }
+}
+const BUDGET: u64 = 500_000_000;
+
+fn lattice<const N: usize, P: Sample<N>>(
+    out: &mut [P],
+    w: usize,
+    d: &Dict,
+    map: &impl Layout<N>,
+    bytes: &[u8],
+    (workers, limit): (usize, usize),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
+    let budget = AtomicU64::new(BUDGET);
     let n = d.req("VerticesPerRow")?.uint()?;
-    if !(2..=65536).contains(&n) || bytes.len() < 14 * n || !bytes.len().is_multiple_of(7 * n) {
+    if !(2..=65536).contains(&n) {
         return Err(Error::Pdf("rejilla de malla"));
     }
-    let stride = 7 * n;
+    let stride = map.stride() * n;
+    if bytes.len() < 2 * stride || !bytes.len().is_multiple_of(stride) {
+        return Err(Error::Pdf("rejilla de malla"));
+    }
     let pairs = bytes.len() / stride - 1;
-    let scratch = 2 * n * size_of::<GridVertex>();
+    let scratch = 2 * n * size_of::<GridVertex<'_>>();
     let cost = size_of_val(out) + scratch;
     let available = limit.saturating_sub(bytes.len()) / cost;
     if available == 0 {
         return Err(Error::Limit("malla"));
     }
-    // Cada tarea necesita su propia superficie RGBA completa.
+    // Cada tarea necesita su propia superficie completa.
     let jobs = workers
         .min(12)
         .min(available)
@@ -319,11 +537,10 @@ pub(super) fn draw(
         .min(pairs)
         .max(1);
     if jobs == 1 {
-        return Target::new(out, w, &budget).grid(&map, n, bytes, stop);
+        return Target::new(out, w, &budget).grid(map, n, bytes, stop);
     }
     let rows = pairs.div_ceil(jobs);
     let len = out.len();
-    let map = &map;
     let budget = &budget;
     std::thread::scope(|scope| -> Result<()> {
         let mut parts = vec![];
@@ -333,7 +550,7 @@ pub(super) fn draw(
             let data = &bytes[stride * start..stride * ((start + rows).min(pairs) + 1)];
             parts.push(
                 std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                    let mut local = vec![[0; 4]; len];
+                    let mut local = vec![P::EMPTY; len];
                     let mut target = Target::new(&mut local, w, budget);
                     target.grid(map, n, data, stop)?;
                     let touched = target.touched;
@@ -362,7 +579,7 @@ pub(super) fn draw(
                     .iter_mut()
                     .zip(&layer[from..to])
                 {
-                    if src[3] != 0 {
+                    if src.painted() {
                         *dst = *src
                     }
                 }

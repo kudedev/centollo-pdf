@@ -171,7 +171,7 @@ impl Path {
     }
     pub fn close(&mut self) -> Result<()> {
         if let Some(&start) = self.starts.last()
-            && self.points[start] != self.current()?
+            && (start + 1 == self.points.len() || self.points[start] != self.current()?)
         {
             self.push(self.points[start])?
         }
@@ -524,6 +524,30 @@ impl Canvas {
             .iter()
             .all(|row| row.spans().iter().all(|&[l, r]| l >= r))
     }
+    /// Caja de píxeles que toca el recorte, con los extremos derecho e inferior
+    /// excluidos. Se incluyen las columnas y filas con cobertura parcial.
+    pub fn clip_bounds(&self) -> Option<[usize; 4]> {
+        let Clip(rows, band, _) = &self.clip;
+        let (mut left, mut right) = (self.width, 0);
+        for row in &rows[band.clone()] {
+            for &[l, r] in row.spans() {
+                if l < r {
+                    left = left.min(l as usize);
+                    right = right.max(r.ceil() as usize);
+                }
+            }
+            if left == 0 && right == self.width {
+                break;
+            }
+        }
+        let right = right.min(self.width);
+        (left < right).then_some([
+            left,
+            band.start / self.samples,
+            right,
+            band.end.div_ceil(self.samples),
+        ])
+    }
     pub fn save_clip(&mut self) -> Clip {
         // Materializar antes de capturar los intervalos de un formulario.
         if self.pending.is_some() {
@@ -666,6 +690,35 @@ impl Canvas {
         band.end = band.end.max(band.start);
         self.clip.1 = band;
         Ok(())
+    }
+    /// Relleno opaco de piezas pequeñas sin construir un trayecto. El
+    /// llamador conserva la ruta general para recortes no rectangulares.
+    pub fn fill_small_rect(&mut self, [x, y, u, v]: [f64; 4], ink: Ink) -> bool {
+        if !self.simple()
+            || !self.clip.2
+            || self.pending.is_some()
+            || self.flat
+            || !self.integrated.is_empty()
+            || !((x - u).abs() <= 8. && (y - v).abs() <= 8.)
+            || [x, y, u, v].iter().any(|a| a.abs() >= 1e24)
+            || self.width <= 8
+            || self.height <= 8
+        {
+            return false;
+        }
+        let at =
+            |y| first_sample(y * self.samples as f64).clamp(self.clip.1.start, self.clip.1.end);
+        let color = rounded(ink);
+        for j in at(y.min(v))..at(y.max(v)) {
+            let Row::One([a, b]) = self.clip.0[j] else {
+                unreachable!()
+            };
+            let span = [x.min(u).max(a), x.max(u).min(b)];
+            if span[0] < span[1] {
+                self.paint_interval(j, span, color);
+            }
+        }
+        true
     }
     pub fn fill(&mut self, path: &Path, color: Color, odd: bool) -> Result<()> {
         self.fill_ink(path, color.map(f32::from), odd)
@@ -1214,6 +1267,26 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn clip_bounds_include_partial_pixels_and_restore_after_empty_intersections() {
+        use super::{Canvas, Matrix, Path};
+        let mut canvas = Canvas::new(32, 16, 4, 1 << 20).unwrap();
+        assert_eq!(canvas.clip_bounds(), Some([0, 0, 32, 16]));
+        let mut path = Path::default();
+        path.rect(Matrix::default(), [5.75, 4.75, 0.5, 0.5])
+            .unwrap();
+        path.rect(Matrix::default(), [11., 4., 1.25, 2.]).unwrap();
+        canvas.clip(&path, false).unwrap();
+        assert_eq!(canvas.clip_bounds(), Some([5, 4, 13, 6]));
+        let saved = canvas.save_clip();
+        let mut gap = Path::default();
+        gap.rect(Matrix::default(), [8., 4., 1., 1.]).unwrap();
+        canvas.clip(&gap, false).unwrap();
+        assert_eq!(canvas.clip_bounds(), None);
+        canvas.restore_clip(saved).unwrap();
+        assert_eq!(canvas.clip_bounds(), Some([5, 4, 13, 6]));
+    }
+
     #[test]
     fn shade_rows_prepares_once_per_subrow_across_bands() {
         use std::sync::atomic::{AtomicUsize, Ordering};

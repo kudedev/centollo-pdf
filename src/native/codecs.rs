@@ -1,6 +1,187 @@
 use super::{Document, Error, Result};
 use centollo_syntax::{Dict, Keys, Value};
+use std::borrow::Cow;
 
+/// Filtro que entrega las muestras, el último de la cadena.
+pub(super) fn last(d: &Dict) -> Option<&[u8]> {
+    match d.opt("Filter")? {
+        Value::Array(a) => a.last()?.name().ok(),
+        v => v.name().ok(),
+    }
+}
+
+/// Datos que recibe el códec, tras los filtros anteriores, y sus parámetros.
+fn encoded<'a>(
+    doc: &Document,
+    d: &'a Dict,
+    source: &'a [u8],
+    limit: usize,
+    stats: &mut super::Stats,
+) -> Result<(Cow<'a, [u8]>, &'a Value)> {
+    if d.opt("F").is_some() {
+        return Err(Error::Unsupported("flujo externo"));
+    }
+    let params = d
+        .opt("DecodeParms")
+        .or_else(|| d.opt("DP"))
+        .unwrap_or(&Value::Null);
+    let Some(Value::Array(chain)) = d.opt("Filter") else {
+        return Ok((source.into(), params));
+    };
+    if chain.len() > 16 {
+        return Err(Error::Limit("filtros"));
+    }
+    let mut filters = Dict::new();
+    let mut own = params;
+    if let Value::Array(values) = params {
+        if values.len() != chain.len() {
+            return Err(Error::Pdf("DecodeParms"));
+        }
+        let (last, prior) = values.split_last().ok_or(Error::Pdf("DecodeParms"))?;
+        own = last;
+        filters.insert(b"DecodeParms".to_vec(), Value::Array(prior.to_vec()));
+    } else if chain.len() > 1 && *params != Value::Null {
+        return Err(Error::Pdf("DecodeParms"));
+    }
+    if chain.len() < 2 {
+        return Ok((source.into(), own));
+    }
+    let prior = chain[..chain.len() - 1].to_vec();
+    filters.insert(b"Filter".to_vec(), Value::Array(prior));
+    let remaining = doc
+        .0
+        .options
+        .decoded_bytes
+        .saturating_sub(stats.bytes_decoded);
+    let budget = limit.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+    let prefix = super::filters::decode(&filters, source, budget)?;
+    stats.bytes_decoded += prefix.len() as u64;
+    Ok((prefix.into(), own))
+}
+
+/// Imagen JPEG 2000. Sus datos describen el color y pueden traer opacidad.
+#[cfg(feature = "jpeg2000")]
+pub(super) struct Jpx {
+    pub size: [usize; 2],
+    pub samples: Vec<u8>,
+    pub alpha: Option<Vec<u8>>,
+    pub channels: usize,
+    pub depth: usize,
+    #[cfg_attr(not(feature = "icc"), allow(dead_code))]
+    pub profile: Option<Vec<u8>>,
+}
+
+/// `wanted` son los componentes del ColorSpace de la imagen, que tiene
+/// prioridad sobre el de los datos (ISO 32000-2, 7.4.9).
+#[cfg(feature = "jpeg2000")]
+pub(super) fn jpx(
+    doc: &Document,
+    d: &Dict,
+    source: &[u8],
+    [w, h, tw, th]: [usize; 4],
+    (wanted, indexed): (Option<usize>, bool),
+    stats: &mut super::Stats,
+    stop: &super::Cancel,
+) -> Result<Jpx> {
+    use hayro_jpeg2000::{CancelHandle, ColorSpace, DecodeSettings, DecoderContext, Image};
+    let limit = doc.0.options.surface_bytes;
+    let (source, _) = encoded(doc, d, source, limit, stats)?;
+    let check = stop.clone();
+    let settings = DecodeSettings {
+        cancel: Some(CancelHandle::new(move || check())),
+        resolve_palette_indices: !indexed,
+        ..Default::default()
+    };
+    let image = Image::new(&source, &settings).map_err(|_| Error::Pdf("JPEG 2000"))?;
+    if image.width() as usize != w || image.height() as usize != h {
+        return Err(Error::Pdf("dimensiones JPEG 2000"));
+    }
+    let own = image.color_space().num_channels() as usize;
+    let total = own + usize::from(image.has_alpha());
+    // Validar primero la cabecera a escala completa. Si la superficie
+    // no cabe, pedir al códec un nivel de resolución ya presente en JPX.
+    // El nivel disponible puede seguir siendo mayor que el solicitado.
+    let full = w.checked_mul(h).and_then(|n| n.checked_mul(total));
+    let image = if full.is_none_or(|n| n > limit)
+        && tw > 0
+        && th > 0
+        && tw <= w / 2
+        && th <= h / 2
+        && !indexed
+    {
+        let settings = DecodeSettings {
+            target_resolution: Some((tw as u32, th as u32)),
+            ..settings
+        };
+        let smaller = Image::new(&source, &settings).map_err(|_| Error::Pdf("JPEG 2000"))?;
+        if smaller.width() as usize > w
+            || smaller.height() as usize > h
+            || smaller.width() == 0
+            || smaller.height() == 0
+            || smaller.color_space().num_channels() as usize != own
+            || smaller.has_alpha() != image.has_alpha()
+        {
+            return Err(Error::Pdf("dimensiones JPEG 2000"));
+        }
+        smaller
+    } else {
+        image
+    };
+    let size = [image.width() as usize, image.height() as usize];
+    let len = size[0]
+        .checked_mul(size[1])
+        .and_then(|n| n.checked_mul(total));
+    let len = len
+        .filter(|n| *n <= limit)
+        .ok_or(Error::Limit("códec de imagen"))?;
+    if len as u64
+        > doc
+            .0
+            .options
+            .decoded_bytes
+            .saturating_sub(stats.bytes_decoded)
+    {
+        return Err(Error::Limit("imagen decodificada"));
+    }
+    // Un canal de más es la opacidad.
+    let channels = wanted.unwrap_or(own);
+    if channels == 0 || total < channels || total > channels + 1 {
+        return Err(Error::Pdf("componentes JPEG 2000"));
+    }
+    let mut context = DecoderContext::default();
+    context.set_workers(stats.max_workers);
+    let decoded = image.decode(&mut context);
+    if stop() {
+        return Err(Error::Cancelled);
+    }
+    let decoded = decoded.map_err(|_| Error::Pdf("JPEG 2000"))?;
+    let mut samples = decoded.data_u8().map_err(|_| Error::Cancelled)?;
+    if samples.len() != len {
+        return Err(Error::Pdf("muestras de imagen"));
+    }
+    let alpha = (total > channels).then(|| samples.iter().skip(channels).step_by(total).copied());
+    let alpha = alpha.map(Iterator::collect);
+    if alpha.is_some() {
+        let mut i = 0;
+        samples.retain(|_| {
+            i += 1;
+            i % total != 0
+        });
+    }
+    Ok(Jpx {
+        size,
+        samples,
+        alpha,
+        channels,
+        depth: image.original_bit_depth() as usize,
+        profile: match image.color_space() {
+            ColorSpace::Icc { profile, .. } => Some(profile.clone()),
+            _ => None,
+        },
+    })
+}
+
+#[cfg(any(feature = "jpeg", feature = "ccitt", feature = "jbig2"))]
 pub(super) fn expand(
     doc: &Document,
     d: &Dict,
@@ -10,14 +191,12 @@ pub(super) fn expand(
     stats: &mut super::Stats,
     stop: &super::Cancel,
 ) -> Result<Option<Vec<u8>>> {
-    let key = match d.opt("Filter") {
-        Some(Value::Array(a)) if !a.is_empty() => a.last().unwrap().name()?,
-        Some(Value::Name(n)) => n,
-        _ => return Ok(None),
+    let Some(key) = last(d) else {
+        return Ok(None);
     };
     if !matches!(
         key,
-        b"DCTDecode" | b"DCT" | b"JPXDecode" | b"CCITTFaxDecode" | b"CCF" | b"JBIG2Decode"
+        b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF" | b"JBIG2Decode"
     ) {
         return Ok(None);
     }
@@ -25,47 +204,9 @@ pub(super) fn expand(
     if len > limit {
         return Err(Error::Limit("códec de imagen"));
     }
-    if d.opt("F").is_some() {
-        return Err(Error::Unsupported("flujo externo"));
-    }
-    let mut params = d
-        .opt("DecodeParms")
-        .or_else(|| d.opt("DP"))
-        .unwrap_or(&Value::Null);
-    let prefix;
-    let mut source = source;
-    if let Some(Value::Array(chain)) = d.opt("Filter") {
-        if chain.len() > 16 {
-            return Err(Error::Limit("filtros"));
-        }
-        let mut filters = Dict::new();
-        if let Value::Array(values) = params {
-            if values.len() != chain.len() {
-                return Err(Error::Pdf("DecodeParms"));
-            }
-            let (last, prior) = values.split_last().ok_or(Error::Pdf("DecodeParms"))?;
-            params = last;
-            filters.insert(b"DecodeParms".to_vec(), Value::Array(prior.to_vec()));
-        } else if chain.len() > 1 && *params != Value::Null {
-            return Err(Error::Pdf("DecodeParms"));
-        }
-        if chain.len() > 1 {
-            filters.insert(
-                b"Filter".to_vec(),
-                Value::Array(chain[..chain.len() - 1].to_vec()),
-            );
-            let remaining = doc
-                .0
-                .options
-                .decoded_bytes
-                .saturating_sub(stats.bytes_decoded);
-            let budget = (limit - len).min(usize::try_from(remaining).unwrap_or(usize::MAX));
-            prefix = super::filters::decode(&filters, source, budget)?;
-            stats.bytes_decoded += prefix.len() as u64;
-            source = &prefix;
-        }
-    }
     let empty = Dict::new();
+    let (source, params) = encoded(doc, d, source, limit - len, stats)?;
+    let source = &source[..];
     let p = if *params == Value::Null {
         &empty
     } else {
@@ -90,9 +231,6 @@ pub(super) fn expand(
                 (4, 8) => ColorSpace::CMYK,
                 _ => return Err(Error::Unsupported("color JPEG")),
             };
-            if p.opt("ColorTransform").is_some() {
-                return Err(Error::Unsupported("JPEG ColorTransform"));
-            }
             let options = DecoderOptions::default()
                 .set_max_width(w)
                 .set_max_height(h)
@@ -108,34 +246,21 @@ pub(super) fn expand(
             if stop() {
                 return Err(Error::Cancelled);
             }
-            decoder.decode().map_err(|_| Error::Pdf("JPEG"))?
-        }
-        #[cfg(feature = "jpeg2000")]
-        b"JPXDecode" => {
-            use hayro_jpeg2000::{DecoderContext, Image};
-            let check = stop.clone();
-            let settings = hayro_jpeg2000::DecodeSettings {
-                cancel: Some(hayro_jpeg2000::CancelHandle::new(move || check())),
-                ..Default::default()
-            };
-            let image = Image::new(source, &settings).map_err(|_| Error::Pdf("JPEG 2000"))?;
-            if image.width() as usize != w || image.height() as usize != h {
-                return Err(Error::Pdf("dimensiones JPEG 2000"));
+            // ColorTransform solo cuenta si los datos no traen la marca de Adobe.
+            let transform = p.opt("ColorTransform").map(Value::uint).transpose()?;
+            let stored = decoder.input_colorspace().unwrap_or(ColorSpace::Unknown);
+            let transform = transform.filter(|_| channels > 1 && !adobe(source));
+            if transform == Some(0) && stored == ColorSpace::YCbCr {
+                let raw = decoder.options().jpeg_set_out_colorspace(stored);
+                decoder.set_options(raw);
             }
-            if image.has_alpha()
-                || image.color_space().num_channels() as usize != channels
-                || bits != 8
-                || image.original_bit_depth() != 8
+            let mut samples = decoder.decode().map_err(|_| Error::Pdf("JPEG"))?;
+            if transform.is_some_and(|t| t != 0)
+                && matches!(stored, ColorSpace::RGB | ColorSpace::CMYK)
             {
-                return Err(Error::Unsupported("componentes JPEG 2000"));
+                untransform(&mut samples, channels);
             }
-            let mut context = DecoderContext::default();
-            context.set_workers(stats.max_workers);
-            image
-                .decode(&mut context)
-                .map_err(|_| Error::Pdf("JPEG 2000"))?
-                .data_u8()
-                .map_err(|_| Error::Cancelled)?
+            samples
         }
         #[cfg(feature = "jbig2")]
         b"JBIG2Decode" if bits == 1 && channels == 1 => {
@@ -157,8 +282,20 @@ pub(super) fn expand(
             } else {
                 None
             };
-            let page = Page::new_embedded(source, globals.as_ref(), &settings)
-                .map_err(|_| Error::Pdf("JBIG2"))?;
+            // Algunos generadores incrustan el archivo JBIG2 completo. El
+            // contenedor debe describir una sola página, sin globals externos.
+            let file;
+            let page = if globals.is_none() && source.starts_with(b"\x97JB2\r\n\x1a\n") {
+                file =
+                    hayro_jbig2::File::new(source, &settings).map_err(|_| Error::Pdf("JBIG2"))?;
+                if file.page_count() != 1 {
+                    return Err(Error::Pdf("páginas JBIG2"));
+                }
+                file.page(0).ok_or(Error::Pdf("JBIG2"))?
+            } else {
+                Page::new_embedded(source, globals.as_ref(), &settings)
+                    .map_err(|_| Error::Pdf("JBIG2"))?
+            };
             if page.width() as usize != w || page.height() as usize != h {
                 return Err(Error::Pdf("dimensiones JBIG2"));
             }
@@ -180,6 +317,43 @@ pub(super) fn expand(
         return Err(Error::Pdf("muestras de imagen"));
     }
     Ok(Some(output))
+}
+/// Indica si los datos traen el segmento APP14 de Adobe.
+#[cfg(feature = "jpeg")]
+fn adobe(data: &[u8]) -> bool {
+    let mut rest = data.get(2..).unwrap_or(&[]);
+    // Cada segmento anterior a los datos comprimidos declara su longitud.
+    while let [0xff, marker, tail @ ..] = rest {
+        match (marker, tail) {
+            (0xff, _) => rest = &rest[1..],
+            (0xda | 0xd9, _) => return false,
+            (0xee, [_, _, b'A', b'd', b'o', b'b', b'e', ..]) => return true,
+            (_, [a, b, ..]) => {
+                let len = usize::from(u16::from_be_bytes([*a, *b]));
+                rest = tail.get(len.max(2)..).unwrap_or(&[]);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Deshace YCbCr o, con cuatro componentes, YCbCrK.
+#[cfg(feature = "jpeg")]
+fn untransform(samples: &mut [u8], channels: usize) {
+    for p in samples.chunks_exact_mut(channels) {
+        let [y, b, r] = [p[0], p[1], p[2]].map(f32::from);
+        let (b, r) = (b - 128., r - 128.);
+        let rgb = [
+            y + 1.402 * r,
+            y - 0.344136 * b - 0.714136 * r,
+            y + 1.772 * b,
+        ];
+        for (dst, v) in p.iter_mut().zip(rgb) {
+            let v = v.round().clamp(0., 255.) as u8;
+            *dst = if channels == 4 { 255 - v } else { v };
+        }
+    }
 }
 #[cfg(feature = "ccitt")]
 fn fax(bytes: &[u8], p: &Dict, w: usize, h: usize, stop: super::Cancel) -> Result<Vec<u8>> {

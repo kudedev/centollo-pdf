@@ -202,7 +202,7 @@ fn run(
     let start = Instant::now();
     #[cfg(feature = "trace")]
     centollo_pdf::trace::take();
-    let document = match Document::open_with(path, options) {
+    let document = match Document::open_for_rendering(path, options) {
         Ok(doc) => doc,
         Err(e) => {
             event(json!({"paso":"abrir", "error":e.to_string()}))?;

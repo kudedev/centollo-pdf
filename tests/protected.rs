@@ -223,3 +223,124 @@ fn annotation_permission_does_not_authorize_content_changes() {
         assert_eq!(copy.annotations(1).unwrap().len(), 1);
     }
 }
+
+/// Añade una revisión con objetos nuevos o sustituidos.
+#[cfg(all(feature = "passwords", feature = "flate"))]
+fn revised(objects: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut bytes = OPEN.to_vec();
+    let text = String::from_utf8_lossy(OPEN).into_owned();
+    let previous = text.rsplit("startxref").next().unwrap();
+    let previous = previous.split_whitespace().next().unwrap();
+    let trailer = &text[text.rfind("trailer <<").unwrap()..];
+    let trailer = trailer[..trailer.find("startxref").unwrap()].trim_end();
+    let trailer = trailer.strip_suffix(">>").unwrap();
+    let mut table = "xref\n".to_owned();
+    bytes.push(b'\n');
+    for (number, body) in objects {
+        table += &format!("{number} 1\n{:010} 00000 n \n", bytes.len());
+        bytes.extend(format!("{number} 0 obj\n").bytes());
+        bytes.extend(body);
+        bytes.extend(b"\nendobj\n");
+    }
+    let start = bytes.len();
+    bytes.extend(
+        format!("{table}{trailer} /Prev {previous} >>\nstartxref\n{start}\n%%EOF\n").bytes(),
+    );
+    bytes
+}
+#[cfg(all(feature = "passwords", feature = "flate"))]
+fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+    body.extend(data);
+    body.extend(b"\nendstream");
+    body
+}
+
+// ISO 32000-2, 7.4.10 y 7.6.6.
+#[cfg(all(feature = "passwords", feature = "flate", feature = "fonts"))]
+#[test]
+fn streams_choose_their_own_crypt_filter() {
+    let plain = b"BT /F 12 Tf 5 70 Td (Identidad) Tj ET";
+    for filter in [
+        "/Filter /Crypt",
+        "/Filter [/Crypt] /DecodeParms [<< /Name /Identity >>]",
+        "/Filter /Crypt /DecodeParms << /Type /CryptFilterDecodeParms /Name /Identity >>",
+    ] {
+        let doc = Document::from_bytes(revised(&[(8, stream(filter, plain))])).unwrap();
+        assert_eq!(doc.text(1).unwrap(), "Identidad\n");
+    }
+    let unknown = "/Filter /Crypt /DecodeParms << /Name /Other >>";
+    let doc = Document::from_bytes(revised(&[(8, stream(unknown, plain))])).unwrap();
+    assert!(matches!(doc.text(1), Err(Error::Unsupported(_))));
+
+    // El contenido original sigue cifrado con StdCF, aunque ya no sea el filtro
+    // general, y el adjunto con el que indica EFF.
+    let find = |needle: &[u8], from: usize| {
+        let found = OPEN[from..].windows(needle.len()).position(|w| w == needle);
+        from + found.unwrap()
+    };
+    let object = |number: usize| {
+        let start = find(format!("\n{number} 0 obj\n").as_bytes(), 0);
+        let start = find(b"<<", start);
+        OPEN[start..find(b"\nendobj", start)].to_vec()
+    };
+    let content = object(8);
+    let data = find(b"stream\n", find(b"\n8 0 obj\n", 0)) + 7;
+    assert!(content.starts_with(b"<< /Length 112 "));
+    let named = stream(
+        "/Filter [/Crypt /FlateDecode] /DecodeParms [<< /Name /StdCF >> null]",
+        &OPEN[data..data + 112],
+    );
+    let encrypt = String::from_utf8(object(10)).unwrap();
+    let encrypt = encrypt.replace("/StmF /StdCF", "/StmF /Identity /EFF /StdCF");
+    let doc = Document::from_bytes(revised(&[(8, named), (10, encrypt.into_bytes())])).unwrap();
+    assert_eq!(doc.text(1).unwrap(), "Centollo\n");
+    assert_eq!(
+        doc.attachment_bytes("test.txt").unwrap(),
+        b"Centollo PDF test"
+    );
+}
+
+#[cfg(all(feature = "passwords", feature = "write"))]
+#[test]
+fn protected_rotation_preserves_both_passwords_and_reader_permissions() {
+    use centollo_pdf::write::SaveMode;
+    let original = Document::blank(180., 150.).unwrap();
+    let owner = "owner-rotation";
+    let reader = "reader-rotation";
+    let input = original.protected_copy(owner, reader, true, false).unwrap();
+    let user = Document::from_bytes_with_password(input.clone(), reader).unwrap();
+    let admin = Document::from_bytes_with_password(input.clone(), owner).unwrap();
+    for mode in [SaveMode::Incremental, SaveMode::Full] {
+        assert!(matches!(
+            user.rotate_protected_page(1, 90, mode, reader),
+            Err(Error::CopyRestricted)
+        ));
+        assert!(
+            admin
+                .rotate_protected_page(1, 90, mode, "incorrecta")
+                .is_err()
+        );
+        assert!(admin.rotate_protected_page(1, 90, mode, reader).is_err());
+        assert!(admin.rotate_protected_page(1, 45, mode, owner).is_err());
+        let bytes = admin.rotate_protected_page(1, -90, mode, owner).unwrap();
+        assert_eq!(bytes.starts_with(&input), mode == SaveMode::Incremental);
+        assert!(Document::from_bytes(bytes.clone()).is_err());
+        let copy = Document::from_bytes_with_password(bytes.clone(), reader).unwrap();
+        assert_eq!(copy.access(), user.access());
+        assert_eq!(copy.page_size(1).unwrap(), [150., 180.]);
+        assert_eq!(copy.page_info(1).unwrap().rotation, 270);
+        assert!(matches!(
+            copy.structure_elements(),
+            Err(Error::CopyRestricted)
+        ));
+        let reopened = Document::from_bytes_with_password(bytes, owner).unwrap();
+        assert_eq!(reopened.access(), admin.access());
+        assert_eq!(
+            reopened.file_identifiers().unwrap().unwrap()[0],
+            admin.file_identifiers().unwrap().unwrap()[0]
+        );
+        assert!(!reopened.is_repaired());
+    }
+    assert_eq!(admin.page_info(1).unwrap().rotation, 0);
+}

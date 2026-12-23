@@ -13,7 +13,6 @@ struct Inherited {
 }
 
 struct Layout {
-    #[cfg(feature = "write")]
     id: Id,
     value: Value,
     state: Inherited,
@@ -255,6 +254,9 @@ impl Tree {
         }
         Err(Invalid("destino ajeno al árbol de páginas").into())
     }
+    pub(super) fn page_id(&mut self, doc: &Document, n: usize) -> Result<Id> {
+        Ok(self.layout(doc, n)?.id)
+    }
     fn layout(&mut self, doc: &Document, n: usize) -> Result<Layout> {
         if self.failed {
             return Err(Invalid("árbol de páginas").into());
@@ -317,28 +319,40 @@ impl Tree {
         };
         let d = value.dict()?;
         boxes(doc, d, &mut state)?;
-        let [mut x, mut y, mut a, mut b] = state.media.ok_or(Invalid("MediaBox"))?;
+        let usable = |&[x, y, a, b]: &[f64; 4]| x < a && y < b;
+        if doc.0.preview
+            && (state.media.is_some()
+                || d.opt("Contents").is_some()
+                || state.crop.as_ref().is_some_and(usable))
+            && state.media.as_ref().is_none_or(|m| !usable(m))
+        {
+            // Si falta el papel o es nulo, conservar el recorte
+            // utilizable. Sin otra pista usar Carta (en puntos PDF).
+            state.media = Some(state.crop.filter(usable).unwrap_or([0., 0., 612., 792.]));
+        }
+        let media = state.media.ok_or(Invalid("MediaBox"))?;
+        let [x, y, a, b] = media;
+        let mut bounds = media;
         if let Some([l, t, r, h]) = state.crop {
-            x = x.max(l);
-            y = y.max(t);
-            a = a.min(r);
-            b = b.min(h)
+            let intersection = [x.max(l), y.max(t), a.min(r), b.min(h)];
+            if !doc.0.preview || usable(&intersection) {
+                bounds = intersection;
+            }
         }
         let scale = d
             .opt("UserUnit")
             .map(|v| doc.resolve(v)?.number().map_err(Error::from))
             .transpose()?
             .unwrap_or(1.);
-        let (matrix, size) = geometry([x, y, a, b], state.rotate, scale)?;
+        let (matrix, size) = geometry(bounds, state.rotate, scale)?;
         Ok(Layout {
-            #[cfg(feature = "write")]
             id,
             value,
             state,
             matrix,
             size,
             #[cfg(feature = "write")]
-            crop: [x, y, a, b],
+            crop: bounds,
             #[cfg(feature = "write")]
             unit: scale,
         })
@@ -453,7 +467,11 @@ fn boxes(doc: &Document, d: &Dict, state: &mut Inherited) -> Result<()> {
         let Some(value) = d.opt(key) else { continue };
         match key {
             "Rotate" => {
-                let v = doc.resolve(value)?.number()?;
+                let v = doc.resolve(value)?;
+                if v == Value::Null {
+                    continue;
+                }
+                let v = v.number()?;
                 if v.fract() != 0. || v.abs() > i32::MAX as f64 {
                     return Err(Invalid("rotación").into());
                 }

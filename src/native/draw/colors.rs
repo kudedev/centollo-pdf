@@ -1,10 +1,31 @@
-//! Espacios de color de los operadores de pintura vectorial.
+//! Espacios de color. Una misma conversión sirve a los operadores de pintura,
+//! los sombreados, las paletas y las muestras de imagen.
 use super::*;
+use crate::native::images::INKS;
 use crate::native::shade::Function;
 use std::sync::Arc;
 
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+pub(in crate::native) enum Intent {
+    #[default]
+    Relative,
+    Absolute,
+    Perceptual,
+    Saturation,
+}
+impl Intent {
+    pub(in crate::native) fn parse(name: &[u8]) -> Self {
+        match name {
+            b"Perceptual" => Self::Perceptual,
+            b"Saturation" => Self::Saturation,
+            b"AbsoluteColorimetric" => Self::Absolute,
+            _ => Self::Relative,
+        }
+    }
+}
+
 #[derive(Clone)]
-pub(super) struct Space(Arc<Conversion>);
+pub(in crate::native) struct Space(Arc<Conversion>);
 
 impl PartialEq for Space {
     fn eq(&self, other: &Self) -> bool {
@@ -12,9 +33,79 @@ impl PartialEq for Space {
     }
 }
 
+impl State {
+    // Conservamos los componentes de origen por si cambia ri después de sc.
+    pub(super) fn set_intent(&mut self, name: &[u8]) -> Result<()> {
+        self.change_intent(Intent::parse(name))
+    }
+    pub(super) fn change_intent(&mut self, next: Intent) -> Result<()> {
+        if self.intent == next {
+            return Ok(());
+        }
+        self.intent = next;
+        #[cfg(feature = "icc")]
+        for (space, ink, samples) in [
+            (&self.fill_space, &mut self.fill, self.icc_samples[0]),
+            (&self.stroke_space, &mut self.stroke, self.icc_samples[1]),
+        ] {
+            if let Some(Space(conversion)) = space
+                && let Conversion::Icc(profile) = conversion.as_ref()
+            {
+                *ink = profile
+                    .color(&samples[..profile.channels()], next)?
+                    .map(f32::from);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn ink_color(
+        &mut self,
+        stroke: bool,
+        args: &[Value],
+        stats: &mut Stats,
+        limit: u64,
+    ) -> Result<Color> {
+        let space = if stroke {
+            &self.stroke_space
+        } else {
+            &self.fill_space
+        };
+        #[cfg(feature = "icc")]
+        if let Some(Space(conversion)) = space
+            && let Conversion::Icc(profile) = conversion.as_ref()
+        {
+            if args.len() != profile.channels() {
+                return Err(Error::Pdf("componentes ICC"));
+            }
+            let samples = &mut self.icc_samples[usize::from(stroke)];
+            for (dst, v) in samples.iter_mut().zip(args) {
+                *dst = channel(v.number()?).round() as u8;
+            }
+            return Ok(profile
+                .color(&samples[..args.len()], self.intent)?
+                .map(f32::from));
+        }
+        paint(space, args, stats, limit)
+    }
+}
 impl Space {
+    #[cfg(feature = "icc")]
+    pub(super) fn initial(&self, intent: Intent, fallback: Color) -> Result<Color> {
+        if intent != Intent::Relative
+            && let Conversion::Icc(profile) = self.0.as_ref()
+        {
+            return Ok(profile
+                .color(&[0; 4][..profile.channels()], intent)?
+                .map(f32::from));
+        }
+        Ok(fallback)
+    }
     pub(super) fn non_marking(&self) -> bool {
-        matches!(self.0.as_ref(), Conversion::Tint(_, _, Plate::None))
+        match self.0.as_ref() {
+            Conversion::Tint(_, _, Plate::None) => true,
+            Conversion::Pattern(_, Some(base)) => base.non_marking(),
+            _ => false,
+        }
     }
     pub(super) fn process(&self, args: Option<&[Value]>) -> Option<Color> {
         let Conversion::Tint(count, _, plate) = self.0.as_ref() else {
@@ -44,10 +135,103 @@ impl Space {
         }
     }
     pub(super) fn pattern_channels(&self) -> Option<usize> {
-        if let Conversion::Pattern(n) = self.0.as_ref() {
+        if let Conversion::Pattern(n, _) = self.0.as_ref() {
             Some(*n)
         } else {
             None
+        }
+    }
+    /// Espacio del color que acompaña a un patrón sin color propio.
+    pub(super) fn underlying(&self) -> &Option<Space> {
+        match self.0.as_ref() {
+            Conversion::Pattern(_, base) => base,
+            _ => &None,
+        }
+    }
+    pub(in crate::native) fn channels(&self) -> usize {
+        match self.0.as_ref() {
+            Conversion::Pattern(n, _) | Conversion::Tint(n, ..) => *n,
+            #[cfg(feature = "icc")]
+            Conversion::Icc(profile) => profile.channels(),
+            Conversion::Indexed(_) | Conversion::Gray { .. } => 1,
+            Conversion::Rgb { .. } | Conversion::Lab { .. } => 3,
+        }
+    }
+    /// Operaciones por color, para el límite de cálculos.
+    pub(in crate::native) fn cost(&self) -> u64 {
+        match self.0.as_ref() {
+            Conversion::Tint(_, transform, _) => transform.function.cost() as u64,
+            _ => 0,
+        }
+    }
+    /// Valores mínimo y máximo de un componente.
+    pub(in crate::native) fn range(&self, channel: usize) -> [f64; 2] {
+        match self.0.as_ref() {
+            Conversion::Lab { range, .. } => match channel {
+                0 => [0., 100.],
+                1 => [range[0], range[1]],
+                _ => [range[2], range[3]],
+            },
+            Conversion::Indexed(_) => [0., 255.],
+            #[cfg(feature = "icc")]
+            Conversion::Icc(profile) => profile.range(channel),
+            _ => [0., 1.],
+        }
+    }
+    /// Color de unos componentes que van de 0 a 1 dentro de su intervalo, como
+    /// las muestras de una imagen o los bytes de una paleta.
+    pub(in crate::native) fn scaled(&self, input: &[f64]) -> Result<[u8; 3]> {
+        let mut values = [0.; INKS];
+        let values = values
+            .get_mut(..input.len())
+            .ok_or(Error::Pdf("componentes de color"))?;
+        for (i, (value, v)) in values.iter_mut().zip(input).enumerate() {
+            let [lo, hi] = self.range(i);
+            *value = lo + v * (hi - lo);
+        }
+        Ok(self.convert(values)?.map(|v| v.round() as u8))
+    }
+    pub(in crate::native) fn convert(&self, input: &[f64]) -> Result<Color> {
+        if input.len() != self.channels() {
+            return Err(Error::Pdf("componentes de color"));
+        }
+        match self.0.as_ref() {
+            #[cfg(feature = "icc")]
+            Conversion::Icc(profile) => {
+                let mut samples = [0; 4];
+                for (dst, v) in samples.iter_mut().zip(input) {
+                    *dst = channel(*v).round() as u8;
+                }
+                Ok(profile.single(&samples[..input.len()])?.map(f32::from))
+            }
+            Conversion::Pattern(..) => Err(Error::Pdf("falta el nombre del patrón")),
+            Conversion::Indexed(p) => {
+                Ok(p[input[0].round().clamp(0., 255.) as usize].map(f32::from))
+            }
+            Conversion::Tint(_, f, plate) => {
+                let mut args = [0.; INKS];
+                for (dst, v) in args.iter_mut().zip(input) {
+                    *dst = v.clamp(0., 1.);
+                }
+                tint(f, plate, args)
+            }
+            Conversion::Lab { white, range } => lab([input[0], input[1], input[2]], *white, *range),
+            Conversion::Gray { white, gamma } => {
+                let v = input[0].clamp(0., 1.).powf(*gamma);
+                adapted(white.map(|w| w * v), *white)
+            }
+            Conversion::Rgb {
+                white,
+                gamma,
+                matrix,
+            } => {
+                let linear: [f64; 3] =
+                    std::array::from_fn(|i| input[i].clamp(0., 1.).powf(gamma[i]));
+                // La matriz va por columnas: XA YA ZA XB YB ZB XC YC ZC.
+                let xyz =
+                    std::array::from_fn(|k| (0..3).map(|i| matrix[3 * i + k] * linear[i]).sum());
+                adapted(xyz, *white)
+            }
         }
     }
 }
@@ -84,15 +268,24 @@ impl Plate {
 }
 struct TintTransform {
     function: Function,
-    #[cfg(feature = "icc")]
-    profile: Option<Box<images::icc::Profile>>,
+    /// Espacio alternativo si no es de dispositivo.
+    base: Option<Space>,
 }
 enum Conversion {
-    Pattern(usize),
+    Pattern(usize, Option<Space>),
     #[cfg(feature = "icc")]
     Icc(images::icc::Profile),
     Indexed(Vec<[u8; 3]>),
     Tint(usize, TintTransform, Plate),
+    Gray {
+        white: [f64; 3],
+        gamma: f64,
+    },
+    Rgb {
+        white: [f64; 3],
+        gamma: [f64; 3],
+        matrix: [f64; 9],
+    },
     Lab {
         white: [f64; 3],
         range: [f64; 4],
@@ -119,34 +312,82 @@ fn device_initial(key: &[u8]) -> Result<(Option<Space>, Color, bool)> {
 
 // Una única entrada por intérprete. La misma referencia puede aparecer con
 // nombres locales distintos, tanto en el trazo como en el relleno.
-#[cfg(feature = "icc")]
-pub(super) type LastProfile = Option<(Id, Space, Color)>;
+pub(in crate::native) type LastProfile = Option<(Id, Space, Color)>;
 
 pub(super) fn select(
     doc: &Document,
     res: &Dict,
     key: &[u8],
     stats: &mut Stats,
-    #[cfg(feature = "icc")] last: &mut LastProfile,
+    last: &mut LastProfile,
 ) -> Result<(Option<Space>, Color, bool)> {
-    if components(key).is_ok() {
+    if let Ok(channels) = components(key) {
+        let default = match channels {
+            1 => "DefaultGray",
+            3 => "DefaultRGB",
+            _ => "DefaultCMYK",
+        };
+        if let Some(cs) = res.opt("ColorSpace") {
+            let spaces = doc.resolve(cs)?;
+            if let Some(space) = spaces.dict()?.opt(default) {
+                // Un reemplazo incompatible no puede interpretar los operandos del dispositivo.
+                if count(doc, space)? == channels {
+                    return load(doc, space, stats, last);
+                }
+            }
+        }
         return device_initial(key);
     }
     let dict = doc.resolve(res.req("ColorSpace")?)?;
-    let value = doc.resolve(
-        dict.dict()?
-            .get(key)
-            .ok_or(Error::Pdf("espacio de color"))?,
-    )?;
+    let value = dict
+        .dict()?
+        .get(key)
+        .ok_or(Error::Pdf("espacio de color"))?;
+    let value = doc.resolve(value)?;
+    // Un recurso con patrón coloreado también puede expresarse como
+    // [/Pattern]. No tiene componentes de un espacio de base.
+    let value = match &value {
+        Value::Array(a) if a.len() == 1 => doc.resolve(&a[0])?,
+        _ => value,
+    };
+    if value.name().ok() == Some(b"Pattern") {
+        return Ok((None, [0.; 3], false));
+    }
+    resolved(doc, value, stats, last)
+}
+
+/// Espacio de color por valor, con su color inicial. Los de dispositivo no
+/// necesitan conversión y devuelven `None`.
+pub(in crate::native) fn load(
+    doc: &Document,
+    value: &Value,
+    stats: &mut Stats,
+    last: &mut LastProfile,
+) -> Result<(Option<Space>, Color, bool)> {
+    resolved(doc, doc.resolve(value)?, stats, last)
+}
+
+fn resolved(
+    doc: &Document,
+    value: Value,
+    stats: &mut Stats,
+    last: &mut LastProfile,
+) -> Result<(Option<Space>, Color, bool)> {
+    #[cfg(not(feature = "icc"))]
+    let _ = &last;
     if let Value::Name(name) = &value {
         return device_initial(name);
     }
     let items = value.array()?;
+    if let [name] = items {
+        return device_initial(doc.resolve(name)?.name()?);
+    }
     let kind = items
         .first()
         .ok_or(Error::Pdf("espacio de color vacío"))?
         .name()?;
     let (conv, initial) = match (kind, items) {
+        (b"CalCMYK", _) => return device_initial(b"DeviceCMYK"),
         #[cfg(feature = "icc")]
         (b"ICCBased", [_, profile]) => {
             let id = profile.id()?;
@@ -155,7 +396,37 @@ pub(super) fn select(
             {
                 return Ok((Some(space.clone()), *initial, false));
             }
-            let conversion = images::icc::Profile::load(doc, profile, stats)?;
+            let conversion = match images::icc::Profile::load(doc, profile, stats) {
+                Ok(profile) => profile,
+                Err(Error::Pdf("perfil ICC" | "canales del perfil ICC")) => {
+                    let object = doc.object(id)?;
+                    let dict = object.value.dict()?;
+                    let n = dict.req("N")?.uint()?;
+                    if let Some(alt) = dict.opt("Alternate").map(|v| doc.resolve(v)).transpose()?
+                        && !(doc.0.preview && alt == value)
+                    {
+                        if let Value::Array(a) = &alt
+                            && !matches!(
+                                a.first().and_then(|v| v.name().ok()),
+                                Some(b"CalGray" | b"CalRGB" | b"Lab")
+                            )
+                        {
+                            return Err(Error::Pdf("alternativa de perfil ICC"));
+                        }
+                        if count(doc, &alt)? != n {
+                            return Err(Error::Pdf("componentes de perfil alternativo"));
+                        }
+                        return resolved(doc, alt, stats, last);
+                    }
+                    return device_initial(match n {
+                        1 => b"DeviceGray",
+                        3 => b"DeviceRGB",
+                        4 => b"DeviceCMYK",
+                        _ => return Err(Error::Pdf("canales ICC")),
+                    });
+                }
+                Err(e) => return Err(e),
+            };
             let initial = conversion
                 .single(&[0; 4][..conversion.channels()])?
                 .map(f32::from);
@@ -163,12 +434,14 @@ pub(super) fn select(
             *last = Some((id, space.clone(), initial));
             return Ok((Some(space), initial, false));
         }
+        #[cfg(not(feature = "icc"))]
+        (b"ICCBased", _) => return Err(Error::Unsupported("ICC")),
         (b"Pattern", [_, base]) => {
-            let count = components(doc.resolve(base)?.name()?)?;
-            (Conversion::Pattern(count), [0.; 3])
+            let (count, space) = nested(doc, base, stats, last, SPECIAL)?;
+            (Conversion::Pattern(count, space), [0.; 3])
         }
         (b"Indexed", [_, _, _, _]) => {
-            let palette = images::palette::indexed(doc, &Dict::default(), items, 8)?;
+            let palette = images::palette::indexed(doc, &Dict::default(), items, 8, stats)?;
             let initial = palette[0].map(f32::from);
             (Conversion::Indexed(palette), initial)
         }
@@ -183,109 +456,210 @@ pub(super) fn select(
                 }
                 array.len()
             };
-            if !(1..=8).contains(&count) {
+            if !(1..=INKS).contains(&count) {
                 return Err(Error::Unsupported("número de tintas"));
             }
+            let (channels, alternate) = nested(doc, base, stats, last, CIE)?;
             let base = doc.resolve(base)?;
-            #[cfg(feature = "icc")]
-            let (channels, profile) = if let Ok([kind, profile]) = base.array()
-                && kind.name()? == b"ICCBased"
-            {
-                let profile = images::icc::Profile::load(doc, profile, stats)?;
-                (profile.channels(), Some(Box::new(profile)))
-            } else {
-                (components(base.name()?)?, None)
-            };
-            #[cfg(not(feature = "icc"))]
-            let channels = components(base.name()?)?;
             let fun = TintTransform {
                 function: Function::load(doc, f, count, channels, stats)?,
-                #[cfg(feature = "icc")]
-                profile,
+                base: alternate,
             };
-            let plate = if kind == b"Separation" {
+            let plate = if blank(doc, &value)? {
+                Plate::None
+            } else if kind == b"Separation" {
                 match names.name()? {
-                    b"None" => Plate::None,
                     b"All" => Plate::All,
                     _ if channels == 4 => Plate::process(std::slice::from_ref(&names)),
                     _ => Plate::Other,
                 }
-            } else if names
-                .array()?
-                .iter()
-                .all(|n| n.name().ok() == Some(b"None"))
-            {
-                Plate::None
             } else if base.name().ok() == Some(b"DeviceCMYK") {
                 Plate::process(names.array()?)
             } else {
                 Plate::Other
             };
-            let initial = tint(&fun, &plate, [1.; 8], stats, doc.0.options.calculations)?;
+            charge(
+                fun.function.cost() as u64,
+                stats,
+                doc.0.options.calculations,
+            )?;
+            let initial = tint(&fun, &plate, [1.; INKS])?;
             (Conversion::Tint(count, fun, plate), initial)
         }
-        (b"Lab", [_, spec]) => {
+        (b"CalGray" | b"CalRGB" | b"Lab", [_, spec]) => {
             let spec = doc.resolve(spec)?;
-            let d = spec.dict()?;
-            let white = d.req("WhitePoint")?.numbers()?;
-            let range = d
-                .opt("Range")
-                .map(Value::numbers)
-                .transpose()?
-                .unwrap_or([-100., 100., -100., 100.]);
-            if white[0] <= 0.
-                || white[1] != 1.
-                || white[2] <= 0.
-                || range[0] > range[1]
-                || range[2] > range[3]
-            {
-                return Err(Error::Pdf("parámetros Lab"));
-            }
-            if let Some(b) = d.opt("BlackPoint")
-                && b.numbers::<3>()? != [0.; 3]
-            {
-                return Err(Error::Unsupported("punto negro Lab"));
-            }
-            (
-                Conversion::Lab { white, range },
-                lab([0.; 3], white, range)?,
-            )
+            let conversion = calibrated(doc, kind, spec.dict()?)?;
+            let space = Space(Arc::new(conversion));
+            let initial = space.convert(&[0.; 3][..space.channels()])?;
+            return Ok((Some(space), initial, false));
         }
         _ => return Err(Error::Unsupported("espacio de color")),
     };
     Ok((Some(Space(Arc::new(conv))), initial, false))
 }
 
-fn tint(
-    transform: &TintTransform,
-    plate: &Plate,
-    args: [f64; 8],
+// Familias que puede tener el espacio de base, según quién lo use.
+const CIE: &[&[u8]] = &[b"CalGray", b"CalRGB", b"Lab", b"ICCBased"];
+const SPECIAL: &[&[u8]] = &[
+    b"CalGray",
+    b"CalRGB",
+    b"Lab",
+    b"ICCBased",
+    b"Indexed",
+    b"Separation",
+    b"DeviceN",
+];
+
+/// Número de componentes y conversión de un espacio contenido en otro.
+fn nested(
+    doc: &Document,
+    base: &Value,
     stats: &mut Stats,
-    limit: u64,
-) -> Result<Color> {
-    let function = &transform.function;
-    stats.calculations = stats.calculations.saturating_add(function.cost() as u64);
+    last: &mut LastProfile,
+    allowed: &[&[u8]],
+) -> Result<(usize, Option<Space>)> {
+    let value = doc.resolve(base)?;
+    if let Value::Name(name) = &value {
+        return Ok((components(name)?, None));
+    }
+    let kind = value
+        .array()?
+        .first()
+        .ok_or(Error::Pdf("espacio de base"))?;
+    if !allowed.contains(&kind.name()?) {
+        return Err(Error::Pdf("espacio de base"));
+    }
+    let (space, ..) = load(doc, &value, stats, last)?;
+    let space = space.ok_or(Error::Pdf("espacio de base"))?;
+    Ok((space.channels(), Some(space)))
+}
+
+/// Número de componentes de un espacio, sin preparar su conversión.
+pub(in crate::native) fn count(doc: &Document, space: &Value) -> Result<usize> {
+    let space = doc.resolve(space)?;
+    if let Value::Name(name) = &space {
+        return components(name);
+    }
+    let items = space.array()?;
+    if let [name] = items {
+        return components(doc.resolve(name)?.name()?);
+    }
+    let [kind, detail, ..] = items else {
+        return Err(Error::Pdf("espacio de color"));
+    };
+    match kind.name()? {
+        b"ICCBased" => {
+            let profile = doc.object(detail.id()?)?;
+            Ok(doc.resolve(profile.value.dict()?.req("N")?)?.uint()?)
+        }
+        b"CalGray" | b"Indexed" | b"Separation" => Ok(1),
+        b"CalRGB" | b"Lab" => Ok(3),
+        b"DeviceN" => Ok(doc.resolve(detail)?.array()?.len()),
+        _ => Err(Error::Unsupported("espacio de color")),
+    }
+}
+
+/// Espacio de unas muestras: cualquiera salvo Pattern e Indexed. Sirve a las
+/// imágenes y a la base de las paletas.
+pub(in crate::native) fn sampled(
+    doc: &Document,
+    base: &Value,
+    stats: &mut Stats,
+) -> Result<(usize, Option<Space>)> {
+    let mut allowed = SPECIAL.to_vec();
+    allowed.retain(|k| *k != b"Indexed");
+    nested(doc, base, stats, &mut None, &allowed)
+}
+
+/// Indica si todas las tintas son `None`, que nunca dejan marca.
+pub(in crate::native) fn blank(doc: &Document, space: &Value) -> Result<bool> {
+    let space = doc.resolve(space)?;
+    let Value::Array(items) = &space else {
+        return Ok(false);
+    };
+    let [kind, names, ..] = items.as_slice() else {
+        return Ok(false);
+    };
+    let none = |v: &Value| v.name().ok() == Some(b"None");
+    Ok(match kind.name()? {
+        b"Separation" => none(&doc.resolve(names)?),
+        b"DeviceN" => doc.resolve(names)?.array()?.iter().all(none),
+        b"Indexed" => blank(doc, names)?,
+        _ => false,
+    })
+}
+
+fn calibrated(doc: &Document, kind: &[u8], d: &Dict) -> Result<Conversion> {
+    let entry = |key| d.opt(key).map(|v| doc.resolve(v)).transpose();
+    let white = doc.resolve(d.req("WhitePoint")?)?.numbers()?;
+    if white[0] <= 0. || white[1] != 1. || white[2] <= 0. {
+        return Err(Error::Pdf("punto blanco"));
+    }
+    // BlackPoint solo orienta la adaptación al dispositivo. Aquí el negro del
+    // documento se lleva al de la pantalla por su valor colorimétrico.
+    if kind == b"Lab" {
+        let range = entry("Range")?
+            .map(|v| v.numbers())
+            .transpose()?
+            .unwrap_or([-100., 100., -100., 100.]);
+        if range[0] > range[1] || range[2] > range[3] {
+            return Err(Error::Pdf("parámetros Lab"));
+        }
+        return Ok(Conversion::Lab { white, range });
+    }
+    let valid = |gamma: &[f64]| gamma.iter().all(|g| g.is_finite() && *g > 0.);
+    if kind == b"CalGray" {
+        let gamma = entry("Gamma")?
+            .map(|v| v.number())
+            .transpose()?
+            .unwrap_or(1.);
+        if !valid(&[gamma]) {
+            return Err(Error::Pdf("Gamma"));
+        }
+        return Ok(Conversion::Gray { white, gamma });
+    }
+    let gamma = entry("Gamma")?
+        .map(|v| v.numbers())
+        .transpose()?
+        .unwrap_or([1.; 3]);
+    if !valid(&gamma) {
+        return Err(Error::Pdf("Gamma"));
+    }
+    let matrix = entry("Matrix")?
+        .map(|v| v.numbers())
+        .transpose()?
+        .unwrap_or([1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+    Ok(Conversion::Rgb {
+        white,
+        gamma,
+        matrix,
+    })
+}
+
+pub(in crate::native) fn charge(cost: u64, stats: &mut Stats, limit: u64) -> Result<()> {
+    stats.calculations = stats.calculations.saturating_add(cost);
     if stats.calculations > limit {
         return Err(Error::Limit("cálculos de tinta"));
     }
+    Ok(())
+}
+
+fn tint(transform: &TintTransform, plate: &Plate, mut args: [f64; INKS]) -> Result<Color> {
     if matches!(plate, Plate::All) {
         return Ok([255. - channel(args[0]); 3]);
     }
     if matches!(plate, Plate::None) {
         return Ok([0.; 3]);
     }
-    #[cfg(feature = "icc")]
-    if let Some(profile) = &transform.profile {
-        let input = function
-            .tint_components(args)?
-            .map(|v| channel(v).round() as u8);
-        return Ok(profile.single(&input[..profile.channels()])?.map(f32::from));
+    let function = &transform.function;
+    if let Some(base) = &transform.base {
+        return base.convert(&function.tint_components(&mut args)?[..base.channels()]);
     }
-    let [r, g, b, _] = function.tint(args)?;
+    let [r, g, b, _] = function.tint(&mut args)?;
     Ok([r, g, b].map(f32::from))
 }
 
-pub(super) fn paint(
+pub(in crate::native) fn paint(
     space: &Option<Space>,
     args: &[Value],
     stats: &mut Stats,
@@ -294,38 +668,36 @@ pub(super) fn paint(
     let Some(space) = space else {
         return color(args);
     };
-    match space.0.as_ref() {
-        #[cfg(feature = "icc")]
-        Conversion::Icc(profile) => {
-            if args.len() != profile.channels() {
-                return Err(Error::Pdf("componentes ICC"));
-            }
-            let mut input = [0; 4];
-            for (dst, v) in input.iter_mut().zip(args) {
-                *dst = channel(v.number()?).round() as u8;
-            }
-            Ok(profile.single(&input[..args.len()])?.map(f32::from))
-        }
-        Conversion::Pattern(_) => Err(Error::Pdf("falta el nombre del patrón")),
-        Conversion::Indexed(p) => {
-            Ok(p[only(args)?.number()?.round().clamp(0., 255.) as usize].map(f32::from))
-        }
-        Conversion::Tint(count, f, plate) => {
-            if args.len() != *count {
-                return Err(Error::Pdf("componentes de tinta"));
-            }
-            let mut input = [0.; 8];
-            for (dst, v) in input.iter_mut().zip(args) {
-                *dst = v.number()?.clamp(0., 1.);
-            }
-            tint(f, plate, input, stats, limit)
-        }
-        Conversion::Lab { white, range } => lab(nums(args)?, *white, *range),
+    if args.len() > INKS {
+        return Err(Error::Pdf("componentes de color"));
     }
+    charge(space.cost(), stats, limit)?;
+    let mut input = [0.; INKS];
+    for (dst, v) in input.iter_mut().zip(args) {
+        *dst = v.number()?;
+    }
+    space.convert(&input[..args.len()])
 }
 
-// Lab -> XYZ ajustado al blanco del documento -> Bradford D65 -> sRGB.
+// Lab -> XYZ con el blanco del documento.
 fn lab([l, a, b]: [f64; 3], white: [f64; 3], limits: [f64; 4]) -> Result<Color> {
+    let y = (l.clamp(0., 100.) + 16.) / 116.;
+    let xyz = [
+        y + a.clamp(limits[0], limits[1]) / 500.,
+        y,
+        y - b.clamp(limits[2], limits[3]) / 200.,
+    ]
+    .map(|v| {
+        if v > 6. / 29. {
+            v * v * v
+        } else {
+            108. / 841. * (v - 4. / 29.)
+        }
+    });
+    adapted(std::array::from_fn(|i| xyz[i] * white[i]), white)
+}
+// XYZ del documento -> Bradford D65 -> sRGB.
+fn adapted(xyz: [f64; 3], white: [f64; 3]) -> Result<Color> {
     const BRADFORD: [[f64; 3]; 3] = [
         [0.8951, 0.2664, -0.1614],
         [-0.7502, 1.7135, 0.0367],
@@ -342,25 +714,12 @@ fn lab([l, a, b]: [f64; 3], white: [f64; 3], limits: [f64; 4]) -> Result<Color> 
         [0.0556434, -0.2040259, 1.0572252],
     ];
     let mul = |m: [[f64; 3]; 3], v: [f64; 3]| m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
-    let y = (l.clamp(0., 100.) + 16.) / 116.;
-    let xyz = [
-        y + a.clamp(limits[0], limits[1]) / 500.,
-        y,
-        y - b.clamp(limits[2], limits[3]) / 200.,
-    ]
-    .map(|v| {
-        if v > 6. / 29. {
-            v * v * v
-        } else {
-            108. / 841. * (v - 4. / 29.)
-        }
-    });
     let source = mul(BRADFORD, white);
     if source.iter().any(|v| *v <= 0. || !v.is_finite()) {
-        return Err(Error::Pdf("blanco Lab"));
+        return Err(Error::Pdf("punto blanco"));
     }
     let dest = mul(BRADFORD, [0.95047, 1., 1.08883]);
-    let mut cone = mul(BRADFORD, std::array::from_fn(|i| xyz[i] * white[i]));
+    let mut cone = mul(BRADFORD, xyz);
     for i in 0..3 {
         cone[i] *= dest[i] / source[i];
     }

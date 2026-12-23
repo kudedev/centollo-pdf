@@ -14,7 +14,7 @@ pub(super) fn apply(
     d: &Dict,
     face: &skrifa::Font,
     widths: &mut Vec<f64>,
-    mapping: &mut HashMap<u16, String>,
+    mapping: &mut HashMap<u32, String>,
     ids: &mut HashMap<u16, skrifa::GlyphId>,
 ) -> Result<()> {
     let Some(table) = family(d.req("BaseFont")?.name()?) else {
@@ -33,7 +33,7 @@ pub(super) fn apply(
         if width == 0 || ids.contains_key(&n) {
             continue;
         }
-        mapping.entry(n).or_insert_with(|| ch.to_string());
+        mapping.entry(n.into()).or_insert_with(|| ch.to_string());
         if let Some(id) = cmap.map_unicode(ch) {
             ids.insert(n, id);
         }

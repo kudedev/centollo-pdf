@@ -185,7 +185,28 @@ impl Document {
             current = parent.value.dict()?;
         }
         names.reverse();
-        let get = |k| props.opt(k).map(|v| self.resolve(v)).transpose();
+        let get = |k| {
+            props
+                .opt(k)
+                .map(|v| {
+                    if k == "V"
+                        && let Value::Ref(id) = v
+                    {
+                        let object = self.object(*id)?;
+                        if object.stream.is_some() {
+                            let stream = self.stream(*id, &object, "texto del campo")?;
+                            let max = self.0.options.surface_bytes.min(16 << 20);
+                            return Ok(Value::Bytes(crate::native::filters::decode(
+                                object.value.dict()?,
+                                &stream,
+                                max,
+                            )?));
+                        }
+                    }
+                    self.resolve(v)
+                })
+                .transpose()
+        };
         let flags = get("Ff")?
             .as_ref()
             .map(Value::uint)

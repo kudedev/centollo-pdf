@@ -290,14 +290,7 @@ impl Revision<'_> {
         if let Some(info) = &self.info {
             put(&mut trailer, "Info", info.clone());
         }
-        // El identificador de archivo se mantiene. Solo cambia el de la revisión.
-        if let Some(Value::Array(ids)) = trailer.get_mut(b"ID".as_slice())
-            && let [Value::Bytes(_), revision] = ids.as_mut_slice()
-        {
-            let mut id = vec![0u8; 16];
-            getrandom::fill(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
-            *revision = Value::Bytes(id);
-        }
+        update_identifier(&mut trailer)?;
         match mode {
             SaveMode::Incremental => {
                 out.copy(&doc.0.bytes)?;
@@ -642,5 +635,126 @@ impl Document {
         }
         let next = u32::try_from(index.revision().size).map_err(|_| Error::TooLarge)?;
         writer.finish(trailer, next)
+    }
+}
+
+fn update_identifier(trailer: &mut Dict) -> Result<()> {
+    // El identificador de archivo se mantiene. Solo cambia el de la revisión.
+    if let Some(Value::Array(ids)) = trailer.get_mut(b"ID".as_slice())
+        && let [Value::Bytes(_), revision] = ids.as_mut_slice()
+    {
+        let mut id = vec![0u8; 16];
+        getrandom::fill(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
+        *revision = Value::Bytes(id);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "passwords")]
+impl Document {
+    /// Gira una página de una sesión con permiso de modificación. Se conservan
+    /// la política, los identificadores de objeto y los bytes cifrados. No
+    /// permite introducir cadenas o flujos nuevos ni modificar firmas.
+    pub fn rotate_protected_page(
+        &self,
+        page: usize,
+        degrees: i32,
+        mode: SaveMode,
+        password: &str,
+    ) -> Result<Vec<u8>> {
+        if degrees % 90 != 0 {
+            return Err(Error::Size);
+        }
+        let access = self
+            .access()
+            .ok_or(Error::Unsupported("se requiere un PDF protegido"))?;
+        if !access.modify {
+            return Err(Error::CopyRestricted);
+        }
+        if !self.3.is_empty() {
+            return Err(Error::Unsupported("valores de formulario pendientes"));
+        }
+        revision::check_structure(self, false)?;
+        let info = self.page_info(page)?;
+        let angle = (info.rotation.rem_euclid(360) + degrees.rem_euclid(360)) % 360;
+        let index = &self.0.index;
+        let rev = index.revision();
+        let limit = self.0.options.file_bytes.min(crate::MAX_FILE) as usize;
+        let object_limit = self.0.options.objects.min(8_000_000);
+        let next = rev.size.max(index.capacity());
+        if next >= object_limit {
+            return Err(Error::Limit("objetos de salida"));
+        }
+        let mut trailer = rev.trailer.clone();
+        put(
+            &mut trailer,
+            "Encrypt",
+            Value::Ref(index.preserved_encryption()?),
+        );
+        put(&mut trailer, "Root", Value::Ref(index.root));
+        if let Some(v) = &index.info {
+            put(&mut trailer, "Info", v.clone());
+        }
+        update_identifier(&mut trailer)?;
+        let mut pending = BTreeSet::new();
+        let mut writer = match mode {
+            SaveMode::Incremental => {
+                if rev.depth >= 1024 {
+                    return Err(Error::Limit("revisiones incrementales"));
+                }
+                pending.insert(info.id);
+                ObjectWriter::increment(&self.0.bytes, rev.startxref, rev.stream, limit)?
+            }
+            SaveMode::Full => {
+                let version = header_version(self)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .ok_or(Error::Pdf("versión del archivo"))?;
+                let writer = ObjectWriter::full(version, limit)?;
+                for v in trailer.values() {
+                    enqueue(v, &mut pending, &writer.offsets, object_limit)?;
+                }
+                writer
+            }
+            #[cfg(feature = "flate")]
+            SaveMode::Optimized => {
+                return Err(Error::Unsupported("optimización de documento protegido"));
+            }
+        };
+        while let Some(id) = pending.pop_first() {
+            let mut raw = index.encrypted_object(&self.0.bytes, id)?;
+            if id == info.id {
+                let Value::Dict(ref mut d) = raw.value else {
+                    return Err(Error::Pdf("página"));
+                };
+                put(d, "Rotate", number(angle as usize));
+            }
+            let stream = raw.stream.map(|r| &self.0.bytes[r]);
+            if mode == SaveMode::Full {
+                enqueue(&raw.value, &mut pending, &writer.offsets, object_limit)?;
+                pending.remove(&id);
+            }
+            writer.object(id, raw.value, stream)?;
+        }
+        let mut bytes = writer.finish(trailer, next as u32)?;
+        if mode == SaveMode::Incremental {
+            let mut all = self.0.bytes.to_vec();
+            all.append(&mut bytes);
+            bytes = all;
+        }
+        let owned = Arc::new(bytes);
+        let reopened = Document::from_snapshot_with_password(
+            SharedBytes(owned.clone()),
+            password,
+            self.0.options.clone(),
+        )?;
+        if reopened.access() != Some(access)
+            || reopened.is_repaired()
+            || reopened.page_count() != self.page_count()
+            || reopened.page_info(page)?.rotation.rem_euclid(360) != angle
+        {
+            return Err(Error::CopyRestricted);
+        }
+        drop(reopened);
+        Arc::try_unwrap(owned).map_err(|_| Error::Render)
     }
 }

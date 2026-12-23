@@ -4,28 +4,56 @@ use super::*;
 
 impl Draw<'_> {
     pub(super) fn annotations(&mut self, page: &Page) -> Result<()> {
-        for (i, value) in self.doc.annotation_values(page)?.into_iter().enumerate() {
-            let d = value.dict()?;
+        let annotations = self.doc.annotation_values(page)?;
+        if annotations.is_empty() {
+            return Ok(());
+        }
+        let need = if let Some(form) = self
+            .doc
+            .object(self.doc.0.index.root)?
+            .value
+            .dict()?
+            .opt("AcroForm")
+        {
+            matches!(
+                self.doc.resolve(form)?.dict()?.opt("NeedAppearances"),
+                Some(Value::Bool(true))
+            )
+        } else {
+            false
+        };
+        let base = self.base;
+        for (i, value) in annotations.into_iter().enumerate() {
+            self.base = base;
+            self.state.matrix = base;
+            // Una entrada nula o sin posición no tiene apariencia pintable.
+            // Conservar los índices originales para los campos posteriores.
+            let Value::Dict(ref d) = value else { continue };
+            let Some(rect) = d.opt("Rect") else { continue };
             if !visible(d)? || !self.doc.object_visible(d)? {
                 continue;
             }
-            let [x, y, a, b] = bounds(
-                Matrix::default(),
-                self.doc.resolve(d.req("Rect")?)?.numbers()?,
-            );
+            let [x, y, a, b] = bounds(Matrix::default(), self.doc.resolve(rect)?.numbers()?);
             if x >= a || y >= b {
                 continue;
             }
-            let widget = if d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Widget")
-                && (d.opt("AP").is_none() || d.opt("AS").is_none() || !self.doc.3.is_empty())
-            {
-                Some(self.doc.widget(page, i, d)?)
-            } else {
-                None
-            };
+            // NoRotate conserva la esquina superior izquierda en el espacio de dispositivo.
+            if d.opt("F").map(Value::uint).transpose()?.unwrap_or(0) & 16 != 0 {
+                let [u, v] = base.map([x, b]);
+                let scale = base.0[0].hypot(base.0[1]);
+                self.base = Matrix([scale, 0., 0., -scale, u - scale * x, v + scale * b]);
+                self.state.matrix = self.base;
+            }
+            let is_widget = d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Widget");
+            let mut widget =
+                if is_widget && (need || d.opt("AP").is_none() || !self.doc.3.is_empty()) {
+                    Some(self.doc.widget(page, i, d)?)
+                } else {
+                    None
+                };
             if let Some(w) = &widget
                 && (d.opt("AP").is_none()
-                    || (w.edited
+                    || ((w.edited || need)
                         && matches!(
                             w.field.kind,
                             FieldKind::Text | FieldKind::Combo | FieldKind::List
@@ -35,7 +63,10 @@ impl Draw<'_> {
                 continue;
             }
             let Some(ap) = d.opt("AP") else {
-                match d.req("Subtype")?.name()? {
+                let Some(subtype) = d.opt("Subtype") else {
+                    continue;
+                };
+                match subtype.name()? {
                     b"Text" => {
                         // La nota emergente no tiene una apariencia obligatoria.
                         // Solo se pinta su icono, nunca el comentario almacenado.
@@ -66,37 +97,7 @@ impl Draw<'_> {
                         self.path.clear();
                         continue;
                     }
-                    b"Link" => {}
-                    _ => return Err(Error::Unsupported("anotación sin apariencia")),
-                }
-                let width = if let Some(v) = d.opt("BS") {
-                    self.doc
-                        .resolve(v)?
-                        .dict()?
-                        .opt("W")
-                        .map(Value::number)
-                        .transpose()?
-                        .unwrap_or(1.)
-                } else if let Some(v) = d.opt("Border") {
-                    // Algunos productores escriben [] para un enlace sin borde.
-                    match self.doc.resolve(v)?.array()? {
-                        [] => 0.,
-                        [_, _, width, ..] => self.doc.resolve(width)?.number()?,
-                        _ => return Err(Error::Pdf("Border")),
-                    }
-                } else {
-                    1.
-                };
-                if width > 0. {
-                    self.state.stroke = d
-                        .opt("C")
-                        .map(|v| color(v.array()?))
-                        .transpose()?
-                        .unwrap_or([0.; 3]);
-                    self.state.width = width;
-                    self.path.rect(self.base, [x, y, a - x, b - y])?;
-                    self.stroke()?;
-                    self.path.clear()
+                    kind => self.markup(kind, d, [x, y, a, b])?,
                 }
                 continue;
             };
@@ -117,31 +118,46 @@ impl Draw<'_> {
                 normal.id()?
             } else {
                 let states = self.doc.resolve(normal)?;
+                // Solo la elección entre apariencias necesita el valor del
+                // campo. Un flujo normal único se pinta sin recorrer padres.
+                if is_widget && widget.is_none() && d.opt("AS").is_none() {
+                    widget = Some(self.doc.widget(page, i, d)?);
+                }
                 let name = if let Some(state) = widget.as_ref().and_then(|w| w.state.as_deref()) {
                     state
                 } else {
-                    d.req("AS")?.name()?
+                    let Some(state) = d.opt("AS") else { continue };
+                    state.name()?
                 };
-                let Some(state) = states.dict()?.get(name) else {
+                let Some(Value::Ref(id)) = states.dict()?.get(name) else {
                     if let Some(w) = &widget
                         && matches!(w.field.kind, FieldKind::Checkbox | FieldKind::Radio)
                     {
                         self.widget_preview(&w.field, [x, y, a, b], d)?;
                         continue;
                     }
-                    return Err(Error::Pdf("apariencia de anotación"));
+                    continue;
                 };
-                state.id()?
+                *id
             };
             let form = self.doc.object(id)?;
             let dict = form.value.dict()?;
+            if self.doc.0.preview && (form.stream.is_none() || dict.opt("BBox").is_none()) {
+                if is_widget && widget.is_none() {
+                    widget = Some(self.doc.widget(page, i, d)?);
+                }
+                if let Some(w) = &widget {
+                    self.widget_preview(&w.field, [x, y, a, b], d)?;
+                }
+                continue;
+            }
             let m = dict
                 .opt("Matrix")
                 .map(Value::numbers)
                 .transpose()?
                 .map(Matrix)
                 .unwrap_or_default();
-            let bbox = dict.req("BBox")?.numbers()?;
+            let bbox = dict.req("BBox")?.rectangle()?;
             // Una apariencia recortada a una caja vacía no pinta nada.
             // La anotación sigue disponible para consultar su destino.
             if bbox[0] == bbox[2] || bbox[1] == bbox[3] {
@@ -160,8 +176,9 @@ impl Draw<'_> {
             let mut res = page.resources.clone();
             res.insert(b"XObject".to_vec(), Value::Dict(items));
             self.operator(b"Do", &[Value::Name(b"AP".to_vec())], &res)?;
-            self.state.matrix = self.base;
         }
+        self.base = base;
+        self.state.matrix = base;
         Ok(())
     }
 
@@ -171,7 +188,7 @@ impl Draw<'_> {
         &mut self,
         field: &FormField,
         [x, y, a, b]: [f64; 4],
-        _widget: &Dict,
+        widget: &Dict,
     ) -> Result<()> {
         let w = a - x;
         let h = b - y;
@@ -182,9 +199,45 @@ impl Draw<'_> {
         self.path.rect(self.base, rect)?;
         self.canvas.clip(&self.path, false)?;
         self.path.clear();
+        // En MK la ausencia de BC (o un array vacío) significa borde
+        // transparente. El valor y la marca del control siguen visibles.
+        // La vista editable conserva el marco de las apariencias que
+        // genera el escritor, también al cambiar y deshacer un valor.
+        let mut border = !self.doc.0.preview;
         self.state.stroke = [0.; 3];
         self.state.fill = [0.; 3];
+        if field.kind != FieldKind::Unknown
+            && let Some(mk) = widget.opt("MK")
+        {
+            let appearance = self.doc.resolve(mk)?;
+            for key in ["BG", "BC"] {
+                if let Some(ink) = appearance.dict()?.opt(key) {
+                    let ink = self.doc.resolve(ink)?;
+                    if !ink.array()?.is_empty() {
+                        let ink = color(ink.array()?)?;
+                        if key == "BG" {
+                            self.path.rect(self.base, rect)?;
+                            self.canvas.fill_ink(&self.path, ink, false)?;
+                            self.path.clear();
+                        } else {
+                            self.state.stroke = ink;
+                            border = true;
+                        }
+                    }
+                }
+            }
+        }
         self.state.width = (w.min(h) * 0.065).min(1.5);
+        if border
+            && self.doc.0.preview
+            && let Some(bs) = widget.opt("BS")
+        {
+            let style = self.doc.resolve(bs)?;
+            if let Some(width) = style.dict()?.opt("W") {
+                self.state.width = self.doc.resolve(width)?.number()?;
+                border = self.state.width > 0.;
+            }
+        }
         match field.kind {
             FieldKind::Checkbox | FieldKind::Radio => {
                 let side = w.min(h);
@@ -206,17 +259,21 @@ impl Draw<'_> {
                         p.close()?;
                         Ok(())
                     };
-                    circle(&mut self.path, 0.45)?;
-                    self.stroke()?;
-                    self.path.clear();
+                    if border {
+                        circle(&mut self.path, 0.45)?;
+                        self.stroke()?;
+                        self.path.clear();
+                    }
                     if field.checked {
                         circle(&mut self.path, 0.25)?;
                         self.canvas.fill(&self.path, [0; 3], false)?;
                     }
                 } else {
-                    self.path.rect(m, [0.05, 0.05, 0.9, 0.9])?;
-                    self.stroke()?;
-                    self.path.clear();
+                    if border {
+                        self.path.rect(m, [0.05, 0.05, 0.9, 0.9])?;
+                        self.stroke()?;
+                        self.path.clear();
+                    }
                     if field.checked {
                         self.state.width = side * 0.1;
                         self.path.begin(m.map([0.2, 0.5]))?;
@@ -227,9 +284,11 @@ impl Draw<'_> {
                 }
             }
             FieldKind::Text | FieldKind::Combo | FieldKind::List if !field.password => {
-                self.path.rect(self.base, rect)?;
-                self.stroke()?;
-                self.path.clear();
+                if border {
+                    self.path.rect(self.base, rect)?;
+                    self.stroke()?;
+                    self.path.clear();
+                }
                 #[cfg(feature = "fonts")]
                 if let Some(value) = field.values.first() {
                     use super::super::interactive::fields::{appearance_matrix, label_rows};
@@ -248,7 +307,7 @@ impl Draw<'_> {
                     };
                     let list = (field.kind == FieldKind::List)
                         .then_some((field.choices.as_slice(), positions.as_slice()));
-                    let rotation = self.doc.widget_rotation(_widget)?;
+                    let rotation = self.doc.widget_rotation(widget)?;
                     let (w, h) = if rotation % 180 == 0 { (w, h) } else { (h, w) };
                     self.state.matrix = self
                         .base
@@ -284,17 +343,7 @@ impl Draw<'_> {
         &mut self,
         row: &super::super::interactive::fields::LabelRow<'_>,
     ) -> Result<()> {
-        let font = Dict::from([
-            (b"Type".to_vec(), Value::Name(b"Font".to_vec())),
-            (b"Subtype".to_vec(), Value::Name(b"Type1".to_vec())),
-            (b"BaseFont".to_vec(), Value::Name(b"Helvetica".to_vec())),
-            (
-                b"Encoding".to_vec(),
-                Value::Name(b"WinAnsiEncoding".to_vec()),
-            ),
-        ]);
-        let fonts = Dict::from([(b"Label".to_vec(), Value::Dict(font))]);
-        let res = Dict::from([(b"Font".to_vec(), Value::Dict(fonts))]);
+        let res = markup::label_font();
         let letters: Vec<_> = row.text.chars().map(|c| c as u8).collect();
         self.operator(b"BT", &[], &res)?;
         self.operator(

@@ -5,35 +5,45 @@ use centollo_raster::Point;
 use centollo_syntax::space;
 use std::sync::Arc;
 
-fn next(cur: &mut Cursor, m: Matrix) -> Option<Point> {
-    let mut number = || {
+// Aceptar también segmentos cortos paralelos a los ejes. Una marca
+// debe tener todos sus operandos y terminar con un S independiente.
+fn next(cur: &mut Cursor, m: Matrix, segments: bool) -> Option<[Point; 2]> {
+    fn point(cur: &mut Cursor) -> Option<Point> {
         cur.skip();
-        cur.short_number()
-    };
-    let p = [number()?, number()?];
+        let x = cur.short_number()?;
+        cur.skip();
+        Some([x, cur.short_number()?])
+    }
+    let p = point(cur)?;
     if cur.word().ok()? != b"m" {
         return None;
     }
-    cur.skip();
-    if cur.short_number()? != p[0] {
+    let q = point(cur)?;
+    if p != q && (!segments || p[0] != q[0] && p[1] != q[1]) {
         return None;
     }
-    cur.skip();
-    if cur.short_number()? != p[1] || cur.word().ok()? != b"l" || cur.word().ok()? != b"S" {
+    if cur.word().ok()? != b"l" || cur.word().ok()? != b"S" {
         return None;
     }
-    let mapped = m.map(p);
-    mapped
+    let ends = [m.map(p), m.map(q)];
+    (ends
         .iter()
+        .flatten()
         .all(|x| x.is_finite() && x.abs() <= 1e12)
-        .then_some(mapped)
+        && (0..2).all(|i| (ends[0][i] - ends[1][i]).abs() <= 8.))
+    .then_some(ends)
 }
 
-fn read(bytes: &[u8], matrix: Matrix, whole: bool) -> Option<(Vec<Point>, usize)> {
+fn read(
+    bytes: &[u8],
+    matrix: Matrix,
+    whole: bool,
+    segments: bool,
+) -> Option<(Vec<[Point; 2]>, usize)> {
     let mut cur = Cursor::new(bytes);
     let mut points = Vec::with_capacity(bytes.len() / 28);
     let mut end = 0;
-    while let Some(p) = next(&mut cur, matrix) {
+    while let Some(p) = next(&mut cur, matrix, segments) {
         if !whole && cur.rest().is_empty() {
             break;
         }
@@ -66,7 +76,10 @@ impl Draw<'_> {
             || self.extracting()
             || self.clip.is_some()
             || !self.path.is_empty()
-            || s.stroke_space.is_some()
+            || s.stroke_pattern.is_some()
+            || s.stroke_space
+                .as_ref()
+                .is_some_and(colors::Space::non_marking)
             || !s.dash.is_empty()
             || s.join > 2
             || s.cap > 2
@@ -81,10 +94,11 @@ impl Draw<'_> {
         if !self.canvas.can_stroke_dots(m, s.width, s.cap) {
             return Ok(0);
         }
+        let segments = s.cap == 1 && s.width * m.0[0].abs().max(m.0[3].abs()) <= 2.;
         let bytes = &data[base..];
         let mut check = Cursor::new(bytes);
         for _ in 0..3 {
-            if next(&mut check, m).is_none() {
+            if next(&mut check, m, segments).is_none() {
                 return Ok(0);
             }
         }
@@ -96,14 +110,14 @@ impl Draw<'_> {
                 base,
                 workers,
                 |w| if w[1] == b'S' && space(w[2]) { 2 } else { 0 },
-                move |b| read(b, m, true).map(|p| p.0),
+                move |b| read(b, m, true, segments).map(|p| p.0),
             )
         } else {
             None
         };
         let (groups, used) = if let Some(batch) = batches {
             batch
-        } else if let Some((points, n)) = read(bytes, m, false) {
+        } else if let Some((points, n)) = read(bytes, m, false, segments) {
             (vec![points], n)
         } else {
             return Ok(0);
@@ -127,7 +141,7 @@ impl Draw<'_> {
                 if self.stats.operations + cost > self.doc.0.options.operations {
                     return Err(Error::Limit("operaciones"));
                 }
-                if !self.canvas.stroke_dots(part, s.stroke, &style) {
+                if !self.canvas.stroke_marks(part, s.stroke, &style) {
                     return Err(Error::Pdf("punto de trazo"));
                 }
                 self.stats.operations += cost;
@@ -144,12 +158,20 @@ mod tests {
     fn parse_only_complete_independent_strokes() {
         let m = Matrix::default();
         let bytes = b"1.0 -2 m 1 -2.0 l S 0 0 m 0 1 l S";
-        let (dots, end) = read(bytes, m, false).unwrap();
-        assert_eq!(dots, [[1., -2.]]);
+        let (dots, end) = read(bytes, m, false, false).unwrap();
+        assert_eq!(dots, [[[1., -2.]; 2]]);
         assert_eq!(&bytes[end..], b" 0 0 m 0 1 l S");
-        assert!(read(bytes, m, true).is_none());
-        assert!(read(b"1 0 m 1 0 l S", m, false).is_none());
-        assert!(read(b"1 0 m 1 0 l S", m, true).is_some());
-        assert!(read(b"1 0 m 1 0 l SC", m, true).is_none());
+        assert!(read(bytes, m, true, false).is_none());
+        assert_eq!(read(bytes, m, true, true).unwrap().0.len(), 2);
+        for bytes in [
+            b"0 0 m 1 1 l S".as_slice(),
+            b"0 0 m 9 0 l S",
+            b"0 0 m 0 1 l SC",
+        ] {
+            assert!(read(bytes, m, true, true).is_none());
+        }
+        assert!(read(b"1 0 m 1 0 l S", m, false, false).is_none());
+        assert!(read(b"1 0 m 1 0 l S", m, true, false).is_some());
+        assert!(read(b"1 0 m 1 0 l SC", m, true, false).is_none());
     }
 }
