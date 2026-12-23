@@ -61,7 +61,14 @@ impl Draw<'_> {
             return Err(Error::Limit("recursión Type 3"));
         }
         let clip = self.canvas.save_clip();
-        let mut child = setup(self.doc, transform, self.canvas, self.cancelled, self.stats);
+        let mut child = setup(
+            self.doc,
+            transform,
+            self.canvas,
+            self.cancelled,
+            self.stats,
+            self.memory,
+        );
         child.active = self.active.clone();
         child.active.insert(id);
         child.state = self.state.clone();

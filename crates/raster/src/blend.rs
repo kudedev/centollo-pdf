@@ -1,4 +1,4 @@
-use super::{Canvas, Color, Failure::Limit, Ink, Result};
+use super::{Canvas, Color, Failure::Limit, Ink, Result, byte};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -174,7 +174,7 @@ impl Composite {
             let f = bg[3] as f32 / 255.;
             let s = src.map(f32::from);
             let b = mode.apply([bg[0], bg[1], bg[2]].map(f32::from), s);
-            src = std::array::from_fn(|i| (s[i] + (b[i] - s[i]) * f).round() as u8);
+            src = std::array::from_fn(|i| byte(s[i] + (b[i] - s[i]) * f));
             mode = Blend::Normal;
         }
         if self.knockout
@@ -186,12 +186,12 @@ impl Composite {
             let sum = keep + sa;
             if sum > 0. {
                 for (d, s) in dst.iter_mut().zip(src) {
-                    *d = ((f32::from(*d) * keep + f32::from(s) * sa) / sum).round() as u8;
+                    *d = byte((f32::from(*d) * keep + f32::from(s) * sa) / sum);
                 }
             } else {
                 *dst = [0; 3];
             }
-            *alpha = (sum * 255.).round() as u8;
+            *alpha = byte(sum * 255.);
             return;
         }
         if sa <= 0. {
@@ -211,7 +211,7 @@ impl Composite {
         if da == 0. && (f32::MIN_POSITIVE..=1.).contains(&sa) {
             *dst = src;
             if let Some(dest) = alpha {
-                *dest = (sa * 255.).round() as u8;
+                *dest = byte(sa * 255.);
             }
             return;
         }
@@ -221,10 +221,10 @@ impl Composite {
         let c = mode.apply(d, s);
         for i in 0..3 {
             let v = s[i] + da * (c[i] - s[i]);
-            dst[i] = (d[i] + (v - d[i]) * sa / a).round() as u8;
+            dst[i] = byte(d[i] + (v - d[i]) * sa / a);
         }
         if let Some(dest) = alpha {
-            *dest = (a * 255.).round() as u8
+            *dest = byte(a * 255.)
         }
     }
 }
@@ -240,9 +240,9 @@ fn over(base: [u8; 4], src: Color, alpha: f32) -> [u8; 4] {
     }
     let mut output = [0; 4];
     for i in 0..3 {
-        output[i] = ((f32::from(src[i]) * alpha + f32::from(base[i]) * keep) / a).round() as u8;
+        output[i] = byte((f32::from(src[i]) * alpha + f32::from(base[i]) * keep) / a);
     }
-    output[3] = (a * 255.).round() as u8;
+    output[3] = byte(a * 255.);
     output
 }
 
@@ -316,12 +316,34 @@ impl Canvas {
     pub(super) fn simple(&self) -> bool {
         self.alpha.is_none() && self.composite.simple()
     }
+    /// Las subfilas de un píxel son iguales, así que su media también lo es.
+    fn even(&self, y: usize) -> bool {
+        fn repeated<T: PartialEq>(rows: &[T], width: usize) -> bool {
+            rows[width..] == rows[..rows.len() - width]
+        }
+        let rows = y * self.samples * self.width..(y + 1) * self.samples * self.width;
+        let alpha = self.alpha.as_ref();
+        repeated(&self.pixels[rows.clone()], self.width)
+            && alpha.is_none_or(|a| repeated(&a[rows], self.width))
+    }
     pub fn rgba(mut self) -> Vec<[u8; 4]> {
         self.flush();
         let mut out = vec![[0; 4]; self.width * self.height];
         let resolve = |base: usize, block: &mut [[u8; 4]]| {
             for (row, line) in block.chunks_exact_mut(self.width).enumerate() {
                 let y = base + row;
+                if self.even(y) {
+                    let from = y * self.samples * self.width;
+                    let alpha = self.alpha.as_ref().map(|a| &a[from..from + self.width]);
+                    let colors = &self.pixels[from..from + self.width];
+                    for (x, (pixel, &[r, g, b])) in line.iter_mut().zip(colors).enumerate() {
+                        *pixel = match alpha.map_or(255, |a| a[x]) {
+                            0 => [0; 4],
+                            a => [r, g, b, a],
+                        }
+                    }
+                    continue;
+                }
                 for (x, pixel) in line.iter_mut().enumerate() {
                     let mut total = [0u32; 3];
                     let mut sum = 0;
@@ -343,23 +365,9 @@ impl Canvas {
                 }
             }
         };
-        let jobs = self.threads.min((out.len() / 65536).max(1));
-        if jobs <= 1 {
-            resolve(0, &mut out);
-        } else {
-            // El grupo ya está compuesto. Reducir las subfilas de cada banda
-            // sin cambiar el orden de las operaciones ni reservar otra capa.
-            let rows = self.height.div_ceil(jobs);
-            std::thread::scope(|scope| {
-                let mut bands = out.chunks_mut(rows * self.width);
-                let first = bands.next().unwrap();
-                for (i, band) in bands.enumerate() {
-                    let resolve = &resolve;
-                    scope.spawn(move || resolve((i + 1) * rows, band));
-                }
-                resolve(0, first);
-            });
-        }
+        // El grupo ya está compuesto. Reducir las subfilas de cada banda no
+        // cambia el orden de las operaciones ni necesita otra capa.
+        super::bands(self.threads, self.width, &mut out, resolve);
         out
     }
 }
@@ -387,6 +395,176 @@ mod tests {
         // quedan 90, 90, 91 y 91, cuya media se redondea a 91.
         assert_eq!(scalar[80 * w + 64], [64, 80, 17, 91]);
         assert!(scalar == draw(4));
+    }
+    /// Lienzo con un recorte de lados rectos y oblicuos. Hacia abajo cambia
+    /// también de una subfila a otra el color y, más abajo, solo el alfa.
+    fn scene([w, h]: [usize; 2], samples: usize, threads: usize, layer: bool) -> Canvas {
+        let mut canvas = if layer {
+            Canvas::isolated(w, h, samples, 16 << 20).unwrap()
+        } else {
+            Canvas::new(w, h, samples, 16 << 20).unwrap()
+        };
+        canvas.set_threads(threads);
+        let (r, b) = (w as f64, h as f64);
+        canvas.shade(|[x, y]| {
+            let fine = y * samples as f64;
+            let shade = if (b * 0.5..b * 0.75).contains(&y) {
+                fine
+            } else {
+                y
+            };
+            let alpha = if y > b * 0.75 { fine } else { x + y.floor() };
+            let alpha = if x < r / 4. { 0. } else { alpha };
+            Some([x * 2., shade, 90., alpha].map(|v| v as usize as u8))
+        });
+        let mut path = crate::Path::default();
+        path.begin([3.3, 2.4]).unwrap();
+        for p in [
+            [r - 4.6, 2.4],
+            [r - 4.6, b * 0.2],
+            [r * 0.6, b * 0.4],
+            [r - 9.2, b * 0.7],
+            [r - 9.2, b - 1.7],
+            [3.3, b - 1.7],
+        ] {
+            path.line(p).unwrap()
+        }
+        path.close().unwrap();
+        canvas.clip(&path, false).unwrap();
+        canvas
+    }
+    #[test]
+    fn repeated_subrows_keep_every_composition() {
+        let mask = |n: usize| Some(Arc::new((0..n).map(|i| (i * 7) as u8).collect::<Vec<_>>()));
+        let below = |n: usize| {
+            let color = |i: usize| [i as u8, (i * 3) as u8, 200, (i * 5) as u8];
+            Some(Arc::new((0..n).map(color).collect::<Vec<_>>()))
+        };
+        let (tw, th) = (40, 30);
+        let texture: Vec<[u8; 4]> = (0..tw * th)
+            .map(|i: usize| {
+                let v = i.wrapping_mul(2_654_435_761) >> 7;
+                let alpha = if i.is_multiple_of(5) {
+                    0
+                } else {
+                    (v >> 3) as u8
+                };
+                [v as u8, (v >> 8) as u8, (v >> 16) as u8, alpha]
+            })
+            .collect();
+        let limit = |n: usize| move |v: f64| (0.0..n as f64).contains(&v).then_some(v as usize);
+        for (size, samples, threads) in [
+            ([61, 50], 1, 1),
+            ([61, 50], 3, 1),
+            ([61, 50], 4, 1),
+            ([301, 240], 4, 3),
+        ] {
+            let n = size[0] * size[1];
+            let plain = Composite::default;
+            for composite in [
+                plain(),
+                Composite {
+                    opacity: 0.6,
+                    blend: Blend::Multiply,
+                    ..plain()
+                },
+                Composite {
+                    opacity: 0.5,
+                    knockout: true,
+                    ..plain()
+                },
+                Composite {
+                    gray: true,
+                    mask: mask(n),
+                    blend: Blend::Luminosity,
+                    ..plain()
+                },
+                Composite {
+                    blend: Blend::Difference,
+                    backdrop: below(n),
+                    ..plain()
+                },
+            ] {
+                for layer in [false, true] {
+                    let (sx, sy) = (tw as f64 / size[0] as f64, th as f64 / size[1] as f64);
+                    for inverse in [
+                        [1., 0., 0., 1., -3., -2.],
+                        [sx * 1.1, 0., 0., -sy, -0.7, th as f64 + 0.3],
+                        [sx, 0.1, -0.05, sy, 1.2, -0.4],
+                    ]
+                    .map(crate::Matrix)
+                    {
+                        let run = |nearest: bool| {
+                            let mut canvas = scene(size, samples, threads, layer);
+                            canvas.set_composite(composite.clone()).unwrap();
+                            let region = [5, 1, size[0] - 2, size[1]];
+                            if nearest {
+                                let data = (&texture[..], tw);
+                                canvas.shade_nearest(region, inverse, data, limit(tw), limit(th))
+                            } else {
+                                canvas.shade_region(
+                                    region,
+                                    |y| y,
+                                    |&y, x| {
+                                        let [u, v] = inverse.map([x, y]);
+                                        Some(texture[limit(th)(v)? * tw + limit(tw)(u)?])
+                                    },
+                                )
+                            }
+                            (canvas.pixels.clone(), canvas.alpha.clone(), canvas.rgba())
+                        };
+                        assert!(run(true) == run(false), "{size:?} {samples} {inverse:?}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn equal_subrows_are_evaluated_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (layer, varied, expected) in [(false, false, 1), (true, false, 1), (true, true, 4)] {
+            let count = AtomicUsize::new(0);
+            let mut canvas = if layer {
+                Canvas::isolated(40, 30, 4, 1 << 20).unwrap()
+            } else {
+                Canvas::new(40, 30, 4, 1 << 20).unwrap()
+            };
+            if varied {
+                canvas.shade(|[_, y]| Some([(y * 4.) as u8, 0, 0, 255]));
+            }
+            canvas.shade_lines(
+                [0, 0, 40, 30],
+                |y| y as u8,
+                |&y, x| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Some([x as u8, y, 9, 128])
+                },
+            );
+            assert_eq!(count.load(Ordering::Relaxed), 40 * 30 * expected);
+        }
+    }
+    #[test]
+    fn averaged_layers_match_the_weighted_mean() {
+        for samples in [1, 3, 4] {
+            let canvas = scene([61, 50], samples, 1, true);
+            let (pixels, alpha) = (canvas.pixels.clone(), canvas.alpha.clone().unwrap());
+            for (i, actual) in canvas.rgba().into_iter().enumerate() {
+                let (y, x) = (i / 61, i % 61);
+                let rows = || (0..samples).map(|j| (y * samples + j) * 61 + x);
+                let sum: u32 = rows().map(|k| u32::from(alpha[k])).sum();
+                let mean = |c: usize| {
+                    let total: u32 = rows()
+                        .map(|k| u32::from(alpha[k]) * u32::from(pixels[k][c]))
+                        .sum();
+                    ((total + sum / 2) / sum.max(1)) as u8
+                };
+                let n = samples as u32;
+                assert_eq!(
+                    actual,
+                    [mean(0), mean(1), mean(2), ((sum + n / 2) / n) as u8]
+                );
+            }
+        }
     }
     #[test]
     fn isolated_and_masked() {

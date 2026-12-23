@@ -1,6 +1,7 @@
 //! Baja el prefijo entero de una función a registros. Solo se admite si el
 //! dominio demuestra que todos los resultados caben en un entero positivo.
 //! Cada registro se evalúa para un bloque de muestras independientes.
+use super::tail::{Operand, Tail};
 use super::{Error, Op::*, Program, Result, STACK};
 
 pub(in crate::native) const LANES: usize = 256;
@@ -47,15 +48,17 @@ enum Instr {
 pub(in crate::native) struct Batch {
     code: Vec<(usize, Instr)>,
     narrow: bool,
-    #[cfg(feature = "simd")]
+    #[cfg(any(feature = "simd", feature = "offload"))]
     polynomials: Option<PolynomialPairs>,
     result: Vec<Source>,
     end: usize,
+    /// Lo que queda tras el prefijo, si no tiene saltos.
+    tail: Option<Tail>,
 }
 // Programa de dos registros que alterna polinomios con el mismo módulo.
 // No se aplica a prefijos parciales ni a temporales observables. Se guarda
 // el par de constantes de cada paso y se evitan las cargas de instrucciones.
-#[cfg(feature = "simd")]
+#[cfg(any(feature = "simd", feature = "offload"))]
 #[derive(Clone, Copy)]
 struct Term {
     // Si no hay escala, el segundo factor es el propio registro.
@@ -63,13 +66,13 @@ struct Term {
     offset: f32,
 }
 
-#[cfg(feature = "simd")]
+#[cfg(any(feature = "simd", feature = "offload"))]
 struct PolynomialPairs {
     regs: [usize; 2],
     pairs: Vec<[Term; 2]>,
     divisor: f32,
 }
-#[cfg(feature = "simd")]
+#[cfg(any(feature = "simd", feature = "offload"))]
 impl PolynomialPairs {
     fn compile(mut code: &[(usize, Instr)], domain: &[[f64; 2]]) -> Option<Self> {
         use Instr::*;
@@ -135,6 +138,9 @@ impl PolynomialPairs {
             divisor: m as f32,
         })
     }
+}
+#[cfg(feature = "simd")]
+impl PolynomialPairs {
     #[inline(always)]
     fn eval<S: fearless_simd::Simd>(
         &self,
@@ -186,6 +192,47 @@ impl PolynomialPairs {
             regs[b][base..base + N].copy_from_slice(&y);
         }
         Ok(())
+    }
+}
+/// El prefijo entero calculado fuera del motor.
+#[cfg(feature = "offload")]
+impl Batch {
+    /// Rondas del prefijo, si se puede calcular fuera.
+    pub(in crate::native) fn length(&self) -> Option<usize> {
+        self.polynomials.as_ref().map(|p| 2 * p.pairs.len())
+    }
+    /// Constantes del prefijo, si alterna dos registros con un módulo común.
+    pub(in crate::native) fn rounds(&self) -> Option<centollo_gpu::Rounds> {
+        let polynomials = self.polynomials.as_ref()?;
+        // Las constantes son enteros menores que 2²⁴, exactos en f32.
+        let term = |t: &Term| centollo_gpu::Term {
+            scale: t.scale.map(|k| k as u32),
+            offset: t.offset as u32,
+        };
+        let terms = polynomials.pairs.iter().flatten().map(term);
+        centollo_gpu::Rounds::new(polynomials.divisor as u32, terms).ok()
+    }
+    /// Registros de una muestra, con el que cambia primero en la parte baja.
+    pub(in crate::native) fn pack(&self, point: [f64; 2]) -> u32 {
+        let [a, b] = self.order();
+        centollo_gpu::pack(point[a] as u32, point[b] as u32)
+    }
+    fn order(&self) -> [usize; 2] {
+        self.polynomials.as_ref().map_or([0, 1], |p| p.regs)
+    }
+    /// Termina las muestras cuyo prefijo ya está calculado.
+    pub(in crate::native) fn finish(
+        &self,
+        p: &Program,
+        states: &[u32],
+        dest: &mut [[f64; 4]],
+        outputs: usize,
+    ) -> Result<()> {
+        let [a, _] = self.order();
+        // El prefijo solo deja vivos esos dos registros.
+        self.complete(p, dest, outputs, |r, i| {
+            centollo_gpu::unpack(states[i])[usize::from(r != a)]
+        })
     }
 }
 // Contraer productos y sumas de funciones de sombreado. Un temporal
@@ -345,8 +392,15 @@ impl Batch {
             return None;
         }
         contract(&mut code, &stack);
+        let operand = |(i, source): (usize, &Source)| match *source {
+            Literal(v) => Operand::Constant(f64::from(v)),
+            Register(..) | Raw(..) => Operand::Stored(i),
+        };
+        let operands = stack.iter().enumerate().map(operand).collect();
+        let tail = Tail::compile(program, end, operands);
         Some(Self {
-            #[cfg(feature = "simd")]
+            tail,
+            #[cfg(any(feature = "simd", feature = "offload"))]
             polynomials: if narrow && stack.iter().filter_map(|v| v.register()).all(|i| i < 2) {
                 PolynomialPairs::compile(&code, domain)
             } else {
@@ -357,6 +411,26 @@ impl Batch {
             result: stack,
             end,
         })
+    }
+    /// Primera operación que no pertenece al prefijo.
+    pub(in crate::native) fn end(&self) -> usize {
+        self.end
+    }
+    /// Libera lo que no hace falta para evaluar.
+    pub(in crate::native) fn reduce(&mut self) {
+        // Con SIMD solo se leen las constantes empaquetadas.
+        #[cfg(feature = "simd")]
+        if self.polynomials.is_some() {
+            self.code = vec![]
+        }
+    }
+    pub(in crate::native) fn bytes(&self) -> usize {
+        let code = self.code.capacity() * size_of::<(usize, Instr)>();
+        #[cfg(any(feature = "simd", feature = "offload"))]
+        let pairs = self.polynomials.as_ref().map_or(0, |p| p.pairs.capacity());
+        #[cfg(any(feature = "simd", feature = "offload"))]
+        let code = code + pairs * size_of::<[Term; 2]>();
+        code + self.tail.as_ref().map_or(0, Tail::bytes)
     }
     pub(in crate::native) fn run(
         &self,
@@ -379,12 +453,35 @@ impl Batch {
         } else {
             self.execute(&mut regs, stop)?
         }
+        self.complete(p, dest, outputs, |r, i| regs[r][i])
+    }
+    /// Reconstruye la pila de cada muestra a partir de sus registros y ejecuta
+    /// el resto del programa.
+    fn complete(
+        &self,
+        p: &Program,
+        dest: &mut [[f64; 4]],
+        outputs: usize,
+        register: impl Fn(usize, usize) -> u32,
+    ) -> Result<()> {
+        if let Some(tail) = &self.tail {
+            let n = dest.len();
+            return tail.run(dest, outputs, |columns| {
+                for (column, source) in columns.iter_mut().zip(&self.result) {
+                    if let Register(r, _) | Raw(r, _) = *source {
+                        for (i, v) in column[..n].iter_mut().enumerate() {
+                            *v = f64::from(register(r, i))
+                        }
+                    }
+                }
+            });
+        }
         let mut stack = [0.; STACK];
         for (i, pixel) in dest.iter_mut().enumerate() {
             for (target, source) in stack.iter_mut().zip(&self.result) {
                 *target = match *source {
                     Literal(v) => v,
-                    Register(r, _) | Raw(r, _) => regs[r][i],
+                    Register(r, _) | Raw(r, _) => register(r, i),
                 } as f64
             }
             p.resume(self.end, &stack[..self.result.len()], &mut pixel[..outputs])?

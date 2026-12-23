@@ -1,6 +1,7 @@
 //! Mallas libres (4) y regulares (5). Los lotes de filas de entrada
 //! conservan su orden de composición incluso en una malla plegada.
 use super::*;
+use centollo_raster::byte64;
 mod patches;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,42 +16,54 @@ struct Mapping {
 }
 impl Mapping {
     #[inline]
-    fn vertex(&self, [a, b, c, e, r, g, blue]: [u8; 7]) -> Vertex {
-        let [x0, x1, y0, y1, r0, r1, g0, g1, b0, b1] = self.decode;
+    fn point(&self, [a, b, c, e]: [u8; 4]) -> Point {
+        let [x0, x1, y0, y1, ..] = self.decode;
         let u = u16::from_be_bytes([a, b]) as f64 / 65535.;
         let v = u16::from_be_bytes([c, e]) as f64 / 65535.;
+        self.matrix.map([x0 + (x1 - x0) * u, y0 + (y1 - y0) * v])
+    }
+    #[inline]
+    fn color(&self, [r, g, b]: [u8; 3]) -> [f64; 3] {
+        let [_, _, _, _, r0, r1, g0, g1, b0, b1] = self.decode;
+        [
+            255. * r0 + (r1 - r0) * r as f64,
+            255. * g0 + (g1 - g0) * g as f64,
+            255. * b0 + (b1 - b0) * b as f64,
+        ]
+    }
+    #[inline]
+    fn vertex(&self, [a, b, c, d, rgb @ ..]: [u8; 7]) -> Vertex {
         Vertex {
-            p: self.matrix.map([x0 + (x1 - x0) * u, y0 + (y1 - y0) * v]),
-            c: [
-                255. * r0 + (r1 - r0) * r as f64,
-                255. * g0 + (g1 - g0) * g as f64,
-                255. * b0 + (b1 - b0) * blue as f64,
-            ],
+            p: self.point([a, b, c, d]),
+            c: self.color(rgb),
         }
     }
 }
 
 // En una rejilla, cada vértice se reutiliza hasta seis veces. Las
 // muestras están en k + 0,5. Conservar ambos extremos al caer justo
-// en el centro para respetar el orden de las caras solapadas.
+// en el centro para respetar el orden de las caras solapadas. En una rejilla
+// densa casi ninguna cara toca una muestra, así que el color queda sin convertir.
 #[derive(Clone, Copy, Default)]
 struct GridVertex {
-    value: Vertex,
+    p: Point,
+    color: [u8; 3],
     low: [u32; 2],
     high: [u32; 2],
 }
 impl GridVertex {
     #[inline]
-    fn new(value: Vertex) -> Self {
-        let low = value.p.map(|x| {
+    fn new(p: Point, color: [u8; 3]) -> Self {
+        let low = p.map(|x| {
             let at = x - 0.5;
             let col = at as i32;
             (col.max(0) as u32) + u32::from(at > col as f64)
         });
         Self {
-            value,
+            p,
+            color,
             low,
-            high: value.p.map(|x| (x + 0.5) as u32),
+            high: p.map(|x| (x + 0.5) as u32),
         }
     }
 }
@@ -107,10 +120,10 @@ impl<'a> Target<'a> {
         if t >= bottom {
             return Ok(());
         }
-        self.paint([a, b, c], [l, r, t, bottom])
+        self.paint([a.p, b.p, c.p], [l, r, t, bottom], || [a.c, b.c, c.c])
     }
     #[inline]
-    fn cell(&mut self, [a, b, c]: [GridVertex; 3]) -> Result<()> {
+    fn cell(&mut self, map: &Mapping, [a, b, c]: [&GridVertex; 3]) -> Result<()> {
         let l = a.low[0].min(b.low[0]).min(c.low[0]) as usize;
         let r = (a.high[0].max(b.high[0]).max(c.high[0]) as usize).min(self.width);
         if l >= r {
@@ -121,13 +134,18 @@ impl<'a> Target<'a> {
         if t >= bottom {
             return Ok(());
         }
-        self.paint([a.value, b.value, c.value], [l, r, t, bottom])
+        self.paint([a.p, b.p, c.p], [l, r, t, bottom], || {
+            [a, b, c].map(|v| map.color(v.color))
+        })
     }
+    /// `colors` solo se llama si el triángulo cubre alguna muestra.
     #[inline]
-    fn paint(&mut self, [a, b, c]: [Vertex; 3], [l, r, t, bottom]: [usize; 4]) -> Result<()> {
-        let [x, y] = a.p;
-        let [u, v] = b.p;
-        let [i, j] = c.p;
+    fn paint(
+        &mut self,
+        [[x, y], [u, v], [i, j]]: [Point; 3],
+        [l, r, t, bottom]: [usize; 4],
+        colors: impl Fn() -> [[f64; 3]; 3],
+    ) -> Result<()> {
         let w = self.width;
         self.touched.start = self.touched.start.min(t * w);
         self.touched.end = self.touched.end.max(bottom * w);
@@ -140,19 +158,28 @@ impl<'a> Target<'a> {
         if det.abs() < 1e-15 {
             return Ok(());
         }
+        // Con el determinante positivo, cada peso tiene el signo de su
+        // numerador, y casi todas las muestras exteriores se descartan sin
+        // dividir. Los márgenes superan la tolerancia y el error de redondeo,
+        // así que la comparación exacta también las rechazaría.
+        let sign = 1f64.copysign(det);
+        let [u, v, i, j, det] = [u, v, i, j, det].map(|n| n * sign);
+        let (low, high) = (-1e-9 * det, (1. + 1e-8) * det);
+        let mut known = None;
         for yy in t..bottom {
             let dy = yy as f64 + 0.5 - y;
             for xx in l..r {
                 let dx = xx as f64 + 0.5 - x;
-                let wb = (dx * j - dy * i) / det;
-                let wc = (dy * u - dx * v) / det;
+                let (b, c) = (dx * j - dy * i, dy * u - dx * v);
+                if (b < low) | (c < low) | (b + c > high) {
+                    continue;
+                }
+                let (wb, wc) = (b / det, c / det);
                 let wa = 1. - wb - wc;
                 if wa.min(wb).min(wc) >= -1e-10 {
-                    let dest = &mut self.out[yy * w + xx];
-                    for (k, ch) in dest[..3].iter_mut().enumerate() {
-                        *ch = (a.c[k] * wa + b.c[k] * wb + c.c[k] * wc).round() as u8
-                    }
-                    dest[3] = 255
+                    let [a, b, c] = *known.get_or_insert_with(&colors);
+                    let mix = |k: usize| byte64(a[k] * wa + b[k] * wb + c[k] * wc);
+                    self.out[yy * w + xx] = [mix(0), mix(1), mix(2), 255];
                 }
             }
         }
@@ -165,8 +192,8 @@ impl<'a> Target<'a> {
             if stop() {
                 return Err(Error::Cancelled);
             }
-            for (dest, &coords) in row.iter_mut().zip(stripe.as_chunks::<7>().0) {
-                *dest = GridVertex::new(m.vertex(coords));
+            for (dest, &[a, b, c, d, rgb @ ..]) in row.iter_mut().zip(stripe.as_chunks::<7>().0) {
+                *dest = GridVertex::new(m.point([a, b, c, d]), rgb);
             }
             if line > 0 {
                 for k in 1..n {
@@ -187,8 +214,8 @@ impl<'a> Target<'a> {
                     if empty(1) || empty(0) {
                         continue;
                     }
-                    self.cell([*a, *b, *c])?;
-                    self.cell([*b, *d, *c])?;
+                    self.cell(m, [a, b, c])?;
+                    self.cell(m, [b, d, c])?;
                 }
             }
             std::mem::swap(&mut row, &mut prev);
@@ -315,20 +342,32 @@ pub(super) fn draw(
             );
         }
         Target::new(out, w, budget).grid(map, n, &bytes[..(rows + 1) * stride], stop)?;
+        let mut layers = vec![];
         for part in parts {
-            let (layer, touched) = part.join().map_err(|_| Error::Render)??;
-            if stop() {
-                return Err(Error::Cancelled);
-            }
-            if touched.is_empty() {
-                continue;
-            }
-            for (dst, src) in out[touched.clone()].iter_mut().zip(layer[touched].iter()) {
-                if src[3] != 0 {
-                    *dst = *src
+            layers.push(part.join().map_err(|_| Error::Render)??);
+        }
+        if stop() {
+            return Err(Error::Cancelled);
+        }
+        // Cada banda superpone las capas en el orden de los lotes.
+        centollo_raster::bands(jobs, w, out, |first, band| {
+            let base = first * w;
+            for (layer, touched) in &layers {
+                let from = touched.start.max(base);
+                let to = touched.end.min(base + band.len());
+                if from >= to {
+                    continue;
+                }
+                for (dst, src) in band[from - base..to - base]
+                    .iter_mut()
+                    .zip(&layer[from..to])
+                {
+                    if src[3] != 0 {
+                        *dst = *src
+                    }
                 }
             }
-        }
+        });
         Ok(())
     })
 }
@@ -371,6 +410,78 @@ mod tests {
     }
 
     #[test]
+    fn quick_rejection_matches_the_exact_rule() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut covered = 0;
+        for case in 0..60_000 {
+            // Triángulos menores que una muestra, medianos, casi degenerados
+            // y con vértices muy lejanos o fuera del rango de los reales.
+            let size = [0.8, 3., 9., 1e4, 1e9, 1e200][case % 6];
+            let center = [random() * 12., random() * 12.];
+            let mut p: [Point; 3] =
+                std::array::from_fn(|_| center.map(|c| c + (random() - 0.5) * size));
+            match case % 7 {
+                // Alineados con un centro o entre sí.
+                0 => p = p.map(|q| q.map(|v| (v * 2.).round() / 2.)),
+                1 => p[2] = [0, 1].map(|k| p[0][k] + (p[1][k] - p[0][k]) * 0.37),
+                2 if case % 5 == 0 => p[1][0] = f64::INFINITY,
+                // Un lado pasa por un centro y su peso queda cerca de cero, a
+                // un lado o al otro según el redondeo.
+                3 | 4 => {
+                    let sample = center.map(|c| c.floor() + 0.5);
+                    let step = [(random() - 0.5) * size, (random() - 0.5) * size];
+                    let (back, ahead) = (random(), random());
+                    p[0] = [0, 1].map(|k| sample[k] - step[k] * back);
+                    p[1] = [0, 1].map(|k| sample[k] + step[k] * ahead);
+                    p.rotate_left(case % 3);
+                }
+                _ => {}
+            }
+            let c: [[f64; 3]; 3] =
+                std::array::from_fn(|_| std::array::from_fn(|_| random() * 300. - 20.));
+            let mut out = [[0; 4]; 144];
+            let budget = AtomicU64::new(u64::MAX);
+            let tri = [0, 1, 2].map(|k| Vertex { p: p[k], c: c[k] });
+            Target::new(&mut out, 12, &budget).triangle(tri).unwrap();
+            // La definición, sobre las muestras de la misma caja.
+            let [[x, y], [u, v], [i, j]] = p;
+            let side = |a: f64, b: f64, c: f64| {
+                let first = ((a.min(b).min(c) - 0.5).ceil().max(0.) as usize).min(12);
+                first..((a.max(b).max(c) + 0.5).max(0.) as usize).min(12)
+            };
+            let (u, v, i, j) = (u - x, v - y, i - x, j - y);
+            let det = u * j - v * i;
+            let mut expected = [[0; 4]; 144];
+            if det.abs() < 1e-15 {
+                assert_eq!(out, expected);
+                continue;
+            }
+            for yy in side(p[0][1], p[1][1], p[2][1]) {
+                for xx in side(p[0][0], p[1][0], p[2][0]) {
+                    let (dx, dy) = (xx as f64 + 0.5 - x, yy as f64 + 0.5 - y);
+                    let wb = (dx * j - dy * i) / det;
+                    let wc = (dy * u - dx * v) / det;
+                    let wa = 1. - wb - wc;
+                    if wa.min(wb).min(wc) >= -1e-10 {
+                        let mix = |k: usize| c[0][k] * wa + c[1][k] * wb + c[2][k] * wc;
+                        let [r, g, b] = [0, 1, 2].map(|k| mix(k).round() as u8);
+                        expected[yy * 12 + xx] = [r, g, b, 255];
+                        covered += 1;
+                    }
+                }
+            }
+            assert_eq!(out, expected, "{p:?}");
+        }
+        assert!(covered > 100_000, "{covered}");
+    }
+
+    #[test]
     fn folded_grid_preserves_order_and_checks_cancel() {
         let n = 512;
         let mut bytes = Vec::new();
@@ -396,22 +507,29 @@ mod tests {
                 ),
             ),
         ]);
-        let render = |threads, stop| {
-            let mut out = vec![[0; 4]; 256];
+        let render = |side: usize, rows: usize, threads, stop| {
+            let mut out = vec![[0; 4]; side * side];
+            let scale = side as f64 / 16.;
             draw(
                 &mut out,
-                16,
+                side,
                 &d,
-                Matrix::default(),
-                &bytes,
+                Matrix([scale, 0., 0., scale, 0., 0.]),
+                &bytes[..rows * 7 * n],
                 (threads, 32 << 20),
                 stop,
             )?;
             Ok::<_, Error>(out)
         };
-        let single = render(1, &|| false).unwrap();
-        assert!(single.iter().all(|v| v[3] == 255));
-        assert_eq!(single, render(4, &|| false).unwrap());
-        assert!(matches!(render(4, &|| true), Err(Error::Cancelled)));
+        // La mezcla de los lotes solo se reparte en superficies grandes.
+        for (side, rows) in [(16, 1800), (400, 700)] {
+            let single = render(side, rows, 1, &|| false).unwrap();
+            assert!(single.iter().all(|v| v[3] == 255));
+            assert!(single == render(side, rows, 4, &|| false).unwrap());
+        }
+        assert!(matches!(
+            render(16, 1800, 4, &|| true),
+            Err(Error::Cancelled)
+        ));
     }
 }

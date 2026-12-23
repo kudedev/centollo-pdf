@@ -28,6 +28,10 @@ pub mod native;
 #[cfg(feature = "write")]
 pub use native::write;
 mod source;
+#[cfg(feature = "trace")]
+pub mod trace;
+#[cfg(not(feature = "trace"))]
+mod trace;
 mod workers;
 
 /// Límite del lado de una superficie de salida en píxeles.

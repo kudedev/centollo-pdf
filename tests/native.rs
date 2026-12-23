@@ -1,5 +1,5 @@
 //! Páginas sintéticas con resultados independientes del motor anterior.
-use centollo_pdf::native::{Document, Error, Format, Options, Region, Session};
+use centollo_pdf::native::{Document, Error, Format, Options, Region, Renderer, Session};
 mod support;
 use support::*;
 #[test]
@@ -325,6 +325,164 @@ fn function_shading_is_invariant_across_tiles() {
         assert_eq!(*c, img[(x + 7, y + 1)])
     }
 }
+/// Bloques con un producto y una resta que se deshacen, y bloques de enteros.
+/// Ambos admiten una versión reducida del programa.
+fn long_functions() -> [String; 3] {
+    let step = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul sub neg 4 index add exch 3 index add 3 2 roll 1 add 3 1 roll } if ";
+    let quadratic = format!(
+        "{{ 0 0 0 {} pop pop 301 div 3 1 roll pop pop dup 1 exch sub 0 }}",
+        step.repeat(301)
+    );
+    let mut modular = String::from("{ cvi exch cvi exch ");
+    for i in 0..400 {
+        modular += &format!("dup dup mul {} add 3 2 roll add 997 mod ", 919 * i % 997);
+    }
+    let tail = [
+        "997 div exch 997 div exch 2 copy add 2 div }",
+        // El final con saltos no se puede evaluar por columnas.
+        "997 div exch 997 div exch 2 copy gt { 2 copy sub } { 0 } ifelse }",
+    ];
+    let [plain, jumps] = tail.map(|t| format!("{modular}{t}"));
+    [quadratic, plain, jumps]
+}
+#[test]
+fn an_analysed_function_is_kept_reduced_and_gives_the_same_pixels() {
+    for (kind, program) in long_functions().iter().enumerate() {
+        let document = |domain: &str, options: Options| {
+            let bytes = pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Shading << /S 5 0 R >> >> >>".to_vec(),
+                stream("", b"/S sh"),
+                b"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [-2 2 -2 2] /Matrix [4 0 0 2 8 4] /Function 6 0 R >>".to_vec(),
+                stream(
+                    &format!("/FunctionType 4 /Domain [{domain}] /Range [0 1 0 1 0 1]"),
+                    program.as_bytes(),
+                ),
+            ]);
+            Document::from_bytes_with(bytes, options).unwrap()
+        };
+        // Con -0,0 como límite, las muestras negativas necesitan el programa
+        // entero de los bloques cuadráticos.
+        let domains = if kind == 0 {
+            ["-2 2 -2 2", "-0.0 2 -0.0 2"]
+        } else {
+            ["0 2 0 2", "-0.0 2 -0.0 2"]
+        };
+        for (signed, domain) in domains.into_iter().enumerate() {
+            let doc = document(domain, Options::default());
+            let page = doc.renderer().region(1, 8., whole(128, 64)).unwrap();
+            let mut r = doc.renderer();
+            let mut decoded = vec![];
+            for (turn, (x, y)) in [(0, 0), (64, 0), (0, 32), (64, 32)].into_iter().enumerate() {
+                let part = Region {
+                    x,
+                    y,
+                    width: 64,
+                    height: 32,
+                };
+                let tile = r.region(1, 8., part).unwrap();
+                for (i, j, c) in tile.enumerate_pixels() {
+                    assert_eq!(*c, page[(x as u32 + i, y as u32 + j)], "{kind} {domain}");
+                }
+                decoded.push(r.stats().bytes_decoded);
+                if signed == 0 || kind > 0 {
+                    assert_eq!(r.program_hits(), turn as u64);
+                }
+            }
+            if signed == 0 || kind > 0 {
+                // No se ha vuelto a descomprimir el programa.
+                assert!(decoded[3] - decoded[0] < program.len() as u64);
+            } else {
+                assert!(r.program_hits() < 3, "{:?}", r.stats());
+            }
+            let hits = r.program_hits();
+            r.clear();
+            r.region(1, 8., whole(16, 16)).unwrap();
+            assert_eq!(r.program_hits(), hits);
+        }
+        // Sin espacio para guardarlo se analiza cada vez.
+        let small = Options {
+            cache_bytes: 1024,
+            ..Default::default()
+        };
+        let mut r = document(domains[0], small).renderer();
+        for side in [16, 17] {
+            r.region(1, 8., whole(side, side)).unwrap();
+        }
+        assert_eq!(r.program_hits(), 0);
+    }
+}
+fn whole(width: u32, height: u32) -> Region {
+    Region {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
+}
+#[test]
+fn shading_budget_is_exact_and_belongs_to_each_drawing() {
+    let bytes = |content: &[u8]| {
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Shading << /S 5 0 R >> >> >>"
+                .to_vec(),
+            stream("", content),
+        ];
+        objects.push(
+            b"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 16 0 8] /Function 6 0 R >>"
+                .to_vec(),
+        );
+        objects.push(stream(
+            "/FunctionType 4 /Domain [0 16 0 8] /Range [0 1 0 1 0 1]",
+            b"{ 8 div exch 16 div exch 2 copy mul }",
+        ));
+        pdf(&objects)
+    };
+    let open = |content: &[u8], calculations, threads| {
+        let options = Options {
+            calculations,
+            threads,
+            ..Default::default()
+        };
+        Document::from_bytes_with(bytes(content), options).unwrap()
+    };
+    let limited =
+        |result: Result<_, Error>| matches!(result, Err(Error::Limit("cálculos de sombreado")));
+    let default = Options::default().calculations;
+    let mut free = open(b"/S sh", default, 1).renderer();
+    let expected = free.render(1, 16).unwrap();
+    // El coste es el de la función por cada píxel de la superficie.
+    let page = free.stats().calculations;
+    assert!(page > 0 && page.is_multiple_of(16 * 8));
+    for threads in [1, 4] {
+        for (content, cost) in [(&b"/S sh"[..], page), (b"/S sh /S sh", 2 * page)] {
+            let draw = |calculations| {
+                open(content, calculations, threads)
+                    .renderer()
+                    .render(1, 16)
+            };
+            assert_eq!(draw(cost).unwrap(), expected);
+            assert!(limited(draw(cost - 1)));
+        }
+        // Cada región es un dibujo con su propio presupuesto. Una página que
+        // lo supera entera puede obtenerse por partes con los mismos ajustes.
+        let mut r = open(b"/S sh", page / 2, threads).renderer();
+        assert!(limited(r.render(1, 16)));
+        assert_eq!(r.stats().draws, 0);
+        for x in [0, 8] {
+            let half = r.render_region(1, 1., [x, 0, 8, 8]).unwrap();
+            for (i, j, c) in half.enumerate_pixels() {
+                assert_eq!(*c, expected[(x + i, j)]);
+            }
+        }
+        assert_eq!(r.stats().calculations, page);
+        assert!(limited(r.render_region(1, 1., [0, 0, 9, 8])));
+    }
+}
+
 #[test]
 fn isolated_group_applies_opacity_once_and_reuses_cell() {
     let doc = resources(
@@ -1664,16 +1822,310 @@ fn streamed_geometry_matches_serial_including_mixed_content_and_budget() {
         assert_eq!(sa.operations, sb.operations);
         assert_eq!(sa.bytes_decoded, sb.bytes_decoded);
         // En este flujo de más de 4 MiB, Flate ocupa un hilo y los lotes
-        // necesitan otros cuatro. El cupo concedido puede ser menor al solicitado.
-        assert_eq!(
-            sb.geometry_batches > 0,
-            sb.max_workers >= 5,
-            "hilos solicitados: {threads}, concedidos: {}",
-            sb.max_workers
-        );
+        // necesitan otros cuatro. Con cuatro solo puede haberlos en el último
+        // bloque, si Flate ya ha terminado. El cupo concedido puede ser menor
+        // al solicitado.
+        if sb.max_workers != 4 {
+            assert_eq!(
+                sb.geometry_batches > 0,
+                sb.max_workers >= 5,
+                "hilos solicitados: {threads}, concedidos: {}",
+                sb.max_workers
+            );
+        }
     }
     assert!(matches!(render(8, sa.operations - 5), Err(Error::Limit(_))));
 }
+
+#[cfg(feature = "flate")]
+#[test]
+fn nested_clips_keep_the_valid_fragments_before_an_unsupported_operator() {
+    use std::fmt::Write;
+    // Círculos encajados, con más puntos que una reserva exacta. El gris no
+    // pertenece a los lotes. Aparece cada 180 kB, más que un fragmento y menos
+    // que un grupo, así que solo valen los fragmentos anteriores.
+    let mut scene = String::from("1 1 1 rg 0 0 16 8 re f\n");
+    for i in 0..18000 {
+        let r = 3.9 - i as f64 * 0.00018;
+        let k = r * 0.5522847498;
+        let (x, y) = (8. + (i as f64 * 0.01).sin() * 0.05, 4.);
+        writeln!(
+            scene,
+            "{:.4} {y} m {:.4} {:.4} {:.4} {:.4} {x:.4} {:.4} c {:.4} {:.4} {:.4} {:.4} {:.4} {y} c {:.4} {:.4} {:.4} {:.4} {x:.4} {:.4} c {:.4} {:.4} {:.4} {:.4} {:.4} {y} c W n/DeviceRGB cs .{} .{} .4 sc 0 0 16 8 re f/RelativeColorimetric ri",
+            x + r, x + r, y + k, x + k, y + r, y + r, x - k, y + r, x - r, y + k, x - r,
+            x - r, y - k, x - k, y - r, y - r, x + k, y - r, x + r, y - k, x + r,
+            i % 10, i / 7 % 10
+        )
+        .unwrap();
+        if i % 700 == 699 {
+            scene.push_str(".5 g\n");
+        }
+    }
+    // Los flujos menores llegan en bloques que no alcanzan el mínimo de un lote.
+    let bytes = encoded_scene(&[scene.as_bytes()], false, true);
+    assert!(bytes.len() > 4 << 20);
+    let render = |threads| {
+        let options = Options {
+            threads,
+            ..Default::default()
+        };
+        let doc = Document::from_bytes_with(bytes.clone(), options).unwrap();
+        let mut r = doc.renderer();
+        let image = r.render(1, 256).unwrap();
+        (image, r.stats())
+    };
+    let (serial, control) = render(1);
+    assert_eq!(control.geometry_batches, 0);
+    let (image, stats) = render(8);
+    assert!(image == serial);
+    assert_eq!(stats.operations, control.operations);
+    assert_eq!(
+        stats.geometry_batches > 0,
+        stats.max_workers >= 5,
+        "hilos concedidos: {}",
+        stats.max_workers
+    );
+}
+
+// Estrella con curvas, bastante más cara de rellenar que de leer.
+fn star(x: f64, y: f64, r: f64, lobes: usize) -> String {
+    use std::fmt::Write;
+    let point = |i: usize, k: f64| {
+        let a = i as f64 * std::f64::consts::TAU / (3 * lobes) as f64;
+        format!("{:.4} {:.4}", x + r * k * a.cos(), y + r * k * a.sin())
+    };
+    let mut path = format!("{} m\n", point(0, 1.));
+    for i in 0..lobes {
+        writeln!(
+            path,
+            "{} {} {} c",
+            point(3 * i + 1, 0.3),
+            point(3 * i + 2, 1.4),
+            point(3 * i + 3, 1.)
+        )
+        .unwrap();
+    }
+    path + "h"
+}
+
+#[test]
+fn overlapped_heavy_fills_keep_paint_order_and_state() {
+    let s = |i: usize| star(2. + i as f64 * 0.9, 4., 2.5, 60);
+    // Entre los rellenos pesados hay cambios de recorte, matriz, opacidad,
+    // color heredado, formas, trazos y rellenos de otras clases.
+    let content = [
+        format!("1 1 0.9 rg 0 0 16 8 re f 0 0.2 0.8 rg {} f", s(0)),
+        format!("{} f* 1 0 0 rg 1 1 2 2 re f .3 g {} f", s(1), s(2)),
+        format!("q 3 1 4 5 re W n 0 1 0 rg {} f Q {} f", s(3), s(4)),
+        format!("q .9 0 0 .9 .3 0 cm 0.5 0 0.5 rg {} F Q", s(5)),
+        format!("q /G gs 0 0 0 rg {} f Q 0 1 1 rg {} f", s(6), s(7)),
+        format!("/F Do 0.1 w {} S 1 .5 0 rg {} {} f", s(8), s(9), s(10)),
+        format!("{} B 0 0 1 rg {} f /DeviceRGB cs {} f", s(11), s(12), s(13)),
+        format!("3 1 9 6 re W n 0.6 0.1 0.1 rg {} f", s(14)),
+    ]
+    .join("\n");
+    let open = |threads, cache_bytes, operations| {
+        let form = format!("0.2 0.7 0.3 rg {} f", star(8., 4., 3., 40));
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> /ExtGState << /G << /ca 0.5 >> >> >> >>"
+                .to_vec(),
+            stream("", content.as_bytes()),
+            stream(
+                "/Type /XObject /Subtype /Form /Resources << >> /BBox [0 0 16 8]",
+                form.as_bytes(),
+            ),
+        ];
+        let options = Options {
+            threads,
+            cache_bytes,
+            operations,
+            ..Default::default()
+        };
+        Document::from_bytes_with(pdf(&objects), options).unwrap()
+    };
+    let sizes = [512, 1300, 512];
+    let mut control = open(1, 0, 1_000_000).renderer();
+    let expected = sizes.map(|side| control.render(1, side).unwrap());
+    let region = control.render_region(1, 40., [100, 30, 300, 200]).unwrap();
+    for threads in [2, 4, 7, 12] {
+        for cache in [0, Options::default().cache_bytes] {
+            let mut r = open(threads, cache, 1_000_000).renderer();
+            for (side, image) in sizes.into_iter().zip(&expected) {
+                assert!(
+                    r.render(1, side).unwrap() == *image,
+                    "{threads} {cache} {side}"
+                );
+            }
+            // Con caché, las vistas siguientes repiten la lista grabada.
+            assert_eq!(r.stats().list_hits > 0, cache > 0);
+            assert!(r.render_region(1, 40., [100, 30, 300, 200]).unwrap() == region);
+        }
+    }
+    // El límite cuenta también los operadores con el relleno aplazado.
+    let count = control.stats().operations / control.stats().draws;
+    for threads in [1, 7] {
+        let draw = |limit| open(threads, 0, limit).renderer().render(1, 512);
+        assert!(draw(count).unwrap() == expected[0]);
+        assert!(matches!(draw(count - 1), Err(Error::Limit("operaciones"))));
+    }
+}
+
+#[test]
+fn short_curved_content_uses_batches_with_inherited_color_and_comments() {
+    use std::fmt::Write;
+    let mut content = String::from("0.9 1 1 rg 0 0 16 8 re f 0.8 0.1 0 rg\n");
+    for i in 0..60 {
+        let x = 1. + (i % 15) as f64;
+        let y = 1. + (i / 15) as f64 * 2.;
+        content += &star(x, y, 0.8, 12);
+        // Un operador dentro de un comentario no es una frontera.
+        writeln!(content, " % nota {i} f f* 1 0 0 rg f ").unwrap();
+        content += if i % 7 == 6 { "f*" } else { "f" };
+        if i % 11 == 10 {
+            write!(content, " 0 .{} 0.4 rg", i % 10).unwrap();
+        }
+        // El gris interrumpe un fragmento sin perder sus rellenos.
+        content += if i == 41 { " .2 g\n" } else { "\n" };
+    }
+    assert!((24 << 10..160 << 10).contains(&content.len()));
+    let render = |threads| {
+        let options = Options {
+            threads,
+            // Sin lista de repetición el contenido admite lotes.
+            cache_bytes: 0,
+            ..Default::default()
+        };
+        let doc = Document::from_bytes_with(scene(&[content.as_bytes()], false), options).unwrap();
+        let mut r = doc.renderer();
+        let image = r.render(1, 700).unwrap();
+        (image, r.stats())
+    };
+    let (expected, control) = render(1);
+    assert_eq!(control.geometry_batches, 0);
+    for threads in [4, 9] {
+        let (image, stats) = render(threads);
+        assert!(image == expected);
+        assert_eq!(stats.operations, control.operations);
+        assert_eq!(stats.geometry_batches > 0, stats.max_workers >= 4);
+    }
+}
+
+/// Página de 16 × 8 puntos con un contenido y otros recursos.
+fn page_with(resources: &str, content: &str, options: Options) -> Document {
+    let page =
+        format!("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << {resources} >> >>");
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+        page.into_bytes(),
+        stream("", content.as_bytes()),
+    ];
+    Document::from_bytes_with(pdf(&objects), options).unwrap()
+}
+
+#[test]
+fn invisible_ink_leaves_no_marks_after_a_fragment_outside_the_page() {
+    // La tinta no deja marca. Los rellenos del primer fragmento tampoco se
+    // verían con otra, porque caen fuera, y no dicen nada de los siguientes.
+    let row = |x: f64| -> String {
+        let star = |i: usize| star(x + (i % 15) as f64, 1. + (i / 15) as f64 * 2., 0.8, 12);
+        (0..45).map(|i| star(i) + " f\n").collect()
+    };
+    let content = format!(
+        "0.9 1 1 rg 0 0 16 8 re f /Skip cs 1 scn\n{}{}0 0 1 rg {} f",
+        row(-90.),
+        row(1.),
+        star(8., 4., 1., 12)
+    );
+    assert!((50 << 10..160 << 10).contains(&content.len()));
+    let skip = "/ColorSpace << /Skip [/Separation /None /DeviceGray << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>] >>";
+    let render = |threads| {
+        let options = Options {
+            threads,
+            cache_bytes: 0,
+            ..Default::default()
+        };
+        let doc = page_with(skip, &content, options);
+        doc.renderer().render(1, 320).unwrap().as_raw()
+    };
+    let expected = render(1);
+    // Solo se ve la estrella azul del final.
+    let marks = |image: &[u8]| {
+        let other = |p: &&[u8]| p != &[230, 255, 255];
+        image.chunks_exact(3).filter(other).count()
+    };
+    let visible = marks(&expected);
+    assert!((500..5000).contains(&visible), "{visible}");
+    for threads in [4, 5, 12] {
+        assert_eq!(marks(&render(threads)), visible, "{threads}");
+        assert!(render(threads) == expected, "{threads}");
+    }
+}
+
+#[test]
+fn the_first_error_is_the_same_with_any_number_of_threads() {
+    // El relleno agota el presupuesto de cruces y el operador siguiente tiene
+    // un operando de menos. Sin hilos, el relleno falla antes.
+    let mut zigzag = String::from("0 0 m ");
+    for i in 0..3000 {
+        zigzag += &format!("{} {} l ", i % 16, if i % 2 == 0 { 8 } else { 0 });
+    }
+    for (tail, cache_bytes) in [
+        ("1 m", 0),
+        ("1 m", 64 << 20),
+        ("Q", 0),
+        ("(a) w", 0),
+        ("", 0),
+    ] {
+        let content = format!("1 0 0 rg {zigzag} f {tail}");
+        for threads in [1, 4, 5, 12] {
+            let options = Options {
+                threads,
+                cache_bytes,
+                ..Default::default()
+            };
+            let result = page_with("", &content, options).renderer().render(1, 1200);
+            let error = result.err().map(|e| e.to_string());
+            assert_eq!(
+                error.as_deref(),
+                Some("Presupuesto agotado (rasterizado)"),
+                "{tail} {threads}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_function_is_not_evaluated_outside_the_gradient() {
+    // El degradado no se extiende y cubre media página. La función falla en
+    // cero, un valor que ningún píxel cubierto alcanza.
+    let mut code = String::from("{ dup 900 mul cvi ");
+    for i in 0..80 {
+        code += &format!("{} mul {} add 997 mod ", 3 + i % 5, 7 * i);
+    }
+    code += "997 div exch 1 exch div pop dup dup }";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Shading << /S 5 0 R >> >> >>"
+            .to_vec(),
+        stream("", b"/S sh"),
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 8 0] /Function 6 0 R >>".to_vec(),
+        stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]",
+            code.as_bytes(),
+        ),
+    ];
+    let doc = Document::from_bytes(pdf(&objects)).unwrap();
+    let image = doc.renderer().render(1, 160).unwrap().as_raw();
+    let pixels: Vec<_> = image.chunks_exact(3).collect();
+    let blank = |x: usize| (0..80).all(|y| pixels[y * 160 + x] == [255; 3]);
+    assert!((80..160).all(blank));
+    assert!(!(0..80).any(blank));
+}
+
 #[test]
 fn repair_only_accepts_small_unambiguous_table_displacements() {
     let original = scene(&[PAINT], false);
@@ -2643,6 +3095,74 @@ fn interrupted_region_does_not_publish_partial_pixels_or_poison_the_next_draw() 
         Err(Error::Cancelled)
     ));
     assert_eq!(doc.renderer().region(1, 1., area).unwrap(), expected);
+}
+
+/// Dos sesiones piden la misma imagen. Una la dibuja y la otra espera.
+#[test]
+fn cancelling_either_session_leaves_the_other_with_its_image() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+    let path = "0.5 w 0 0 m 16 8 l S ".repeat(600);
+    let bytes = scene(&[path.as_bytes()], false);
+    let area = Region {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 8,
+    };
+    let draw = |r: &mut Renderer| r.region(1, 1., area);
+    let expected = draw(&mut Document::from_bytes(bytes.clone()).unwrap().renderer()).unwrap();
+    let wait = |ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(30), "relevo perdido");
+            std::thread::yield_now()
+        }
+    };
+    for cancel_first in [true, false] {
+        let doc = Document::from_bytes(bytes.clone()).unwrap();
+        // Consultas de cancelación de cada sesión. Dentro de la espera se
+        // repiten, así que varias indican que ya está esperando.
+        let asked = [const { AtomicUsize::new(0) }; 2].map(Arc::new);
+        let second_left = Arc::new(AtomicBool::new(false));
+        let (first, second) = (doc.session(), doc.session());
+        let (a, b) = std::thread::scope(|scope| {
+            let drawing = {
+                let (asked, left) = (asked.clone(), second_left.clone());
+                scope.spawn(move || {
+                    let mut renderer = first.renderer();
+                    let result = renderer.region_with_cancel(1, 1., area, move || {
+                        if asked[0].fetch_add(1, SeqCst) != 10 {
+                            return cancel_first && asked[0].load(SeqCst) > 10;
+                        }
+                        // A mitad del dibujo, hasta que la otra espera o se va.
+                        wait(&|| match cancel_first {
+                            true => asked[1].load(SeqCst) > 5,
+                            false => left.load(SeqCst),
+                        });
+                        cancel_first
+                    });
+                    (result, renderer.stats())
+                })
+            };
+            wait(&|| asked[0].load(SeqCst) > 10);
+            let mut renderer = second.renderer();
+            let asked = asked[1].clone();
+            let result = renderer.region_with_cancel(1, 1., area, move || {
+                asked.fetch_add(1, SeqCst) > 5 && !cancel_first
+            });
+            second_left.store(true, SeqCst);
+            (drawing.join().unwrap(), (result, renderer.stats()))
+        });
+        let (finished, stopped) = if cancel_first { (b, a) } else { (a, b) };
+        assert_eq!(finished.0.unwrap(), expected);
+        assert_eq!((finished.1.draws, finished.1.shared_hits), (1, 0));
+        assert!(matches!(stopped.0, Err(Error::Cancelled)));
+        assert_eq!((stopped.1.draws, stopped.1.shared_hits), (0, 0));
+        // Una tercera recibe la terminada. Si ya no existe, dibuja la suya.
+        assert_eq!(draw(&mut doc.renderer()).unwrap(), expected);
+    }
 }
 
 #[test]

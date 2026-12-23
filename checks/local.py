@@ -6,8 +6,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ["-p", "centollo-syntax", "-p", "centollo-raster", "-p", "centollo-pdf"]
-PROFILES = ("default", "minimal", "flate", "write", "habitual", "codecs", "codecs,arena")
+PACKAGES = ["-p", "centollo-syntax", "-p", "centollo-raster", "-p", "centollo-gpu", "-p", "centollo-pdf"]
+# Los perfiles con `gpu` no necesitan una GPU. Las pruebas que la usan se omiten
+# sin ella, salvo que CENTOLLO_GPU_TEST exija un adaptador por su nombre.
+PROFILES = ("default", "minimal", "flate", "write", "habitual", "codecs", "codecs,arena",
+            "offload", "gpu", "codecs,gpu", "codecs,arena,gpu")
 
 
 def run(*cmd):
@@ -18,16 +21,18 @@ def run(*cmd):
 def main():
     run("cargo", "fmt", "--check", *PACKAGES, "-p", "scan-inflate")
     run("cargo", "test", "--release", "--locked", "-p", "centollo-syntax",
-        "-p", "centollo-raster", "-p", "scan-inflate")
+        "-p", "centollo-raster", "-p", "scan-inflate", "-p", "centollo-gpu")
+    run("cargo", "test", "--release", "--locked", "-p", "centollo-gpu", "--features", "noop")
     for profile in PROFILES:
         extra = [] if profile == "default" else ["--no-default-features"]
         if profile not in ("default","minimal"):
             extra.extend(["--features",profile])
         run("cargo", "test", "--release", "--locked", *extra)
-    run("cargo", "clippy", "--locked", *PACKAGES, "--no-default-features",
-        "--features", "codecs,arena", "--all-targets", "--no-deps", "--", "-D", "warnings")
-    run("cargo", "doc", "--locked", "--release", "--no-default-features",
-        "--features", "codecs,arena", "-p", "centollo-pdf", "--no-deps")
+    for features in ("codecs,arena", "codecs,arena,gpu"):
+        run("cargo", "clippy", "--locked", *PACKAGES, "--no-default-features",
+            "--features", features, "--all-targets", "--no-deps", "--", "-D", "warnings")
+        run("cargo", "doc", "--locked", "--release", "--no-default-features",
+            "--features", features, "-p", "centollo-pdf", "--no-deps")
     target = os.environ.get("CARGO_TARGET_DIR", ROOT / "target")
     os.environ["CARGO_TARGET_DIR"] = str(Path(target).resolve())
     for profile in PROFILES:

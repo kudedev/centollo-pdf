@@ -18,6 +18,22 @@ mod interactive;
 pub use interactive::attachments::Attachment;
 pub use interactive::fields::{Choice, FieldKind, FormField};
 pub use interactive::{Annotation, Bookmark, Destination, PageRef};
+#[cfg(feature = "offload")]
+mod offload;
+#[cfg(not(feature = "offload"))]
+mod offload {
+    /// Sin ejecutor no hay nada que recordar.
+    #[derive(Default)]
+    pub(super) struct Link {}
+    impl Link {
+        pub(super) fn foresee(&self, _program: &[u8], _samples: usize, _workers: usize) {}
+    }
+}
+/// Ejecutores y formato de los lotes, para quien aporta el suyo.
+#[cfg(feature = "offload")]
+pub use centollo_gpu as gpu;
+#[cfg(feature = "offload")]
+pub use offload::{Acceleration, AccelerationStats, Fallback};
 mod optional;
 pub use optional::{Layer, LayerId};
 mod pages;
@@ -37,6 +53,7 @@ mod text;
 use crate::{
     MAX_FILE, MAX_PAGES, MAX_SIDE,
     source::{self, Bytes},
+    trace::{Stage, stage},
 };
 use centollo_raster::{Canvas, Failure, Matrix};
 use centollo_syntax::{Error as Syntax, Id, Index, Keys, Object, Value};
@@ -125,6 +142,10 @@ pub struct Options {
 }
 impl Options {
     fn form_capacity(&self) -> usize {
+        (self.cache_bytes / 16).min(2 << 20)
+    }
+    /// Funciones analizadas. Se descuenta de los píxeles solo lo que se usa.
+    fn program_capacity(&self) -> usize {
         (self.cache_bytes / 16).min(2 << 20)
     }
     fn pixel_capacity(&self) -> usize {
@@ -252,6 +273,7 @@ impl Document {
         allocation: Option<budget::Reservation>,
         password: &str,
     ) -> Result<Self> {
+        let _stage = stage(Stage::Index);
         let index = Index::open_authenticated(
             &bytes,
             filters::decode,
@@ -345,6 +367,7 @@ impl Document {
         ))
     }
     fn object(&self, id: Id) -> Result<Object> {
+        let _stage = stage(Stage::Objects);
         Ok(self.0.index.get(&self.0.bytes, id)?)
     }
     fn stream(
@@ -461,6 +484,7 @@ impl Session {
             forms: Default::default(),
             parsers: Default::default(),
             stats: Default::default(),
+            memory: Default::default(),
         }
     }
 }
@@ -577,6 +601,7 @@ pub struct Renderer {
     forms: draw::forms::Forms,
     parsers: draw::parallel::Pool,
     stats: Stats,
+    memory: shade::Memory,
 }
 impl Renderer {
     /// Activa las apariencias de las anotaciones. Las teselas con apariencias
@@ -588,6 +613,10 @@ impl Renderer {
     pub fn stats(&self) -> Stats {
         self.stats
     }
+    /// Funciones de calculadora que no hubo que volver a analizar.
+    pub fn program_hits(&self) -> u64 {
+        self.memory.hits()
+    }
     pub fn cached_list_bytes(&self) -> usize {
         self.forms.bytes + self.list.as_ref().map_or(0, draw::list::List::bytes)
     }
@@ -595,6 +624,7 @@ impl Renderer {
         self.list = None;
         self.forms = Default::default();
         self.parsers.clear();
+        self.memory.clear();
         self.cache.clear();
         self.images = Default::default();
         self.used = 0;
@@ -701,6 +731,7 @@ impl Renderer {
         threads: usize,
         stop: Cancel,
     ) -> Result<RgbImage> {
+        let _stage = stage(Stage::Page);
         let cancelled = || stop();
         if cancelled() {
             return Err(Error::Cancelled);
@@ -717,7 +748,8 @@ impl Renderer {
             self.stats.cache_hits += 1;
             return Ok(hit.1);
         }
-        let capacity = self.session.document.0.options.pixel_capacity();
+        let limit = self.session.document.0.options.pixel_capacity();
+        let capacity = limit.saturating_sub(self.memory.bytes());
         // Al cambiar de escala, una página sin imágenes decodificadas
         // puede conservar las vistas anteriores con el espacio libre. Al
         // cambiar de página se devuelve la cuota antes de decodificar.
@@ -806,7 +838,7 @@ impl Renderer {
             tile.concat(page.matrix),
             &mut canvas,
             &stop,
-            &mut stats,
+            (&mut stats, &self.memory),
             (
                 &mut self.images,
                 &mut self.list,
@@ -815,13 +847,20 @@ impl Renderer {
             ),
         )?;
         // Los analizadores retenidos también cuentan para el límite de hilos.
+        // Con pocos puestos dejarían la salida en uno solo, así que se sueltan
+        // cuando hay trabajo para más. Crearlos de nuevo cuesta menos.
+        if canvas.finish_lanes().min(workers.0) > workers.0.saturating_sub(self.parsers.len()) {
+            self.parsers.clear();
+        }
         canvas.set_threads(workers.0.saturating_sub(self.parsers.len()));
+        let export = stage(Stage::Export);
         let data = canvas
             .finish()
             .into_iter()
             .map(Rgb)
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        export.end();
         if cancelled() {
             return Err(Error::Cancelled);
         }
@@ -845,6 +884,7 @@ impl Renderer {
         if let Some(ticket) = ticket {
             ticket.publish(&image);
         }
+        let capacity = limit.saturating_sub(self.memory.bytes());
         self.remember(key, &image, capacity, zoom);
         Ok(image)
     }

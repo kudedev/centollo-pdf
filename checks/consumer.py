@@ -20,9 +20,10 @@ with tempfile.TemporaryDirectory(prefix="centollo-client-") as temp:
     with (client / "Cargo.toml").open("a", encoding="utf-8") as file:
         file.write("[features]\nread_text=[]\nwrite_copy=[]\n")
     args = ["cargo", "run", "--release", "--quiet"]
-    if profile in ("default", "write", "codecs", "codecs,arena"):
+    features = {"codecs"} if profile == "default" else set(profile.split(","))
+    if features & {"write", "codecs"}:
         args += ["--features", "write_copy"]
-    if profile in ("default", "habitual", "codecs", "codecs,arena"):
+    if features & {"habitual", "codecs"}:
         args += ["--features","read_text"]
         args += ["--", str(root / "vendor/tests/pdfs/custom/text_with_rise.pdf")]
     subprocess.run(args, cwd=client, check=True)
@@ -31,4 +32,7 @@ with tempfile.TemporaryDirectory(prefix="centollo-client-") as temp:
     for line in tree.splitlines():
         if line.startswith(("hayro ", "hayro-syntax ", "hayro-interpret ", "vello_", "vello ", "image ", "hayro-font ", "pdfium-render ", "mupdf ", "poppler ")):
             raise SystemExit("Dependencia inesperada: " + line)
+        # Solo quien pide la GPU enlaza su controlador.
+        if line.startswith("wgpu") and "gpu" not in features:
+            raise SystemExit(f"El perfil {profile} enlaza {line}")
     print(f"Consumidor {profile} verificado")

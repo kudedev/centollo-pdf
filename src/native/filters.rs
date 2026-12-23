@@ -1,3 +1,4 @@
+use crate::trace::{Stage, stage};
 use centollo_syntax::{Dict, Error::*, Keys, Result, Value, space};
 use std::borrow::Cow;
 
@@ -12,7 +13,10 @@ pub(super) fn run(parts: &mut [Part], op: &(dyn Fn(usize, &mut Part) + Sync)) {
         };
         let mut jobs = Vec::new();
         for (i, p) in others.iter_mut().enumerate() {
-            jobs.push(scope.spawn(move || op(i + 1, p)));
+            jobs.push(scope.spawn(move || {
+                let _stage = stage(Stage::Inflate);
+                op(i + 1, p)
+            }));
         }
         op(0, head);
         for job in jobs {
@@ -47,6 +51,7 @@ pub fn visit(
     limit: usize,
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let _stage = stage(Stage::Inflate);
     if d.opt("F").is_some() {
         return Err(Unsupported("flujo externo"));
     }
@@ -364,6 +369,7 @@ pub(super) fn window(
     limit: usize,
     mut consume: impl FnMut(&mut Vec<u8>) -> Result<()>,
 ) -> Result<()> {
+    let _stage = stage(Stage::Inflate);
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
     let mut input = vec![0; BLOCK];
     let mut remaining = limit;
@@ -548,48 +554,67 @@ impl Piece<'_> {
 }
 /// Desacoplar la expansión de flujos largos del barrido de geometría.
 /// La cola tiene capacidad fija y el productor se detiene al cancelar.
+/// El segundo argumento de `emit` indica que los productores han terminado y
+/// que sus puestos vuelven a estar libres.
 pub(super) fn content(
     d: &Dict,
     doc: &super::Document,
     (id, range): (centollo_syntax::Id, std::ops::Range<usize>),
     limit: usize,
     workers: usize,
-    mut emit: impl FnMut(Piece<'_>) -> Result<()>,
+    mut emit: impl FnMut(Piece<'_>, bool) -> Result<()>,
 ) -> Result<()> {
     if doc.access().is_some() {
         let clear =
             doc.0
                 .index
                 .stream_data(&doc.0.bytes, id, d, range, doc.0.options.surface_bytes)?;
-        return visit(d, &clear, limit, |p| emit(Piece::Slice(p)));
+        return visit(d, &clear, limit, |p| emit(Piece::Slice(p), false));
     }
     let source = &doc.0.bytes[range.clone()];
     if workers == 0 {
         #[cfg(feature = "flate")]
         if source.len() >= 4 << 20 && flate_only(d) && d.opt("F").is_none() {
-            return window(doc, range, limit, |part| emit(Piece::Slice(part)));
+            return window(doc, range, limit, |part| emit(Piece::Slice(part), false));
         }
-        return visit(d, source, limit, |part| emit(Piece::Slice(part)));
+        return visit(d, source, limit, |part| emit(Piece::Slice(part), false));
     }
     #[cfg(not(feature = "flate"))]
-    return visit(d, source, limit, |part| emit(Piece::Slice(part)));
+    return visit(d, source, limit, |part| emit(Piece::Slice(part), false));
     #[cfg(feature = "flate")]
     std::thread::scope(|scope| {
         // El productor entrega el propio bloque de salida del decodificador.
         // Las lecturas posicionales evitan incorporar todo el PDF al RSS.
+        use std::sync::mpsc::TryRecvError;
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let (recycle, free) = std::sync::mpsc::sync_channel(3);
         let producer = scope.spawn(move || {
+            let _stage = stage(Stage::Inflate);
             produce(doc, range, limit, workers, |chunk, head| {
+                let _stage = stage(Stage::Wait);
                 tx.send((std::mem::take(chunk), head))
                     .map_err(|_| Incomplete)?;
                 *chunk = free.try_recv().unwrap_or_default();
                 Ok(())
             })
         });
-        for (mut part, head) in rx {
-            emit(Piece::Block(&mut part, head))?;
+        let receive = || {
+            let _stage = stage(Stage::Wait);
+            rx.recv().ok()
+        };
+        let mut next = receive();
+        while let Some((mut part, head)) = next {
+            // Con el canal cerrado y vacío este es el último bloque. Esperar
+            // la salida del productor permite ceder ya todos sus puestos.
+            let ahead = rx.try_recv();
+            if matches!(ahead, Err(TryRecvError::Disconnected)) {
+                let end = producer.join().map_err(|_| Incomplete)?;
+                emit(Piece::Block(&mut part, head), true)?;
+                return end;
+            }
+            emit(Piece::Block(&mut part, head), false)?;
             let _ = recycle.try_send(part);
+            next = ahead.ok().or_else(receive);
         }
         producer.join().map_err(|_| Incomplete)?
     })

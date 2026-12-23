@@ -28,7 +28,7 @@ python ../pdf-arena/medir/referencia.py
 python arena/medir.py --arena ../pdf-arena --salida arena/run
 ```
 
-Abre `arena/run/hoja.png` para revisar el resultado y `arena/run/resultados.jsonl` para consultar los tiempos completos. La salida debe ser una carpeta nueva. Si ya tienes un corpus generado, puedes indicarlo con `--pdfs CARPETA`. El programa copia las referencias que encuentre en `CARPETA/medidas` y mantiene separados los resultados locales y los de PDF Arena.
+Abre `arena/run/hoja.png` para revisar el resultado y `arena/run/resultados.jsonl` para consultar los tiempos completos. La salida debe ser una carpeta nueva. Si ya tienes un corpus generado, puedes indicarlo con `--pdfs CARPETA`. El programa copia las referencias que encuentre en `CARPETA/medidas`, también las de cada ronda en `medidas/referencias`, y mantiene separados los resultados locales y los de PDF Arena. El límite por sesión es el que fija la versión de PDF Arena que se indique.
 
 En Linux se puede repetir la comparación de [huellas de imagen](nativo/imagenes.csv) con diez CPU lógicas mediante `python3 -B checks/workers.py target/release/centollo-arena ../pdf-arena/out target/hilos.csv`. Una diferencia de huella requiere revisar los píxeles y la plataforma de ejecución.
 

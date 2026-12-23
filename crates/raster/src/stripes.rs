@@ -35,6 +35,8 @@ impl Chains {
         p[turn + 1..].reverse();
         p.insert(turn + 1, min);
         p.push(max);
+        // El lote cuenta la reserva, que puede doblar los puntos usados.
+        p.shrink_to_fit();
         Some(Self {
             points: path.points,
             turn: turn + 1,

@@ -518,6 +518,7 @@ impl Step {
         Ok(true)
     }
     // Un contador entero no puede influir en la condición ni en otra salida.
+    // Avanza sumando o restando una constante, `-1 sub` equivale a `1 add`.
     fn increment(&self, k: usize, n: usize) -> Option<f64> {
         if self.guard == k {
             return None;
@@ -529,7 +530,7 @@ impl Step {
                 continue;
             }
             if a == k || (b == k && !matches!(op, Sin | Cos | Abs | Neg)) {
-                if op != Add || a != k || n + i != dest {
+                if !matches!(op, Add | Sub) || a != k || n + i != dest {
                     return None;
                 }
                 let Number(v) = self.code.get(b.checked_sub(n)?)?.op else {
@@ -800,6 +801,25 @@ impl Repeated {
             end,
         })
     }
+    /// Primera operación que no está en los bloques. Las anteriores solo se leen
+    /// con alguna entrada -0.
+    pub(in crate::native) fn end(&self) -> usize {
+        self.end
+    }
+    pub(in crate::native) fn bytes(&self) -> usize {
+        let steps = |b: &Block| {
+            let own = |s: &Step| {
+                size_of::<Step>()
+                    + s.code.capacity() * size_of::<Eval>()
+                    + s.results.capacity() * size_of::<usize>()
+            };
+            b.steps.iter().map(own).sum::<usize>()
+                + size_of::<Block>()
+                + b.constants.capacity() * size_of::<f64>()
+        };
+        self.blocks.iter().map(steps).sum::<usize>()
+            + self.palette.as_ref().map_or(0, |_| size_of::<Palette>())
+    }
     pub(in crate::native) fn run(&self, p: &Program, args: &[f64], out: &mut [f64]) -> Result<()> {
         let mut r = [0.; MAX];
         let n = args.len() + self.initial.len();
@@ -1023,6 +1043,99 @@ mod tests {
             p.run(&[x], &mut a).unwrap();
             b.run(&p, &[x], &mut r).unwrap();
             assert_eq!(a, r)
+        }
+    }
+
+    // Si una escritura del contador no se reconoce, el resultado sigue siendo
+    // correcto pero se recorren todas las iteraciones de cada píxel.
+    #[test]
+    fn every_counter_spelling_keeps_cycle_detection() {
+        for (advance, delta) in [
+            ("1 add", 1.),
+            ("1 exch add", 1.),
+            ("-1 sub", 1.),
+            ("1 neg sub", 1.),
+            ("1 sub", -1.),
+            ("1 neg add", -1.),
+        ] {
+            let step = format!(
+                "2 copy dup mul exch dup mul add 4 lt {{ 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 2 roll {advance} 3 1 roll }} if "
+            );
+            let p = Program::parse(format!("{{ 0 0 0 {} }}", step.repeat(301)).as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 2).unwrap();
+            assert_eq!(repeated.blocks.len(), 1);
+            let block = &repeated.blocks[0];
+            let map = block.steps[0].quadratic.as_ref().unwrap();
+            assert_eq!(map.counter, Some((2, delta)), "{advance}");
+            // Punto fijo, ciclo de dos pasos, convergencia y escape.
+            for args in [[0., 0.], [-1., 0.], [-0.1, 0.2], [0.5, 0.5]] {
+                let mut row = [0.; MAX];
+                row[..2].copy_from_slice(&args);
+                assert!(map.invariant(&row, block), "{advance}");
+                let mut expected = [0.; 5];
+                let mut actual = [0.; 5];
+                p.run(&args, &mut expected).unwrap();
+                repeated.run(&p, &args, &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
+
+            // Programa general, con un registro que alterna de signo.
+            let step = format!("1 index 23 lt {{ {advance} exch neg exch }} if ");
+            let p = Program::parse(format!("{{ 0 {} }}", step.repeat(601)).as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 1).unwrap();
+            assert!(repeated.blocks[0].counters[1], "{advance}");
+            for x in [0., 3., -7.5, -40., 40.] {
+                let mut expected = [0.; 2];
+                let mut actual = [0.; 2];
+                p.run(&[x], &mut expected).unwrap();
+                repeated.run(&p, &[x], &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
+        }
+    }
+
+    // Con el otro registro fijo, extrapolar 1 - k o 2k como si fueran un
+    // contador daría un resultado distinto del que se obtiene paso a paso.
+    #[test]
+    fn other_updates_are_not_counters() {
+        for advance in ["1 exch sub", "dup sub", "-0.5 sub", "2000000 sub", "2 mul"] {
+            let step = format!("1 index 23 lt {{ {advance} exch abs exch }} if ");
+            let p = Program::parse(format!("{{ 1 {} }}", step.repeat(601)).as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 1).unwrap();
+            assert!(!repeated.blocks[0].counters[1], "{advance}");
+            for x in [0., 3., 40.] {
+                let mut expected = [0.; 2];
+                let mut actual = [0.; 2];
+                p.run(&[x], &mut expected).unwrap();
+                repeated.run(&p, &[x], &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
+        }
+    }
+
+    // Saltar el ciclo de los demás registros pasaría de largo la iteración en
+    // la que la condición detiene el programa.
+    #[test]
+    fn registers_read_by_the_condition_are_not_counters() {
+        for (start, condition, advance) in [
+            (100, "dup", "1 sub"),
+            (100, "dup 0 gt", "1 sub"),
+            (100, "dup 5 sub 0 gt", "1 sub"),
+            (0, "dup 100 lt", "1 add"),
+            (0, "dup 100 sub 0 lt", "-1 sub"),
+        ] {
+            let step = format!("{condition} {{ {advance} exch neg exch }} if ");
+            let source = format!("{{ {start} {} }}", step.repeat(601));
+            let p = Program::parse(source.as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 1).unwrap();
+            assert!(!repeated.blocks[0].counters[1], "{condition}");
+            for x in [0., 3., -7.5] {
+                let mut expected = [0.; 2];
+                let mut actual = [0.; 2];
+                p.run(&[x], &mut expected).unwrap();
+                repeated.run(&p, &[x], &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
         }
     }
 

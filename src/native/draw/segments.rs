@@ -165,5 +165,5 @@ pub(super) fn partition<T: Send + 'static>(
         parts.push(base + start..base + until);
         start = until;
     }
-    Some((pool.parse(data, parts, parse)?, start))
+    Some((pool.parse(data, parts, move |_, part| parse(part))?, start))
 }

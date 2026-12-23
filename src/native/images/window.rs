@@ -233,18 +233,13 @@ impl Scan {
             }
             Ok(())
         })?;
-        target.shade(|p| {
-            let [u, v] = inv.map(p);
-            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-                return None;
-            }
-            let x = ((u * tw as f64) as usize).min(tw - 1);
-            let y = (((1. - v) * th as f64) as usize).min(th - 1);
-            if !xs.contains(&x) || !ys.contains(&y) {
-                return None;
-            }
-            Some(data[(y - ys.start) * xs.len() + x - xs.start])
-        });
+        target.shade_nearest(
+            [0, 0, cw, ch],
+            inv,
+            (&data, xs.len()),
+            |u| Some(column(u, tw).filter(|x| xs.contains(x))? - xs.start),
+            |v| Some(row(v, th).filter(|y| ys.contains(y))? - ys.start),
+        );
         stats.window_hits += 1;
         Ok(true)
     }

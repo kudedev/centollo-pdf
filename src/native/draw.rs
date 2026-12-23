@@ -1,5 +1,6 @@
 mod annotations;
 mod colors;
+mod deferred;
 mod dots;
 pub(super) mod forms;
 mod geometry;
@@ -13,7 +14,8 @@ mod plate;
 mod segments;
 #[cfg(feature = "fonts")]
 mod type3;
-use super::{Document, Error, Result, Stats, filters, images, pages::Page};
+use super::{Document, Error, Result, Stats, filters, images, pages::Page, shade::Memory};
+use crate::trace::{Stage, stage};
 use centollo_raster::{Canvas, Clip, Ink as Color, Matrix, Path};
 use centollo_syntax::{Cursor, Dict, Id, Keys, Value};
 use std::collections::BTreeSet;
@@ -43,6 +45,7 @@ struct Draw<'a> {
     canvas: &'a mut Canvas,
     cancelled: &'a super::Cancel,
     stats: &'a mut Stats,
+    memory: &'a Memory,
     state: State,
     layers: layers::Layers,
     #[cfg(feature = "icc")]
@@ -61,6 +64,9 @@ struct Draw<'a> {
     path: Path,
     clip: Option<bool>,
     active: BTreeSet<Id>,
+    deferred: deferred::Deferred,
+    /// Repartos seguidos de trazados en los que no ayudó ningún otro hilo.
+    lost: u32,
     #[cfg(feature = "fonts")]
     fonts: super::text::Fonts,
     #[cfg(feature = "fonts")]
@@ -72,7 +78,7 @@ pub(super) fn page(
     matrix: Matrix,
     canvas: &mut Canvas,
     cancelled: &super::Cancel,
-    stats: &mut Stats,
+    (stats, memory): (&mut Stats, &Memory),
     (images, list, forms, parsers): (
         &mut images::Cache,
         &mut Option<list::List>,
@@ -81,13 +87,12 @@ pub(super) fn page(
     ),
 ) -> Result<()> {
     let prior = canvas.save_clip();
-    let mut draw = setup(doc, matrix, canvas, cancelled, stats);
+    let mut draw = setup(doc, matrix, canvas, cancelled, stats, memory);
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
     parsers.trim(draw.canvas.workers().saturating_sub(1));
     let result = if let Some(cached) = list.as_ref().filter(|l| l.matches(&page.contents)) {
-        parsers.clear();
-        cached.replay(&mut draw, &page.resources)
+        cached.replay(&mut draw, &page.resources, parsers)
     } else {
         *list = None;
         draw.recording =
@@ -114,7 +119,7 @@ pub(super) fn page(
     if !page.annotations.is_empty() {
         canvas.restore_clip(prior)?;
         canvas.set_composite(Default::default())?;
-        setup(doc, matrix, canvas, cancelled, stats).annotations(page)?
+        setup(doc, matrix, canvas, cancelled, stats, memory).annotations(page)?
     }
     Ok(())
 }
@@ -124,12 +129,14 @@ fn setup<'a>(
     canvas: &'a mut Canvas,
     cancelled: &'a super::Cancel,
     stats: &'a mut Stats,
+    memory: &'a Memory,
 ) -> Draw<'a> {
     Draw {
         doc,
         canvas,
         cancelled,
         stats,
+        memory,
         layers: Default::default(),
         #[cfg(feature = "icc")]
         last_profile: None,
@@ -140,6 +147,7 @@ fn setup<'a>(
         plate: None,
         pattern_depth: 0,
         bx_depth: 0,
+        lost: 0,
         visibility: vec![],
         recorded: None,
         base: matrix,
@@ -166,6 +174,7 @@ fn setup<'a>(
         clip: None,
         stack: vec![],
         active: BTreeSet::new(),
+        deferred: Default::default(),
         #[cfg(feature = "fonts")]
         fonts: Default::default(),
         #[cfg(feature = "fonts")]
@@ -197,7 +206,8 @@ pub(super) fn extract_cached(
     let mut canvas = Canvas::new(1, 1, 1, 1024)?;
     let mut stats = Stats::default();
     let never: super::Cancel = std::sync::Arc::new(|| false);
-    let mut draw = setup(doc, page.matrix, &mut canvas, &never, &mut stats);
+    let memory = Memory::default();
+    let mut draw = setup(doc, page.matrix, &mut canvas, &never, &mut stats, &memory);
     if let Some(cache) = cache.as_deref_mut() {
         draw.fonts.reuse = std::mem::take(cache);
     }
@@ -258,6 +268,10 @@ impl Draw<'_> {
         resources: &Dict,
         pool: &mut parallel::Pool,
     ) -> Result<()> {
+        let result = self.read(streams, resources, pool);
+        self.settled(result)
+    }
+    fn read(&mut self, streams: &[Id], resources: &Dict, pool: &mut parallel::Pool) -> Result<()> {
         let level = self.visibility.len();
         let prior = std::mem::take(&mut self.bx_depth);
         let mut tail = std::sync::Arc::new(Vec::new());
@@ -276,6 +290,7 @@ impl Draw<'_> {
             let workers = self.canvas.workers();
             let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
             pool.trim(workers.saturating_sub(producers + 1));
+            let maximum = self.stats.max_workers;
             let result = self.with_spare_workers(producers, |draw| {
                 filters::content(
                     dict,
@@ -283,10 +298,14 @@ impl Draw<'_> {
                     (*id, range),
                     usize::try_from(max).unwrap_or(usize::MAX),
                     producers,
-                    |part| {
+                    |part, last| {
                         if (draw.cancelled)() {
                             failed = Some(Error::Cancelled);
                             return Err(centollo_syntax::Error::Incomplete);
+                        }
+                        if last {
+                            draw.canvas.set_threads(workers);
+                            draw.stats.max_workers = maximum;
                         }
                         let (start, added) = part.append(std::sync::Arc::make_mut(&mut tail));
                         draw.stats.bytes_decoded += added as u64;
@@ -314,6 +333,7 @@ impl Draw<'_> {
             pool.trim(3);
         }
         self.feed(&tail, 0, &mut args, resources, true, pool)?;
+        self.end_row(pool)?;
         if !args.is_empty()
             || self.clip.is_some()
             || self.bx_depth != 0
@@ -345,6 +365,7 @@ impl Draw<'_> {
         end: bool,
         pool: &mut parallel::Pool,
     ) -> Result<usize> {
+        let _stage = stage(Stage::Interpret);
         let bytes = data.as_slice();
         let mut cur = Cursor::new(bytes);
         cur.pos = offset;
@@ -355,18 +376,19 @@ impl Draw<'_> {
         loop {
             if after_fill
                 && self.plate.is_none()
-                && cur.rest().len() >= 160 << 10
+                && cur.rest().len() >= geometry::SHORT
                 && cur.pos >= attempt
                 && args.is_empty()
                 && self.path.is_empty()
                 && self.recording.is_none()
             {
-                let n = self.geometry(pool, data, cur.pos)?;
-                if n > 0 {
-                    cur.pos += n;
+                self.settle()?;
+                let batch = self.geometry(pool, data, cur.pos)?;
+                cur.pos += batch.used;
+                attempt = cur.pos + batch.wait;
+                if batch.used > 0 {
                     continue;
                 }
-                attempt = cur.pos + (128 << 10);
             }
             let start = cur.pos;
             cur.skip();
@@ -412,16 +434,9 @@ impl Draw<'_> {
                 if self.pure_fills && !forms::independent(word, args) {
                     self.pure_fills = false;
                 }
-                // Estos operadores pueden iniciar otro flujo o trabajar
-                // sobre toda la superficie. Cederles el grupo completo.
-                if matches!(word, b"BI" | b"Do" | b"gs" | b"sh")
-                    || matches!(word, b"S" | b"s") && self.path.many_boxes()
-                    || matches!(word, b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*")
-                        && (!self.path.short_contour() || self.state.pattern.is_some())
-                {
-                    pool.clear();
-                }
                 if word == b"BI" {
+                    self.end_row(pool)?;
+                    self.release(pool);
                     if self.recorded.is_some() {
                         return Err(Error::Unsupported("mosaico vectorial"));
                     }
@@ -451,7 +466,7 @@ impl Draw<'_> {
                         }
                     }
                 } else {
-                    self.with_spare_workers(pool.len(), |draw| draw.operator(word, args, res))?;
+                    self.apply(pool, word, args, res)?;
                 }
                 after_fill = matches!(word, b"f" | b"F" | b"f*");
                 args.clear();
@@ -827,6 +842,7 @@ impl Draw<'_> {
                     } else if let Some(id) = self.state.pattern {
                         self.pattern(id, op.ends_with(b"*"))?
                     } else {
+                        let _stage = stage(Stage::Fill);
                         self.canvas.fill_ink(
                             &self.path,
                             self.state.overprint.ink(self.state.fill, false),
@@ -838,6 +854,7 @@ impl Draw<'_> {
                     self.stroke()?
                 }
                 if let Some(odd) = self.clip.take() {
+                    let _stage = stage(Stage::Clip);
                     self.canvas.clip(&self.path, odd)?
                 }
                 self.path.clear()
@@ -1087,6 +1104,7 @@ impl Draw<'_> {
                         if fill_pattern.is_some() {
                             t.mode = (t.mode & 4) | 1;
                         }
+                        let show = stage(Stage::Text);
                         self.fonts.show(
                             t,
                             value,
@@ -1095,6 +1113,7 @@ impl Draw<'_> {
                             self.canvas,
                             visible,
                         )?;
+                        show.end();
                         t.mode = saved_mode;
                         if fill_pattern.is_some() || stroke {
                             let glyphs = self.fonts.take_path();
@@ -1155,17 +1174,23 @@ impl Draw<'_> {
         } else {
             None
         };
-        self.canvas.shade(|[x, y]| {
-            let color = px[y as usize * dim.0 + x as usize];
-            if color[3] == 0 {
-                background
-            } else {
-                Some(color)
-            }
-        });
+        let _stage = stage(Stage::Compose);
+        self.canvas.shade_lines(
+            [0, 0, dim.0, dim.1],
+            |y| y as usize * dim.0,
+            |&row, x| {
+                let color = px[row + x as usize];
+                if color[3] == 0 {
+                    background
+                } else {
+                    Some(color)
+                }
+            },
+        );
         Ok(())
     }
     fn stroke(&mut self) -> Result<()> {
+        let _stage = stage(Stage::Stroke);
         if self.plate.as_ref().is_some_and(|p| p.omit(true)) {
             return Ok(());
         }

@@ -1,5 +1,6 @@
 use super::{Document, Error, Result, Stats, filters};
-use centollo_raster::{Canvas, Matrix};
+use crate::trace::{Stage, stage};
+use centollo_raster::{Canvas, Matrix, byte64};
 use centollo_syntax::{Dict, Error as Syntax, Keys, Value};
 
 #[cfg(any(feature = "jpeg", feature = "jpeg2000"))]
@@ -76,6 +77,18 @@ impl Cache {
         self.images.push_front((key, img))
     }
 }
+/// Columna de la imagen que cubre una coordenada de 0 a 1.
+fn column(u: f64, w: usize) -> Option<usize> {
+    (0.0..1.0)
+        .contains(&u)
+        .then(|| ((u * w as f64) as usize).min(w - 1))
+}
+/// Lo mismo para las filas, que se guardan de arriba abajo.
+fn row(v: f64, h: usize) -> Option<usize> {
+    (0.0..1.0)
+        .contains(&v)
+        .then(|| (((1. - v) * h as f64) as usize).min(h - 1))
+}
 struct Image {
     w: usize,
     h: usize,
@@ -87,7 +100,7 @@ impl Image {
         let y = ((1. - v) * self.h as f64 - 0.5).clamp(0., (self.h - 1) as f64);
         let (x0, y0) = (x as usize, y as usize);
         let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
-        let (u, v) = (x.fract(), y.fract());
+        let (u, v) = (x - x0 as f64, y - y0 as f64);
         let mut result = [0.; 4];
         for (x, y, w) in [
             (x0, y0, (1. - u) * (1. - v)),
@@ -108,7 +121,7 @@ impl Image {
                 *c /= alpha
             }
         }
-        result.map(|v| v.round() as u8)
+        result.map(byte64)
     }
     fn pixel(&self, u: f64, v: f64) -> [u8; 4] {
         let x = ((u * self.w as f64) as usize).min(self.w - 1);
@@ -125,6 +138,7 @@ pub(super) fn draw(
     cancelled: &super::Cancel,
     (stats, cache): (&mut Stats, &mut Cache),
 ) -> Result<()> {
+    let _stage = stage(Stage::Image);
     if target.outside(matrix, [0., 0., 1., 1.]) {
         stats.culled += 1;
         return Ok(());
@@ -212,7 +226,7 @@ pub(super) fn draw(
                 {
                     let f = p[3] as f64 / 255.;
                     for i in 0..3 {
-                        p[i] = ((p[i] as f64 - (1. - f) * matte[i] * 255.) / f).round() as u8
+                        p[i] = byte64((p[i] as f64 - (1. - f) * matte[i] * 255.) / f)
                     }
                 }
             }
@@ -221,18 +235,23 @@ pub(super) fn draw(
     };
     let filter = d.opt("Interpolate") == Some(&Value::Bool(true))
         && (size[0] > image.w || size[1] > image.h);
-    if filter || !target.blit_nearest(&image.data, image.w, inverse) {
+    if filter {
         target.shade(|p| {
             let [u, v] = inverse.map(p);
             if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
                 return None;
             }
-            Some(if filter {
-                image.bilinear(u, v)
-            } else {
-                image.pixel(u, v)
-            })
+            Some(image.bilinear(u, v))
         });
+    } else if !target.blit_nearest(&image.data, image.w, inverse) {
+        let (w, h) = target.dimensions();
+        target.shade_nearest(
+            [0, 0, w, h],
+            inverse,
+            (&image.data, image.w),
+            |u| column(u, image.w),
+            |v| row(v, image.h),
+        );
     }
     if let Some(k) = key {
         cache.put(k, image, doc.0.options.cache_bytes / 3)
@@ -495,9 +514,7 @@ fn read(
                     let div = (rows - base) as f64 * dx as f64;
                     let sample = |i: usize| {
                         let [a, b] = ranges[i];
-                        (a * 255. + (b - a) * sums[i] as f64 / div)
-                            .round()
-                            .clamp(0., 255.) as u8
+                        byte64(a * 255. + (b - a) * sums[i] as f64 / div)
                     };
                     let unprofiled = || match channels {
                         1 if palette.is_some() => [sample(0), sample(1), sample(2)],

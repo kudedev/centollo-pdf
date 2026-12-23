@@ -52,6 +52,35 @@ fn reports_missing_page_and_writes_next_page_as_binary_ppm() {
 }
 
 #[test]
+fn test_settings_stay_out_of_the_protocol() {
+    let dir = env::temp_dir().join(format!("centollo-report-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = |limit: &str| {
+        adapter()
+            .args([FILE, "64"])
+            .arg(dir.join("page"))
+            .arg("1")
+            .env("CENTOLLO_REPORT", dir.join("report"))
+            .env("CENTOLLO_CALCULATIONS", limit)
+            .output()
+            .unwrap()
+    };
+    let output = run("1000");
+    assert!(output.status.success());
+    let events = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(events.lines().count(), 3);
+    assert!(!events.contains("workers"));
+    let report = fs::read_to_string(dir.join("report")).unwrap();
+    let line: Value = serde_json::from_str(report.trim_end()).unwrap();
+    assert_eq!(line["page"], 1);
+    assert!(line["workers"].as_u64().unwrap() > 0);
+    let invalid = run("mucho");
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn reports_open_error_and_rejects_bad_arguments() {
     let missing = adapter()
         .args(["missing-file.pdf", "128", "test", "1"])

@@ -1,8 +1,10 @@
 //! Grupo del renderizador, creado solo cuando se valida una partición.
 //! Entre flujos conserva hasta tres hilos dormidos sin datos del documento.
 //! El intérprete conserva el orden de pintura y procesa el primer fragmento.
+use crate::trace::{Stage, stage};
+use centollo_raster::Scratch;
 use std::ops::Range;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -15,6 +17,21 @@ struct Lane {
 #[derive(Default)]
 pub(crate) struct Pool {
     lanes: Vec<Lane>,
+    next: usize,
+    scratch: Arc<Mutex<Vec<Scratch>>>,
+    pub(super) patience: super::deferred::Patience,
+    /// Hilos creados y trabajos aplazados desde el principio.
+    #[cfg(test)]
+    pub(super) started: usize,
+    #[cfg(test)]
+    pub(super) submitted: usize,
+}
+/// Resultado pendiente de un trabajo aplazado.
+pub(super) struct Ticket<T>(mpsc::Receiver<T>);
+impl<T> Ticket<T> {
+    pub fn wait(self) -> Option<T> {
+        self.0.recv().ok()
+    }
 }
 impl Drop for Pool {
     fn drop(&mut self) {
@@ -29,6 +46,9 @@ impl Pool {
         self.trim(0);
     }
     pub fn trim(&mut self, keep: usize) {
+        if keep == 0 {
+            self.scratch = Arc::default();
+        }
         let start = keep.min(self.lanes.len());
         for lane in self.lanes.drain(start..) {
             drop(lane.tx);
@@ -47,16 +67,46 @@ impl Pool {
                 })
                 .ok()?;
             self.lanes.push(Lane { tx, thread });
+            #[cfg(test)]
+            {
+                self.started += 1;
+            }
         }
         Some(())
     }
+    /// Espacio de los rellenos aplazados, como mucho uno por hilo.
+    pub(super) fn scratch(&self) -> Arc<Mutex<Vec<Scratch>>> {
+        self.scratch.clone()
+    }
+    /// Prepara hasta `n` hilos. Basta con uno para aplazar trabajo.
+    pub(super) fn ready(&mut self, n: usize) -> bool {
+        self.grow(n).is_some() || !self.lanes.is_empty()
+    }
+    /// Reparte trabajos por turno entre los hilos preparados sin esperar.
+    pub(super) fn submit<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<Ticket<T>> {
+        let (tx, rx) = mpsc::channel();
+        self.next = (self.next + 1) % self.lanes.len();
+        let job = move || {
+            let _ = tx.send(job());
+        };
+        self.lanes[self.next].tx.send(Box::new(job)).ok()?;
+        #[cfg(test)]
+        {
+            self.submitted += 1;
+        }
+        Some(Ticket(rx))
+    }
     // La llamada no devuelve el bloque al decodificador hasta que todos
     // los trabajadores han soltado su referencia, incluso si hay un fallo.
+    // Cada análisis recibe también el número de su fragmento.
     pub fn parse<T: Send + 'static>(
         &mut self,
         data: &Arc<Vec<u8>>,
         parts: Vec<Range<usize>>,
-        parse: impl Fn(&[u8]) -> Option<T> + Clone + Send + 'static,
+        parse: impl Fn(usize, &[u8]) -> Option<T> + Clone + Send + 'static,
     ) -> Option<Vec<T>> {
         let (first, rest) = parts.split_first()?;
         self.grow(rest.len())?;
@@ -67,7 +117,10 @@ impl Pool {
             let parse = parse.clone();
             let range = range.clone();
             let job = move || {
-                let value = parse(&input[range]);
+                let value = {
+                    let _stage = stage(Stage::Geometry);
+                    parse(i + 1, &input[range])
+                };
                 drop(input);
                 let _ = tx.send((i + 1, value));
             };
@@ -78,7 +131,11 @@ impl Pool {
         }
         drop(tx);
         let mut results: Vec<_> = (0..parts.len()).map(|_| None).collect();
-        results[0] = parse(&data[first.clone()]);
+        results[0] = {
+            let _stage = stage(Stage::Geometry);
+            parse(0, &data[first.clone()])
+        };
+        let _stage = stage(Stage::Wait);
         for (index, value) in rx {
             results[index] = value;
         }
@@ -94,7 +151,7 @@ mod tests {
     fn reuses_lanes_in_order_and_releases_input_on_failure() {
         let bytes = Arc::new(b"abc".to_vec());
         let mut pool = Pool::default();
-        let parse = |b: &[u8]| Some((thread::current().id(), b[0]));
+        let parse = |_: usize, b: &[u8]| Some((thread::current().id(), b[0]));
         let parts = || vec![0..1, 1..2, 2..3];
         let first = pool.parse(&bytes, parts(), parse).unwrap();
         assert_eq!(first[0], (thread::current().id(), b'a'));
@@ -102,7 +159,7 @@ mod tests {
         assert_eq!(first[2].1, b'c');
         assert_ne!(first[1].0, first[2].0);
         for bad in *b"abc" {
-            let failed = pool.parse(&bytes, parts(), move |part| {
+            let failed = pool.parse(&bytes, parts(), move |_, part| {
                 (part[0] != bad).then_some(part[0])
             });
             assert!(failed.is_none());

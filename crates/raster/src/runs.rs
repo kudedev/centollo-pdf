@@ -89,6 +89,22 @@ impl Runs {
         }
     }
 
+    // Cada intervalo procesa dos bordes fraccionarios. Dividir por coste
+    // estimado y no solo por altura evita franjas muy desiguales.
+    fn weight(&self, y: usize, w: usize) -> usize {
+        const EDGE_COST: usize = 32;
+        w + (self.rows[y].len() + self.prefix(y).len()) * EDGE_COST
+    }
+    /// Coste total y número de franjas que conviene resolver a la vez.
+    pub(super) fn split(&self, w: usize, h: usize) -> (usize, usize) {
+        // En superficies grandes, repartir también la mezcla de subfilas.
+        // Las teselas pequeñas mantienen el límite de ocho puestos.
+        let lanes = if w * h >= 2 << 20 { 16 } else { 8 };
+        const MIN_WORK: usize = 300_000;
+        let total: usize = (0..h).map(|y| self.weight(y, w)).sum();
+        (total, (total / MIN_WORK).clamp(1, lanes).min(h))
+    }
+
     pub(super) fn finish(
         self,
         mut pixels: Vec<Color>,
@@ -96,26 +112,14 @@ impl Runs {
         h: usize,
         threads: usize,
     ) -> Vec<Color> {
-        let large = w * h >= 2 << 20;
         if threads >= 2 {
             drop(pixels);
             pixels = vec![[0; 3]; w * h];
         } else {
             pixels.resize(w * h, [255; 3]);
         }
-        // En superficies grandes, repartir también la mezcla de subfilas.
-        // Las teselas pequeñas mantienen el límite de ocho puestos.
-        let lanes = if large { 16 } else { 8 };
-        // Cada intervalo procesa dos bordes fraccionarios. Dividir por
-        // coste estimado y no solo por altura evita franjas muy desiguales.
-        const EDGE_COST: usize = 32;
-        const MIN_WORK: usize = 300_000;
-        let weight = |y: usize| w + (self.rows[y].len() + self.prefix(y).len()) * EDGE_COST;
-        let total: usize = (0..h).map(weight).sum();
-        let jobs = threads
-            .clamp(1, lanes)
-            .min(h)
-            .min((total / MIN_WORK).max(1));
+        let (total, jobs) = self.split(w, h);
+        let jobs = jobs.min(threads.max(1));
         // El mismo fondo ya redondeado se comparte entre todas las bandas.
         let mut background = vec![[255; 3]; w];
         if let Some(run) = &self.background {
@@ -170,7 +174,7 @@ impl Runs {
                 let mut end = start;
                 let target = total / jobs * k;
                 while end < h - (jobs - k) && (end == start || work < target) {
-                    work += weight(end);
+                    work += self.weight(end, w);
                     end += 1;
                 }
                 let (head, tail) = remaining.split_at_mut((end - start) * w);

@@ -10,7 +10,7 @@ En JPEG 2000 el contexto de Centollo recibe el cupo de la vista, hasta doce hilo
 
 El [ensayo de códecs](../arena/lectura-1.0.md) mide imágenes individuales y páginas PDF. En procesadores con muchos núcleos, reducir la latencia puede aumentar la CPU acumulada. Para equipos con un presupuesto de CPU reducido se puede limitar `Options::threads`.
 
-[Inicio](../README.md) · [Guía de la API](API.md) · [Formatos y límites](formatos.md) · [Resultados de PDF Arena](../arena/lectura-1.0.md)
+[Inicio](../README.md) · [Guía de la API](API.md) · [Formatos y límites](formatos.md) · [Uso de la GPU](gpu.md) · [Resultados de PDF Arena](../arena/lectura-1.0.md)
 
 ## Apertura y límites de memoria
 
@@ -42,7 +42,9 @@ La primera reducción de una imagen RGB de 8 bits con Flate puede conservar un �
 
 ## Cobertura y composición
 
-El rasterizador de trazos finos densos recorre las fronteras de píxel e integra el ancho sobre cada tramo. La acumulación de solapes continúa siendo aproximada. Los trazos simples fuera de la vista se descartan con margen para el ancho transformado, las uniones y los extremos. Cuando los límites son inciertos se conserva el dibujo.
+El rasterizador de trazos finos densos recorre las fronteras de píxel e integra el ancho sobre cada tramo. La acumulación de solapes continúa siendo aproximada. Cada hilo acumula una parte de los trazos en su propia superficie. Después las superficies se suman en un orden fijo y se mezclan por franjas, así que el número de hilos no cambia el resultado. Los trazos simples fuera de la vista se descartan con margen para el ancho transformado, las uniones y los extremos. Cuando los límites son inciertos se conserva el dibujo.
+
+Una imagen o una capa sin giro aporta el mismo color a varias subfilas del píxel. El motor calcula la primera y copia las demás cuando también coinciden el recorte y la opacidad. Con giro, cada subfila parte de un punto distinto y se calcula por separado.
 
 En mallas de triángulos, cada vértice conserva los límites de muestreo. Las máscaras alineadas con los píxeles pueden mantener el tamaño exacto de la rejilla. Se puede reutilizar la última superficie de una malla antes de recortarla o mezclarla cuando coinciden la referencia, la matriz y las dimensiones. La caché se limita al dibujo en curso.
 
@@ -50,7 +52,11 @@ En mallas de triángulos, cada vértice conserva los límites de muestreo. Las m
 
 Durante el dibujo de teselas, las vistas activas del proceso se reparten los trabajadores disponibles hasta el máximo de cada documento. El motor revisa el reparto entre teselas y libera la participación de la vista al terminar o cancelar. Una vista que vuelve a estar sola puede utilizar el cupo completo. El dibujo de una página completa sigue solicitando el límite del documento.
 
-El intérprete divide las series largas de segmentos, rellenos y etiquetas sencillas en hasta diez fragmentos. Puede usar hasta doce al detectar posibles recortes. Procesa el primero en el hilo que hace la petición. El resto usa un grupo que crece según la demanda y se reutiliza dentro del mismo flujo. Cada trabajador recibe un rango del bloque compartido de entrada y devuelve su resultado en el orden de los operadores originales. Se descuenta el grupo del cupo de las llamadas anidadas. Operaciones como pintar una imagen o ejecutar otro flujo pueden recuperar el cupo completo. Al terminar el flujo se cierran los canales y se espera a cada trabajador.
+El intérprete divide las series largas de segmentos, rellenos y etiquetas sencillas en hasta diez fragmentos. Puede usar hasta doce al detectar posibles recortes. Basta con que haya un segundo puesto libre. En una serie de recortes, cada fragmento se limita a 96 KiB de texto, porque sus puntos se conservan hasta aplicar el lote y ocupan mucho más. Procesa el primero en el hilo que hace la petición. El resto usa un grupo que crece según la demanda y se reutiliza dentro del mismo flujo. Cada trabajador recibe un rango del bloque compartido de entrada y devuelve su resultado en el orden de los operadores originales. Se descuenta el grupo del cupo de las llamadas anidadas. Operaciones como pintar una imagen o ejecutar otro flujo pueden recuperar el cupo completo. Al terminar el flujo se cierran los canales y se espera a cada trabajador.
+
+Los rellenos que ya están completos al llegar a un operador no admitido se aprovechan, y el intérprete sigue desde ese punto. Cuando un fragmento se detiene, los posteriores dejan de analizarse. Mientras los intentos no aprovechen el trabajo de otro hilo, la distancia hasta el siguiente se duplica.
+
+Una serie de rellenos de un solo contorno con cientos de puntos se calcula en hasta tres hilos mientras el intérprete sigue leyendo. Los rellenos sueltos se dibujan al momento, porque calcularlos aparte cuesta más. El motor recuerda de una página a otra si había series. Los resultados se aplican en su orden antes de cualquier operador que toque la superficie. Esos tres hilos se conservan dormidos entre páginas y también cuentan para el cupo. Se sueltan antes de una imagen, un formulario, un sombreado o una máscara, y antes de la salida final si esta puede usar sus puestos. Una página que los suelta a menudo espera cada vez más rellenos seguidos para volver a crearlos.
 
 En los flujos de contenido con Flate sin parámetros, el productor puede reutilizar los bloques de 1 MiB devueltos por el intérprete. Con 16 puestos o más, entre 32 y 128 MiB de datos comprimidos y espacio suficiente, reparte la expansión en hasta siete puestos, incluido el productor. El límite de superficie debe admitir 80 MiB y, si hay presupuesto compartido, se reserva esa cantidad durante la operación. Sin espacio o con menos puestos sigue disponible la expansión secuencial. El motor enlaza los segmentos en orden, verifica los límites de bytes y comprueba la suma de control. Si no puede confirmar una frontera, vuelve a leer el flujo completo de forma secuencial y evita entregar dos veces los bloques completos ya interpretados. Esta vía puede reducir la latencia a costa de más CPU y memoria.
 
@@ -82,6 +88,10 @@ Las tablas completas de referencias cruzadas con anchos de columna `[1 4 2]` o `
 
 El índice compacto de páginas reparte los flujos de objetos entre un máximo de 20 trabajadores a medida que quedan disponibles. Los posibles marcadores se dejan para la resolución ordinaria si más adelante se solicitan como páginas. Cuando varias ramas sucesivas tienen una hoja como primer hijo y conservan los mismos atributos, el lector recorre la cadena sin apilar y retirar cada pareja. Comprueba los objetos visitados y se detiene al llegar a la página solicitada o al cambiar la estructura. Los saltos lejanos aún pueden exigir examinar todos los flujos de objetos.
 
+El motor conserva las últimas funciones de tipo 4 ya analizadas, de modo que otra tesela del mismo sombreado empieza a calcular sin volver a leerlas. `program_hits()` cuenta esas reutilizaciones. Con la opción `gpu`, las que encadenan miles de restos enteros se reparten con la [GPU](gpu.md).
+
+`Options::calculations` limita el coste de los sombreados de cada dibujo, que se cuenta como operaciones de la función por píxeles. Al superarlo se devuelve `Error::Limit`. El recuento es el mismo con y sin GPU.
+
 ## Reutilización entre páginas
 
 Un renderizador puede reutilizar los rellenos opacos de un formulario vectorial en páginas distintas del mismo documento. La clave incluye la referencia PDF, la transformación, el color inicial, el tamaño de superficie y el recorte rectangular. Se reproducen las marcas en orden sobre el fondo actual. El texto, los trazos, las máscaras, las tintas externas y los formularios anidados se interpretan normalmente. La caché necesita cuatro muestras verticales y una superficie apta para el dibujo diferido.
@@ -100,4 +110,11 @@ python3 -B checks/reading.py target/release/examples/reading target/lectura
 python3 -B checks/reading.py target/release/examples/reading target/lectura-doble --pair
 ```
 
-En cada carpeta, `summary.csv` recoge la mediana y el percentil 95 de la vista previa y el detalle. `requests.csv` conserva cada solicitud. Para comparar equipos, registra también la arquitectura, la versión de Rust, la configuración de compilación y el número de CPU disponibles.
+Para comparar dos compilaciones o dos configuraciones se usa `checks/variants.py`. Alterna las variantes por bloques, exige imágenes iguales y guarda cada observación. `checks/regressions.py` avisa después de los tiempos, la memoria o los píxeles que empeoran.
+
+```sh
+python3 -B checks/variants.py --help
+python3 -B checks/regressions.py antes.json después.json
+```
+
+En cada carpeta de `reading.py`, `summary.csv` recoge la mediana y el percentil 95 de la vista previa y el detalle. `requests.csv` conserva cada solicitud. Para comparar equipos, registra también la arquitectura, la versión de Rust, la configuración de compilación y el número de CPU disponibles.

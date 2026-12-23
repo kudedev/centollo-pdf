@@ -114,17 +114,13 @@ pub(super) fn draw(
     if count != h || !row.is_empty() || data.len() != pixels {
         return Err(Error::Pdf("imagen incompleta"));
     }
-    target.shade(|p| {
-        let [u, v] = inverse.map(p);
-        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-            return None;
-        }
-        let x = ((u * tw as f64) as usize).min(tw - 1);
-        let y = (((1. - v) * th as f64) as usize).min(th - 1);
-        if !xs.contains(&x) || !ys.contains(&y) {
-            return None;
-        }
-        Some(data[(y - ys.start) * xs.len() + x - xs.start])
-    });
+    let (w, h) = target.dimensions();
+    target.shade_nearest(
+        [0, 0, w, h],
+        inverse,
+        (&data, xs.len()),
+        |u| Some(column(u, tw).filter(|x| xs.contains(x))? - xs.start),
+        |v| Some(super::row(v, th).filter(|y| ys.contains(y))? - ys.start),
+    );
     Ok(true)
 }

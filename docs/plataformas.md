@@ -45,6 +45,17 @@ python3 -B checks/ios.py --probe target/frames/ios
 
 Ambos controles incluyen las pruebas unitarias y las [trece suites de integración](../checks/device_suites.py). Para un iPhone real sigue haciendo falta una aplicación de prueba firmada y un dispositivo con acceso de desarrollo.
 
+## GPU
+
+La opción [`gpu`](gpu.md) tiene un trabajo propio en el flujo. En Linux instala un controlador Vulkan por software y exige que las pruebas lo usen. En macOS y Windows usa el adaptador del equipo virtual, que puede faltar, así que esos dos resultados son informativos. Con `CENTOLLO_GPU_TEST` se elige el adaptador y se obliga a usarlo.
+
+```sh
+CENTOLLO_GPU_TEST=NVIDIA cargo test --release --locked -p centollo-gpu --features noop
+CENTOLLO_GPU_TEST=NVIDIA cargo test --release --locked --features gpu --test offload
+```
+
+Un adaptador por software comprueba los píxeles y la vuelta a la CPU, pero no sirve para medir el rendimiento.
+
 ## Interpretar los resultados
 
 La [prueba de renderizado](../checks/platform_probe.rs) genera cinco PDF sintéticos con una función de tipo 4, capas con transparencia y color de proceso, texto árabe y CJK recompuesto, JPEG y JPEG 2000, y contenido Flate. Usa un trabajador, una pasada inicial y cinco mediciones de apertura y dibujo a 512 × 256 píxeles. La preparación de los PDF, la escritura de los RGB y la comparación quedan fuera del tiempo. El informe indica la mediana en microsegundos por caso y el pico de memoria del proceso en KiB cuando está disponible.
@@ -54,6 +65,7 @@ Cada carpeta contiene un informe y diez archivos RGB. El comparador comprueba qu
 ```sh
 python3 -B checks/platform_check.py compare target/frames/default target/frames/android target/frames/ios --out target/frames/mobile.json
 python3 -B checks/test_platform_check.py
+python3 -B checks/test_regressions.py
 ```
 
 En una ejecución cruzada de Linux ARM64 con QEMU, define `CENTOLLO_TEST_RUNNER` con la ruta del emulador, además del runner del destino de Cargo. Así las dos pruebas que lanzan el adaptador pueden ejecutar también sus procesos hijos. Registra la emulación por separado. Los tiempos dependen del equipo, la carga, los perfiles y el sistema. Esta comparación solo exige igualdad de píxeles en sus cinco muestras.

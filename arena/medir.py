@@ -39,6 +39,27 @@ def configurar_linux(arena):
     arena.os.wait4 = wait4
 
 
+def usar_ronda(arena, pdfs, medidas, patron="referencia_*.ppm"):
+    """Mide los PDF de otra carpeta sin escribir en ella. La semilla y el lado de
+    la ronda se registran junto a los PDF, y sus referencias, en `medidas`."""
+    arena.PDFS_DIR = str(pdfs)
+    arena.IMAGENES = str(medidas)
+    if hasattr(arena, "_generar"):
+        generar = arena._generar()
+        generar.RONDAS, generar.LADOS = str(pdfs / "rondas.json"), str(pdfs / "lados.json")
+    for referencia in (pdfs / "medidas").rglob(patron):
+        destino = medidas / referencia.relative_to(pdfs / "medidas")
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(referencia, destino)
+
+
+def buscar_referencia(medidas, nombre, semilla):
+    """Cada ronda guarda sus referencias en una carpeta propia. Las versiones
+    anteriores de PDF Arena las dejaban todas juntas."""
+    rutas = medidas / f"referencias/{semilla}/referencia_{nombre}", medidas / f"referencia_{nombre}"
+    return next((ruta for ruta in rutas if ruta.is_file()), None)
+
+
 def comprobar(arena, salida):
     registros = arena.ultimos()
     veredictos = arena.cargar_veredictos()
@@ -60,14 +81,18 @@ def comprobar(arena, salida):
             if max(img.shape[:2]) != arena.LADO:
                 errores.append(nombre)
             huellas.append(f"{hashlib.sha256(ruta.read_bytes()).hexdigest()}  {ruta.name}\n")
-            ref = medidas / f"referencia_{nombre}"
-            if ref.is_file():
+            ref = buscar_referencia(medidas, nombre, r.get("semilla"))
+            if ref:
                 esperado = arena.leer_ppm(ref)
                 if esperado.shape != img.shape:
                     errores.append(nombre)
                     continue
                 mae = abs(img.astype("int16") - esperado).mean()
                 resumen.append(f"{pdf},{n},{mae:.8f}\n")
+                # El propio banco descarta un dibujo que se aleja demasiado.
+                if (hasattr(arena, "con_referencia")
+                        and arena.con_referencia("ok", None, pdf, mae)[0] != "ok"):
+                    errores.append(nombre)
     (salida / "imagenes.sha256").write_text("".join(sorted(huellas)))
     (salida / "errores.csv").write_text("pdf,pagina,error_absoluto_medio_rgb\n" + "".join(resumen))
     if errores:
@@ -79,7 +104,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arena", type=Path, required=True, help="Clon de PDF Arena")
     parser.add_argument("--binario", type=Path, default=RAIZ / "target/release/centollo-arena")
-    parser.add_argument("--pdfs", type=Path, help="Carpeta out con los PDF y medidas/referencia_*.ppm")
+    parser.add_argument("--pdfs", type=Path, help="Carpeta out con los PDF y sus referencias en medidas")
     parser.add_argument("--salida", type=Path, default=RAIZ / "arena/run", help="Directorio nuevo")
     args = parser.parse_args()
     if sys.platform not in ("linux", "darwin"):
@@ -99,11 +124,7 @@ def main():
         if not (pdfs / f"singularidad_{pdf}.pdf").is_file():
             parser.error(f"Falta el PDF de {pdf}. Ejecuta generar.py todos.")
     medidas.mkdir(parents=True)
-    for referencia in (pdfs / "medidas").glob("referencia_*.ppm"):
-        shutil.copyfile(referencia, medidas / referencia.name)
-
-    arena.PDFS_DIR = str(pdfs)
-    arena.IMAGENES = str(medidas)
+    usar_ronda(arena, pdfs, medidas)
     arena.RESULTADOS = str(salida / "resultados.jsonl")
     arena.HOJA = str(salida / "hoja.png")
     arena.LECTORES = {LECTOR: "centollo-pdf"}
@@ -113,7 +134,8 @@ def main():
     ]
     if sys.platform == "linux":
         configurar_linux(arena)
-    arena.medir(SimpleNamespace(lectores=[LECTOR], pdfs=arena.PDFS, sesiones=None, limite=300))
+    arena.medir(SimpleNamespace(lectores=[LECTOR], pdfs=arena.PDFS, sesiones=None,
+                                limite=getattr(arena, "LIMITE", 300)))
     arena.hoja(None)
     comprobar(arena, salida)
 

@@ -2,7 +2,7 @@
 //! en regiones de tinta constante. Así se puede filtrar el último nivel
 //! sin interpolar texturas ya reducidas en los niveles anteriores.
 use super::*;
-use centollo_raster::Point;
+use centollo_raster::{Point, byte};
 use std::{collections::BTreeMap, sync::Arc};
 pub(super) const FALLBACK: Error = Error::Unsupported("mosaico vectorial");
 type Box2 = [f64; 4];
@@ -181,7 +181,7 @@ impl Draw<'_> {
                             total[i] += c[i]
                         }
                     }
-                    let [r, g, b] = total.map(|v| (v / taps as f32).round() as u8);
+                    let [r, g, b] = total.map(|v| byte(v / taps as f32));
                     Some([r, g, b, 255])
                 },
             );
@@ -192,8 +192,7 @@ impl Draw<'_> {
                 let points = [-0.375, -0.125, 0.125, 0.375].map(|d| transform.map([x + d, y]));
                 let colors = node.four(points, resolution);
                 let [r, g, b] = std::array::from_fn(|i| {
-                    ((colors[0][i] + colors[1][i] + colors[2][i] + colors[3][i]) * 0.25).round()
-                        as u8
+                    byte((colors[0][i] + colors[1][i] + colors[2][i] + colors[3][i]) * 0.25)
                 });
                 Some([r, g, b, 255])
             });
@@ -208,7 +207,7 @@ impl Draw<'_> {
                     total[i] += c[i]
                 }
             }
-            let [r, g, b] = total.map(|v| (v / taps as f32).round() as u8);
+            let [r, g, b] = total.map(|v| byte(v / taps as f32));
             Some([r, g, b, 255])
         });
         Ok(true)
@@ -258,6 +257,7 @@ impl Draw<'_> {
                 &mut surface,
                 self.cancelled,
                 self.stats,
+                self.memory,
             );
             draw.recorded = Some(vec![]);
             draw.execute(&[id], self.doc.resolve(d.req("Resources")?)?.dict()?)?;

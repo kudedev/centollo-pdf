@@ -194,6 +194,7 @@ impl Draw<'_> {
             };
             buf.clear();
             buf.extend_from_slice(&bytes[used..][row.text]);
+            let _stage = stage(Stage::Text);
             self.fonts.show(
                 t,
                 &text,
