@@ -557,12 +557,13 @@ pub(super) fn raster(
     doc: &Document,
     v: &Value,
     space: Option<&Space>,
-    (m, (w, h)): (Matrix, (usize, usize)),
+    (m, [left, top, right, bottom]): (Matrix, [usize; 4]),
     stats: &mut Stats,
     stop: &(dyn Fn() -> bool + Sync),
     memory: &Memory,
 ) -> Result<Surface> {
     let _stage = stage(Stage::Shade);
+    let (w, h) = (right - left, bottom - top);
     let value = doc.resolve(v)?;
     let d = value.dict()?;
     let ty = d.req("ShadingType")?.uint()?;
@@ -675,16 +676,25 @@ pub(super) fn raster(
     let inv = matrix.inverse().ok_or(Error::Pdf("matriz de sombreado"))?;
     // Las funciones con ramas pueden costar mucho más en el centro.
     // Repartir bandas pequeñas en orden de demanda sin compartir píxeles.
-    let jobs_count = stats.max_workers.clamp(1, 32).min(h);
+    // Un detalle de pocos píxeles cuesta menos que crear un hilo por fila.
+    let jobs_count = stats
+        .max_workers
+        .clamp(1, 32)
+        .min(h)
+        .min((w * h).div_ceil(64));
     let source = d.req("Function")?;
     let inputs = if ty == 1 { 2 } else { 1 };
     let area = Area {
         tone,
         #[cfg(feature = "offload")]
         engine: (doc, &memory.link),
-        shape: &shape,
-        inverse: inv,
-        size: [w, h],
+        grid: Grid {
+            shape: &shape,
+            inverse: inv,
+            origin: [left, top],
+            width: w,
+        },
+        height: h,
         jobs: jobs_count,
         stop,
     };
@@ -743,23 +753,18 @@ struct Area<'a> {
     tone: Tone<'a>,
     #[cfg(feature = "offload")]
     engine: (&'a Document, &'a crate::native::offload::Link),
-    shape: &'a Shape,
-    inverse: Matrix,
-    size: [usize; 2],
+    grid: Grid<'a>,
+    height: usize,
     jobs: usize,
     stop: &'a (dyn Fn() -> bool + Sync),
 }
 impl Area<'_> {
     fn paint(&self, ready: &Ready) -> Result<Vec<[u8; 4]>> {
-        let ([w, h], stop) = (self.size, self.stop);
+        let grid = self.grid;
+        let (w, h, stop) = (grid.width, self.height, self.stop);
         let mut output = vec![[0; 4]; w * h];
         let func = &ready.function;
         let cost = func.cost();
-        let grid = Grid {
-            shape: self.shape,
-            inverse: self.inverse,
-            width: w,
-        };
         let field = match (&ready.batch, &func.curve) {
             (Some(batch), Curve::Code(program, _)) => Some(Field {
                 tone: self.tone,
@@ -834,18 +839,23 @@ fn everywhere(jobs: usize, run: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> 
 struct Grid<'a> {
     shape: &'a Shape,
     inverse: Matrix,
+    origin: [usize; 2],
     width: usize,
 }
 impl Grid<'_> {
     /// Entradas de la función en el centro de cada píxel a partir de uno. No la
     /// hay donde el sombreado no cubre.
     fn walk(&self, first: usize) -> impl Iterator<Item = Option<Point>> {
-        let (mut x, mut y) = (first % self.width, first / self.width);
+        // El índice de la banda es local, pero el centro de cada píxel se
+        // transforma en las mismas coordenadas que en la superficie entera.
+        let [left, top] = self.origin;
+        let mut x = left + first % self.width;
+        let mut y = top + first / self.width;
         std::iter::repeat_with(move || {
             let center = [x as f64 + 0.5, y as f64 + 0.5];
             x += 1;
-            if x == self.width {
-                (x, y) = (0, y + 1)
+            if x == left + self.width {
+                (x, y) = (left, y + 1)
             }
             self.shape.at(self.inverse.map(center))
         })

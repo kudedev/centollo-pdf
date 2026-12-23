@@ -524,6 +524,30 @@ impl Canvas {
             .iter()
             .all(|row| row.spans().iter().all(|&[l, r]| l >= r))
     }
+    /// Caja de píxeles que toca el recorte, con los extremos derecho e inferior
+    /// excluidos. Se incluyen las columnas y filas con cobertura parcial.
+    pub fn clip_bounds(&self) -> Option<[usize; 4]> {
+        let Clip(rows, band, _) = &self.clip;
+        let (mut left, mut right) = (self.width, 0);
+        for row in &rows[band.clone()] {
+            for &[l, r] in row.spans() {
+                if l < r {
+                    left = left.min(l as usize);
+                    right = right.max(r.ceil() as usize);
+                }
+            }
+            if left == 0 && right == self.width {
+                break;
+            }
+        }
+        let right = right.min(self.width);
+        (left < right).then_some([
+            left,
+            band.start / self.samples,
+            right,
+            band.end.div_ceil(self.samples),
+        ])
+    }
     pub fn save_clip(&mut self) -> Clip {
         // Materializar antes de capturar los intervalos de un formulario.
         if self.pending.is_some() {
@@ -1214,6 +1238,26 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn clip_bounds_include_partial_pixels_and_restore_after_empty_intersections() {
+        use super::{Canvas, Matrix, Path};
+        let mut canvas = Canvas::new(32, 16, 4, 1 << 20).unwrap();
+        assert_eq!(canvas.clip_bounds(), Some([0, 0, 32, 16]));
+        let mut path = Path::default();
+        path.rect(Matrix::default(), [5.75, 4.75, 0.5, 0.5])
+            .unwrap();
+        path.rect(Matrix::default(), [11., 4., 1.25, 2.]).unwrap();
+        canvas.clip(&path, false).unwrap();
+        assert_eq!(canvas.clip_bounds(), Some([5, 4, 13, 6]));
+        let saved = canvas.save_clip();
+        let mut gap = Path::default();
+        gap.rect(Matrix::default(), [8., 4., 1., 1.]).unwrap();
+        canvas.clip(&gap, false).unwrap();
+        assert_eq!(canvas.clip_bounds(), None);
+        canvas.restore_clip(saved).unwrap();
+        assert_eq!(canvas.clip_bounds(), Some([5, 4, 13, 6]));
+    }
+
     #[test]
     fn shade_rows_prepares_once_per_subrow_across_bands() {
         use std::sync::atomic::{AtomicUsize, Ordering};

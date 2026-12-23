@@ -130,9 +130,8 @@ struct Shading {
 }
 impl Draw<'_> {
     /// Espacio de color del sombreado. `None` si es de dispositivo.
-    pub(super) fn shading_space(&mut self, v: &Value) -> Result<Option<colors::Space>> {
-        let v = self.doc.resolve(v)?;
-        let space = v.dict()?.req("ColorSpace")?;
+    pub(super) fn shading_space(&mut self, dict: &Dict) -> Result<Option<colors::Space>> {
+        let space = dict.req("ColorSpace")?;
         Ok(colors::load(self.doc, space, self.stats, &mut self.last_profile)?.0)
     }
     pub(super) fn shading(
@@ -140,6 +139,7 @@ impl Draw<'_> {
         value: &Value,
         space: Option<&colors::Space>,
         matrix: Matrix,
+        bounds: [usize; 4],
     ) -> Result<Pixels> {
         let size = self.canvas.dimensions();
         let id = value.id().ok();
@@ -158,7 +158,7 @@ impl Draw<'_> {
             self.doc,
             value,
             space,
-            (matrix, size),
+            (matrix, bounds),
             self.stats,
             self.cancelled.as_ref(),
             self.memory,

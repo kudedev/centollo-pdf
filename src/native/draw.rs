@@ -1239,14 +1239,25 @@ impl Draw<'_> {
         }
     }
     fn paint_shading(&mut self, v: &Value, m: Matrix, pattern: bool) -> Result<()> {
-        let dim = self.canvas.dimensions();
-        let space = self.shading_space(v)?;
+        let value = self.doc.resolve(v)?;
+        let dict = value.dict()?;
+        let space = self.shading_space(dict)?;
         if space.as_ref().is_some_and(colors::Space::non_marking) {
             return Ok(());
         }
-        let px = self.shading(v, space.as_ref(), m)?;
-        let value = self.doc.resolve(v)?;
-        let area = value.dict()?.opt("BBox").map(Value::numbers).transpose()?;
+        // Las mallas se reutilizan con distintos recortes. Las funciones y
+        // los degradados solo necesitan las muestras del recorte actual.
+        let bounds = if matches!(dict.req("ShadingType")?.uint()?, 1..=3) {
+            let Some(bounds) = self.canvas.clip_bounds() else {
+                return Ok(());
+            };
+            bounds
+        } else {
+            let (w, h) = self.canvas.dimensions();
+            [0, 0, w, h]
+        };
+        let px = self.shading(v, space.as_ref(), m, bounds)?;
+        let area = dict.opt("BBox").map(Value::numbers).transpose()?;
         // El operador sh ignora Background. La misma malla puede estar en
         // caché y usarse con ambos métodos de pintado.
         let background = if pattern {
@@ -1269,11 +1280,17 @@ impl Draw<'_> {
                 self.canvas.clip(&path, false)?;
             }
         }
+        let [left, top, right, _] = bounds;
         self.canvas.shade_lines(
-            [0, 0, dim.0, dim.1],
-            |y| (y as usize * dim.0, inside.as_ref().map(|_| y)),
+            bounds,
+            |y| {
+                (
+                    (y as usize - top) * (right - left),
+                    inside.as_ref().map(|_| y),
+                )
+            },
             |&(row, y), x| {
-                let color = px[row + x as usize];
+                let color = px[row + (x as usize - left)];
                 let shown = inside.as_ref().is_none_or(|(inverse, columns, rows)| {
                     let [x, y] = inverse.map([x, y.unwrap()]);
                     columns.contains(&x) && rows.contains(&y)

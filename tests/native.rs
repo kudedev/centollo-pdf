@@ -497,6 +497,38 @@ fn whole(width: u32, height: u32) -> Region {
     }
 }
 #[test]
+fn tiny_clipped_gradients_keep_page_coordinates_and_charge_only_their_bounds() {
+    let shading = "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray
+        /Coords [0 0 16 8] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> >>";
+    let full = resources(shading, b"/S sh", &[]);
+    // Los detalles del dibujo técnico comparten el degradado, pero sus
+    // recortes se desplazan. El último queda fuera de la página.
+    let clipped = resources(
+        shading,
+        b"q 2 1 2 2 re W n /S sh Q q 12 5 2 2 re W n /S sh Q q 20 1 2 2 re W n /S sh Q",
+        &[],
+    );
+    // A mayor escala el mismo recorte se reparte entre varias bandas.
+    for scale in [1, 10] {
+        let expected = full.renderer().render(1, 16 * scale).unwrap();
+        let mut draw = clipped.renderer();
+        let image = draw.render(1, 16 * scale).unwrap();
+        assert_eq!(draw.stats().calculations, u64::from(8 * scale * scale));
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let (i, j) = (x / scale, y / scale);
+            let visible = ((2..4).contains(&i) && (5..7).contains(&j))
+                || ((12..14).contains(&i) && (1..3).contains(&j));
+            let color = if visible {
+                expected[(x, y)].0
+            } else {
+                [255; 3]
+            };
+            assert_eq!(pixel.0, color);
+        }
+    }
+}
+
+#[test]
 fn shading_budget_is_exact_and_belongs_to_each_drawing() {
     let bytes = |content: &[u8]| {
         let mut objects = vec![
@@ -555,6 +587,22 @@ fn shading_budget_is_exact_and_belongs_to_each_drawing() {
         }
         assert_eq!(r.stats().calculations, page);
         assert!(limited(r.render_region(1, 1., [0, 0, 9, 8])));
+        // El presupuesto también se aplica dentro de la página, antes de
+        // evaluar la función. Cada píxel se muestrea en su posición original.
+        let content = b"5 2 4 2 re W n /S sh";
+        let cost = page / 16;
+        let clipped = open(content, cost, threads)
+            .renderer()
+            .render(1, 16)
+            .unwrap();
+        for y in 4..6 {
+            for x in 5..9 {
+                assert_eq!(clipped[(x, y)], expected[(x, y)]);
+            }
+        }
+        assert!(limited(
+            open(content, cost - 1, threads).renderer().render(1, 16)
+        ));
     }
 }
 
