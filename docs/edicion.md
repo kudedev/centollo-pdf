@@ -2,7 +2,7 @@
 
 [Inicio](../README.md) · [Guardar y reabrir](escritura.md) · [Ejemplo ejecutable](../examples/edit_objects.rs) · [Pruebas](../tests/editing.rs)
 
-La opción `write` de Centollo 1.1.0 permite seleccionar apariciones en el contenido de una página y modificar imágenes y anotaciones. Añade `fonts` para editar texto. La compilación predeterminada incluye ambas opciones.
+La opción `write` de Centollo permite seleccionar apariciones en el contenido de una página y modificar imágenes y anotaciones. Añade `fonts` para editar texto. La compilación predeterminada incluye ambas opciones.
 
 ## Seleccionar una imagen y moverla
 

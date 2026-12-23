@@ -108,6 +108,16 @@ impl Draw<'_> {
         } else {
             return Ok(0);
         };
+        let _stage = stage(Stage::Stroke);
+        let style = centollo_raster::Stroke {
+            matrix: m,
+            width: s.width,
+            cap: s.cap,
+            join: s.join,
+            miter: s.miter,
+            dash: &[],
+            phase: 0.,
+        };
         for group in &groups {
             for part in group.chunks(2048) {
                 if (self.cancelled)() {
@@ -117,7 +127,7 @@ impl Draw<'_> {
                 if self.stats.operations + cost > self.doc.0.options.operations {
                     return Err(Error::Limit("operaciones"));
                 }
-                if !self.canvas.stroke_dots(part, m, s.width, s.cap, s.stroke) {
+                if !self.canvas.stroke_dots(part, s.stroke, &style) {
                     return Err(Error::Pdf("punto de trazo"));
                 }
                 self.stats.operations += cost;

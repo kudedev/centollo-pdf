@@ -154,16 +154,61 @@ fn dense_strokes_over_an_opaque_image_keep_every_row_of_the_backdrop() {
 }
 
 #[test]
+fn separate_discs_keep_the_slope_of_every_edge() {
+    // Sin solapes, un error en una arista de varias subfilas queda visible.
+    for (sx, sy) in [(4., 4.), (-4., 3.1), (2.3, -3.7), (-1.1, -1.9)] {
+        for samples in [1, 3, 4] {
+            let mut s = stroke(2., 1, 1);
+            s.matrix = Matrix([sx, 0., 0., sy, 60.13, 41.21]);
+            let points: Vec<_> = (-2..=2)
+                .flat_map(|j| (-3..=3).map(move |i| [i, j]))
+                .map(|[i, j]| [f64::from(i) * 9.37 / sx, f64::from(j) * 9.11 / sy])
+                .collect();
+            let make = || Canvas::new(120, 80, samples, 8 << 20).unwrap();
+            let ink = [20., 37., 210.];
+            let mut plain = make();
+            for &p in &points {
+                let mut path = Path::default();
+                path.begin(p).unwrap();
+                path.line(p).unwrap();
+                plain.stroke(&path, ink, &s).unwrap();
+            }
+            let mut fast = make();
+            assert!(fast.stroke_dots(&points, ink, &s));
+            assert!(fast.finish() == plain.finish(), "{sx} {sy} {samples}");
+        }
+    }
+}
+
+#[test]
 fn batched_round_caps_match_the_polygon_at_sample_edges() {
-    for cap in 0..=2 {
-        for sx in [-0.098, 0.1] {
+    // Desde una subfila por disco hasta el diámetro máximo del lote.
+    for (cap, sx, sy) in [
+        (0, 0.1, -0.125),
+        (1, -0.098, -0.125),
+        (1, 0.1, -0.125),
+        (1, 0.1, -0.1251),
+        (1, -0.098, 0.13),
+        (1, 0.31, -0.37),
+        (1, 1.3, 0.71),
+        (1, -4., 4.),
+        (2, 0.1, -0.9),
+    ] {
+        // La serie larga ocupa varios bloques de centros en cada ordenada.
+        for (samples, columns) in [(1, 37), (3, 37), (4, 37), (4, 150)] {
             let mut s = stroke(2., cap, 1);
-            s.matrix = Matrix([sx, 0., 0., -0.125, 7.25, 8.75]);
-            let points: Vec<_> = (0..400)
-                .map(|i| [f64::from(i % 37) * 0.46, f64::from(i / 37) * 0.875])
+            s.matrix = Matrix([sx, 0., 0., sy, 7.25, 8.75]);
+            let step = 17.02 / f64::from(columns);
+            let points: Vec<_> = (0..11 * columns)
+                .map(|i| {
+                    [
+                        f64::from(i % columns) * step,
+                        f64::from(i / columns) * 0.875,
+                    ]
+                })
                 .collect();
             let make = || {
-                let mut c = Canvas::new(16, 12, 4, 8 << 20).unwrap();
+                let mut c = Canvas::new(16, 12, samples, 8 << 20).unwrap();
                 let mut clip = Path::default();
                 clip.rect(Matrix::default(), [1.2, 0.13, 13.2, 9.3])
                     .unwrap();
@@ -179,8 +224,125 @@ fn batched_round_caps_match_the_polygon_at_sample_edges() {
                 plain.stroke(&path, ink, &s).unwrap();
             }
             let mut fast = make();
-            assert!(fast.stroke_dots(&points, s.matrix, 2., cap, ink));
-            assert_eq!(fast.finish(), plain.finish());
+            assert!(fast.stroke_dots(&points, ink, &s));
+            assert!(
+                fast.finish() == plain.finish(),
+                "{cap} {sx} {sy} {samples} {columns}"
+            );
         }
     }
+    let c = Canvas::new(16, 12, 4, 8 << 20).unwrap();
+    assert!(!c.can_stroke_dots(Matrix([1., 0., 0., 4.1, 0., 0.]), 2., 1));
+}
+
+#[test]
+fn dots_beyond_the_surface_do_not_settle_the_background() {
+    // La superficie mayor conserva intervalos diferidos.
+    for (size, deferred) in [(40, false), (300, true)] {
+        let side = size as f64;
+        let mid = side / 2.;
+        let mut cover = Path::default();
+        cover.rect(Matrix::default(), [0., 0., side, side]).unwrap();
+        let mut round = Path::default();
+        disk(
+            &mut round,
+            Matrix::default(),
+            [mid - 1.7, mid + 1.6],
+            side * 0.38,
+        )
+        .unwrap();
+        // El inglete aleja el límite aunque un punto no tenga uniones. Con cada
+        // tipo hay casos a los dos lados.
+        for (join, miter) in [(0, 10.), (0, 1.), (1, 10.), (2, 3.)] {
+            let mut s = stroke(3., 1, join);
+            s.miter = miter;
+            for at in [
+                [-40., mid],
+                [-8., mid],
+                [-1.4, mid],
+                [mid, side + 4.],
+                [mid, side + 21.],
+                [mid, mid],
+            ] {
+                let run = |fast: bool| {
+                    let mut c = Canvas::new(size, size, 4, 8 << 20).unwrap();
+                    assert_eq!(c.runs.is_some(), deferred);
+                    c.fill_ink(&cover, [251.4, 230.2, 40.7], false).unwrap();
+                    if fast {
+                        assert!(c.stroke_dots(&[at, at], [9.; 3], &s));
+                    } else {
+                        for _ in 0..2 {
+                            c.stroke(&line(&[at, at]), [9.; 3], &s).unwrap();
+                        }
+                    }
+                    c.clip(&round, false).unwrap();
+                    c.fill_ink(&cover, [20.6, 31.3, 199.5], false).unwrap();
+                    c.finish()
+                };
+                assert!(run(true) == run(false), "{size} {join} {miter} {at:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn compacted_rotated_rectangles_keep_open_tail_and_reject_dashes() {
+    let m = Matrix([0.8, 0.6, -0.6, 0.8, 7., 1.]);
+    let mut path = Path::default();
+    for x in [0., 4.] {
+        path.begin(m.map([x, 1.])).unwrap();
+        for p in [[x + 2., 1.], [x + 3., 1.], [x + 3., 4.], [x, 4.]] {
+            path.line(m.map(p)).unwrap();
+        }
+        path.close().unwrap();
+    }
+    path.begin([2., 12.]).unwrap();
+    path.compact_rotated().unwrap();
+    assert_eq!(path.boxes.len(), 2);
+    assert_eq!(path.current().unwrap(), [2., 12.]);
+    path.line([13., 13.]).unwrap();
+    let mut s = stroke(0.24, 1, 1);
+    let pixels = draw(&path, &s);
+    assert!(pixels[..16 * 10].iter().any(|&p| p != [255; 3]));
+    assert!(pixels[16 * 12..].iter().any(|&p| p != [255; 3]));
+    s.dash = &[2., 2.];
+    let mut canvas = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+    assert!(matches!(canvas.stroke(&path, [0.; 3], &s), Err(Limit)));
+    path.clear();
+    assert!(path.box_axis.is_none());
+    path.rect(m, [1., 1., 2., 3.]).unwrap();
+    path.begin([0., 0.]).unwrap();
+    for p in [[4., 0.], [5., 3.], [1., 3.], [0., 0.]] {
+        path.line(p).unwrap();
+    }
+    path.begin([2., 12.]).unwrap();
+    let before = path.points.clone();
+    assert!(path.compact_rotated().is_err());
+    assert_eq!(path.points, before);
+}
+
+#[test]
+fn external_curve_restores_length_before_dashed_stroke() {
+    let canvas = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+    let mut exact = line(&[[-20., 4.]]);
+    let mut clipped = exact.clone();
+    let [a, b, z] = [[-18000., -80.], [-17000., 20.], [-8., 6.]];
+    exact.cubic(a, b, z).unwrap();
+    clipped.cubic_in(&canvas, a, b, z).unwrap();
+    assert_eq!(clipped.weight(), 2);
+    assert!(exact.weight() > 100);
+    for path in [&mut exact, &mut clipped] {
+        path.line([18., 6.]).unwrap();
+        path.begin([1., 10.]).unwrap();
+        path.line([10., 14.]).unwrap();
+    }
+    assert_eq!(clipped.expanded().unwrap().points, exact.points);
+    let mut s = stroke(1., 0, 0);
+    s.dash = &[500., 200.];
+    assert_eq!(draw(&clipped, &s), draw(&exact, &s));
+    clipped.clear();
+    assert!(clipped.deferred.is_empty());
+    clipped.begin([2., 5.]).unwrap();
+    clipped.cubic_in(&canvas, a, b, z).unwrap();
+    assert!(clipped.deferred.is_empty());
 }

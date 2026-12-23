@@ -122,8 +122,8 @@ impl Draw<'_> {
                     Segment::Line(p) => self.path.line(p)?,
                     Segment::Rect(r) => self.path.rect(m, r)?,
                     Segment::Close => self.path.close()?,
-                    Segment::Cubic(a, b, c) => self.path.cubic(a, b, c)?,
-                    Segment::FromCurrent(b, c) => self.path.cubic(self.path.current()?, b, c)?,
+                    Segment::Cubic(a, b, c) => self.cubic(a, b, c)?,
+                    Segment::FromCurrent(b, c) => self.cubic(self.path.current()?, b, c)?,
                 }
             }
         }
@@ -165,5 +165,5 @@ pub(super) fn partition<T: Send + 'static>(
         parts.push(base + start..base + until);
         start = until;
     }
-    Some((pool.parse(data, parts, parse)?, start))
+    Some((pool.parse(data, parts, move |_, part| parse(part))?, start))
 }

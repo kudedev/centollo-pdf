@@ -25,7 +25,7 @@ Para regenerar los recursos en un equipo con los dos paquetes de datos se puede 
 
 El [inventario de licencias](licencias-independiente.csv) enumera los paquetes y sus licencias declaradas, incluidos los opcionales y de pruebas. Para regenerarlo desde ese paquete se usa `python3 -B checks/licenses.py`. Las entradas del propio árbol se identifican por nombre y versión. Para los paquetes de registro se incluye la suma de Cargo.lock.
 
-Los paquetes locales `centollo-syntax` y `centollo-raster` se distribuyen con la licencia [Apache 2.0](../LICENSE) del repositorio. En el perfil mínimo ambos usan solo la biblioteca estándar. Con `passwords`, el lector de sintaxis utiliza [pdf-crypt](https://docs.rs/pdf-crypt/0.1.0-alpha.2/pdf_crypt/) para autenticar la contraseña y leer los datos protegidos. Esta dependencia está en fase alfa. Los datos Unicode cuentan con su [aviso de licencia](LICENSE-UNICODE).
+Los paquetes locales `centollo-syntax`, `centollo-raster` y `centollo-gpu` se distribuyen con la licencia [Apache 2.0](../LICENSE) del repositorio. En el perfil mínimo los dos primeros usan solo la biblioteca estándar. El tercero solo entra con `offload` o `gpu`. Con `passwords`, el lector de sintaxis utiliza [pdf-crypt](https://docs.rs/pdf-crypt/0.1.0-alpha.2/pdf_crypt/) para autenticar la contraseña y leer los datos protegidos. Esta dependencia está en fase alfa. Los datos Unicode cuentan con su [aviso de licencia](LICENSE-UNICODE).
 
 | Componente opcional | Uso | Licencia declarada en el manifiesto fijado |
 | --- | --- | --- |
@@ -42,6 +42,8 @@ Los paquetes locales `centollo-syntax` y `centollo-raster` se distribuyen con la
 | [roxmltree 0.21.3](LICENSE-ROXMLTREE) | Lectura estructural de paquetes XMP durante la escritura | MIT o Apache-2.0 |
 | zlib-rs 0.6.10 | Compresión de flujos PDF en la copia optimizada | Zlib |
 | libz-rs-sys 0.6.10 | Interfaz de zlib-rs para scan-inflate | Zlib |
+| wgpu 30.0.2, con naga 30.0.2 | Acceso a Vulkan, Metal o DirectX 12 con `gpu` | MIT o Apache-2.0 |
+| bytemuck 1.25 | Copia de enteros a los búferes de la GPU con `gpu` | Zlib, Apache-2.0 o MIT |
 
 Los tres códecs de la familia Hayro se usan por separado. El árbol de cada perfil se comprueba desde un [consumidor externo](../checks/consumer.py). Los documentos que genera [la comparación de texto](../checks/compare.py) usan fuentes locales de la máquina de pruebas. Poppler y Ghostscript se ejecutan como procesos de referencia independientes.
 

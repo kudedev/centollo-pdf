@@ -1,6 +1,7 @@
 //! Baja el prefijo entero de una función a registros. Solo se admite si el
 //! dominio demuestra que todos los resultados caben en un entero positivo.
 //! Cada registro se evalúa para un bloque de muestras independientes.
+use super::tail::{Operand, Tail};
 use super::{Error, Op::*, Program, Result, STACK};
 
 pub(in crate::native) const LANES: usize = 256;
@@ -38,6 +39,11 @@ impl Source {
 enum Instr {
     Add(usize, usize),
     Mul(usize, usize),
+    And(usize, usize),
+    Or(usize, usize),
+    Xor(usize, usize),
+    OrConst(usize, u32),
+    XorConst(usize, u32),
     Offset(usize, u32),
     Scale(usize, u32),
     Rem(usize, u32, u32),
@@ -47,15 +53,17 @@ enum Instr {
 pub(in crate::native) struct Batch {
     code: Vec<(usize, Instr)>,
     narrow: bool,
-    #[cfg(feature = "simd")]
+    #[cfg(any(feature = "simd", feature = "offload"))]
     polynomials: Option<PolynomialPairs>,
     result: Vec<Source>,
     end: usize,
+    /// Lo que queda tras el prefijo, si no tiene saltos.
+    tail: Option<Tail>,
 }
 // Programa de dos registros que alterna polinomios con el mismo módulo.
 // No se aplica a prefijos parciales ni a temporales observables. Se guarda
 // el par de constantes de cada paso y se evitan las cargas de instrucciones.
-#[cfg(feature = "simd")]
+#[cfg(any(feature = "simd", feature = "offload"))]
 #[derive(Clone, Copy)]
 struct Term {
     // Si no hay escala, el segundo factor es el propio registro.
@@ -63,13 +71,13 @@ struct Term {
     offset: f32,
 }
 
-#[cfg(feature = "simd")]
+#[cfg(any(feature = "simd", feature = "offload"))]
 struct PolynomialPairs {
     regs: [usize; 2],
     pairs: Vec<[Term; 2]>,
     divisor: f32,
 }
-#[cfg(feature = "simd")]
+#[cfg(any(feature = "simd", feature = "offload"))]
 impl PolynomialPairs {
     fn compile(mut code: &[(usize, Instr)], domain: &[[f64; 2]]) -> Option<Self> {
         use Instr::*;
@@ -135,6 +143,9 @@ impl PolynomialPairs {
             divisor: m as f32,
         })
     }
+}
+#[cfg(feature = "simd")]
+impl PolynomialPairs {
     #[inline(always)]
     fn eval<S: fearless_simd::Simd>(
         &self,
@@ -188,6 +199,47 @@ impl PolynomialPairs {
         Ok(())
     }
 }
+/// El prefijo entero calculado fuera del motor.
+#[cfg(feature = "offload")]
+impl Batch {
+    /// Rondas del prefijo, si se puede calcular fuera.
+    pub(in crate::native) fn length(&self) -> Option<usize> {
+        self.polynomials.as_ref().map(|p| 2 * p.pairs.len())
+    }
+    /// Constantes del prefijo, si alterna dos registros con un módulo común.
+    pub(in crate::native) fn rounds(&self) -> Option<centollo_gpu::Rounds> {
+        let polynomials = self.polynomials.as_ref()?;
+        // Las constantes son enteros menores que 2²⁴, exactos en f32.
+        let term = |t: &Term| centollo_gpu::Term {
+            scale: t.scale.map(|k| k as u32),
+            offset: t.offset as u32,
+        };
+        let terms = polynomials.pairs.iter().flatten().map(term);
+        centollo_gpu::Rounds::new(polynomials.divisor as u32, terms).ok()
+    }
+    /// Registros de una muestra, con el que cambia primero en la parte baja.
+    pub(in crate::native) fn pack(&self, point: [f64; 2]) -> u32 {
+        let [a, b] = self.order();
+        centollo_gpu::pack(point[a] as u32, point[b] as u32)
+    }
+    fn order(&self) -> [usize; 2] {
+        self.polynomials.as_ref().map_or([0, 1], |p| p.regs)
+    }
+    /// Termina las muestras cuyo prefijo ya está calculado.
+    pub(in crate::native) fn finish(
+        &self,
+        p: &Program,
+        states: &[u32],
+        dest: &mut [[f64; 4]],
+        outputs: usize,
+    ) -> Result<()> {
+        let [a, _] = self.order();
+        // El prefijo solo deja vivos esos dos registros.
+        self.complete(p, dest, outputs, |r, i| {
+            centollo_gpu::unpack(states[i])[usize::from(r != a)]
+        })
+    }
+}
 // Contraer productos y sumas de funciones de sombreado. Un temporal
 // puede omitirse únicamente si no lo vuelve a leer ninguna instrucción.
 fn contract(code: &mut Vec<(usize, Instr)>, result: &[Source]) {
@@ -224,8 +276,13 @@ fn contract(code: &mut Vec<(usize, Instr)>, result: &[Source]) {
         }
         live = before
             | match op {
-                Add(x, y) | Mul(x, y) => bit(x) | bit(y),
-                Scale(x, _) | Offset(x, _) | Rem(x, ..) | Mask(x, _) => bit(x),
+                Add(x, y) | Mul(x, y) | And(x, y) | Or(x, y) | Xor(x, y) => bit(x) | bit(y),
+                Scale(x, _)
+                | Offset(x, _)
+                | Rem(x, ..)
+                | Mask(x, _)
+                | OrConst(x, _)
+                | XorConst(x, _) => bit(x),
                 Polynomial(..) => unreachable!(),
             };
         out.push((dst, op));
@@ -290,7 +347,7 @@ impl Batch {
                         stack.push(stack[k.checked_sub(1)?])
                     }
                 }
-                Add | Mul | Mod => {
+                Add | Mul | Mod | And | Or | Xor => {
                     let b = stack.pop()?;
                     let a = stack.pop()?;
                     let (max_a, max_b) = (a.bound()?, b.bound()?);
@@ -302,7 +359,31 @@ impl Batch {
                     if dest >= REGISTERS {
                         return None;
                     }
+                    // El camino SIMD de coma flotante interpreta Mask como resto.
+                    // Las máscaras arbitrarias requieren registros enteros.
+                    if matches!(op, And | Or | Xor) {
+                        narrow = false;
+                    }
+                    let union = || {
+                        u32::MAX
+                            .checked_shr((max_a | max_b).leading_zeros())
+                            .unwrap_or(0)
+                    };
                     let (ins, bound) = match (op, a, b) {
+                        (And, Register(x, _), Register(y, _)) => {
+                            (Instr::And(x, y), max_a.min(max_b))
+                        }
+                        (Or, Register(x, _), Register(y, _)) => (Instr::Or(x, y), union()),
+                        (Xor, Register(x, _), Register(y, _)) => (Instr::Xor(x, y), union()),
+                        (And, Register(x, _), Literal(k)) | (And, Literal(k), Register(x, _)) => {
+                            (Instr::Mask(x, k), max_a.min(max_b))
+                        }
+                        (Or, Register(x, _), Literal(k)) | (Or, Literal(k), Register(x, _)) => {
+                            (Instr::OrConst(x, k), union())
+                        }
+                        (Xor, Register(x, _), Literal(k)) | (Xor, Literal(k), Register(x, _)) => {
+                            (Instr::XorConst(x, k), union())
+                        }
                         (Add, Register(x, _), Register(y, _)) => {
                             (Instr::Add(x, y), max_a.checked_add(max_b)?)
                         }
@@ -344,9 +425,19 @@ impl Batch {
         {
             return None;
         }
-        contract(&mut code, &stack);
+        // Sin SIMD, Rem usa el recíproco precalculado y evita dividir por muestra.
+        if narrow {
+            contract(&mut code, &stack);
+        }
+        let operand = |(i, source): (usize, &Source)| match *source {
+            Literal(v) => Operand::Constant(f64::from(v)),
+            Register(..) | Raw(..) => Operand::Stored(i),
+        };
+        let operands = stack.iter().enumerate().map(operand).collect();
+        let tail = Tail::compile(program, end, operands);
         Some(Self {
-            #[cfg(feature = "simd")]
+            tail,
+            #[cfg(any(feature = "simd", feature = "offload"))]
             polynomials: if narrow && stack.iter().filter_map(|v| v.register()).all(|i| i < 2) {
                 PolynomialPairs::compile(&code, domain)
             } else {
@@ -357,6 +448,26 @@ impl Batch {
             result: stack,
             end,
         })
+    }
+    /// Primera operación que no pertenece al prefijo.
+    pub(in crate::native) fn end(&self) -> usize {
+        self.end
+    }
+    /// Libera lo que no hace falta para evaluar.
+    pub(in crate::native) fn reduce(&mut self) {
+        // Con SIMD solo se leen las constantes empaquetadas.
+        #[cfg(feature = "simd")]
+        if self.polynomials.is_some() {
+            self.code = vec![]
+        }
+    }
+    pub(in crate::native) fn bytes(&self) -> usize {
+        let code = self.code.capacity() * size_of::<(usize, Instr)>();
+        #[cfg(any(feature = "simd", feature = "offload"))]
+        let pairs = self.polynomials.as_ref().map_or(0, |p| p.pairs.capacity());
+        #[cfg(any(feature = "simd", feature = "offload"))]
+        let code = code + pairs * size_of::<[Term; 2]>();
+        code + self.tail.as_ref().map_or(0, Tail::bytes)
     }
     pub(in crate::native) fn run(
         &self,
@@ -379,12 +490,35 @@ impl Batch {
         } else {
             self.execute(&mut regs, stop)?
         }
+        self.complete(p, dest, outputs, |r, i| regs[r][i])
+    }
+    /// Reconstruye la pila de cada muestra a partir de sus registros y ejecuta
+    /// el resto del programa.
+    fn complete(
+        &self,
+        p: &Program,
+        dest: &mut [[f64; 4]],
+        outputs: usize,
+        register: impl Fn(usize, usize) -> u32,
+    ) -> Result<()> {
+        if let Some(tail) = &self.tail {
+            let n = dest.len();
+            return tail.run(dest, outputs, |columns| {
+                for (column, source) in columns.iter_mut().zip(&self.result) {
+                    if let Register(r, _) | Raw(r, _) = *source {
+                        for (i, v) in column[..n].iter_mut().enumerate() {
+                            *v = f64::from(register(r, i))
+                        }
+                    }
+                }
+            });
+        }
         let mut stack = [0.; STACK];
         for (i, pixel) in dest.iter_mut().enumerate() {
             for (target, source) in stack.iter_mut().zip(&self.result) {
                 *target = match *source {
                     Literal(v) => v,
-                    Register(r, _) | Raw(r, _) => regs[r][i],
+                    Register(r, _) | Raw(r, _) => register(r, i),
                 } as f64
             }
             p.resume(self.end, &stack[..self.result.len()], &mut pixel[..outputs])?
@@ -452,6 +586,7 @@ impl Batch {
                         a.simd_ge(d).select(a - d, a)
                     })
                 }
+                And(..) | Or(..) | Xor(..) | OrConst(..) | XorConst(..) => unreachable!(),
                 Rem(x, k, _) | Mask(x, k) => {
                     let d = if matches!(op, Mask(..)) { k + 1 } else { k } as f32;
                     apply!(i, {
@@ -486,6 +621,11 @@ impl Batch {
             match *op {
                 Add(x, y) => apply!(i, regs[x][i] + regs[y][i]),
                 Mul(x, y) => apply!(i, regs[x][i] * regs[y][i]),
+                And(x, y) => apply!(i, regs[x][i] & regs[y][i]),
+                Or(x, y) => apply!(i, regs[x][i] | regs[y][i]),
+                Xor(x, y) => apply!(i, regs[x][i] ^ regs[y][i]),
+                OrConst(x, k) => apply!(i, regs[x][i] | k),
+                XorConst(x, k) => apply!(i, regs[x][i] ^ k),
                 Offset(x, k) => apply!(i, regs[x][i] + k),
                 Scale(x, k) => apply!(i, regs[x][i] * k),
                 Mask(x, k) => apply!(i, regs[x][i] & k),
@@ -507,6 +647,35 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bitwise_registers_and_constants_match_scalar() {
+        // Máscara no contigua, operandos en ambos órdenes y cola fraccionaria.
+        let body = "2 copy xor 170 and 3 -1 roll or exch 255 xor 1 index and 17 or exch 33 xor ";
+        let src = format!(
+            "{{ cvi exch cvi exch {} 255 div exch 255 div }}",
+            body.repeat(48)
+        );
+        let p = Program::parse(src.as_bytes()).unwrap();
+        let b = Batch::compile(&p, &[[0., 255.]; 2]).unwrap();
+        assert!(!b.narrow);
+        assert!(b.end() > 600);
+        assert!(Batch::compile(&p, &[[-1., 255.]; 2]).is_none());
+        let points: Vec<_> = (0..LANES - 3)
+            .map(|i| [i as f64 + 0.9, (255 - i) as f64])
+            .collect();
+        let mut pixels = [[0.; 4]; LANES - 3];
+        assert!(matches!(
+            b.run(&p, &points, &mut pixels, 2, &|| true),
+            Err(Error::Cancelled)
+        ));
+        b.run(&p, &points, &mut pixels, 2, &|| false).unwrap();
+        for (pt, pixel) in points.iter().zip(pixels) {
+            let mut expected = [0.; 2];
+            p.run(pt, &mut expected).unwrap();
+            assert_eq!(pixel[..2], expected);
+        }
+    }
+
     #[test]
     fn fused_samples_match_scalar_and_leave_live_temporaries_intact() {
         for modulus in [3, 11, 101, 257, 997, 3079, 4094] {

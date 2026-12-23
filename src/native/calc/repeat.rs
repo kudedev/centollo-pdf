@@ -198,9 +198,66 @@ fn compile(code: &[Op], n: usize) -> Option<(Step, usize)> {
     }
     None
 }
-// Iteración de un mapa cuadrático en funciones de tipo 4.
-// Reconocer la dependencia de los
-// registros, sin fijar coeficientes, umbral, posiciones ni iteraciones.
+// El valor absoluto puede afectar a un operando o al producto ya escalado.
+// Su posición importa tanto para factores negativos como para el signo de cero.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Product {
+    Plain,
+    AbsX,
+    AbsY,
+    Absolute,
+}
+impl Product {
+    fn compile(
+        term: Eval,
+        absolute: bool,
+        x: usize,
+        y: usize,
+        get: &mut impl FnMut(usize) -> Option<Eval>,
+    ) -> Option<(Self, f64)> {
+        let factor = match term.op {
+            Add if term.a == term.b => 2.,
+            Mul => {
+                let Number(factor) = get(term.a)?.op else {
+                    return None;
+                };
+                factor
+            }
+            _ => return None,
+        };
+        let Eval { op: Mul, a, b } = get(term.b)? else {
+            return None;
+        };
+        let product = if (a, b) == (x, y) || (a, b) == (y, x) {
+            if absolute {
+                Self::Absolute
+            } else {
+                Self::Plain
+            }
+        } else {
+            // Los operandos conmutativos están ordenados por registro.
+            // El temporal de abs siempre va después de la entrada.
+            let Eval {
+                op: Abs, a: input, ..
+            } = get(b)?
+            else {
+                return None;
+            };
+            if absolute {
+                return None;
+            }
+            match (a, input) {
+                pair if pair == (x, y) => Self::AbsY,
+                pair if pair == (y, x) => Self::AbsX,
+                _ => return None,
+            }
+        };
+        Some((product, factor))
+    }
+}
+
+// Iteración de un mapa cuadrático en funciones de tipo 4. Reconocer las
+// dependencias sin fijar coeficientes, umbral, posiciones ni iteraciones.
 // Solo fusionar si se justifican TODAS las operaciones del paso.
 #[derive(PartialEq, Debug)]
 struct Quadratic {
@@ -208,12 +265,32 @@ struct Quadratic {
     y: usize,
     tx: usize,
     ty: usize,
+    abs_difference: bool,
+    product: Product,
     factor: f64,
     bound: f64,
     inclusive: bool,
     counter: Option<(usize, f64)>,
 }
 impl Quadratic {
+    // Los dos caminos (paso suelto y bucle) mantienen el orden de los
+    // productos y aplican las traslaciones después del valor absoluto.
+    #[inline]
+    fn terms(&self, x: f64, y: f64, difference: f64) -> (f64, f64) {
+        let real = if self.abs_difference {
+            difference.abs()
+        } else {
+            difference
+        };
+        let imag = match self.product {
+            Product::Plain => self.factor * (x * y),
+            Product::AbsX => self.factor * (x.abs() * y),
+            Product::AbsY => self.factor * (x * y.abs()),
+            Product::Absolute => (self.factor * (x * y)).abs(),
+        };
+        (real, imag)
+    }
+
     // Las traslaciones deben permanecer constantes durante todo el bloque.
     // Un contador independiente puede actualizarse al final solo si todos
     // sus valores intermedios son enteros representables exactamente.
@@ -251,9 +328,9 @@ impl Quadratic {
                 let (xx, yy) = (x * x, y * y);
                 let norm = xx + yy;
                 if norm <= limit {
-                    let next = tx + (xx - yy);
-                    y = ty + self.factor * (x * y);
-                    x = next;
+                    let (a, b) = self.terms(x, y, xx - yy);
+                    x = tx + a;
+                    y = ty + b;
                 } else if norm.is_finite() {
                     break 'blocks;
                 } else {
@@ -353,7 +430,22 @@ impl Quadratic {
             if op != Add || a >= n {
                 return None;
             }
-            let expression = match get(b)? {
+            let expression = get(b)?;
+            if let Number(delta) = expression.op
+                && dst == a
+                && counter.is_none()
+            {
+                counter = Some((dst, delta));
+                continue;
+            }
+            if dst != u && dst != v {
+                return None;
+            }
+            let (absolute, expression) = match expression {
+                Eval { op: Abs, a, .. } => (true, get(a)?),
+                other => (false, other),
+            };
+            let expression = match expression {
                 Eval {
                     op: Neg, a: inner, ..
                 } => {
@@ -374,45 +466,24 @@ impl Quadratic {
                     op: Sub,
                     a: l,
                     b: r,
-                } if (l, r) == (aa, bb) && dst == u || (l, r) == (bb, aa) && dst == v => {
-                    real = Some((dst, a));
-                }
-                Eval {
-                    op: product @ (Mul | Add),
-                    a: k,
-                    b: m,
-                } if dst == v || dst == u => {
-                    let factor = match product {
-                        Add if k == m => 2.,
-                        Mul => {
-                            let Number(factor) = get(k)?.op else {
-                                return None;
-                            };
-                            factor
-                        }
-                        _ => return None,
-                    };
-                    let Eval {
-                        op: Mul,
-                        a: i,
-                        b: j,
-                    } = get(m)?
-                    else {
-                        return None;
-                    };
-                    if !((i, j) == (u, v) || (i, j) == (v, u)) {
+                } => {
+                    // |a - b| y |b - a| coinciden incluso para ceros con signo.
+                    let squares = if dst == u { (aa, bb) } else { (bb, aa) };
+                    if (l, r) != squares && !(absolute && (r, l) == squares) {
                         return None;
                     }
-                    imag = Some((dst, a, factor));
+                    real = Some((dst, a, absolute));
                 }
-                Eval {
-                    op: Number(delta), ..
-                } if dst == a && counter.is_none() => counter = Some((dst, delta)),
-                _ => return None,
+                _ => {
+                    let x = if dst == u { v } else { u };
+                    let (product, factor) =
+                        Product::compile(expression, absolute, x, dst, &mut get)?;
+                    imag = Some((dst, a, factor, product));
+                }
             }
         }
-        let (x, tx) = real?;
-        let (y, ty, factor) = imag?;
+        let (x, tx, abs_difference) = real?;
+        let (y, ty, factor, product) = imag?;
         if !used[..step.code.len()].iter().all(|&b| b) {
             return None;
         }
@@ -421,6 +492,8 @@ impl Quadratic {
             y,
             tx,
             ty,
+            abs_difference,
+            product,
             factor,
             bound,
             inclusive: op == Le,
@@ -438,8 +511,9 @@ impl Quadratic {
         if norm > self.bound || (!self.inclusive && norm == self.bound) {
             return Ok(false);
         }
-        let a = r[self.tx] + (xx - yy);
-        let b = r[self.ty] + self.factor * (x * y);
+        let (real, imag) = self.terms(x, y, xx - yy);
+        let a = r[self.tx] + real;
+        let b = r[self.ty] + imag;
         if !a.is_finite() || !b.is_finite() {
             return Err(Error::Pdf("número de función"));
         }
@@ -518,6 +592,7 @@ impl Step {
         Ok(true)
     }
     // Un contador entero no puede influir en la condición ni en otra salida.
+    // Avanza sumando o restando una constante, `-1 sub` equivale a `1 add`.
     fn increment(&self, k: usize, n: usize) -> Option<f64> {
         if self.guard == k {
             return None;
@@ -529,7 +604,7 @@ impl Step {
                 continue;
             }
             if a == k || (b == k && !matches!(op, Sin | Cos | Abs | Neg)) {
-                if op != Add || a != k || n + i != dest {
+                if !matches!(op, Add | Sub) || a != k || n + i != dest {
                     return None;
                 }
                 let Number(v) = self.code.get(b.checked_sub(n)?)?.op else {
@@ -730,6 +805,7 @@ impl Repeated {
         let mut changed = 0u16;
         for step in &steps {
             if let Some(q) = &step.quadratic
+                && !q.abs_difference
                 && step.code.iter().any(|e| e.op == Neg)
             {
                 signed |= 1 << q.tx;
@@ -800,6 +876,25 @@ impl Repeated {
             end,
         })
     }
+    /// Primera operación que no está en los bloques. Las anteriores solo se leen
+    /// con alguna entrada -0.
+    pub(in crate::native) fn end(&self) -> usize {
+        self.end
+    }
+    pub(in crate::native) fn bytes(&self) -> usize {
+        let steps = |b: &Block| {
+            let own = |s: &Step| {
+                size_of::<Step>()
+                    + s.code.capacity() * size_of::<Eval>()
+                    + s.results.capacity() * size_of::<usize>()
+            };
+            b.steps.iter().map(own).sum::<usize>()
+                + size_of::<Block>()
+                + b.constants.capacity() * size_of::<f64>()
+        };
+        self.blocks.iter().map(steps).sum::<usize>()
+            + self.palette.as_ref().map_or(0, |_| size_of::<Palette>())
+    }
     pub(in crate::native) fn run(&self, p: &Program, args: &[f64], out: &mut [f64]) -> Result<()> {
         let mut r = [0.; MAX];
         let n = args.len() + self.initial.len();
@@ -838,6 +933,111 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Pila de entrada y salida: tx ty contador x y.
+    fn iteration(product: &str, difference: &str, advance: &str) -> String {
+        format!(
+            "2 copy dup mul exch dup mul add 4 lt {{ 2 copy {product} 3 1 roll dup mul exch dup mul {difference} 4 index add exch 3 index add 3 2 roll {advance} 3 1 roll }} if "
+        )
+    }
+
+    fn compare(p: &Program, repeated: &Repeated, args: &[f64]) -> [f64; 5] {
+        let mut expected = [0.; 5];
+        let mut actual = [0.; 5];
+        p.run(args, &mut expected).unwrap();
+        repeated.run(p, args, &mut actual).unwrap();
+        assert_eq!(
+            expected.map(f64::to_bits),
+            actual.map(f64::to_bits),
+            "{args:?}"
+        );
+        actual
+    }
+
+    #[test]
+    fn absolute_terms_preserve_operand_order_and_cycles() {
+        for (product, kind) in [
+            ("mul -1.93 mul", Product::Plain),
+            ("mul -1.93 mul abs", Product::Absolute),
+            ("abs mul -1.93 mul", Product::AbsY),
+            ("exch abs mul -1.93 mul", Product::AbsX),
+        ] {
+            for absolute in [false, true] {
+                let mut body = String::from("{ ");
+                for i in 0..257 {
+                    let difference = match (absolute, i % 3) {
+                        (true, 0) => "sub neg abs",
+                        (true, 1) => "exch sub abs",
+                        (true, _) => "sub abs",
+                        (false, 0) => "sub neg",
+                        (false, _) => "exch sub",
+                    };
+                    let advance = if i % 2 == 0 { "-1 sub" } else { "1 add" };
+                    body.push_str(&iteration(product, difference, advance));
+                }
+                body.push('}');
+                let p = Program::parse(body.as_bytes()).unwrap();
+                let repeated = Repeated::compile(&p, 5).unwrap();
+                assert_eq!(repeated.blocks.len(), 1);
+                let block = &repeated.blocks[0];
+                assert_eq!(block.times, 257);
+                let q = block.steps[0].quadratic.as_ref().unwrap();
+                assert_eq!(q.abs_difference, absolute);
+                assert_eq!(q.product, kind);
+                assert_eq!(repeated.signed != 0, !absolute);
+                for (tx, ty) in [(-0., -0.), (0., 0.), (-0.13, 0.3), (0.25, -0.75)] {
+                    for (x, y) in [(-0., 0.), (0., -0.), (-0.2, -0.4), (-1., 0.5), (2., 0.)] {
+                        compare(&p, &repeated, &[tx, ty, 0., x, y]);
+                        // El contador fraccionario fuerza la evaluación paso a paso.
+                        compare(&p, &repeated, &[tx, ty, 0.25, x, y]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cycles_stop_at_a_change_of_formula_or_condition() {
+        let mut body = String::from("{ 0 0 0 ");
+        for (product, difference) in [
+            ("mul 2 mul", "exch sub"),
+            ("mul 2 mul", "exch sub abs"),
+            ("mul 2 mul abs", "exch sub abs"),
+            ("abs mul 2 mul", "exch sub abs"),
+        ] {
+            body.push_str(&iteration(product, difference, "1 add").repeat(43));
+        }
+        let last = iteration("abs mul 2 mul", "exch sub abs", "1 add");
+        body.push_str(&format!("{last}dup 0 eq {{ pop 100 }} if ").repeat(193));
+        body.push('}');
+        let p = Program::parse(body.as_bytes()).unwrap();
+        let repeated = Repeated::compile(&p, 2).unwrap();
+        // El punto fijo del primer tramo deja de serlo al entrar la condición.
+        let result = compare(&p, &repeated, &[0., 0.]);
+        assert_eq!(result[2], 4. * 43. + 1.);
+        assert_eq!(result[4], 100.);
+        for args in [[0.1, -0.11], [-0.2, 0.33], [-1.25, -0.5]] {
+            compare(&p, &repeated, &args);
+        }
+    }
+
+    #[test]
+    fn absolute_values_on_other_expressions_do_not_match() {
+        for (product, difference) in [
+            ("mul abs -2 mul", "exch sub"),
+            ("mul 2 mul", "exch sub abs neg"),
+            ("mul 2 mul", "pop dup sub abs"),
+            ("pop dup abs mul 2 mul", "exch sub"),
+            ("mul 2 mul abs", "exch sub abs dup sin pop"),
+        ] {
+            let step = iteration(product, difference, "1 add");
+            let p = Program::parse(format!("{{ {} }}", step.repeat(32)).as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 5).unwrap();
+            assert!(repeated.blocks[0].steps[0].quadratic.is_none(), "{step}");
+            compare(&p, &repeated, &[0.2, -0.2, 0., -0.1, 0.4]);
+        }
+    }
+
     #[test]
     fn quadratic_matches_registers_and_rejects_extra_operations() {
         let mut step = Step {
@@ -901,6 +1101,8 @@ mod tests {
             y: 1,
             tx: 2,
             ty: 3,
+            abs_difference: false,
+            product: Product::Plain,
             factor: 2.,
             bound: 4.,
             inclusive: false,
@@ -1023,6 +1225,99 @@ mod tests {
             p.run(&[x], &mut a).unwrap();
             b.run(&p, &[x], &mut r).unwrap();
             assert_eq!(a, r)
+        }
+    }
+
+    // Si una escritura del contador no se reconoce, el resultado sigue siendo
+    // correcto pero se recorren todas las iteraciones de cada píxel.
+    #[test]
+    fn every_counter_spelling_keeps_cycle_detection() {
+        for (advance, delta) in [
+            ("1 add", 1.),
+            ("1 exch add", 1.),
+            ("-1 sub", 1.),
+            ("1 neg sub", 1.),
+            ("1 sub", -1.),
+            ("1 neg add", -1.),
+        ] {
+            let step = format!(
+                "2 copy dup mul exch dup mul add 4 lt {{ 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 2 roll {advance} 3 1 roll }} if "
+            );
+            let p = Program::parse(format!("{{ 0 0 0 {} }}", step.repeat(301)).as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 2).unwrap();
+            assert_eq!(repeated.blocks.len(), 1);
+            let block = &repeated.blocks[0];
+            let map = block.steps[0].quadratic.as_ref().unwrap();
+            assert_eq!(map.counter, Some((2, delta)), "{advance}");
+            // Punto fijo, ciclo de dos pasos, convergencia y escape.
+            for args in [[0., 0.], [-1., 0.], [-0.1, 0.2], [0.5, 0.5]] {
+                let mut row = [0.; MAX];
+                row[..2].copy_from_slice(&args);
+                assert!(map.invariant(&row, block), "{advance}");
+                let mut expected = [0.; 5];
+                let mut actual = [0.; 5];
+                p.run(&args, &mut expected).unwrap();
+                repeated.run(&p, &args, &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
+
+            // Programa general, con un registro que alterna de signo.
+            let step = format!("1 index 23 lt {{ {advance} exch neg exch }} if ");
+            let p = Program::parse(format!("{{ 0 {} }}", step.repeat(601)).as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 1).unwrap();
+            assert!(repeated.blocks[0].counters[1], "{advance}");
+            for x in [0., 3., -7.5, -40., 40.] {
+                let mut expected = [0.; 2];
+                let mut actual = [0.; 2];
+                p.run(&[x], &mut expected).unwrap();
+                repeated.run(&p, &[x], &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
+        }
+    }
+
+    // Con el otro registro fijo, extrapolar 1 - k o 2k como si fueran un
+    // contador daría un resultado distinto del que se obtiene paso a paso.
+    #[test]
+    fn other_updates_are_not_counters() {
+        for advance in ["1 exch sub", "dup sub", "-0.5 sub", "2000000 sub", "2 mul"] {
+            let step = format!("1 index 23 lt {{ {advance} exch abs exch }} if ");
+            let p = Program::parse(format!("{{ 1 {} }}", step.repeat(601)).as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 1).unwrap();
+            assert!(!repeated.blocks[0].counters[1], "{advance}");
+            for x in [0., 3., 40.] {
+                let mut expected = [0.; 2];
+                let mut actual = [0.; 2];
+                p.run(&[x], &mut expected).unwrap();
+                repeated.run(&p, &[x], &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
+        }
+    }
+
+    // Saltar el ciclo de los demás registros pasaría de largo la iteración en
+    // la que la condición detiene el programa.
+    #[test]
+    fn registers_read_by_the_condition_are_not_counters() {
+        for (start, condition, advance) in [
+            (100, "dup", "1 sub"),
+            (100, "dup 0 gt", "1 sub"),
+            (100, "dup 5 sub 0 gt", "1 sub"),
+            (0, "dup 100 lt", "1 add"),
+            (0, "dup 100 sub 0 lt", "-1 sub"),
+        ] {
+            let step = format!("{condition} {{ {advance} exch neg exch }} if ");
+            let source = format!("{{ {start} {} }}", step.repeat(601));
+            let p = Program::parse(source.as_bytes()).unwrap();
+            let repeated = Repeated::compile(&p, 1).unwrap();
+            assert!(!repeated.blocks[0].counters[1], "{condition}");
+            for x in [0., 3., -7.5] {
+                let mut expected = [0.; 2];
+                let mut actual = [0.; 2];
+                p.run(&[x], &mut expected).unwrap();
+                repeated.run(&p, &[x], &mut actual).unwrap();
+                assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+            }
         }
     }
 

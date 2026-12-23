@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin",
            "aarch64-linux-android", "aarch64-apple-ios")
 PROFILES = ("minimal", "flate", "jpeg", "fonts", "font-styles", "cjk", "arabic", "write", "passwords", "mapped", "ccitt", "jbig2", "jpeg2000", "icc",
-            "habitual", "codecs", "codecs,arena", "default")
+            "habitual", "codecs", "codecs,arena", "default", "offload", "gpu", "codecs,gpu",
+            "codecs,arena,gpu")
 OLD = {"hayro", "hayro-font", "hayro-syntax", "hayro-interpret", "vello", "image",
        "pdfium-render", "mupdf", "poppler"}
 
@@ -52,6 +53,9 @@ def inventory():
             names = {name for name, _ in tests}
             if (names & OLD or any(s.startswith("vello_") for s in names)):
                 raise SystemExit(f"Componente inesperado en {target} para {profile}")
+            kinds = {"default"} if profile == "default" else set(profile.split(","))
+            if "gpu" not in kinds and any(name.startswith(("wgpu", "naga")) for name in names):
+                raise SystemExit(f"El perfil {profile} enlaza la GPU en {target}")
             if profile == "minimal" and {n for n, _ in build} != {"centollo-syntax", "centollo-raster"}:
                 raise SystemExit("El perfil mínimo ha incorporado dependencias")
             duplicates = []
@@ -60,10 +64,11 @@ def inventory():
                 if len(versions) > 1:
                     for k in versions:
                         duplicates.append(f"{name}@{k[1]}[{','.join(sorted(tests[k]))}]")
-            font = styled if profile in ("font-styles", "codecs", "codecs,arena", "default") else regular
-            if profile in ("cjk", "codecs", "codecs,arena", "default"):
+            full = bool(kinds & {"codecs", "default"})
+            font = styled if full or profile == "font-styles" else regular
+            if full or profile == "cjk":
                 font += (ROOT / "assets/cjk/DroidSansFallbackFull.ttf.z").stat().st_size
-            if profile in ("arabic", "codecs", "codecs,arena", "default"):
+            if full or profile == "arabic":
                 font += (ROOT / "assets/arabic/NotoSansArabic-Regular.ttf").stat().st_size
             writer.writerow([target, profile, len(direct), len(normal), len(build.keys()-normal.keys()),
                              len(tests.keys()-build.keys()), " ".join(duplicates),

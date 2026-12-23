@@ -173,7 +173,15 @@ impl List {
             }
         }
     }
-    pub(super) fn replay(&self, draw: &mut Draw, res: &Dict) -> Result<()> {
+    pub(super) fn replay(
+        &self,
+        draw: &mut Draw,
+        res: &Dict,
+        pool: &mut parallel::Pool,
+    ) -> Result<()> {
+        draw.resource_scope(|draw| self.run(draw, res, pool))
+    }
+    fn run(&self, draw: &mut Draw, res: &Dict, pool: &mut parallel::Pool) -> Result<()> {
         draw.stats.list_hits += 1;
         let mut cursor = 0;
         let mut marks = self.marks.iter().peekable();
@@ -209,14 +217,13 @@ impl List {
                 Command::Move(p) => draw.path.begin(m.map(*p))?,
                 Command::Line(p) => draw.path.line(m.map(*p))?,
                 Command::Cubic([a, b, c, d, e, f]) => {
-                    draw.path
-                        .cubic(m.map([*a, *b]), m.map([*c, *d]), m.map([*e, *f]))?
+                    draw.cubic(m.map([*a, *b]), m.map([*c, *d]), m.map([*e, *f]))?
                 }
                 Command::Rect(box_) => draw.path.rect(m, *box_)?,
-                Command::Op(word, args) => draw.operator(word, args, res)?,
+                Command::Op(word, args) => draw.apply(pool, word, args, res)?,
             }
         }
-        Ok(())
+        draw.end_row(pool)
     }
 }
 

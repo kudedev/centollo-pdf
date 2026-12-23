@@ -1,8 +1,11 @@
 //! Genera fotogramas RGB reproducibles sin PDF ni fuentes del equipo.
+//!
+//! Con la característica `gpu`, `CENTOLLO_GPU=only` deja en ella todo lo que
+//! admite y falla si no calcula nada. `CENTOLLO_GPU_ADAPTER` elige el adaptador.
 #[allow(dead_code)]
 #[path = "../tests/support/mod.rs"]
 mod support;
-use centollo_pdf::{Document, native::Options, write::SaveMode};
+use centollo_pdf::{Document, Renderer, native::Options, write::SaveMode};
 use serde_json::json;
 use std::{env, fs, path::PathBuf, sync::Arc, time::Instant};
 use support::{pdf, stream};
@@ -84,6 +87,45 @@ fn layers() -> Vec<u8> {
         b"/M gs 1 .6 0 rg 20 24 216 72 re f .1 .4 1 rg 20 30 m 60 196 160 -90 232 84 c 50 108 l f")])
 }
 
+#[cfg(feature = "gpu")]
+static DEVICE: std::sync::OnceLock<Arc<centollo_pdf::native::gpu::Device>> =
+    std::sync::OnceLock::new();
+/// Prepara el renderizador según el entorno. Verdadero si se exige la GPU.
+#[cfg(feature = "gpu")]
+fn accelerate(renderer: &mut Renderer) -> bool {
+    use centollo_pdf::native::{Acceleration, gpu};
+    let only = env::var("CENTOLLO_GPU").is_ok_and(|v| v == "only");
+    renderer.set_acceleration(if only {
+        Acceleration::PreferGpu
+    } else {
+        Acceleration::Cpu
+    });
+    renderer.set_exclusive_gpu(only);
+    if only {
+        let device = DEVICE.get_or_init(|| {
+            Arc::new(gpu::Device::new(gpu::Choice {
+                name: env::var("CENTOLLO_GPU_ADAPTER").ok(),
+                ..Default::default()
+            }))
+        });
+        renderer.set_executor(device.clone());
+    }
+    only
+}
+#[cfg(not(feature = "gpu"))]
+fn accelerate(_: &mut Renderer) -> bool {
+    false
+}
+/// Muestras calculadas por la GPU.
+#[cfg(feature = "gpu")]
+fn used(renderer: &Renderer) -> u64 {
+    renderer.acceleration_stats().used
+}
+#[cfg(not(feature = "gpu"))]
+fn used(_: &Renderer) -> u64 {
+    0
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = PathBuf::from(
         env::args_os()
@@ -121,9 +163,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )?;
             let mut r = doc.renderer();
+            let required = accelerate(&mut r);
             let image = r.render(1, 512)?;
             let elapsed = start.elapsed().as_micros() as u64;
             assert_eq!(image.dimensions(), (512, 256), "{name}");
+            if required && name == "type4" {
+                assert_eq!(used(&r), 512 * 256, "la GPU no ha calculado la imagen");
+            }
             let rgb = image.as_raw();
             if n == 0 {
                 assert!(
@@ -156,5 +202,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "os":env::consts::OS,"simd":level,"peak_kib":peak,"cases":cases});
     fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
     println!("{report}");
+    // El proceso no debe terminar con un hilo dentro del controlador.
+    #[cfg(feature = "gpu")]
+    if let Some(device) = DEVICE.get() {
+        device.stop(std::time::Duration::from_secs(10));
+    }
     Ok(())
 }

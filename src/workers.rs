@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 static ACTIVE: Mutex<usize> = Mutex::new(0);
 static FREE: Condvar = Condvar::new();
 static MAX: OnceLock<usize> = OnceLock::new();
-fn maximum() -> usize {
+pub(crate) fn maximum() -> usize {
     *MAX.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(32)))
 }
 // Una ventana solicita una reserva distinta por tesela. El contador solo

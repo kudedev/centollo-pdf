@@ -70,6 +70,47 @@ jobs:
           cargo check --release --target aarch64-linux-android --locked --no-default-features --features codecs
           cargo check --release --target aarch64-apple-ios --locked --no-default-features --features codecs
 
+  # Adaptadores por software, sin GPU física. Comprueban el resultado, los
+  # fallos y la recuperación. Sus tiempos no dicen nada de una GPU real.
+  gpu:
+    name: GPU · ${{ matrix.os }} · ${{ matrix.adapter }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # Los equipos virtuales de macOS y Windows pueden no ofrecer el adaptador.
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, adapter: llvmpipe, optional: false }
+          - { os: macos-15, adapter: Apple, optional: true }
+          - { os: windows-2025, adapter: Basic Render, optional: true }
+    env:
+      CENTOLLO_GPU_TEST: ${{ matrix.adapter }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: rustup override set stable
+      - name: Instalar el controlador Vulkan por software
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Probar el ejecutor
+        run: cargo test --release --locked -p centollo-gpu --features noop
+      - name: Probar el reparto con el motor
+        run: cargo test --release --locked --features gpu --test offload
+      - name: Comparar el motor con y sin GPU
+        shell: bash
+        run: |
+          python_cmd=python3; exe=target/release/examples/platform_probe
+          if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; exe="$exe.exe"; fi
+          cargo build --locked --release --features gpu --example platform_probe
+          CENTOLLO_GPU=cpu "$python_cmd" -B checks/platform_check.py run "$exe" frames/cpu
+          CENTOLLO_GPU=only CENTOLLO_GPU_ADAPTER="$CENTOLLO_GPU_TEST" \
+            "$python_cmd" -B checks/platform_check.py run "$exe" frames/gpu
+          "$python_cmd" -B checks/platform_check.py compare frames/cpu frames/gpu --out frames/compare.json
+
   ios-simulator:
     name: Pruebas en el simulador iOS ARM64
     runs-on: macos-15
@@ -154,7 +195,9 @@ jobs:
           pattern: rgb-*
           path: results
       - name: Probar el comparador con muestras incorrectas
-        run: python3 -B checks/test_platform_check.py
+        run: |
+          python3 -B checks/test_platform_check.py
+          python3 -B checks/test_regressions.py
       - name: Exigir todas las imágenes y comparar con Linux x86_64
         shell: bash
         run: |

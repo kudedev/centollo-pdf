@@ -55,7 +55,8 @@ impl Document {
             ..Default::default()
         };
         let cancel: super::super::Cancel = Arc::new(|| false);
-        let mut draw = setup(self, matrix, &mut canvas, &cancel, &mut stats);
+        let memory = super::Memory::default();
+        let mut draw = setup(self, matrix, &mut canvas, &cancel, &mut stats, &memory);
         draw.plate = Some(Box::new(Plate {
             name: ink.to_vec(),
             inks: Default::default(),

@@ -27,6 +27,8 @@ centollo-pdf = { path = "../centollo-pdf", default-features = false, features = 
 | `habitual` | Reúne `flate`, `fonts`, `jpeg`, `icc` y `mapped` |
 | `codecs` | Añade `write`, `arabic`, `cjk`, `passwords`, `font-styles`, `ccitt`, `jbig2`, `jpeg2000` y `simd` a `habitual` |
 | `arena` | Adaptador de línea de órdenes con salida JSON y PPM |
+| `gpu` | Reparte con la GPU los sombreados con miles de restos enteros por píxel. Ningún perfil la incluye. Consulta la [guía](gpu.md) |
+| `offload` | El mismo reparto con un ejecutor que aporta el programa, sin enlazar bibliotecas gráficas |
 
 Para probar en una carpeta local el adaptador y un consumidor nuevo con el perfil completo, desde el repositorio del motor se puede ejecutar lo siguiente.
 
@@ -284,6 +286,12 @@ La vista previa se entrega si una imagen anterior de la misma página cubre toda
 Los decodificadores de JPEG 2000, JBIG2 y CCITT comprueban la cancelación durante su trabajo. JPEG permite comprobarla alrededor de la llamada de decodificación. El tiempo de respuesta depende de la operación en curso.
 
 Consulta [precarga y caché](rendimiento.md#precarga-y-caché) para anticipar una tesela y ajustar la memoria durante la navegación.
+
+## Uso de la GPU
+
+Con `gpu` u `offload`, cada `Renderer` elige quién calcula los sombreados compatibles. `set_acceleration` recibe `Acceleration::Auto`, `Cpu` o `PreferGpu` y se puede cambiar entre dos dibujos. Los píxeles son iguales en los tres modos. `acceleration_stats()` devuelve el dispositivo, los lotes, las muestras que calculó cada procesador y el motivo de la última vuelta a la CPU. Un fallo de la GPU nunca llega como `Error`.
+
+`set_executor` sustituye el dispositivo común por otro del programa o por un enlace con otro proceso. La [guía de la GPU](gpu.md) incluye los equipos medidos, un ejemplo y el cierre ordenado del proceso.
 
 ## Imágenes y errores
 

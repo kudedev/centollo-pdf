@@ -2,6 +2,7 @@ mod dots;
 mod horizontal;
 #[cfg(test)]
 mod tests;
+mod thin;
 use super::*;
 
 pub struct Stroke<'a> {
@@ -185,8 +186,20 @@ impl Canvas {
         if s.width < 0. || s.cap > 2 || s.join > 2 || s.dash.iter().any(|&v| v < 0.) {
             return Err(Geometry);
         }
-        if self.simple() && self.stroke_boxes(path, color, s)? {
+        let expanded;
+        let path = if path.deferred.is_empty() {
+            path
+        } else {
+            expanded = path.expanded()?;
+            &expanded
+        };
+        if self.simple()
+            && (self.thin_stroke(path, color, s)? || self.stroke_boxes(path, color, s)?)
+        {
             return Ok(());
+        }
+        if path.box_axis.is_some() {
+            return Err(Limit);
         }
         let Some(inv) = s.matrix.inverse() else {
             return Ok(());

@@ -179,11 +179,11 @@ impl Segments {
         outputs: usize,
         stats: &mut Stats,
         depth: usize,
-        remaining: &mut usize,
+        loading: &mut Loading,
     ) -> Result<Self> {
         let items = d.req("Functions")?.array()?;
         let n = items.len();
-        if n == 0 || n > *remaining {
+        if n == 0 || n > loading.remaining {
             return Err(Error::Limit("subfunciones"));
         }
         let mut bounds = vec![domain[0]];
@@ -201,7 +201,7 @@ impl Segments {
         let encode = pairs(d.req("Encode")?, n)?;
         let functions = items
             .iter()
-            .map(|item| Function::load_at(doc, item, 1, outputs, stats, depth + 1, remaining))
+            .map(|item| Function::load_at(doc, item, 1, outputs, stats, depth + 1, loading))
             .collect::<Result<_>>()?;
         Ok(Self {
             bounds,

@@ -1,3 +1,4 @@
+use crate::trace::{Stage, stage};
 use centollo_syntax::{Dict, Error::*, Keys, Result, Value, space};
 use std::borrow::Cow;
 
@@ -12,7 +13,10 @@ pub(super) fn run(parts: &mut [Part], op: &(dyn Fn(usize, &mut Part) + Sync)) {
         };
         let mut jobs = Vec::new();
         for (i, p) in others.iter_mut().enumerate() {
-            jobs.push(scope.spawn(move || op(i + 1, p)));
+            jobs.push(scope.spawn(move || {
+                let _stage = stage(Stage::Inflate);
+                op(i + 1, p)
+            }));
         }
         op(0, head);
         for job in jobs {
@@ -47,6 +51,7 @@ pub fn visit(
     limit: usize,
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let _stage = stage(Stage::Inflate);
     if d.opt("F").is_some() {
         return Err(Unsupported("flujo externo"));
     }
@@ -199,11 +204,15 @@ fn extend(out: &mut Vec<u8>, b: &[u8], max: usize) -> Result<()> {
     Ok(())
 }
 #[cfg(not(feature = "flate"))]
-fn inflate(_: &[u8], _: usize, _: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+pub(super) fn inflate(_: &[u8], _: usize, _: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     Err(Unsupported("Flate"))
 }
 #[cfg(feature = "flate")]
-fn inflate(src: &[u8], mut limit: usize, mut emit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+pub(super) fn inflate(
+    src: &[u8],
+    mut limit: usize,
+    mut emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
     let mut block = vec![0; 65536];
     loop {
@@ -267,27 +276,98 @@ fn lzw(src: &[u8], out: &mut Vec<u8>, early: usize, limit: usize) -> Result<()> 
         last = Some(code);
     }
 }
-fn predict(data: &mut Vec<u8>, p: &Dict) -> Result<()> {
-    let kind = param(p, "Predictor", 1)?;
-    if kind == 1 {
-        return Ok(());
+// Una fila del predictor puede tener una anchura distinta de la fila de
+// imagen. Las dos se validan en bytes, con el relleno de bits de cada fila.
+#[derive(Clone, Copy)]
+pub(super) struct Predictor {
+    line: usize,
+    stride: usize,
+    bits: usize,
+    colors: usize,
+    columns: usize,
+    png: bool,
+}
+impl Predictor {
+    fn parse(p: &Dict) -> Result<Option<Self>> {
+        let kind = param(p, "Predictor", 1)?;
+        if kind == 1 {
+            return Ok(None);
+        }
+        let bits = param(p, "BitsPerComponent", 8)?;
+        let colors = param(p, "Colors", 1)?;
+        let columns = param(p, "Columns", 1)?;
+        if !matches!(bits, 1 | 2 | 4 | 8 | 16)
+            || !(1..=32).contains(&colors)
+            || !(1..=16777216).contains(&columns)
+        {
+            return Err(Invalid("predictor"));
+        }
+        if !matches!(kind, 2 | 10..=15) {
+            return Err(Unsupported("predictor"));
+        }
+        let line = (bits * colors)
+            .checked_mul(columns)
+            .ok_or(Limit("fila"))?
+            .div_ceil(8);
+        Ok(Some(Self {
+            line,
+            stride: (bits * colors).div_ceil(8),
+            bits,
+            colors,
+            columns,
+            png: kind != 2,
+        }))
     }
-    let (b, c, w) = (
-        param(p, "BitsPerComponent", 8)?,
-        param(p, "Colors", 1)?,
-        param(p, "Columns", 1)?,
-    );
-    if !matches!(b, 1 | 2 | 4 | 8 | 16) || !(1..=32).contains(&c) || !(1..=16777216).contains(&w) {
-        return Err(Invalid("predictor"));
+
+    /// Solo cuando Flate es el único filtro se conoce de antemano el número
+    /// de bytes que deben producir las filas reconstruidas.
+    pub(super) fn image(d: &Dict) -> Result<Option<Self>> {
+        let filter = match d.opt("Filter") {
+            Some(Value::Array(a)) if a.len() == 1 => &a[0],
+            Some(v @ Value::Name(_)) => v,
+            _ => return Ok(None),
+        };
+        if !matches!(filter.name()?, b"FlateDecode" | b"Fl") || d.opt("F").is_some() {
+            return Ok(None);
+        }
+        let params = match d.opt("DecodeParms").or_else(|| d.opt("DP")) {
+            Some(Value::Array(a)) => a.first(),
+            p => p,
+        };
+        match params {
+            Some(Value::Null) | None => Ok(None),
+            Some(p) => Self::parse(p.dict()?),
+        }
     }
-    let line = (b * c).checked_mul(w).ok_or(Limit("fila"))?.div_ceil(8);
-    let stride = (b * c).div_ceil(8);
-    if kind == 2 {
-        if !data.len().is_multiple_of(line) {
+
+    fn encoded(self) -> usize {
+        self.line + usize::from(self.png)
+    }
+
+    pub(super) fn input_len(self, bytes: usize) -> Result<usize> {
+        if !bytes.is_multiple_of(self.line) {
             return Err(Incomplete);
         }
-        for row in data.chunks_exact_mut(line) {
-            match b {
+        (bytes / self.line)
+            .checked_mul(self.encoded())
+            .ok_or(Limit("fila"))
+    }
+
+    pub(super) fn scratch(self) -> usize {
+        self.encoded() * if self.png { 2 } else { 1 }
+    }
+
+    fn restore(self, row: &mut [u8], previous: &[u8]) -> Result<()> {
+        let Self {
+            stride,
+            bits,
+            colors,
+            columns,
+            line,
+            ..
+        } = self;
+        if !self.png {
+            match bits {
                 8 => {
                     for i in stride..line {
                         row[i] = row[i].wrapping_add(row[i - stride]);
@@ -301,58 +381,119 @@ fn predict(data: &mut Vec<u8>, p: &Dict) -> Result<()> {
                     }
                 }
                 _ => {
-                    let mask = (1u8 << b) - 1;
-                    let mut previous = [0u8; 32];
-                    for i in 0..w * c {
-                        let shift = 8 - b - (i * b % 8);
-                        let v = &mut row[i * b / 8];
-                        let prev = &mut previous[i % c];
+                    let mask = (1u8 << bits) - 1;
+                    let mut prior = [0u8; 32];
+                    for i in 0..columns * colors {
+                        let shift = 8 - bits - (i * bits % 8);
+                        let v = &mut row[i * bits / 8];
+                        let prev = &mut prior[i % colors];
                         *prev = ((*v >> shift) & mask).wrapping_add(*prev) & mask;
                         *v = (*v & !(mask << shift)) | (*prev << shift);
                     }
                 }
             }
+            return Ok(());
         }
+        let (&mut filter, row) = row.split_first_mut().ok_or(Incomplete)?;
+        match filter {
+            0 => (),
+            1 => {
+                for i in stride..line {
+                    row[i] = row[i].wrapping_add(row[i - stride]);
+                }
+            }
+            2 => {
+                for (dst, up) in row.iter_mut().zip(previous) {
+                    *dst = dst.wrapping_add(*up);
+                }
+            }
+            3 | 4 => {
+                for i in 0..line {
+                    let left = if i >= stride { row[i - stride] } else { 0 };
+                    let up = previous.get(i).copied().unwrap_or(0);
+                    let value = if filter == 3 {
+                        ((u16::from(left) + u16::from(up)) / 2) as u8
+                    } else {
+                        let diag = if i >= stride {
+                            previous.get(i - stride).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let x = left as i32 - diag as i32;
+                        let y = up as i32 - diag as i32;
+                        if y.abs() <= x.abs().min((x + y).abs()) {
+                            left
+                        } else if x.abs() <= (x + y).abs() {
+                            up
+                        } else {
+                            diag
+                        }
+                    };
+                    row[i] = row[i].wrapping_add(value);
+                }
+            }
+            _ => return Err(Invalid("predictor PNG")),
+        }
+        Ok(())
+    }
+
+    /// Reconstrucción incremental incluso si Flate corta en mitad de un píxel.
+    pub(super) fn stream(
+        self,
+        read: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
+        emit: &mut impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut current = Vec::new();
+        let mut prior = Vec::new();
+        let prefix = usize::from(self.png);
+        current
+            .try_reserve_exact(self.encoded())
+            .map_err(|_| Limit("fila"))?;
+        if self.png {
+            prior
+                .try_reserve_exact(self.encoded())
+                .map_err(|_| Limit("fila"))?;
+        }
+        read(&mut |mut input| {
+            while !input.is_empty() {
+                let take = input.len().min(self.encoded() - current.len());
+                current.extend_from_slice(&input[..take]);
+                input = &input[take..];
+                if current.len() == self.encoded() {
+                    self.restore(&mut current, prior.get(prefix..).unwrap_or_default())?;
+                    emit(&current[prefix..])?;
+                    if self.png {
+                        std::mem::swap(&mut current, &mut prior);
+                    }
+                    current.clear();
+                }
+            }
+            Ok(())
+        })?;
+        if !current.is_empty() {
+            return Err(Incomplete);
+        }
+        Ok(())
+    }
+}
+
+fn predict(data: &mut Vec<u8>, p: &Dict) -> Result<()> {
+    let Some(pred) = Predictor::parse(p)? else {
         return Ok(());
-    }
-    if !(10..=15).contains(&kind) {
-        return Err(Unsupported("predictor"));
-    }
-    if !data.len().is_multiple_of(line + 1) {
+    };
+    let encoded = pred.encoded();
+    if !data.len().is_multiple_of(encoded) {
         return Err(Incomplete);
     }
-    let mut dst = 0;
-    for off in (0..data.len()).step_by(line + 1) {
-        let t = data[off];
-        for i in 0..line {
-            let a = if i >= stride { data[dst - stride] } else { 0 };
-            let u = if dst >= line { data[dst - line] } else { 0 };
-            let l = if i >= stride && dst >= line {
-                data[dst - line - stride]
-            } else {
-                0
-            };
-            let value = match t {
-                0 => 0,
-                1 => a,
-                2 => u,
-                3 => ((u16::from(a) + u16::from(u)) / 2) as u8,
-                4 => {
-                    let x = a as i32 - l as i32;
-                    let y = u as i32 - l as i32;
-                    if y.abs() <= x.abs().min((x + y).abs()) {
-                        a
-                    } else if x.abs() <= (x + y).abs() {
-                        u
-                    } else {
-                        l
-                    }
-                }
-                _ => return Err(Invalid("predictor PNG")),
-            };
-            data[dst] = data[off + 1 + i].wrapping_add(value);
-            dst += 1;
+    let mut dst: usize = 0;
+    for off in (0..data.len()).step_by(encoded) {
+        let (before, tail) = data.split_at_mut(off);
+        let prior = &before[dst.saturating_sub(pred.line)..dst];
+        pred.restore(&mut tail[..encoded], prior)?;
+        if pred.png {
+            data.copy_within(off + 1..off + encoded, dst);
         }
+        dst += pred.line;
     }
     data.truncate(dst);
     Ok(())
@@ -364,6 +505,7 @@ pub(super) fn window(
     limit: usize,
     mut consume: impl FnMut(&mut Vec<u8>) -> Result<()>,
 ) -> Result<()> {
+    let _stage = stage(Stage::Inflate);
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
     let mut input = vec![0; BLOCK];
     let mut remaining = limit;
@@ -423,13 +565,18 @@ pub(super) fn producers(
     }
     const SPACE: usize = 80 << 20;
     if (32 << 20..=128 << 20).contains(&len)
-        && workers >= 10
+        && workers >= 8
         && doc.0.options.surface_bytes >= SPACE
         && let Ok(space) = doc.reserve(SPACE)
     {
         // El decodificador paralelo necesita al menos cuatro puestos.
-        // Mantener seis o más para interpretar y dibujar al mismo tiempo.
-        return (workers.saturating_sub(10).clamp(4, 7), space);
+        // Mantener cuatro o más para interpretar y dibujar al mismo tiempo.
+        return (
+            workers
+                .saturating_sub(10)
+                .clamp(if workers >= 12 { 5 } else { 4 }, 7),
+            space,
+        );
     }
     (1, None)
 }
@@ -443,7 +590,7 @@ fn produce(
     range: std::ops::Range<usize>,
     limit: usize,
     threads: usize,
-    mut send: impl FnMut(&mut Vec<u8>) -> Result<()>,
+    mut send: impl FnMut(&mut Vec<u8>, usize) -> Result<()>,
 ) -> Result<()> {
     let mut sent = 0;
     if threads > 1 {
@@ -454,7 +601,11 @@ fn produce(
                 .ok()
         };
         let data = &doc.0.bytes[range.clone()];
-        let mut block = vec![0; BLOCK];
+        // Reservar el prefijo para el último token incompleto. El lector
+        // puede quedarse con este bloque sin desplazar su contenido.
+        const PREFIX: usize = 64;
+        let mut block = Vec::with_capacity(BLOCK + PREFIX);
+        block.resize(PREFIX, 0);
         let mut filled = 0;
         let mut failure = None;
         let complete = scan_inflate::content_at(data, threads, &read, |_, parts| {
@@ -466,16 +617,17 @@ fn produce(
                 }
                 while !bytes.is_empty() {
                     let n = (BLOCK - filled).min(bytes.len());
-                    block[filled..filled + n].copy_from_slice(&bytes[..n]);
+                    block.extend_from_slice(&bytes[..n]);
                     filled += n;
                     bytes = &bytes[n..];
                     if filled == BLOCK {
-                        if let Err(e) = send(&mut block) {
+                        if let Err(e) = send(&mut block, PREFIX) {
                             failure = Some(e);
                             return None;
                         }
                         sent += BLOCK;
-                        block.resize(BLOCK, 0);
+                        block.clear();
+                        block.resize(PREFIX, 0);
                         filled = 0;
                     }
                 }
@@ -487,8 +639,7 @@ fn produce(
         }
         if complete.is_some() {
             if filled > 0 {
-                block.truncate(filled);
-                send(&mut block)?;
+                send(&mut block, PREFIX)?;
             }
             return Ok(());
         }
@@ -504,58 +655,102 @@ fn produce(
             sent -= BLOCK;
             return Ok(());
         }
-        send(part)
+        send(part, 0)
     })?;
     if sent > 0 {
         return Err(Incomplete);
     }
     Ok(())
 }
+pub(super) enum Piece<'a> {
+    Slice(&'a [u8]),
+    #[cfg(feature = "flate")]
+    Block(&'a mut Vec<u8>, usize),
+}
+impl Piece<'_> {
+    /// Devolver dónde empieza el contenido unido y cuántos bytes nuevos
+    /// se leyeron. El prefijo de reserva nunca se interpreta como PDF.
+    pub fn append(self, tail: &mut Vec<u8>) -> (usize, usize) {
+        let data = match self {
+            Self::Slice(bytes) => bytes,
+            #[cfg(feature = "flate")]
+            Self::Block(block, head) => {
+                if let Some(start) = head.checked_sub(tail.len()) {
+                    let added = block.len() - head;
+                    block[start..head].copy_from_slice(tail);
+                    std::mem::swap(block, tail);
+                    return (start, added);
+                }
+                &block[head..]
+            }
+        };
+        tail.extend_from_slice(data);
+        (0, data.len())
+    }
+}
 /// Desacoplar la expansión de flujos largos del barrido de geometría.
 /// La cola tiene capacidad fija y el productor se detiene al cancelar.
+/// El segundo argumento de `emit` indica que los productores han terminado y
+/// que sus puestos vuelven a estar libres.
 pub(super) fn content(
     d: &Dict,
     doc: &super::Document,
     (id, range): (centollo_syntax::Id, std::ops::Range<usize>),
     limit: usize,
     workers: usize,
-    emit: impl FnMut(&[u8]) -> Result<()>,
+    mut emit: impl FnMut(Piece<'_>, bool) -> Result<()>,
 ) -> Result<()> {
     if doc.access().is_some() {
         let clear =
             doc.0
                 .index
                 .stream_data(&doc.0.bytes, id, d, range, doc.0.options.surface_bytes)?;
-        return visit(d, &clear, limit, emit);
+        return visit(d, &clear, limit, |p| emit(Piece::Slice(p), false));
     }
     let source = &doc.0.bytes[range.clone()];
     if workers == 0 {
         #[cfg(feature = "flate")]
         if source.len() >= 4 << 20 && flate_only(d) && d.opt("F").is_none() {
-            let mut emit = emit;
-            return window(doc, range, limit, |part| emit(part));
+            return window(doc, range, limit, |part| emit(Piece::Slice(part), false));
         }
-        return visit(d, source, limit, emit);
+        return visit(d, source, limit, |part| emit(Piece::Slice(part), false));
     }
     #[cfg(not(feature = "flate"))]
-    return visit(d, source, limit, emit);
+    return visit(d, source, limit, |part| emit(Piece::Slice(part), false));
     #[cfg(feature = "flate")]
     std::thread::scope(|scope| {
-        let mut emit = emit;
         // El productor entrega el propio bloque de salida del decodificador.
         // Las lecturas posicionales evitan incorporar todo el PDF al RSS.
+        use std::sync::mpsc::TryRecvError;
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let (recycle, free) = std::sync::mpsc::sync_channel(3);
         let producer = scope.spawn(move || {
-            produce(doc, range, limit, workers, |chunk| {
-                tx.send(std::mem::take(chunk)).map_err(|_| Incomplete)?;
+            let _stage = stage(Stage::Inflate);
+            produce(doc, range, limit, workers, |chunk, head| {
+                let _stage = stage(Stage::Wait);
+                tx.send((std::mem::take(chunk), head))
+                    .map_err(|_| Incomplete)?;
                 *chunk = free.try_recv().unwrap_or_default();
                 Ok(())
             })
         });
-        for part in rx {
-            emit(&part)?;
+        let receive = || {
+            let _stage = stage(Stage::Wait);
+            rx.recv().ok()
+        };
+        let mut next = receive();
+        while let Some((mut part, head)) = next {
+            // Con el canal cerrado y vacío este es el último bloque. Esperar
+            // la salida del productor permite ceder ya todos sus puestos.
+            let ahead = rx.try_recv();
+            if matches!(ahead, Err(TryRecvError::Disconnected)) {
+                let end = producer.join().map_err(|_| Incomplete)?;
+                emit(Piece::Block(&mut part, head), true)?;
+                return end;
+            }
+            emit(Piece::Block(&mut part, head), false)?;
             let _ = recycle.try_send(part);
+            next = ahead.ok().or_else(receive);
         }
         producer.join().map_err(|_| Incomplete)?
     })
@@ -565,6 +760,20 @@ pub(super) fn content(
 mod tests {
     use super::*;
     use centollo_syntax::Cursor;
+    #[cfg(feature = "flate")]
+    #[test]
+    fn joined_blocks_keep_only_unfinished_tokens_and_never_count_padding() {
+        for n in [0, 1, 63, 64, 65, 1234] {
+            let mut old = vec![b'X'; n];
+            let mut block = vec![0; 64];
+            block.extend_from_slice(b"abc");
+            let (start, added) = Piece::Block(&mut block, 64).append(&mut old);
+            assert_eq!(added, 3);
+            assert_eq!(start, 64usize.saturating_sub(n));
+            assert_eq!(&old[start..start + n], vec![b'X'; n]);
+            assert_eq!(&old[start + n..], b"abc");
+        }
+    }
     #[cfg(feature = "flate")]
     #[test]
     fn large_streams_share_workers_and_respect_the_surface_budget() {
@@ -589,10 +798,14 @@ mod tests {
             (1, 0),
             (3, 0),
             (4, 1),
-            (8, 1),
-            (9, 1),
+            (7, 1),
+            (8, 4),
+            (9, 4),
             (10, 4),
-            (12, 4),
+            (11, 4),
+            (12, 5),
+            (13, 5),
+            (14, 5),
             (15, 5),
             (16, 6),
             (32, 7),
@@ -647,5 +860,68 @@ mod tests {
         let mut data = vec![1, 1, 1, 1, 2, 1, 2, 3];
         predict(&mut data, v.dict().unwrap()).unwrap();
         assert_eq!(data, [1, 2, 3, 2, 4, 6]);
+    }
+
+    #[test]
+    fn predictors_survive_every_chunk_boundary() {
+        let check = |params: &[u8], encoded: &[u8], plain: &[u8]| {
+            let v = Cursor::new(params).value().unwrap();
+            let params = v.dict().unwrap();
+            let predictor = Predictor::parse(params).unwrap().unwrap();
+            assert_eq!(predictor.input_len(plain.len()).unwrap(), encoded.len());
+            assert!(predictor.input_len(plain.len() - 1).is_err());
+            let mut buf = encoded.to_vec();
+            predict(&mut buf, params).unwrap();
+            assert_eq!(buf, plain);
+            for n in 1..=encoded.len() {
+                let mut out = Vec::new();
+                predictor
+                    .stream(|push| encoded.chunks(n).try_for_each(push), &mut |row| {
+                        out.extend_from_slice(row);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(out, plain);
+            }
+            assert!(
+                predictor
+                    .stream(|push| push(&encoded[1..]), &mut |_| Ok(()))
+                    .is_err()
+            );
+            assert!(
+                predictor
+                    .stream(|push| push(encoded), &mut |_| Err(Limit("cancelado")))
+                    .is_err()
+            );
+        };
+        // None, Sub, Up, Average y Paeth. La primera columna carece de vecino izquierdo.
+        check(
+            b"<</Predictor 15 /Columns 3>>",
+            &[0, 2, 4, 8, 1, 3, 2, 4, 2, 1, 1, 1, 3, 2, 1, 3, 4, 1, 2, 3],
+            &[2, 4, 8, 3, 5, 9, 4, 6, 10, 4, 6, 11, 5, 8, 14],
+        );
+        check(
+            b"<</Predictor 2 /Columns 2 /BitsPerComponent 16>>",
+            &[0, 255, 0, 2, 255, 255, 0, 1],
+            &[0, 255, 1, 1, 255, 255, 0, 0],
+        );
+        check(
+            b"<</Predictor 2 /Columns 3 /BitsPerComponent 4>>",
+            &[0x12, 0x3a, 0xf1, 0x1b],
+            &[0x13, 0x6a, 0xf0, 0x1b],
+        );
+    }
+
+    #[test]
+    fn single_flate_predictor_rejects_bad_rows_and_skips_filter_chains() {
+        let image = Cursor::new(b"<</Filter [/Fl] /DP [<</Predictor 12 /Columns 2>>]>>")
+            .value()
+            .unwrap();
+        let p = Predictor::image(image.dict().unwrap()).unwrap().unwrap();
+        assert!(p.stream(|push| push(&[5, 0, 0]), &mut |_| Ok(())).is_err());
+        let chain = Cursor::new(b"<</Filter [/AHx /Fl] /DecodeParms [null <</Predictor 15>>]>>")
+            .value()
+            .unwrap();
+        assert!(Predictor::image(chain.dict().unwrap()).unwrap().is_none());
     }
 }

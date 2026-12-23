@@ -1,6 +1,7 @@
 //! Funciones de calculadora PDF. Programa cerrado sin llamadas al sistema.
 pub(super) mod lanes;
 pub(super) mod repeat;
+mod tail;
 use super::{Error, Result};
 use centollo_syntax::Cursor;
 const STACK: usize = 96;
@@ -46,7 +47,58 @@ enum Op {
     Skip(usize),
 }
 use Op::*;
-pub(super) struct Program(Vec<Op>);
+impl Op {
+    fn unary(self) -> bool {
+        matches!(
+            self,
+            Abs | Neg | Trunc | Round | Ceil | Floor | Sqrt | Ln | Log | Sin | Cos | Not
+        )
+    }
+}
+fn invalid() -> Error {
+    Error::Pdf("pila de función")
+}
+/// Resultado de una operación aritmética o lógica. Las que tienen un solo
+/// operando usan `b`, el último de la pila.
+#[inline(always)]
+fn value(op: Op, a: f64, b: f64) -> f64 {
+    let yes = |v: bool| if v { -1. } else { 0. };
+    match op {
+        Neg => -b,
+        Abs => b.abs(),
+        Trunc => b.trunc(),
+        Round => b.round(),
+        Ceil => b.ceil(),
+        Floor => b.floor(),
+        Sqrt => b.sqrt(),
+        Log => b.log10(),
+        Ln => b.ln(),
+        Sin => b.to_radians().sin(),
+        Cos => b.to_radians().cos(),
+        Not => !(b as i32) as f64,
+        Add => a + b,
+        Sub => a - b,
+        Mul => a * b,
+        Div => a / b,
+        IDiv => (a / b).trunc(),
+        Mod => a % b,
+        Exp => a.powf(b),
+        Atan => a.atan2(b).to_degrees().rem_euclid(360.),
+        Lt => yes(a < b),
+        Le => yes(a <= b),
+        Gt => yes(a > b),
+        Ge => yes(a >= b),
+        Eq => yes(a == b),
+        Ne => yes(a != b),
+        And => ((a as i32) & (b as i32)) as f64,
+        Or => ((a as i32) | (b as i32)) as f64,
+        Xor => ((a as i32) ^ (b as i32)) as f64,
+        Number(_) | Pop | Dup | Swap | Index | Copy | Roll | Jump(_) | Skip(_) => f64::NAN,
+    }
+}
+/// Operaciones que se conservan y cuántas se han descartado antes de ellas. Los
+/// saltos y las posiciones de reanudación cuentan también las descartadas.
+pub(super) struct Program(Vec<Op>, usize);
 fn word(w: &[u8]) -> Result<Op> {
     Ok(match w {
         b"neg" => Neg,
@@ -149,51 +201,56 @@ impl Program {
         if !c.rest().is_empty() {
             return Err(Error::Pdf("final de función"));
         }
-        Ok(Self(ops))
+        Ok(Self(ops, 0))
     }
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.1 + self.0.len()
+    }
+    pub fn bytes(&self) -> usize {
+        self.0.capacity() * size_of::<Op>()
+    }
+    /// Descarta las operaciones anteriores a una posición. Después solo se puede
+    /// reanudar a partir de ella.
+    pub fn discard(&mut self, end: usize) {
+        self.0 = self.0.split_off(end.saturating_sub(self.1));
+        self.1 = end
     }
     pub fn run(&self, args: &[f64], out: &mut [f64]) -> Result<()> {
         self.resume(0, args, out)
     }
-    fn resume(&self, mut pc: usize, args: &[f64], out: &mut [f64]) -> Result<()> {
-        let error = || Error::Pdf("pila de función");
+    fn resume(&self, pc: usize, args: &[f64], out: &mut [f64]) -> Result<()> {
+        let at = |pc: usize| pc.checked_sub(self.1).ok_or_else(invalid);
+        let mut pc = at(pc)?;
         let mut s = [0.; STACK];
         let mut n = args.len();
         if n > STACK {
-            return Err(error());
+            return Err(invalid());
         }
         s[..n].copy_from_slice(args);
 
         while pc < self.0.len() {
             let op = self.0[pc];
             pc += 1;
-            let unary = matches!(
-                op,
-                Abs | Neg | Trunc | Round | Ceil | Floor | Sqrt | Ln | Log | Sin | Cos | Not
-            );
             let arity = match op {
                 Number(_) | Jump(_) => 0,
                 Pop | Dup | Index | Copy | Skip(_) => 1,
-                _ if unary => 1,
+                _ if op.unary() => 1,
                 _ => 2,
             };
             if n < arity {
-                return Err(error());
+                return Err(invalid());
             }
             let b = s[n.saturating_sub(1)];
             let a = s[n.saturating_sub(2)];
-            let yes = |v: bool| if v { -1. } else { 0. };
             let v = match op {
                 Number(v) => v,
                 Jump(to) => {
-                    pc = to;
+                    pc = at(to)?;
                     continue;
                 }
                 Skip(to) => {
                     if b == 0. {
-                        pc = to
+                        pc = at(to)?
                     }
                     n -= 1;
                     continue;
@@ -208,7 +265,7 @@ impl Program {
                 }
                 Dup => {
                     if n >= STACK {
-                        return Err(error());
+                        return Err(invalid());
                     }
                     s[n] = b;
                     n += 1;
@@ -218,12 +275,12 @@ impl Program {
                     let k = if op == Roll { a } else { b };
                     n -= arity;
                     if k < 0. || k.fract() != 0. || k > n as f64 {
-                        return Err(error());
+                        return Err(invalid());
                     }
                     let k = k as usize;
                     if op == Copy {
                         if n + k > STACK {
-                            return Err(error());
+                            return Err(invalid());
                         }
                         s.copy_within(n - k..n, n);
                         n += k;
@@ -233,52 +290,24 @@ impl Program {
                         }
                     } else {
                         if k >= n {
-                            return Err(error());
+                            return Err(invalid());
                         }
                         s[n] = s[n - 1 - k];
                         n += 1
                     }
                     continue;
                 }
-                Neg => -b,
-                Abs => b.abs(),
-                Trunc => b.trunc(),
-                Round => b.round(),
-                Ceil => b.ceil(),
-                Floor => b.floor(),
-                Sqrt => b.sqrt(),
-                Log => b.log10(),
-                Ln => b.ln(),
-                Sin => b.to_radians().sin(),
-                Cos => b.to_radians().cos(),
-                Not => !(b as i32) as f64,
-                Add => a + b,
-                Sub => a - b,
-                Mul => a * b,
-                Div => a / b,
-                IDiv => (a / b).trunc(),
-                Mod => a % b,
-                Exp => a.powf(b),
-                Atan => a.atan2(b).to_degrees().rem_euclid(360.),
-                Lt => yes(a < b),
-                Le => yes(a <= b),
-                Gt => yes(a > b),
-                Ge => yes(a >= b),
-                Eq => yes(a == b),
-                Ne => yes(a != b),
-                And => ((a as i32) & (b as i32)) as f64,
-                Or => ((a as i32) | (b as i32)) as f64,
-                Xor => ((a as i32) ^ (b as i32)) as f64,
+                _ => value(op, a, b),
             };
             n -= arity;
             if n == STACK || !v.is_finite() {
-                return Err(error());
+                return Err(invalid());
             }
             s[n] = v;
             n += 1;
         }
         if n != out.len() {
-            return Err(error());
+            return Err(invalid());
         }
         out.copy_from_slice(&s[..n]);
         Ok(())
@@ -295,5 +324,30 @@ mod tests {
             f.run(&[x], &mut v).unwrap();
             assert_eq!(v, [y])
         }
+    }
+
+    #[test]
+    fn a_reduced_program_resumes_and_never_restarts() {
+        let source = b"{ 1 add 2 mul dup 9 gt { 1 sub } { dup 4 gt { 5 add } if } ifelse 3 mul }";
+        let whole = Program::parse(source).unwrap();
+        // Tras `1 add 2 mul`.
+        let end = 4;
+        let mut rest = Program::parse(source).unwrap();
+        rest.discard(end);
+        assert_eq!(rest.len(), whole.len());
+        assert!(rest.bytes() < whole.bytes());
+        for x in [-3., 0., 1., 1.5, 7.] {
+            let (mut a, mut b) = ([0.], [0.]);
+            whole.run(&[x], &mut a).unwrap();
+            rest.resume(end, &[(x + 1.) * 2.], &mut b).unwrap();
+            assert_eq!(a, b);
+            assert!(rest.run(&[x], &mut b).is_err());
+            assert!(rest.resume(end - 1, &[x, 1.], &mut b).is_err());
+        }
+        // Descartar dos veces cuenta desde el principio original.
+        rest.discard(whole.len() - 2);
+        let mut out = [0.];
+        rest.resume(whole.len() - 2, &[7.], &mut out).unwrap();
+        assert_eq!(out, [21.]);
     }
 }

@@ -1,12 +1,29 @@
 //! Dividir solo secuencias de trazados autocontenidos. Una frontera
-//! candidata no tiene efecto hasta que se validan todos los fragmentos.
+//! candidata no tiene efecto hasta que se validan los fragmentos anteriores.
 use super::*;
 use centollo_raster::{GeometryBatch, Projection};
 use centollo_syntax::space;
+
+/// Avance de un fragmento hasta su último relleno completo.
 struct Chunk {
     marks: GeometryBatch,
     count: u64,
-    color: Color,
+    /// Rellenos anteriores al primer color del fragmento. Usan el vigente.
+    inherited: usize,
+    color: Option<Color>,
+    used: usize,
+}
+// Primer fragmento de un reparto que se ha detenido antes de su final. Los
+// posteriores ya no se van a usar y pueden dejar de analizarse.
+struct Cut(std::sync::atomic::AtomicUsize);
+impl Cut {
+    fn before(&self, index: usize) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) < index
+    }
+    fn at(&self, index: usize) {
+        self.0
+            .fetch_min(index, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 fn parse(
     input: &[u8],
@@ -14,8 +31,29 @@ fn parse(
     view: &Projection,
     budget: usize,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<Chunk> {
-    let mut batch = view.chunk(budget);
+    (cut, index): (&Cut, usize),
+) -> Chunk {
+    let mut chunk = Chunk {
+        marks: view.chunk(budget),
+        count: 0,
+        inherited: 0,
+        color: None,
+        used: 0,
+    };
+    // Al parar, el intérprete general sigue desde el último relleno.
+    read(input, matrix, &mut chunk, cancelled, &|| cut.before(index));
+    if chunk.used < input.len() {
+        cut.at(index);
+    }
+    chunk
+}
+fn read(
+    input: &[u8],
+    matrix: Matrix,
+    chunk: &mut Chunk,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    useless: &(dyn Fn() -> bool + Sync),
+) -> Option<()> {
     let mut cur = Cursor::new(input);
     let mut coords = [0.; 6];
     let mut path = Path::default();
@@ -25,14 +63,10 @@ fn parse(
     let mut clip = None;
     let mut rule = None;
     let mut ink = None;
-    let mut closed = false;
     let mut mode = None;
-    if input.contains(&b'%') {
-        return None;
-    }
     loop {
         cur.skip();
-        let Some(&c) = cur.rest().first() else { break };
+        let &c = cur.rest().first()?;
         if matches!(c, b'0'..=b'9' | b'-' | b'+' | b'.') {
             *coords.get_mut(n)? = cur.short_number()?;
             n += 1;
@@ -53,7 +87,8 @@ fn parse(
             match (cur.word().ok()?, props) {
                 (b"cs", false) if name == b"DeviceRGB" => {
                     device = true;
-                    ink = None;
+                    // El espacio nuevo empieza en negro.
+                    ink = Some([0.; 3]);
                 }
                 (b"ri", false) => {}
                 (b"BMC", false) | (b"BDC", true) if name != b"OC" && cur.word().ok()? == b"EMC" => {
@@ -62,15 +97,13 @@ fn parse(
                 _ => return None,
             }
             count += 1;
-            closed = false;
             continue;
         }
         let op = cur.word().ok()?;
         count += 1;
-        if count.is_multiple_of(1024) && cancelled() {
+        if count.is_multiple_of(64) && useless() || count.is_multiple_of(1024) && cancelled() {
             return None;
         }
-        closed = false;
         let pt = |i: usize| matrix.map([coords[i], coords[i + 1]]);
         match (op, n) {
             (b"q", 0) if cur.word().ok()? == b"Q" => count += 1,
@@ -94,9 +127,18 @@ fn parse(
                 if *mode.get_or_insert(clip.is_some()) != clip.is_some() {
                     return None;
                 }
-                batch.push(&path, ink?, op == b"f*", clip.take()).ok()?;
+                let color = ink.unwrap_or_default();
+                chunk
+                    .marks
+                    .push(&path, color, op == b"f*", clip.take())
+                    .ok()?;
                 path.clear();
-                closed = true;
+                if ink.is_none() {
+                    chunk.inherited = chunk.marks.len();
+                }
+                chunk.color = ink;
+                chunk.count = count;
+                chunk.used = cur.pos;
             }
             _ => return None,
         }
@@ -105,57 +147,58 @@ fn parse(
         }
         n = 0;
     }
-    if !closed || n != 0 {
-        return None;
-    }
-    Some(Chunk {
-        marks: batch,
-        count,
-        color: ink?,
+}
+
+// Longitud de un relleno que empieza tras un espacio. Un nombre puede ir
+// pegado al operador, como en «f/DeviceRGB cs».
+fn fill(word: &[u8]) -> Option<usize> {
+    let n = match word {
+        [b'f', b'*', ..] => 2,
+        [b'f' | b'F', ..] => 1,
+        _ => return None,
+    };
+    word.get(n).filter(|&&c| space(c) || c == b'/').map(|_| n)
+}
+
+// Finales de los rellenos precedidos por un espacio de un tramo, sin contar los
+// escritos en un comentario. La posición inicial de `bytes` está fuera de uno.
+// La línea en la que empieza el tramo se recorre una sola vez.
+fn ends(bytes: &[u8], from: usize, length: usize) -> impl Iterator<Item = usize> + '_ {
+    let before = &bytes[..from];
+    let mark = |b: &&u8| matches!(b, b'%' | b'\n' | b'\r');
+    let mut comment = before.contains(&b'%') && before.iter().rev().find(mark) == Some(&b'%');
+    (from..bytes.len().min(from + length)).filter_map(move |i| {
+        match bytes[i] {
+            b'\n' | b'\r' => comment = false,
+            b'%' => comment = true,
+            _ => {}
+        }
+        if comment || !space(bytes[i]) {
+            return None;
+        }
+        Some(i + 1 + fill(&bytes[i + 1..])?)
     })
 }
 
 // Los grupos solo empiezan en una frontera confirmada por el intérprete.
 // Se dejan intactos el último token incompleto y cualquier contenido mixto.
-fn split(bytes: &[u8], lanes: usize, base: usize) -> Option<Vec<std::ops::Range<usize>>> {
+fn split(
+    bytes: &[u8],
+    lanes: usize,
+    base: usize,
+    minimum: usize,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    const WINDOW: usize = 2048;
     let mut parts = Vec::with_capacity(lanes);
     let mut start = 0;
-    let mut right = bytes.len().min(2 << 20);
-    while right > 0 {
-        if ((right >= 2 && matches!(bytes[right - 1], b'f' | b'F') && space(bytes[right - 2]))
-            || (right >= 3 && &bytes[right - 2..right] == b"f*" && space(bytes[right - 3])))
-            && bytes.get(right).copied().is_some_and(space)
-        {
-            break;
-        }
-        right -= 1;
-        if bytes.len().min(2 << 20) - right > 2048 {
-            return None;
-        }
-    }
-    if right < 128 << 10 {
-        return None;
-    }
+    let most = bytes.len().min(2 << 20);
+    let last = ends(bytes, most.saturating_sub(WINDOW), WINDOW).filter(|&end| end <= most);
+    let right = last.last().filter(|&end| end >= minimum)?;
     for i in 1..lanes {
-        let n = right * i / lanes;
-        let index = bytes
-            .get(n..n + 2048)?
-            .windows(4)
-            .enumerate()
-            .find_map(|(i, w)| {
-                if !space(w[0]) {
-                    return None;
-                }
-                if matches!(w[1], b'f' | b'F') && space(w[2]) {
-                    Some(i + 2)
-                } else if &w[1..3] == b"f*" && space(w[3]) {
-                    Some(i + 3)
-                } else {
-                    None
-                }
-            })?;
-        let limit = n + index;
-        if limit >= right || limit <= start {
+        // El tramo anterior puede acabar más allá de este punto.
+        let from = (right * i / lanes).max(start);
+        let limit = start + ends(&bytes[start..], from - start, WINDOW).next()?;
+        if limit >= right {
             return None;
         }
         parts.push(base + start..base + limit);
@@ -165,15 +208,41 @@ fn split(bytes: &[u8], lanes: usize, base: usize) -> Option<Vec<std::ops::Range<
     Some(parts)
 }
 
+/// Bytes ya aplicados y distancia mínima hasta el próximo intento.
+pub(super) struct Batch {
+    pub used: usize,
+    pub wait: usize,
+}
+
+// Las curvas cuestan bastante más que su texto. Un contenido corto lleno de
+// ellas aprovecha los tres analizadores que se conservan entre páginas.
+const LONG: usize = 160 << 10;
+pub(super) const SHORT: usize = 24 << 10;
+fn curved(bytes: &[u8]) -> bool {
+    let curves = bytes[..bytes.len().min(2048)]
+        .windows(3)
+        .filter(|w| space(w[0]) && w[1] == b'c' && space(w[2]));
+    curves.count() >= 24
+}
+
 impl Draw<'_> {
     pub(super) fn geometry(
         &mut self,
         pool: &mut super::parallel::Pool,
         data: &std::sync::Arc<Vec<u8>>,
         start: usize,
-    ) -> Result<usize> {
+    ) -> Result<Batch> {
         let bytes = &data[start..];
-        if self.canvas.workers() < 4
+        let long = bytes.len() >= LONG;
+        let share = if long { 48 << 10 } else { 8 << 10 };
+        let none = Batch {
+            used: 0,
+            wait: if long { 128 << 10 } else { share },
+        };
+        // Basta con un segundo puesto. Los equipos pequeños tienen dos o tres
+        // libres mientras otro hilo descomprime, y también cada tesela de un
+        // editor que dibuja varias a la vez.
+        if self.canvas.workers() < 2
             || self.stack.len() >= 512
             || self.visibility.len() >= 256
             || self.extracting()
@@ -187,8 +256,9 @@ impl Draw<'_> {
             || self.state.composite != Default::default()
             || self.state.overprint != Default::default()
             || self.state.pattern.is_some()
+            || !long && !curved(bytes)
         {
-            return Ok(0);
+            return Ok(none);
         }
         // El indicio solo determina el reparto. parse valida todos los
         // operadores antes de permitir que el lote cambie el recorte.
@@ -198,53 +268,251 @@ impl Draw<'_> {
         let threads = self
             .canvas
             .workers()
-            .min(if clips { 12 } else { 10 })
-            .min(bytes.len() / (48 << 10))
+            .min(match (long, clips) {
+                (false, _) => 4,
+                (true, true) => 12,
+                (true, false) => 10,
+            })
+            .min(bytes.len() / share)
             .max(1);
-        let Some(parts) = split(bytes, threads, start) else {
-            return Ok(0);
+        let minimum = if long { 128 << 10 } else { SHORT - 2048 };
+        // Los recortes conservan todos sus puntos hasta que se aplica el lote, y
+        // ocupan muchas veces su texto. Con menos hilos basta un lote menor.
+        let most = if clips {
+            threads * (96 << 10)
+        } else {
+            usize::MAX
+        };
+        let bytes = &bytes[..bytes.len().min(most)];
+        let Some(parts) = split(bytes, threads, start, minimum) else {
+            return Ok(none);
         };
         let Some(view) = self.canvas.projection() else {
-            return Ok(0);
+            return Ok(none);
         };
         let matrix = self.state.matrix;
         let cancel = self.cancelled.as_ref();
         let budget = self.doc.0.options.surface_bytes.min(48 << 20) / threads;
-        let size = parts.iter().map(|p| p.len()).sum();
+        let ranges = parts.clone();
         let stop = self.cancelled.clone();
-        let chunks = pool.parse(data, parts, move |p| {
-            parse(p, matrix, &view, budget, stop.as_ref())
+        let cut = std::sync::Arc::new(Cut(usize::MAX.into()));
+        let chunks = pool.parse(data, parts, move |i, p| {
+            Some(parse(p, matrix, &view, budget, stop.as_ref(), (&cut, i)))
         });
         if cancel() {
             return Err(Error::Cancelled);
         }
-        let Some(chunks) = chunks else { return Ok(0) };
-        let clipped = chunks[0].marks.clipped();
-        if chunks.iter().any(|c| c.marks.clipped() != clipped) {
-            return Ok(0);
-        }
+        // Un fragmento interrumpido no invalida los anteriores ni sus propios
+        // rellenos completos. El intérprete sigue desde el último de ellos.
+        let mut batch = none;
+        let mut groups: Vec<GeometryBatch> = Vec::with_capacity(ranges.len());
         self.canvas.set_composite(self.state.composite.clone())?;
-        for chunk in &chunks {
+        for (mut chunk, range) in chunks.into_iter().flatten().zip(ranges) {
+            // La tinta invisible sigue vigente hasta el primer color, aunque los
+            // rellenos anteriores hayan caído fuera de la página.
+            let hidden = chunk.inherited > 0
+                && self
+                    .state
+                    .fill_space
+                    .as_ref()
+                    .is_some_and(colors::Space::non_marking);
+            if chunk.used == 0
+                || hidden
+                || groups
+                    .first()
+                    .is_some_and(|g| g.clipped() != chunk.marks.clipped())
+            {
+                break;
+            }
             self.stats.operations += chunk.count;
             if self.stats.operations > self.doc.0.options.operations {
                 return Err(Error::Limit("operaciones"));
             }
-            if cancel() {
-                return Err(Error::Cancelled);
+            chunk.marks.tint(chunk.inherited, self.state.fill);
+            if let Some(color) = chunk.color {
+                self.state.fill_space = None;
+                self.state.fill = color;
             }
-
-            self.state.fill_space = None;
-            self.state.fill = chunk.color;
+            groups.push(chunk.marks);
+            batch.used = range.start - start + chunk.used;
+            if chunk.used < range.len() {
+                break;
+            }
+            if range.end == start + batch.used && groups.len() == threads {
+                batch.wait = 0;
+            }
         }
-        if clipped && self.canvas.workers() - pool.len() < 12 {
+        // El primer fragmento lo analiza el propio intérprete. Si no se llega al
+        // segundo, el reparto solo ha costado tiempo: espaciar los siguientes.
+        self.lost = match groups.len() {
+            0 | 1 => (self.lost + 1).min(6),
+            _ => 0,
+        };
+        if batch.wait != 0 {
+            batch.wait = share << self.lost;
+        }
+        if groups.is_empty() {
+            return Ok(batch);
+        }
+        if groups[0].clipped() && self.canvas.workers() - pool.len() < 12 {
             pool.clear();
         }
         self.with_spare_workers(pool.len(), |draw| {
-            draw.canvas
-                .emit(chunks.into_iter().map(|g| g.marks).collect())?;
+            let _stage = stage(Stage::Fill);
+            draw.canvas.emit(groups)?;
             Ok(())
         })?;
         self.stats.geometry_batches += 1;
-        Ok(size)
+        Ok(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fragments_end_after_a_fill_even_with_a_glued_name() {
+        for (word, length) in [
+            (&b"f "[..], Some(1)),
+            (b"F\n", Some(1)),
+            (b"f*\r", Some(2)),
+            (b"f/DeviceRGB cs", Some(1)),
+            (b"f*/N", Some(2)),
+            (b"f", None),
+            (b"f*", None),
+            (b"fx ", None),
+            (b"f(", None),
+            (b"g ", None),
+        ] {
+            assert_eq!(fill(word), length, "{}", String::from_utf8_lossy(word));
+        }
+        for tail in ["f ", "f\n", "f/DeviceRGB cs ", "f*/DeviceRGB cs "] {
+            let line = format!("1 0 0 rg 0 0 9 9 re {tail}");
+            let bytes = line.repeat((200 << 10) / line.len());
+            let parts = split(bytes.as_bytes(), 4, 100, 128 << 10).unwrap();
+            assert_eq!(parts.len(), 4);
+            assert_eq!(parts[0].start, 100);
+            for (part, next) in parts.iter().zip(&parts[1..]) {
+                assert_eq!(part.end, next.start);
+            }
+            for part in &parts {
+                let text = &bytes[part.start - 100..part.end - 100];
+                assert!(text.ends_with(" f") || text.ends_with(" f*"), "{text}");
+            }
+        }
+        // Los rellenos escritos en un comentario no separan fragmentos.
+        let line = "0 0 9 9 re f % 0 0 1 1 re f f* f\n";
+        let bytes = line.repeat((40 << 10) / line.len());
+        for lanes in 2..12 {
+            let parts = split(bytes.as_bytes(), lanes, 0, 1024).unwrap();
+            assert_eq!(parts.len(), lanes);
+            for part in &parts {
+                assert!(bytes[..part.end].ends_with("\n0 0 9 9 re f"));
+            }
+        }
+        // Un comentario abierto muy atrás oculta todo lo que sigue en su línea.
+        let long = format!("0 0 9 9 re f %{}", " f".repeat(60 << 10));
+        for (end, open) in [("", true), ("\n", true), ("\n1 0 0 9 re f \n", false)] {
+            let bytes = format!("{long}{end}");
+            let from = bytes.len() - 2048;
+            let found: Vec<_> = ends(bytes.as_bytes(), from, 4096).collect();
+            assert_eq!(found.is_empty(), open, "{found:?}");
+            assert!(found.iter().all(|&i| bytes[..i].ends_with("9 re f")));
+        }
+        assert!(split(&[b'1'; 200 << 10], 4, 0, 1024).is_none());
+        assert!(split(&b"0 f ".repeat(100), 4, 0, 1024).is_none());
+    }
+    /// Dibuja un contenido que llega en un solo bloque y cuenta los repartos.
+    fn draw_block(content: &str, threads: usize) -> (Vec<centollo_raster::Color>, u64) {
+        mod support {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+        }
+        let doc = Document::from_bytes(support::scene(&[support::PAINT], false)).unwrap();
+        let cancelled: crate::native::Cancel = std::sync::Arc::new(|| false);
+        let (mut stats, memory) = Default::default();
+        let mut canvas = Canvas::new(320, 160, 4, 16 << 20).unwrap();
+        canvas.set_threads(threads);
+        let matrix = Matrix([20., 0., 0., -20., 0., 160.]);
+        let mut draw = setup(&doc, matrix, &mut canvas, &cancelled, &mut stats, &memory);
+        let data = std::sync::Arc::new(content.as_bytes().to_vec());
+        let (mut args, mut pool) = Default::default();
+        let resources = Dict::new();
+        let read = draw.feed(&data, 0, &mut args, &resources, true, &mut pool);
+        assert_eq!(read.unwrap(), data.len());
+        draw.end_row(&mut pool).unwrap();
+        (canvas.finish(), stats.geometry_batches)
+    }
+    #[test]
+    fn batches_become_rare_while_no_other_thread_helps() {
+        let content = |every: usize| -> String {
+            (0..36_000)
+                .map(|i| {
+                    let [x, y] = [i % 16, i / 16 % 8];
+                    let gray = if i % every == every - 1 { " .5 g" } else { "" };
+                    format!("0 .{} 1 rg {x} {y} .5 .5 re f{gray}\n", i % 10)
+                })
+                .collect()
+        };
+        // El gris corta cada fragmento mucho antes del primer reparto. Cada
+        // nuevo intento espera el doble que el anterior.
+        let often = content(40);
+        assert!(often.len() > 800 << 10);
+        let (expected, none) = draw_block(&often, 1);
+        assert_eq!(none, 0);
+        for threads in [2, 3, 4, 9] {
+            let (image, batches) = draw_block(&often, threads);
+            assert!(image == expected);
+            assert_eq!(batches, 4, "{threads}");
+        }
+        // Con fragmentos enteros aprovechables bastan unos pocos.
+        let seldom = content(9000);
+        let (expected, _) = draw_block(&seldom, 1);
+        let (image, batches) = draw_block(&seldom, 9);
+        assert!(image == expected);
+        assert_eq!(batches, 3);
+    }
+    #[test]
+    fn clip_batches_grow_with_the_threads() {
+        // Cada rombo cabe en el anterior y todos pintan la página entera.
+        let mut content = String::from("1 1 1 rg 0 0 16 8 re f\n");
+        for i in 0..14_000 {
+            let r = 7. - i as f64 / 2_200.;
+            let [left, right, low, high] = [8. - 2. * r, 8. + 2. * r, 4. - r, 4. + r];
+            content += &format!(
+                "8 {low:.4} m {right:.4} 4 l 8 {high:.4} l {left:.4} 4 l h W n 0 .{} 1 rg 0 0 16 8 re f\n",
+                i % 10
+            );
+        }
+        assert!((1_000_000..1_180_000).contains(&content.len()));
+        let (expected, none) = draw_block(&content, 1);
+        assert_eq!(none, 0);
+        // Un lote admite 96 KiB por hilo.
+        for (threads, count) in [(2, 5), (3, 4), (4, 3), (12, 1)] {
+            let (image, batches) = draw_block(&content, threads);
+            assert!(image == expected);
+            assert_eq!(batches, count, "{threads}");
+        }
+        // Los rellenos sueltos solo guardan sus intervalos y no tienen ese límite.
+        let fills = "0 .5 1 rg 3 2 .1 .1 re f\n".repeat(40_000);
+        assert!(fills.len() > 900 << 10);
+        assert_eq!(draw_block(&fills, 3).1, 1);
+    }
+    #[test]
+    fn a_fragment_stops_once_an_earlier_one_has_ended() {
+        let canvas = Canvas::new(64, 64, 4, 1 << 20).unwrap();
+        let view = canvas.projection().unwrap();
+        let cut = Cut(usize::MAX.into());
+        let read = |bytes: &[u8], index| {
+            let matrix = Matrix([1., 0., 0., 1., 0., 0.]);
+            parse(bytes, matrix, &view, 48 << 20, &|| false, (&cut, index)).used
+        };
+        let long = "0 0 1 rg 0 0 9 9 re f ".repeat(4000);
+        let long = long.trim_end().as_bytes();
+        // Un fragmento completo no afecta a los demás.
+        assert_eq!(read(long, 3), long.len());
+        assert_eq!(read(b"0 0 1 rg 0 0 9 9 re f .5 g 0 0 1 1 re f", 2), 21);
+        assert!(read(long, 3) < long.len() / 8);
+        assert_eq!(read(long, 1), long.len());
+        assert_eq!(read(long, 2), long.len());
     }
 }

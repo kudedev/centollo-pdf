@@ -1,6 +1,6 @@
 use super::super::shade::Pixels;
 use super::*;
-use centollo_raster::{Blend, Composite, Point};
+use centollo_raster::{Blend, Composite, Point, byte};
 use std::sync::Arc;
 // Las separaciones de proceso y el negro puro se simulan sobre el fondo en modo 1.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -75,6 +75,17 @@ impl Overprint {
         self.check_fill(true)
     }
 }
+/// Media de varias muestras repartidas a lo ancho del píxel.
+fn average(taps: u32, center: f64, sample: impl Fn(f64) -> Option<[u8; 4]>) -> Option<[u8; 4]> {
+    let mut total = [0u32; 4];
+    for i in 0..taps {
+        let x = center - 0.5 + (f64::from(i) + 0.5) / f64::from(taps);
+        for (t, c) in total.iter_mut().zip(sample(x).unwrap_or_default()) {
+            *t += u32::from(c)
+        }
+    }
+    Some(total.map(|c| ((c + taps / 2) / taps) as u8))
+}
 struct Group {
     layer: Arc<Layer>,
     inverse: Matrix,
@@ -132,6 +143,7 @@ impl Draw<'_> {
             size,
             self.stats,
             self.cancelled.as_ref(),
+            self.memory,
         )?;
         let pixels = surface.pixels;
         // Sólo las mallas amortizan la retención del búfer. Los degradados
@@ -185,6 +197,18 @@ fn blend(name: &[u8]) -> Result<Blend> {
     })
 }
 impl Draw<'_> {
+    /// Si el estado gráfico instala una máscara, que dibuja un grupo entero.
+    /// Los demás solo cambian parámetros.
+    pub(super) fn masks(&self, resources: &Dict, args: &[Value]) -> bool {
+        let mask = || {
+            let states = self.doc.resolve(resources.opt("ExtGState")?).ok()?;
+            let state = states.dict().ok()?.get(args.first()?.name().ok()?)?;
+            let state = self.doc.resolve(state).ok()?;
+            let mask = self.doc.resolve(state.dict().ok()?.opt("SMask")?).ok()?;
+            Some(mask.name().is_err())
+        };
+        mask().unwrap_or(false)
+    }
     pub(super) fn external(&mut self, resources: &Dict, name: &[u8]) -> Result<()> {
         let dict = self.doc.resolve(resources.req("ExtGState")?)?;
         let g = self
@@ -263,23 +287,29 @@ impl Draw<'_> {
                         bounds: [left, top, right, bottom],
                     } = self.group(id, dict, resources, true)?;
                     let (w, h) = self.canvas.dimensions();
-                    let mut buffer = vec![transfer[backdrop.round() as u8 as usize]; w * h];
-                    for y in top..bottom {
-                        for x in left..right {
-                            if let Some([r, g, b, a]) =
-                                layer.at(inv.map([x as f64 + 0.5, y as f64 + 0.5]))
-                            {
-                                let level = if lum {
-                                    let color = luminance([r, g, b].map(f32::from));
-                                    (backdrop + (color - backdrop) * f32::from(a) / 255.).round()
-                                        as u8
-                                } else {
-                                    a
-                                };
-                                buffer[y * w + x] = transfer[usize::from(level)]
+                    let mut buffer = vec![transfer[usize::from(byte(backdrop))]; w * h];
+                    let threads = self.canvas.workers();
+                    centollo_raster::bands(threads, w, &mut buffer, |first, band| {
+                        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+                            let y = first + i;
+                            if !(top..bottom).contains(&y) {
+                                continue;
+                            }
+                            for (x, dst) in row.iter_mut().enumerate().take(right).skip(left) {
+                                if let Some([r, g, b, a]) =
+                                    layer.at(inv.map([x as f64 + 0.5, y as f64 + 0.5]))
+                                {
+                                    let level = if lum {
+                                        let color = luminance([r, g, b].map(f32::from));
+                                        byte(backdrop + (color - backdrop) * f32::from(a) / 255.)
+                                    } else {
+                                        a
+                                    };
+                                    *dst = transfer[usize::from(level)]
+                                }
                             }
                         }
-                    }
+                    });
                     self.state.composite.mask = Some(Arc::new(buffer))
                 }
                 b"OP" | b"op" => {
@@ -325,8 +355,11 @@ impl Draw<'_> {
             inverse: inv,
             bounds,
         } = self.group(id, d, res, false)?;
+        let _stage = stage(Stage::Compose);
+        let [w, h] = layer.size;
+        let index = |n: usize| move |v: f64| (0.0..n as f64).contains(&v).then_some(v as usize);
         self.canvas
-            .shade_region(bounds, |y| y, |&y, x| layer.at(inv.map([x, y])));
+            .shade_nearest(bounds, inv, (&layer.data, w), index(w), index(h));
         Ok(true)
     }
     fn group(&mut self, id: Id, d: &Dict, res: &Dict, mask: bool) -> Result<Group> {
@@ -448,6 +481,7 @@ impl Draw<'_> {
         let mut charge = self.doc.reserve(need)?;
         self.layers.live += need;
         if let Some(to_parent) = parent {
+            let _stage = stage(Stage::Compose);
             let inv = matrix.inverse().ok_or(Error::Pdf("matriz de capa"))?;
             state.composite.backdrop =
                 Some(self.canvas.group_backdrop(w, h, to_parent.concat(inv))?);
@@ -462,7 +496,14 @@ impl Draw<'_> {
             Some(val) => val.dict()?,
             None => inherited.ok_or(Error::Pdf("recursos de capa"))?,
         };
-        let mut child = setup(self.doc, matrix, &mut canvas, self.cancelled, self.stats);
+        let mut child = setup(
+            self.doc,
+            matrix,
+            &mut canvas,
+            self.cancelled,
+            self.stats,
+            self.memory,
+        );
         child.state = state.clone();
         child.plate = self.plate.as_ref().map(|p| p.child());
         child.pattern_depth = self.pattern_depth;
@@ -481,10 +522,12 @@ impl Draw<'_> {
         drop(child);
         self.active.remove(&id);
         self.layers.live -= need;
+        let compose = stage(Stage::Compose);
         let layer = Arc::new(Layer {
             size,
             data: Arc::new(canvas.rgba()),
         });
+        compose.end();
         // Una misma forma puede heredar recursos distintos en cada invocación.
         if self.plate.is_none()
             && parent.is_none()
@@ -521,6 +564,7 @@ impl State {
 }
 impl Draw<'_> {
     pub(super) fn pattern(&mut self, id: Id, odd: bool) -> Result<()> {
+        let _stage = stage(Stage::Pattern);
         let prior = self.canvas.save_clip();
         self.canvas.clip(&self.path, odd)?;
         let stencil = self
@@ -650,20 +694,28 @@ impl Draw<'_> {
                     self.canvas.shade(|_| Some(avg))
                 } else {
                     let taps = scale as u32;
-                    self.canvas.shade(|[px, py]| {
-                        let mut total = [0u32; 4];
-                        for i in 0..taps {
-                            let [u, v] = inv.map([px - 0.5 + (i as f64 + 0.5) / scale, py]);
-                            let p =
-                                local.map([x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)]);
-                            if let Some(color) = layer.at(p) {
-                                for (t, c) in total.iter_mut().zip(color) {
-                                    *t += c as u32
-                                }
-                            }
-                        }
-                        Some(total.map(|c| ((c + taps / 2) / taps) as u8))
-                    })
+                    let cell = |[u, v]: Point| {
+                        local.map([x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)])
+                    };
+                    if inv.0[1] == 0. && inv.0[2] == 0. {
+                        // Sin giro, la fila de la celda no depende de X.
+                        self.canvas.shade_lines(
+                            [0, 0, usize::MAX, usize::MAX],
+                            |py| {
+                                let v = cell(inv.map([0., py]))[1];
+                                (0.0..layer.size[1] as f64)
+                                    .contains(&v)
+                                    .then_some(v.floor())
+                            },
+                            |&row, px| {
+                                average(taps, px, |px| layer.at([cell(inv.map([px, 0.]))[0], row?]))
+                            },
+                        )
+                    } else {
+                        self.canvas.shade(|[px, py]| {
+                            average(taps, px, |px| layer.at(cell(inv.map([px, py]))))
+                        })
+                    }
                 }
             }
         }

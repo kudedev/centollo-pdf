@@ -1,0 +1,33 @@
+[package]
+name = "centollo-gpu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# Sin ella solo están el formato de los lotes y el contrato del ejecutor.
+device = ["dep:wgpu", "dep:bytemuck"]
+# Adaptador que acepta todo y no calcula, para las pruebas.
+noop = ["device", "wgpu/noop"]
+
+[dependencies]
+bytemuck = { version = "1.25", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "metal"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"], optional = true }
+
+[target.'cfg(not(any(windows, target_vendor = "apple")))'.dependencies]
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan"], optional = true }
+
+[[example]]
+name = "gpu_probe"
+required-features = ["device"]
+
+[[example]]
+name = "gpu_remote"
+required-features = ["device"]

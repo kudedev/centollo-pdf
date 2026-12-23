@@ -1,16 +1,30 @@
 # CENTOLLO PDF
 
-**Versión 1.1.0** · [Conformidad y rendimiento](arena/lectura-1.1.md)
+**Versión 1.3.0** · [Conformidad y rendimiento de 1.1.0](arena/lectura-1.1.md)
 
-Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos.
+Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos. De forma opcional, reparte con la GPU los sombreados con miles de operaciones por píxel, con el mismo resultado byte a byte.
 
-[API](docs/API.md) · [Guardar una copia](docs/escritura.md) · [Escritura avanzada](docs/escritura-avanzada.md) · [Editar objetos](docs/edicion.md) · [Organizar páginas](docs/paginas.md) · [Formularios y adjuntos](docs/formularios.md) · [Formatos y límites](docs/formatos.md) · [Rendimiento](docs/rendimiento.md) · [PDF Arena](arena/README.md) · [Licencia Apache 2.0](LICENSE)
+[API](docs/API.md) · [Guardar una copia](docs/escritura.md) · [Escritura avanzada](docs/escritura-avanzada.md) · [Editar objetos](docs/edicion.md) · [Organizar páginas](docs/paginas.md) · [Formularios y adjuntos](docs/formularios.md) · [Formatos y límites](docs/formatos.md) · [Rendimiento](docs/rendimiento.md) · [Uso de la GPU](docs/gpu.md) · [PDF Arena](arena/README.md) · [Licencia Apache 2.0](LICENSE)
 
 [Lectura, recuperación y copias rasterizadas en 1.1](docs/compatibilidad-1.1.md)
 
 ## Motor nativo
 
 El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
+
+## Novedades de 1.3.0
+
+- **Escaneos, mallas y transparencias.** Las filas repetidas al componer se calculan una sola vez, y las mallas y las máscaras se reparten por franjas. En el equipo de pruebas, a 992 px, una página escaneada a 300 ppp pasa de 18 a 16 ms, una página con capas de 169 a 134 ms y una con mallas de 270 a 228 ms.
+- **Trazos con muchos solapes.** Un plano con millones de puntos tardaba 9,3 s en algunos tamaños y ahora se dibuja en 0,5 s.
+- **Recortes encajados y trazos finos.** Las páginas con cientos de miles de contornos o segmentos se reparten entre los hilos en cuanto hay dos libres. Antes hacían falta cuatro, así que un equipo con pocas CPU no lo aprovechaba. Dos páginas de prueba pasan de 670 a 336 ms y de 426 a 171 ms.
+- **Funciones de calculadora.** El análisis de cada función se conserva entre dibujos, así que las teselas siguientes empiezan antes.
+- **GPU opcional.** La opción `gpu` acelera un tipo concreto de sombreado, poco habitual en documentos corrientes. Está desactivada en el perfil predeterminado. La [guía](docs/gpu.md) explica qué cubre, qué equipos se han medido y cómo volver a la CPU.
+
+Los píxeles de las páginas que ya se dibujaban no cambian. Además, un sombreado ya no detiene la página cuando su función solo falla en puntos que quedan fuera de él, porque esos puntos no se calculan.
+
+## Novedades de 1.2.0
+
+Al pasar de página, el motor reutiliza los trazados de formularios repetidos y conserva hasta tres hilos de análisis entre renderizados. Al ampliar, procesa los vértices y los canales de color por bloques. En planos grandes, reparte el dibujo de rectángulos por franjas y reduce las copias de memoria durante la descompresión.
 
 ## Novedades de 1.1.0
 

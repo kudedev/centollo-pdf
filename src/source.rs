@@ -62,6 +62,7 @@ pub(super) fn read(path: &Path, limit: u64) -> Result<Arc<Bytes>, Error> {
     read_with(path, limit, 8)
 }
 pub(super) fn read_with(path: &Path, limit: u64, threads: usize) -> Result<Arc<Bytes>, Error> {
+    let _stage = crate::trace::stage(crate::trace::Stage::Open);
     let mut source = File::open(path)?;
     let before = source.metadata()?;
     let size = before.len();
