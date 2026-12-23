@@ -229,6 +229,49 @@ fn curved(bytes: &[u8]) -> bool {
     curves.count() >= 24
 }
 
+// En planos es frecuente que una serie corta de rectángulos del
+// mismo color se intercale entre trazos. Consumir solo figuras completas.
+fn rectangle(cur: &mut Cursor, matrix: Matrix) -> Option<([f64; 4], u64)> {
+    fn point(cur: &mut Cursor) -> Option<[f64; 2]> {
+        cur.skip();
+        let x = cur.short_number()?;
+        cur.skip();
+        Some([x, cur.short_number()?])
+    }
+    let [x, y] = point(cur)?;
+    cur.skip();
+    let (other, ops) = if cur.rest().starts_with(b"m") {
+        cur.expect(b"m").ok()?;
+        let mut line = || {
+            let p = point(cur)?;
+            cur.expect(b"l").ok()?;
+            Some(p)
+        };
+        let a = line()?;
+        let [u, v] = line()?;
+        let b = line()?;
+        if !((a == [x, v] && b == [u, y]) || (a == [u, y] && b == [x, v])) {
+            return None;
+        }
+        cur.skip();
+        let close = cur.rest().starts_with(b"h");
+        if close {
+            cur.expect(b"h").ok()?;
+        }
+        ([u, v], 5 + u64::from(close))
+    } else {
+        let [w, h] = point(cur)?;
+        cur.expect(b"re").ok()?;
+        ([x + w, y + h], 2)
+    };
+    if !matches!(cur.word().ok()?, b"f" | b"F" | b"f*") || cur.rest().is_empty() {
+        return None;
+    }
+    let [l, t] = matrix.map([x, y]);
+    let [r, b] = matrix.map(other);
+    Some(([l, t, r, b], ops))
+}
+
 impl Draw<'_> {
     pub(super) fn geometry(
         &mut self,
@@ -261,8 +304,43 @@ impl Draw<'_> {
             || self.state.overprint != Default::default()
             || self.state.pattern.is_some()
             || self.state.fill_space.is_some()
-            || !long && !curved(bytes)
         {
+            return Ok(none);
+        }
+        let matrix = self.state.matrix;
+        if matrix.0[1] == 0. && matrix.0[2] == 0. {
+            let mut cur = Cursor::new(bytes);
+            let mut used = 0;
+            let mut count = 0u64;
+            while let Some((rect, ops)) = rectangle(&mut cur, matrix) {
+                if !self.canvas.fill_small_rect(rect, self.state.fill) {
+                    break;
+                }
+                count += ops;
+                if count
+                    > self
+                        .doc
+                        .0
+                        .options
+                        .operations
+                        .saturating_sub(self.stats.operations)
+                {
+                    return Err(Error::Limit("operaciones"));
+                }
+                if (count - ops) / 256 != count / 256 && (self.cancelled)() {
+                    return Err(Error::Cancelled);
+                }
+                used = cur.pos;
+            }
+            if used != 0 {
+                // Como el operador f escalar, un relleno ligero termina la
+                // serie de contornos pesados sin liberar el grupo de hilos.
+                self.end_row(pool)?;
+                self.stats.operations += count;
+                return Ok(Batch { used, wait: 0 });
+            }
+        }
+        if !long && !curved(bytes) {
             return Ok(none);
         }
         // El indicio solo determina el reparto. parse valida todos los

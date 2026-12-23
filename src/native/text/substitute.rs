@@ -77,16 +77,31 @@ const SANS: Family = family!("LiberationSans");
 const SERIF: Family = family!("LiberationSerif");
 const MONO: Family = family!("LiberationMono");
 
+fn base_name(name: &[u8]) -> &[u8] {
+    // Etiqueta de subconjunto de seis mayúsculas seguida de '+'.
+    match name.split_at_checked(7) {
+        Some((tag, base)) if tag[6] == b'+' && tag[..6].iter().all(u8::is_ascii_uppercase) => base,
+        _ => name,
+    }
+}
+
+/// La cara estándar y sus alias PostScript comparten métricas y contornos.
+/// Limitar este recurso a las fuentes simples de tipo 1 sin incrustar.
+pub(super) fn standard_roman(name: &[u8]) -> Option<&'static [u8]> {
+    match base_name(name) {
+        b"Times-Roman" | b"TimesNewRomanPSMT" | b"TimesNewRoman" | b"Times-Regular" => {
+            Some(include_bytes!("../../../assets/chromserif/ChromSerif.cff"))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn lookup(
     name: &[u8],
     descriptor: Option<&Dict>,
     prefer_serif: bool,
 ) -> Result<&'static [u8]> {
-    // Etiqueta de subconjunto de seis mayúsculas seguida de '+'.
-    let name = match name.split_at_checked(7) {
-        Some((tag, base)) if tag[6] == b'+' && tag[..6].iter().all(u8::is_ascii_uppercase) => base,
-        _ => name,
-    };
+    let name = base_name(name);
     if super::symbols::family(name).is_some() {
         return Ok(include_bytes!("../../../assets/symbols/DejaVuSans.ttf"));
     }

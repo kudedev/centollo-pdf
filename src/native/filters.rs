@@ -324,6 +324,48 @@ pub(super) struct Predictor {
     columns: usize,
     png: bool,
 }
+#[inline]
+fn paeth(left: u8, up: u8, diag: u8) -> u8 {
+    let x = left as i32 - diag as i32;
+    let y = up as i32 - diag as i32;
+    let near = if x.abs() <= (x + y).abs() { up } else { diag };
+    if y.abs() <= x.abs().min((x + y).abs()) {
+        left
+    } else {
+        near
+    }
+}
+
+// Cada canal depende solo de su propio valor anterior. Con tres
+// acumuladores el bucle no vuelve a leer los bytes recién escritos.
+fn png_rgb(row: &mut [u8], previous: &[u8], filter: u8) {
+    let (pixels, _) = row.as_chunks_mut::<3>();
+    let mut left = [0u8; 3];
+    let mut diag = [0u8; 3];
+    if filter == 1 || previous.is_empty() {
+        for p in pixels {
+            for c in 0..3 {
+                let v = if filter == 3 { left[c] / 2 } else { left[c] };
+                left[c] = p[c].wrapping_add(v);
+            }
+            *p = left;
+        }
+    } else {
+        for (p, &up) in pixels.iter_mut().zip(previous.as_chunks::<3>().0) {
+            for c in 0..3 {
+                let v = if filter == 3 {
+                    ((u16::from(left[c]) + u16::from(up[c])) / 2) as u8
+                } else {
+                    paeth(left[c], up[c], diag[c])
+                };
+                left[c] = p[c].wrapping_add(v);
+            }
+            *p = left;
+            diag = up;
+        }
+    }
+}
+
 impl Predictor {
     fn parse(p: &Dict) -> Result<Option<Self>> {
         let kind = param(p, "Predictor", 1)?;
@@ -394,7 +436,11 @@ impl Predictor {
         self.encoded() * if self.png { 2 } else { 1 }
     }
 
-    fn restore(self, row: &mut [u8], previous: &[u8]) -> Result<()> {
+    #[cfg(feature = "flate")]
+    pub(super) fn png_rgb8(self, width: usize) -> bool {
+        self.png && self.bits == 8 && self.colors == 3 && self.columns == width
+    }
+    pub(super) fn restore(self, row: &mut [u8], previous: &[u8]) -> Result<()> {
         let Self {
             stride,
             bits,
@@ -433,6 +479,7 @@ impl Predictor {
         }
         let (&mut filter, row) = row.split_first_mut().ok_or(Incomplete)?;
         match filter {
+            1 | 3 | 4 if stride == 3 && line.is_multiple_of(3) => png_rgb(row, previous, filter),
             0 => (),
             1 => {
                 for i in stride..line {
@@ -456,15 +503,7 @@ impl Predictor {
                         } else {
                             0
                         };
-                        let x = left as i32 - diag as i32;
-                        let y = up as i32 - diag as i32;
-                        if y.abs() <= x.abs().min((x + y).abs()) {
-                            left
-                        } else if x.abs() <= (x + y).abs() {
-                            up
-                        } else {
-                            diag
-                        }
+                        paeth(left, up, diag)
                     };
                     row[i] = row[i].wrapping_add(value);
                 }

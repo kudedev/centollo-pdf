@@ -59,7 +59,13 @@ impl Overprint {
         } else {
             self.fill && self.fill_black
         };
-        if overprint { [0.; 3] } else { color }
+        // En modo 0 también se pintan las componentes a cero. Respetar
+        // el negro que produjo el perfil de color del dispositivo.
+        if self.mode_one && overprint {
+            [0.; 3]
+        } else {
+            color
+        }
     }
 }
 /// Parámetros para tramas, separaciones o precisión de un dispositivo de
@@ -461,8 +467,21 @@ impl Draw<'_> {
         let _stage = stage(Stage::Compose);
         let [w, h] = layer.size;
         let index = |n: usize| move |v: f64| (0.0..n as f64).contains(&v).then_some(v as usize);
-        self.canvas
-            .shade_nearest(bounds, inv, (&layer.data, w), index(w), index(h));
+        if inv.0[1] != 0. && inv.0[0] != 0. || inv.0[2] != 0. && inv.0[3] != 0. {
+            self.canvas.shade_region(
+                bounds,
+                |y| y,
+                |&y, x| {
+                    let p = inv.map([x, y]);
+                    index(w)(p[0])?;
+                    index(h)(p[1])?;
+                    Some(images::bilinear(&layer.data, layer.size, p))
+                },
+            );
+        } else {
+            self.canvas
+                .shade_nearest(bounds, inv, (&layer.data, w), index(w), index(h));
+        }
         Ok(true)
     }
     /// Capa de un grupo, o nada si queda fuera de la superficie.
@@ -512,7 +531,21 @@ impl Draw<'_> {
                 side(n)
             }
         };
-        let size = [dim(u.hypot(v) * (a - x)), dim(i.hypot(j) * (b - y))];
+        let mut size = [dim(u.hypot(v) * (a - x)), dim(i.hypot(j) * (b - y))];
+        // Un grupo oblicuo se vuelve a muestrear al componerlo. Ampliar en
+        // pasos acotados solo si cabe incluso con el fondo del grupo padre.
+        if !mask && ((u != 0. && v != 0.) || (i != 0. && j != 0.)) {
+            let opts = &self.doc.0.options;
+            let [w, h] = size.map(|n| n.next_multiple_of(64));
+            let samples = if self.pattern_depth > 0 {
+                1
+            } else {
+                opts.samples.clamp(1, 4)
+            };
+            if w * h * 4 * (samples + 2) <= opts.surface_bytes.saturating_sub(self.layers.live) {
+                size = [w, h];
+            }
+        }
         let parent = (!mask).then_some(matrix);
         let (layer, local) = self.layer(id, d, ([x, y, a, b], size), Some(res), parent)?;
         // Usar la matriz original, incluso en teselas rotadas. Un píxel
@@ -876,7 +909,9 @@ impl Draw<'_> {
                 self.pattern_depth += 1;
                 let (layer, local) = self.layer(id, d, ([x, y, a, b], size), None, None)?;
                 self.pattern_depth -= 1;
-                if pw.max(ph) < if nested { 6. } else { 1. } {
+                // En celdas anidadas de un solo muestreo, promediar evita
+                // que el giro amplifique el aliasing de períodos muy cortos.
+                if pw.max(ph) < if nested { 8. } else { 1. } {
                     let mut total = [0u64; 4];
                     for pixel in layer.data.iter() {
                         for (ch, v) in total.iter_mut().zip(pixel) {

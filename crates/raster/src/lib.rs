@@ -171,7 +171,7 @@ impl Path {
     }
     pub fn close(&mut self) -> Result<()> {
         if let Some(&start) = self.starts.last()
-            && self.points[start] != self.current()?
+            && (start + 1 == self.points.len() || self.points[start] != self.current()?)
         {
             self.push(self.points[start])?
         }
@@ -690,6 +690,35 @@ impl Canvas {
         band.end = band.end.max(band.start);
         self.clip.1 = band;
         Ok(())
+    }
+    /// Relleno opaco de piezas pequeñas sin construir un trayecto. El
+    /// llamador conserva la ruta general para recortes no rectangulares.
+    pub fn fill_small_rect(&mut self, [x, y, u, v]: [f64; 4], ink: Ink) -> bool {
+        if !self.simple()
+            || !self.clip.2
+            || self.pending.is_some()
+            || self.flat
+            || !self.integrated.is_empty()
+            || !((x - u).abs() <= 8. && (y - v).abs() <= 8.)
+            || [x, y, u, v].iter().any(|a| a.abs() >= 1e24)
+            || self.width <= 8
+            || self.height <= 8
+        {
+            return false;
+        }
+        let at =
+            |y| first_sample(y * self.samples as f64).clamp(self.clip.1.start, self.clip.1.end);
+        let color = rounded(ink);
+        for j in at(y.min(v))..at(y.max(v)) {
+            let Row::One([a, b]) = self.clip.0[j] else {
+                unreachable!()
+            };
+            let span = [x.min(u).max(a), x.max(u).min(b)];
+            if span[0] < span[1] {
+                self.paint_interval(j, span, color);
+            }
+        }
+        true
     }
     pub fn fill(&mut self, path: &Path, color: Color, odd: bool) -> Result<()> {
         self.fill_ink(path, color.map(f32::from), odd)

@@ -1,3 +1,4 @@
+mod combined;
 mod dots;
 mod horizontal;
 #[cfg(test)]

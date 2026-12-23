@@ -172,3 +172,85 @@ impl Canvas {
         true
     }
 }
+
+impl Canvas {
+    /// Series de segmentos independientes sin guiones. Los horizontales
+    /// conservan la integración de grosor. Los verticales de igual altura
+    /// comparten los cruces del rectángulo y los dos remates.
+    pub fn stroke_marks(&mut self, marks: &[[Point; 2]], ink: Ink, s: &Stroke<'_>) -> bool {
+        let m = s.matrix;
+        if !self.can_stroke_dots(m, s.width, s.cap)
+            || !s.dash.is_empty()
+            || marks.iter().any(|[p, q]| {
+                p.iter().chain(q).any(|x| !x.is_finite() || x.abs() > 1e12)
+                    || p != q
+                        && (s.cap != 1
+                            || s.width * m.0[0].abs().max(m.0[3].abs()) > 2.
+                            || p[0] != q[0] && p[1] != q[1]
+                            || (p[0] - q[0]).abs() > 8.
+                            || (p[1] - q[1]).abs() > 8.)
+            })
+        {
+            return false;
+        }
+        let mut rest = marks;
+        let mut centers = Vec::new();
+        let color = rounded(ink);
+        while let Some(&[p, q]) = rest.first() {
+            if p == q {
+                centers.clear();
+                centers.extend(rest.iter().take_while(|[a, b]| a == b).map(|[a, _]| *a));
+                if !self.stroke_dots(&centers, ink, s) {
+                    return false;
+                }
+                rest = &rest[centers.len()..];
+            } else if p[1] == q[1] {
+                if !self.horizontal([p, q], m, s.width * 0.5, s.cap, ink) {
+                    return false;
+                }
+                rest = &rest[1..];
+            } else {
+                let count = rest
+                    .iter()
+                    .take_while(|[a, b]| a[1] == p[1] && b[1] == q[1])
+                    .count();
+                let (group, tail) = rest.split_at(count);
+                rest = tail;
+                // El eje de referencia queda dentro de la superficie aunque
+                // los primeros segmentos de la serie estén fuera del recorte.
+                let mut path = Path::default();
+                if path.begin([0., p[1]]).is_err() || path.line([0., q[1]]).is_err() {
+                    return false;
+                }
+                let outline = match self.outline(&path, s) {
+                    Ok(Some((v, _))) => v,
+                    Ok(None) => continue,
+                    Err(_) => return false,
+                };
+                if self.runs.is_none() || self.pending.is_some() {
+                    self.commit_background();
+                }
+                if self.crossings(&outline).is_err() {
+                    return false;
+                }
+                let full = Row::One([f64::NEG_INFINITY, f64::INFINITY]);
+                for j in self.active.clone() {
+                    let row = self.rows[j].intersect(&full, false);
+                    let Row::One([lo, hi]) = self.clip.0[j] else {
+                        unreachable!()
+                    };
+                    for [p, _] in group {
+                        for [a, b] in row.spans() {
+                            let l = lo.max(p[0] + a);
+                            let r = hi.min(p[0] + b);
+                            if l < r {
+                                self.paint_interval(j, [l, r], color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}

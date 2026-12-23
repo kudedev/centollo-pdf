@@ -238,8 +238,20 @@ pub(super) fn expand(
             } else {
                 None
             };
-            let page = Page::new_embedded(source, globals.as_ref(), &settings)
-                .map_err(|_| Error::Pdf("JBIG2"))?;
+            // Algunos generadores incrustan el archivo JBIG2 completo. El
+            // contenedor debe describir una sola página, sin globals externos.
+            let file;
+            let page = if globals.is_none() && source.starts_with(b"\x97JB2\r\n\x1a\n") {
+                file =
+                    hayro_jbig2::File::new(source, &settings).map_err(|_| Error::Pdf("JBIG2"))?;
+                if file.page_count() != 1 {
+                    return Err(Error::Pdf("páginas JBIG2"));
+                }
+                file.page(0).ok_or(Error::Pdf("JBIG2"))?
+            } else {
+                Page::new_embedded(source, globals.as_ref(), &settings)
+                    .map_err(|_| Error::Pdf("JBIG2"))?
+            };
             if page.width() as usize != w || page.height() as usize != h {
                 return Err(Error::Pdf("dimensiones JBIG2"));
             }

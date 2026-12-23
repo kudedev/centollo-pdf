@@ -637,3 +637,43 @@ fn negative_width_does_not_change_the_extent_of_the_stroke_in_preview() {
         valid.renderer().render(1, 16).unwrap()
     );
 }
+
+#[test]
+fn preview_can_skip_a_stray_word_without_consuming_arguments() {
+    let bytes = scene(&[b"stray 1 0 0 rg 0 0 16 8 re f"], false);
+    assert!(matches!(
+        Document::from_bytes(bytes.clone())
+            .unwrap()
+            .renderer()
+            .render(1, 16),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(
+        view(bytes).unwrap().renderer().render(1, 16).unwrap()[(4, 4)].0,
+        [255, 0, 0]
+    );
+    assert!(
+        view(scene(&[b"1 0 0 stray"], false))
+            .unwrap()
+            .renderer()
+            .render(1, 16)
+            .is_err()
+    );
+}
+
+#[cfg(feature = "fonts")]
+#[test]
+fn preview_keeps_the_selected_font_after_a_missing_name() {
+    let make = |content| {
+        pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 4 0 R >>".to_vec(),
+        stream("",content)
+    ])
+    };
+    let original = make(b"BT /F 6 Tf 2 1 Td (Hi) Tj ET");
+    let broken = make(b"BT [25 -25] TJ /F 6 Tf stray 9 Tf 2 1 Td (Hi) Tj ET");
+    let draw = |bytes| view(bytes).unwrap().renderer().render(1, 64).unwrap();
+    assert_eq!(draw(broken), draw(original));
+}

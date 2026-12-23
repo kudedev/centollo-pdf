@@ -11,6 +11,8 @@ El paquete base de [hayro-jpeg2000 0.6.0](https://crates.io/crates/hayro-jpeg200
 
 ## Recursos
 
+- [Chrom Serif OTF](../assets/chromserif/ChromSerif.cff) se usa para la fuente estándar Times-Roman sin incrustar. El programa CFF procede de [PDFium, FoxitSerif.cpp](https://pdfium.googlesource.com/pdfium/+/8d9f8aba18d48f3433103eae6851cde525821a26/core/fxge/fontdata/chromefontdata/FoxitSerif.cpp). Se conserva sin modificar el contenido binario de `kFoxitSerifFontData` (19 469 bytes, SHA-256 `4f57d2b9d884af8f907bf22df6019b52d86cbf6214fdbd02b1ae05472a543f35`). Incluye los [avisos y la licencia BSD de tres cláusulas](../assets/chromserif/LICENSE) al distribuir un binario con `fonts`.
+
 - [DejaVu Sans](../assets/symbols/DejaVuSans.ttf) proporciona contornos para Symbol y ZapfDingbats. Fuente sin modificar del paquete fonts-dejavu-core, con su [licencia](../assets/symbols/LICENSE).
 
 - [Liberation Fonts 2.1.5](https://github.com/liberationfonts/liberation-fonts/releases/tag/2.1.5) aporta las familias Sans, Serif y Mono. Los [12 archivos TrueType](../assets/liberation/) proceden del paquete `fonts-liberation` 1:2.1.5-3build1 y se distribuyen sin modificar. El [aviso y la licencia SIL OFL 1.1](../assets/liberation/OFL.txt) acompañan a las fuentes. Incluye ese aviso al distribuir un binario con `fonts`.

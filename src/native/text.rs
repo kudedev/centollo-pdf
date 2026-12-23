@@ -5,6 +5,7 @@ mod arabic;
 pub(super) mod cjk;
 mod cmap;
 mod encoding;
+mod locations;
 mod reading;
 mod search;
 pub use search::{SearchIndex, SearchOptions};
@@ -25,31 +26,46 @@ enum Op {
     Cubic(Point, Point, Point),
     Close,
 }
-#[derive(Default)]
-struct Outline(Vec<Op>);
+struct Outline {
+    ops: Vec<Op>,
+    unit: f64,
+}
+impl Default for Outline {
+    fn default() -> Self {
+        Self {
+            ops: Vec::new(),
+            unit: 1.,
+        }
+    }
+}
 fn p(x: f32, y: f32) -> Point {
     [x.into(), y.into()]
 }
 impl PathSink for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.0.push(Op::Move(p(x, y)))
+        self.ops.push(Op::Move(p(x, y)))
     }
     fn line_to(&mut self, x: f32, y: f32) {
-        self.0.push(Op::Line(p(x, y)))
+        self.ops.push(Op::Line(p(x, y)))
     }
     fn quad_to(&mut self, u: f32, v: f32, x: f32, y: f32) {
-        self.0.push(Op::Quad(p(u, v), p(x, y)))
+        self.ops.push(Op::Quad(p(u, v), p(x, y)))
     }
     fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-        self.0.push(Op::Cubic(p(a, b), p(c, d), p(x, y)))
+        self.ops.push(Op::Cubic(p(a, b), p(c, d), p(x, y)))
     }
     fn close(&mut self) {
-        self.0.push(Op::Close)
+        self.ops.push(Op::Close)
     }
 }
 impl Outline {
     fn append(&self, path: &mut Path, m: Matrix) -> Result<()> {
-        for op in &self.0 {
+        let m = if self.unit == 1. {
+            m
+        } else {
+            m.concat(Matrix([self.unit, 0., 0., self.unit, 0., 0.]))
+        };
+        for op in &self.ops {
             match *op {
                 Op::Move(a) => path.begin(m.map(a))?,
                 Op::Line(a) => path.line(m.map(a))?,
@@ -205,6 +221,12 @@ impl Font {
                 };
             }
         }
+        if doc.0.preview
+            && let Some(bytes) = data.as_mut()
+            && matches!(d.req("Subtype")?.name()?, b"CIDFontType2" | b"TrueType")
+        {
+            locations::restore(doc, bytes);
+        }
         if let (Some(cid), Some(bytes)) = (&mut cid, data.as_deref())
             && d.req("Subtype")?.name()? == b"CIDFontType0"
         {
@@ -258,7 +280,14 @@ impl Font {
                 let serif = custom.as_ref().is_some_and(|m| m.predefined);
                 #[cfg(feature = "cjk")]
                 let serif = serif || collection.is_some();
-                let bytes = substitute::lookup(name, descriptor, serif)?;
+                let bytes = if cid.is_none()
+                    && d.req("Subtype")?.name()? == b"Type1"
+                    && let Some(bytes) = substitute::standard_roman(name)
+                {
+                    bytes
+                } else {
+                    substitute::lookup(name, descriptor, serif)?
+                };
                 skrifa::Font::new(bytes, 0)
             }
         }
@@ -280,7 +309,10 @@ impl Font {
             HashMap::new()
         };
         Ok(Self {
-            scaler: ScalerFont::force_unhinted(face, Some(1.)),
+            // Conservar los contornos en unidades de fuente hasta aplicar
+            // la matriz de texto. A un píxel por em, el redondeo de 26.6
+            // llega a desplazar varios píxeles un trazo al ampliar la página.
+            scaler: ScalerFont::force_unhinted(face, None),
             embedded,
             sfnt,
             symbolic_subset: doc.0.preview
@@ -478,8 +510,13 @@ impl Font {
                 .or_else(|| map.map_unicode(twin))
                 .unwrap_or(GlyphId::NOTDEF)
         };
+        let unit = 1.
+            / scaler
+                .ppem()
+                .map_or_else(|| f64::from(font.units_per_em().max(1)), f64::from);
+        let metric = || f64::from(scaler.linear_glyph_metrics().h_advance(id)) * unit;
         let advance = width.unwrap_or_else(|| {
-            let raw = f64::from(scaler.linear_glyph_metrics().h_advance(id));
+            let raw = metric();
             // Las métricas de los tipos latinos de base se expresan en milésimas
             // de em. Evitar la deriva acumulada al usar la cuadrícula del TTF.
             if !self.embedded && self.cid.is_none() {
@@ -488,7 +525,10 @@ impl Font {
                 raw
             }
         });
-        let mut outline = Outline::default();
+        let mut outline = Outline {
+            ops: Vec::new(),
+            unit,
+        };
         // Un carácter sin glifo se dibuja con .notdef. En TrueType la norma lo
         // deja libre y, como un espacio ausente, solo ocupa su anchura.
         let hidden = id == GlyphId::NOTDEF
@@ -498,7 +538,7 @@ impl Font {
             // Exigir carácter explícito y coincidencia de la anchura.
             && !(self.symbolic_subset && !self.widths.is_empty() && usize::from(code) == self.first
                 && self.mapping.get(&u32::from(code)).is_some_and(|s| !s.trim().is_empty())
-                && (advance - f64::from(scaler.linear_glyph_metrics().h_advance(id))).abs() <= 0.0005);
+                && (advance - metric()).abs() <= 0.0005);
         if hidden {
         } else if let Some(shape) = scaler.outline(id) {
             shape
@@ -762,12 +802,22 @@ impl Fonts {
             return Ok(*key);
         }
         let key = self.resolve_font(doc, res, name)?;
-        // Limitar también los alias que apuntan a una misma fuente.
+        // Mantener el límite. Resolver una fuente directa requiere comparar
+        // su diccionario, mientras una indirecta dispone de su propio Id.
         if let Some(names) = &mut self.local
-            && names.len() < 128
             && name.len() <= 127
         {
-            names.insert(name.to_vec(), key);
+            if names.len() == 128
+                && matches!(key, FontKey::Direct(_))
+                && let Some(alias) = names
+                    .iter()
+                    .find_map(|(name, k)| matches!(k, FontKey::Indirect(_)).then(|| name.clone()))
+            {
+                names.remove(&alias);
+            }
+            if names.len() < 128 {
+                names.insert(name.to_vec(), key);
+            }
         }
         Ok(key)
     }
@@ -852,7 +902,7 @@ impl Fonts {
         let mut steps = [f64::NAN; 256];
         for (code, glyph) in font.simple.iter().enumerate() {
             if let Some(g) = glyph
-                && (g.outline.0.is_empty() || g.area * coverage < threshold)
+                && (g.outline.ops.is_empty() || g.area * coverage < threshold)
             {
                 steps[code] = t.advance(g, code as u8);
             }
@@ -900,7 +950,7 @@ impl Fonts {
             for &code in bytes {
                 let g = glyphs.glyph(code.into(), None)?;
                 let area = g.area * coverage;
-                if !g.outline.0.is_empty() && (threshold == 0. || area >= threshold) {
+                if !g.outline.ops.is_empty() && (threshold == 0. || area >= threshold) {
                     let [u, v] = base.map([x, t.rise]);
                     canvas.speck(Matrix([a, b, c, d, u, v]).map(g.center), area, color);
                 }
@@ -1011,7 +1061,7 @@ impl Fonts {
                         g.outline
                             .append(self.clip.get_or_insert_with(Path::default), transform)?;
                     }
-                    if visible && t.mode % 4 != 3 && !g.outline.0.is_empty() {
+                    if visible && t.mode % 4 != 3 && !g.outline.ops.is_empty() {
                         if tiny && t.mode == 0 {
                             let area = g.area * coverage;
                             if threshold == 0. || area >= threshold {
@@ -1128,6 +1178,33 @@ impl TextPage {
             range.start < range.end && range.start < g.range.end && g.range.start < range.end
         })
     }
+}
+
+#[test]
+fn direct_font_can_replace_an_alias_without_growing_the_cache() {
+    #[allow(dead_code)]
+    mod support {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+    }
+    let doc = Document::from_bytes(support::scene(&[b""], false)).unwrap();
+    let mut fonts = Fonts {
+        local: Some(
+            (0..128)
+                .map(|i| (format!("A{i}").into_bytes(), FontKey::Indirect(Id(5, 0))))
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let res = centollo_syntax::Cursor::new(
+        b"<< /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+    )
+    .value()
+    .unwrap();
+    let key = fonts.select(&doc, res.dict().unwrap(), b"F").unwrap();
+    let names = fonts.local.as_ref().unwrap();
+    assert_eq!(names.len(), 128);
+    assert!(matches!(key, FontKey::Direct(_)));
+    assert!(names.get(b"F".as_slice()) == Some(&key));
 }
 
 #[test]

@@ -1025,17 +1025,27 @@ fn embedded_jbig2_monochrome() {
         }
         bytes.extend([flags, 0, 0]);
         bytes.extend([0, 0, 0, 2, 49, 0, 1, 0, 0, 0, 0]);
-        let doc = sample_image(
-            "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
-            &bytes,
-        );
-        let result = doc.renderer().render(1, 16);
-        if cfg!(feature = "jbig2") {
-            let image = result.unwrap();
-            assert!(image.enumerate_pixels().all(|(_, _, p)| p.0 == [value; 3]));
-        } else {
-            assert!(matches!(result, Err(Error::Unsupported(_))))
+        let mut file = b"\x97JB2\r\n\x1a\n\x01\0\0\0\x01".to_vec();
+        file.extend_from_slice(&bytes);
+        file.extend([0, 0, 0, 3, 51, 0, 0, 0, 0, 0, 0]);
+        for source in [&bytes, &file] {
+            let doc = sample_image(
+                "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+                source,
+            );
+            let result = doc.renderer().render(1, 16);
+            if cfg!(feature = "jbig2") {
+                let image = result.unwrap();
+                assert!(image.enumerate_pixels().all(|(_, _, p)| p.0 == [value; 3]));
+            } else {
+                assert!(matches!(result, Err(Error::Unsupported(_))))
+            }
         }
+        let wrong = sample_image(
+            "/Width 9 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+            &file,
+        );
+        assert!(wrong.renderer().render(1, 16).is_err());
     }
 }
 #[test]
@@ -4048,4 +4058,62 @@ fn mixed_custom_cmap_respects_boundaries_and_rejects_truncation() {
     assert_eq!(page.content, "ABA\n");
     assert_eq!(page.glyphs.len(), 3);
     assert!(make(b"BT /F 4 Tf <4181> Tj ET").text_page(1).is_err());
+}
+
+#[test]
+fn image_soft_mask_overrides_graphics_mask_and_color_key_only_for_that_image() {
+    let doc = resources(
+        "/XObject << /I 5 0 R >> /ExtGState << /G << /SMask << /S /Alpha /G 7 0 R >> >> >>",
+        b"/G gs 8 0 0 8 0 0 cm /I Do 0 0 1 rg 1 0 1 1 re f",
+        &[
+            stream(
+                "/Subtype/Image /Width 1 /Height 1 /ColorSpace/DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Mask [255 255 0 0 0 0]",
+                &[255, 0, 0],
+            ),
+            stream(
+                "/Subtype/Image /Width 1 /Height 1 /ColorSpace/DeviceGray /BitsPerComponent 8",
+                &[255],
+            ),
+            stream(
+                "/Subtype/Form /BBox [0 0 16 8] /Group << /S /Transparency /I true >>",
+                b"",
+            ),
+        ],
+    );
+    let pixels = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(pixels[(3, 4)].0, [255, 0, 0]);
+    assert_eq!(pixels[(12, 4)].0, [255; 3]);
+}
+
+#[test]
+fn overprint_mode_zero_preserves_the_device_black_conversion() {
+    let doc = resources(
+        "/ExtGState << /Ink << /OP true /op true /OPM 0 >> >>",
+        b"0 0 0 1 k 0 0 8 8 re f /Ink gs 8 0 8 8 re f",
+        &[],
+    );
+    let page = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(page[(4, 4)].0, page[(12, 4)].0);
+}
+
+#[cfg(feature = "fonts")]
+#[test]
+fn base_times_roman_keeps_the_metrics_of_the_embedded_equivalent() {
+    let resource = "/XObject << >> /Font << /F 5 0 R >>";
+    let content = b"BT /F 6 Tf 1 1 Td (Rise) Tj ET";
+    let fallback = resources(
+        resource,
+        content,
+        &[
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        ],
+    );
+    let embedded=resources(resource,content,&[
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Example /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /Example /FontFile3 7 0 R >>".to_vec(),
+        stream("/Subtype /Type1C",include_bytes!("../assets/chromserif/ChromSerif.cff"))]);
+    let expected = embedded.renderer().render(1, 256).unwrap();
+    assert!(expected.enumerate_pixels().any(|(_, _, p)| p.0 == [0; 3]));
+    assert_eq!(fallback.renderer().render(1, 256).unwrap(), expected);
 }

@@ -152,32 +152,11 @@ impl Image {
         p
     }
     fn bilinear(&self, u: f64, v: f64) -> [u8; 4] {
-        let x = (u * self.w as f64 - 0.5).clamp(0., (self.w - 1) as f64);
-        let y = ((1. - v) * self.h as f64 - 0.5).clamp(0., (self.h - 1) as f64);
-        let (x0, y0) = (x as usize, y as usize);
-        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
-        let (u, v) = (x - x0 as f64, y - y0 as f64);
-        let mut result = [0.; 4];
-        for (x, y, w) in [
-            (x0, y0, (1. - u) * (1. - v)),
-            (x1, y0, u * (1. - v)),
-            (x0, y1, (1. - u) * v),
-            (x1, y1, u * v),
-        ] {
-            let pixel = self.data[y * self.w + x];
-            let alpha = pixel[3] as f64 * w;
-            for k in 0..3 {
-                result[k] += pixel[k] as f64 * alpha;
-            }
-            result[3] += alpha;
-        }
-        let alpha = result[3];
-        if alpha > 0. {
-            for c in &mut result[..3] {
-                *c /= alpha
-            }
-        }
-        result.map(byte64)
+        bilinear(
+            &self.data,
+            [self.w, self.h],
+            [u * self.w as f64, (1. - v) * self.h as f64],
+        )
     }
     fn pixel(&self, u: f64, v: f64) -> [u8; 4] {
         let x = ((u * self.w as f64) as usize).min(self.w - 1);
@@ -485,7 +464,9 @@ fn read(
         conversion = Some(profile.row(doc, tw, _intent)?);
     }
     // Rango de color transparente, en las unidades de las muestras leídas.
-    let transparent = if let Some(Value::Array(a)) = d.opt("Mask") {
+    let transparent = if !matches!(d.opt("SMask"), Some(Value::Ref(_)))
+        && let Some(Value::Array(a)) = d.opt("Mask")
+    {
         if a.len() != 2 * channels {
             return Err(Error::Pdf("rango de máscara"));
         }
@@ -571,11 +552,12 @@ fn read(
         && bits == 8
         && transparent.is_none()
         && ranges == [[0., 1.]; INKS]
-        && filters::flate_only(d)
+        && (filters::flate_only(d) || pred.is_some_and(|p| p.png_rgb8(w)))
         && d.opt("F").is_none()
         && let Some(image) = reduce::preview(
             doc,
             &raw,
+            pred,
             [w, h, tw, th],
             cancelled.as_ref(),
             stats.max_workers,
@@ -1039,4 +1021,41 @@ fn inline_space(doc: &Document, resources: &Dict, value: Value) -> Result<Value>
         }
         _ => Err(Error::Pdf("espacio de color")),
     }
+}
+
+/// Coordenadas de superficie, con centros en (i + 0,5, j + 0,5).
+pub(super) fn bilinear(data: &[[u8; 4]], [w, h]: [usize; 2], [x, y]: [f64; 2]) -> [u8; 4] {
+    let x = (x - 0.5).clamp(0., (w - 1) as f64);
+    let y = (y - 0.5).clamp(0., (h - 1) as f64);
+    let (x0, y0) = (x as usize, y as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (u, v) = (x - x0 as f64, y - y0 as f64);
+    let mut result = [0.; 4];
+    for (x, y, weight) in [
+        (x0, y0, (1. - u) * (1. - v)),
+        (x1, y0, u * (1. - v)),
+        (x0, y1, (1. - u) * v),
+        (x1, y1, u * v),
+    ] {
+        let pixel = data[y * w + x];
+        let alpha = pixel[3] as f64 * weight;
+        for k in 0..3 {
+            result[k] += pixel[k] as f64 * alpha;
+        }
+        result[3] += alpha;
+    }
+    let alpha = result[3];
+    if alpha > 0. {
+        for c in &mut result[..3] {
+            *c /= alpha
+        }
+    }
+    result.map(byte64)
+}
+
+#[test]
+fn bilinear_does_not_bleed_the_color_of_a_transparent_neighbor() {
+    let pixels = [[255, 0, 0, 255], [0, 255, 0, 0]];
+    assert_eq!(bilinear(&pixels, [2, 1], [1., 0.5]), [255, 0, 0, 128]);
+    assert_eq!(bilinear(&pixels, [2, 1], [0., 0.5]), pixels[0]);
 }

@@ -972,14 +972,49 @@ impl Draw<'_> {
                     }
                     return self.record(op);
                 }
-                if visible
-                    && !self
-                        .state
+                let state = &self.state;
+                let fill = visible
+                    && !matches!(op, b"n" | b"S" | b"s")
+                    && !state
                         .fill_space
                         .as_ref()
+                        .is_some_and(colors::Space::non_marking);
+                let stroke = visible && !matches!(op, b"n" | b"f" | b"F" | b"f*");
+                let combined = fill
+                    && stroke
+                    && state.stroke_opacity < 1.
+                    && !state.composite.alpha_is_shape
+                    && state.pattern.is_none()
+                    && state.stroke_pattern.is_none()
+                    && self.plate.is_none()
+                    && !state
+                        .stroke_space
+                        .as_ref()
                         .is_some_and(colors::Space::non_marking)
-                    && !matches!(op, b"n" | b"S" | b"s")
-                {
+                    && state
+                        .overprint
+                        .composite(state.composite.clone(), true)
+                        .blend
+                        == state
+                            .overprint
+                            .composite(state.composite.clone(), false)
+                            .blend;
+                if combined {
+                    let _stage = stage(Stage::Stroke);
+                    self.canvas.fill_stroke(
+                        &self.path,
+                        state
+                            .overprint
+                            .ink(state.fill, state.composite.blend, false),
+                        op.ends_with(b"*"),
+                        state
+                            .overprint
+                            .ink(state.stroke, state.composite.blend, true),
+                        state.stroke_opacity,
+                        &state.stroke_style(),
+                    )?;
+                }
+                if fill && !combined {
                     if self.state.pattern.is_none()
                         && self.plate.as_ref().is_some_and(|p| p.omit(false))
                     {
@@ -999,7 +1034,7 @@ impl Draw<'_> {
                         )?
                     }
                 }
-                if visible && !matches!(op, b"n" | b"f" | b"F" | b"f*") {
+                if stroke && !combined {
                     self.stroke()?
                 }
                 if let Some(odd) = self.clip.take() {
@@ -1192,6 +1227,7 @@ impl Draw<'_> {
             #[cfg(feature = "fonts")]
             b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"Tj" | b"TJ" | b"T*" | b"Tw"
             | b"Tc" | b"Ts" | b"Tz" | b"Tr" | b"TL" | b"'" | b"\"" => {
+                let recover = self.doc.0.preview && !self.extracting();
                 let t = &mut self.state.text;
                 match op {
                     b"BT" => {
@@ -1206,6 +1242,8 @@ impl Draw<'_> {
                             s.content.push('\n')
                         }
                     }
+                    // Un tamaño suelto no selecciona ni sustituye una fuente.
+                    b"Tf" if recover && matches!(a, [Value::Num(_)]) => {}
                     b"Tf" => {
                         let [font, size] = a else {
                             return Err(Error::Pdf("Tf"));
@@ -1245,6 +1283,15 @@ impl Draw<'_> {
                         } else {
                             only(a)?
                         };
+                        // Un TJ de ajustes sin glifos puede preceder a la
+                        // primera fuente. Sin tamaño no aporta avance ni tinta.
+                        if recover
+                            && t.font.is_none()
+                            && t.size == 0.
+                            && matches!(value, Value::Array(items) if items.iter().all(|v|matches!(v,Value::Num(_))))
+                        {
+                            return Ok(());
+                        }
                         let saved_mode = t.mode;
                         // Conservar el avance y el recorte aunque no se deposite tinta.
                         if self.plate.as_ref().is_some_and(|p| p.omit(false))
@@ -1330,6 +1377,13 @@ impl Draw<'_> {
                     .ok_or(Error::Pdf("EX sin BX"))?
             }
             _ if self.bx_depth != 0 => {}
+            // En vista previa tolerar una palabra suelta sin operandos.
+            // No aplicar esta recuperación a delimitadores ni a datos binarios.
+            _ if self.doc.0.preview
+                && !self.extracting()
+                && a.is_empty()
+                && op.len() <= 32
+                && op.iter().all(u8::is_ascii_alphabetic) => {}
             _ => return Err(Error::Unsupported("operador de contenido")),
         }
         Ok(())
@@ -1451,7 +1505,17 @@ impl Draw<'_> {
         }
         let pattern = self.state.pattern.clone().filter(|_| stencil);
         let Some(pattern) = pattern else {
-            return images::draw(
+            // La máscara suave propia de la imagen sustituye a la del
+            // estado gráfico solo mientras se pinta esta imagen (8.9.5).
+            let replace_mask = self.state.composite.mask.is_some()
+                && matches!(d.opt("SMask"), Some(Value::Ref(_)));
+            if replace_mask {
+                self.canvas.set_composite(centollo_raster::Composite {
+                    mask: None,
+                    ..self.state.composite.clone()
+                })?;
+            }
+            let result = images::draw(
                 self.doc,
                 self.canvas,
                 d,
@@ -1460,6 +1524,10 @@ impl Draw<'_> {
                 self.cancelled,
                 (self.stats, &mut self.images),
             );
+            if replace_mask {
+                self.canvas.set_composite(self.state.composite.clone())?;
+            }
+            return result;
         };
         // La máscara es un molde por el que pasa el patrón (8.9.6.2).
         let (w, h) = self.canvas.dimensions();
@@ -1510,15 +1578,7 @@ impl Draw<'_> {
                 .composite(self.state.composite.clone(), true)
         })?;
         let s = &self.state;
-        let stroke = centollo_raster::Stroke {
-            matrix: s.matrix,
-            width: s.width,
-            cap: s.cap,
-            join: s.join,
-            miter: s.miter,
-            dash: &s.dash,
-            phase: s.phase,
-        };
+        let stroke = s.stroke_style();
         if let Some(pattern) = &s.stroke_pattern {
             let Some((outline, ink)) = self.canvas.outline(&self.path, &stroke)? else {
                 return Ok(());
@@ -1543,5 +1603,19 @@ impl Draw<'_> {
             &stroke,
         )?;
         Ok(())
+    }
+}
+
+impl State {
+    fn stroke_style(&self) -> centollo_raster::Stroke<'_> {
+        centollo_raster::Stroke {
+            matrix: self.matrix,
+            width: self.width,
+            cap: self.cap,
+            join: self.join,
+            miter: self.miter,
+            dash: &self.dash,
+            phase: self.phase,
+        }
     }
 }

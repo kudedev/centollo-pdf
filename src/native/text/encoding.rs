@@ -112,6 +112,15 @@ pub(super) fn simple(
                 )
             });
             if let Some(enc) = builtin {
+                // Los huecos de StandardEncoding no son códigos WinAnsi.
+                // Una entrada del programa o de Differences tiene prioridad.
+                if enc.kind() == EncodingKind::AdobeStandard {
+                    for code in 0..=255u8 {
+                        if PredefinedEncoding::Standard.name(code) == ".notdef" {
+                            ids.insert(u16::from(code), GlyphId::NOTDEF);
+                        }
+                    }
+                }
                 for (key, id) in cmap.codes(enc) {
                     if key > 255 {
                         continue;
