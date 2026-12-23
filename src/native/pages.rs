@@ -319,14 +319,18 @@ impl Tree {
         };
         let d = value.dict()?;
         boxes(doc, d, &mut state)?;
-        let mut media = state.media.ok_or(Invalid("MediaBox"))?;
         let usable = |&[x, y, a, b]: &[f64; 4]| x < a && y < b;
-        if doc.0.preview && !usable(&media) {
-            // Si el productor dejó el papel a cero, conservar el recorte
+        if doc.0.preview
+            && (state.media.is_some()
+                || d.opt("Contents").is_some()
+                || state.crop.as_ref().is_some_and(usable))
+            && state.media.as_ref().is_none_or(|m| !usable(m))
+        {
+            // Si falta el papel o es nulo, conservar el recorte
             // utilizable. Sin otra pista usar Carta (en puntos PDF).
-            media = state.crop.filter(usable).unwrap_or([0., 0., 612., 792.]);
-            state.media = Some(media);
+            state.media = Some(state.crop.filter(usable).unwrap_or([0., 0., 612., 792.]));
         }
+        let media = state.media.ok_or(Invalid("MediaBox"))?;
         let [x, y, a, b] = media;
         let mut bounds = media;
         if let Some([l, t, r, h]) = state.crop {

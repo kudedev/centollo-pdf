@@ -74,6 +74,7 @@ struct Draw<'a> {
     path: Path,
     clip: Option<bool>,
     active: BTreeSet<Id>,
+    first_form_op: Option<u64>,
     deferred: deferred::Deferred,
     /// Repartos seguidos de trazados en los que no ayudó ningún otro hilo.
     lost: u32,
@@ -192,6 +193,7 @@ fn setup<'a>(
         clip: None,
         stack: vec![],
         active: BTreeSet::new(),
+        first_form_op: None,
         deferred: Default::default(),
         #[cfg(feature = "fonts")]
         fonts: Default::default(),
@@ -317,6 +319,8 @@ impl Draw<'_> {
             let mut failed = None;
             let dict = obj.value.dict()?;
             let workers = self.canvas.workers();
+            let length = range.len();
+            let initial = self.stats.operations;
             let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
             pool.trim(workers.saturating_sub(producers + 1));
             let maximum = self.stats.max_workers;
@@ -348,7 +352,29 @@ impl Draw<'_> {
             if let Some(e) = failed {
                 return Err(e);
             }
-            result?;
+            // Una previsualización puede conservar los operadores completos
+            // si el único flujo de la página se cortó entre los números de
+            // una instrucción. Nunca consumir el operando incompleto ni
+            // continuar en otro flujo con el estado a medias.
+            if matches!(result, Err(Error::Pdf("datos incompletos")))
+                && self.doc.0.preview
+                && !self.extracting()
+                && self.active.is_empty()
+                && streams.len() == 1
+                && self.doc.access().is_none()
+                && length < 4 << 20
+                && filters::flate_only(dict)
+                && self.stats.operations > initial
+                && !args.is_empty()
+                && args.iter().all(|arg| matches!(arg, Value::Num(_)))
+                && (tail.trim_ascii().is_empty()
+                    || centollo_syntax::number(tail.trim_ascii()).is_ok())
+            {
+                args.clear();
+                std::sync::Arc::make_mut(&mut tail).clear();
+            } else {
+                result?;
+            }
             pool.trim(3);
             // Los flujos de Contents se unen con un blanco en medio: «10» al
             // final de uno y «60» al principio del siguiente son dos números
@@ -498,6 +524,31 @@ impl Draw<'_> {
                             .and_then(|s| s.parse::<f64>().ok())
                             .filter(|n| n.is_finite());
                         match number {
+                            // En un tamaño de fuente, un exponente positivo
+                            // ajeno a la sintaxis PDF puede magnificar una
+                            // línea hasta tapar la página. Conservar su parte
+                            // decimal, sin cambiar las coordenadas del dibujo.
+                            Some(n) if matches!(args.as_slice(), [Value::Name(_)]) => {
+                                let mut look = cur;
+                                let op = look.word();
+                                if !end && look.rest().is_empty() {
+                                    return Ok(pos);
+                                }
+                                let prefix = raw
+                                    .split(|b| matches!(b, b'e' | b'E'))
+                                    .next()
+                                    .unwrap_or(raw);
+                                Value::Num(
+                                    if op.ok() == Some(b"Tf")
+                                        && let Ok(mantissa) = centollo_syntax::number(prefix)
+                                        && n.abs() > mantissa.abs()
+                                    {
+                                        mantissa
+                                    } else {
+                                        n
+                                    },
+                                )
+                            }
                             Some(n) => Value::Num(n),
                             None if raw == b"." => Value::Num(0.),
                             None if !end => return Ok(pos),
@@ -1095,6 +1146,25 @@ impl Draw<'_> {
                         return Ok(());
                     }
                     b"Form" => {
+                        if self.doc.0.preview && !self.extracting() {
+                            // Conservar lo ya interpretado en un formulario
+                            // que vuelve a llamar a un antecesor. Si la propia
+                            // primera instrucción entra en ciclo, sigue siendo
+                            // un error de referencias sin contenido recuperable.
+                            if self
+                                .first_form_op
+                                .is_some_and(|first| self.stats.operations > first)
+                                && self.active.contains(&id)
+                            {
+                                return Ok(());
+                            }
+                            if let Some(bounds) = d.opt("BBox") {
+                                let [x, y, a, b] = bounds.rectangle()?;
+                                if x == a || y == b {
+                                    return Ok(());
+                                }
+                            }
+                        }
                         if d.opt("Group").is_some()
                             && !self.extracting()
                             && self.draw_group(id, d, res)?
@@ -1122,12 +1192,18 @@ impl Draw<'_> {
                         if let Some(v) = d.opt("Matrix") {
                             self.state.matrix = m.concat(Matrix(v.numbers()?))
                         }
-                        let [x, y, a, b] = d.req("BBox")?.rectangle()?;
-                        self.path.rect(self.state.matrix, [x, y, a - x, b - y])?;
-                        self.canvas.clip(&self.path, false)?;
-                        self.path.clear();
+                        // En una vista sin BBox se conserva el recorte padre.
+                        if d.opt("BBox").is_some() || !self.doc.0.preview {
+                            let [x, y, a, b] = d.req("BBox")?.rectangle()?;
+                            self.path.rect(self.state.matrix, [x, y, a - x, b - y])?;
+                            self.canvas.clip(&self.path, false)?;
+                            self.path.clear();
+                        }
                         let parent = self.base;
                         self.base = self.state.matrix;
+                        let first = self
+                            .first_form_op
+                            .replace(self.stats.operations.saturating_add(1));
                         if let Some(mut parent_plate) = self.plate.take() {
                             self.plate = Some(parent_plate.child());
                             self.execute(&[id], res)?;
@@ -1136,6 +1212,7 @@ impl Draw<'_> {
                         } else {
                             self.form(id, res)?;
                         }
+                        self.first_form_op = first;
                         self.base = parent;
                         self.canvas.restore_clip(prev)?;
                         self.path = path;
@@ -1368,7 +1445,12 @@ impl Draw<'_> {
             }
             #[cfg(feature = "fonts")]
             b"gs" if self.extracting() => self.extracted_state(res, only(a)?.name()?)?,
-            b"gs" => self.external(res, only(a)?.name()?)?,
+            b"gs" => {
+                let name = only(a)?.name()?;
+                if res.opt("ExtGState").is_some() || !self.doc.0.preview {
+                    self.external(res, name)?;
+                }
+            }
             b"BX" => self.bx_depth += 1,
             b"EX" => {
                 self.bx_depth = self
@@ -1434,7 +1516,14 @@ impl Draw<'_> {
             let (w, h) = self.canvas.dimensions();
             [0, 0, w, h]
         };
-        let px = self.shading(v, space.as_ref(), m, bounds)?;
+        let px = match self.shading(v, space.as_ref(), m, bounds) {
+            Err(Error::Pdf("dimensiones de función"))
+                if self.doc.0.preview && !pattern && matches!(kind, 1..=3) =>
+            {
+                return Ok(());
+            }
+            result => result?,
+        };
         let area = dict.opt("BBox").map(Value::numbers).transpose()?;
         // El operador sh ignora Background. La misma malla puede estar en
         // caché y usarse con ambos métodos de pintado.
@@ -1491,6 +1580,27 @@ impl Draw<'_> {
         }
         Ok(())
     }
+    fn stencil_matrix(&self, d: &Dict) -> Result<Matrix> {
+        let m = self.state.matrix;
+        // En Type 3 los bordes de la máscara pertenecen al glifo. Expandir
+        // cada letra a píxeles enteros engrosaría el texto independientemente
+        // de su avance y de la posición fraccionaria de la línea base.
+        #[cfg(feature = "fonts")]
+        if self.charproc.is_some() {
+            return Ok(m);
+        }
+        if d.opt("Interpolate") == Some(&Value::Bool(true))
+            || self.canvas.outside(m, [0., 0., 1., 1.])
+        {
+            return Ok(m);
+        }
+        Ok(images::stencil_grid(
+            m,
+            self.doc.resolve(d.req("Width")?)?.uint()?,
+            self.doc.resolve(d.req("Height")?)?.uint()?,
+        ))
+    }
+
     fn image(&mut self, d: &Dict, input: images::Input, res: &Dict) -> Result<()> {
         if self.plate.is_some() {
             return self.plate_image(d, input, res);
@@ -1503,6 +1613,11 @@ impl Draw<'_> {
         if stencil && self.state.fill_space.as_ref().is_some_and(blank) {
             return Ok(());
         }
+        let matrix = if stencil {
+            self.stencil_matrix(d)?
+        } else {
+            self.state.matrix
+        };
         let pattern = self.state.pattern.clone().filter(|_| stencil);
         let Some(pattern) = pattern else {
             // La máscara suave propia de la imagen sustituye a la del
@@ -1520,7 +1635,7 @@ impl Draw<'_> {
                 self.canvas,
                 d,
                 input,
-                (self.state.matrix, self.state.fill, self.state.intent),
+                (matrix, self.state.fill, self.state.intent),
                 self.cancelled,
                 (self.stats, &mut self.images),
             );
@@ -1539,7 +1654,7 @@ impl Draw<'_> {
             &mut mold,
             d,
             input,
-            (self.state.matrix, [0.; 3], self.state.intent),
+            (matrix, [0.; 3], self.state.intent),
             self.cancelled,
             (self.stats, &mut self.images),
         )?;

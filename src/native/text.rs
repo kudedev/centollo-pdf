@@ -209,11 +209,9 @@ impl Font {
                 let obj = doc.object(file.id()?)?;
                 let src = &doc.stream(file.id()?, &obj, "archivo de fuente")?;
                 data = match filters::decode(obj.value.dict()?, src, 32 << 20) {
-                    // Si los contornos están dañados, una fuente simple
-                    // puede conservar su codificación y sus anchuras.
-                    Err(centollo_syntax::Error::Invalid("Flate"))
-                        if doc.0.preview && cid.is_none() =>
-                    {
+                    // Conservar la codificación y las anchuras de la fuente
+                    // si el flujo de sus contornos está dañado.
+                    Err(centollo_syntax::Error::Invalid("Flate")) if doc.0.preview => {
                         sfnt = false;
                         None
                     }

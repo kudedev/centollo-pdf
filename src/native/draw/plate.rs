@@ -271,7 +271,7 @@ impl Draw<'_> {
                 self.canvas,
                 d,
                 raw,
-                (matrix, self.state.fill, self.state.intent),
+                (self.stencil_matrix(d)?, self.state.fill, self.state.intent),
                 self.cancelled,
                 (self.stats, &mut self.images),
             );

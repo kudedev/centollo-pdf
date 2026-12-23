@@ -52,7 +52,9 @@ pub(super) fn preview(
         if !pipeline {
             return None;
         }
-        let helpers = (threads / 2).min(7).min(threads - 4);
+        // Dejar dos tercios de los puestos para DEFLATE y la entrega
+        // ordenada. El coordinador también restaura filas del predictor.
+        let helpers = (threads / 3).min(7).min(threads - 4);
         threads -= helpers;
         Some(PngBand::new(pred, stride, 1 + helpers)?)
     } else {

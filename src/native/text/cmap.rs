@@ -19,12 +19,12 @@ fn bytes(v: Value) -> Result<Vec<u8>> {
 fn number(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0, |n, &b| n << 8 | u32::from(b))
 }
-fn code(c: &mut Cursor) -> Result<u32> {
+fn code(c: &mut Cursor) -> Result<(u32, usize)> {
     let b = bytes(c.operand()?)?;
     if b.len() > 4 {
         return Err(Error::Pdf("longitud de CMap"));
     }
-    Ok(number(&b))
+    Ok((number(&b), b.len()))
 }
 /// Texto de destino, de hasta 512 bytes. Vacío si el código no representa nada.
 fn target(v: Value) -> Result<Vec<u8>> {
@@ -85,13 +85,15 @@ pub(super) fn parse(data: &[u8], mut map: HashMap<u32, String>) -> Result<HashMa
                     return Err(Error::Limit("CMap"));
                 }
                 for _ in 0..count {
-                    let first = code(&mut c)?;
-                    let last = if w == b"beginbfrange" {
+                    let (first, width) = code(&mut c)?;
+                    let (last, end_width) = if w == b"beginbfrange" {
                         code(&mut c)?
                     } else {
-                        first
+                        (first, width)
                     };
-                    if last < first {
+                    // Un intervalo no puede atravesar espacios de código
+                    // con distinta longitud. Validarlo antes de expandirlo.
+                    if width != end_width || last < first {
                         return Err(Error::Pdf("intervalo de CMap"));
                     }
                     let len = ((last - first) as usize).saturating_add(1);
@@ -314,6 +316,17 @@ impl Cid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_code_width_is_not_a_valid_but_expensive_range() {
+        for (start, expected) in [
+            ("0000", Error::Pdf("intervalo de CMap")),
+            ("00000000", Error::Limit("entradas CMap")),
+        ] {
+            let source = format!("1 beginbfrange <{start}> <FFFFFFFF> <> endbfrange");
+            let error = parse(source.as_bytes(), HashMap::new()).unwrap_err();
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+    }
     #[test]
     fn ranges_and_ligatures() {
         let m=parse(b"1 beginbfchar <01> <00660069> endbfchar 2 beginbfrange <02> <04> <0041> <06> <07> [<00F1> <D83DDE80>] endbfrange", HashMap::new()).unwrap();

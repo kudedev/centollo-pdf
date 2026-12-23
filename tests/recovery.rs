@@ -393,6 +393,7 @@ fn zero_page_box_uses_a_valid_crop_or_letter_only_for_display() {
         ])
     };
     for (boxes, size) in [
+        ("/CropBox [1 2 17 10]", [16., 8.]),
         ("/MediaBox [0 0 0 0]", [612., 792.]),
         ("/MediaBox [0 0 0 0] /CropBox [1 2 17 10]", [16., 8.]),
         ("/MediaBox [0 0 16 8] /CropBox [20 20 30 30]", [16., 8.]),
@@ -531,6 +532,14 @@ fn empty_type3_glyph_keeps_its_advance_but_nonfinite_paths_are_rejected() {
     assert_eq!(img[(12, 4)].0, [0; 3]);
     let invalid = page(b"1000 0 inf inf -inf -inf d1 0 0 200 200 re f");
     assert!(view(invalid).unwrap().renderer().render(1, 16).is_err());
+    // El origen del glifo queda a 0,8 píxeles. Redondearlo al borde
+    // exterior de la primera columna engrosaría el trazo una columna.
+    let mask = page(
+        b"1000 0 d0 500 0 0 500 100 200 cm BI /W 8 /H 8 /IM true /BPC 1 ID \0\0\0\0\0\0\0\0 EI",
+    );
+    let img = view(mask).unwrap().renderer().render(1, 16).unwrap();
+    assert_eq!(img[(0, 4)].0, [255; 3]);
+    assert_eq!(img[(1, 4)].0, [0; 3]);
 }
 
 #[cfg(feature = "fonts")]
@@ -676,4 +685,124 @@ fn preview_keeps_the_selected_font_after_a_missing_name() {
     let broken = make(b"BT [25 -25] TJ /F 6 Tf stray 9 Tf 2 1 Td (Hi) Tj ET");
     let draw = |bytes| view(bytes).unwrap().renderer().render(1, 64).unwrap();
     assert_eq!(draw(broken), draw(original));
+    let exponent = make(b"BT /F 6e2 Tf 2 1 Td (Hi) Tj ET");
+    assert!(
+        Document::from_bytes(exponent.clone())
+            .unwrap()
+            .renderer()
+            .render(1, 64)
+            .is_err()
+    );
+    assert_eq!(draw(exponent), draw(make(b"BT /F 6 Tf 2 1 Td (Hi) Tj ET")));
+}
+
+#[test]
+fn long_decimal_in_resources_keeps_content_and_strict_limits() {
+    let page = |constant: &str| {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources 5 0 R /Contents 4 0 R >>".to_vec(),
+            stream("", RED),
+            format!("<< /Constant {constant} >>").into_bytes(),
+        ])
+    };
+    let digits = "5".repeat(100_000);
+    let data = page(&format!("3.{digits}"));
+    assert!(
+        Document::from_bytes(data.clone())
+            .unwrap()
+            .renderer()
+            .render(1, 16)
+            .is_err()
+    );
+    assert_eq!(
+        view(data).unwrap().renderer().render(1, 16).unwrap()[(6, 4)].0,
+        [255, 0, 0]
+    );
+    for bad in [
+        digits.clone(),
+        format!("1.{digits}.1"),
+        format!("3.{digits}e7"),
+    ] {
+        assert!(view(page(&bad)).unwrap().renderer().render(1, 16).is_err());
+    }
+}
+
+#[test]
+fn recursive_form_stops_only_the_active_call_and_restores_state() {
+    let data = pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream("", b"/F Do 1 0 0 1 8 0 cm /F Do"),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 6 8]",
+            b"1 0 0 rg 0 0 8 8 re f /F Do",
+        ),
+    ]);
+    assert!(matches!(
+        Document::from_bytes(data.clone())
+            .unwrap()
+            .renderer()
+            .render(1, 16),
+        Err(Error::Limit(_))
+    ));
+    let image = view(data).unwrap().renderer().render(1, 16).unwrap();
+    assert_eq!(image[(2, 4)].0, [255, 0, 0]);
+    assert_eq!(image[(7, 4)].0, [255; 3]);
+    assert_eq!(image[(10, 4)].0, [255, 0, 0]);
+}
+
+#[cfg(feature = "flate")]
+#[test]
+fn truncated_content_requires_a_numeric_tail_and_never_ignores_checksums() {
+    let page = |src: &[u8]| {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            stream("/Filter /FlateDecode", src),
+        ])
+    };
+    let bytes = support::stored(&[RED, b" 1 2 3 4 re f"].concat());
+    let short = page(&bytes[..bytes.len() - 11]);
+    assert!(
+        Document::from_bytes(short.clone())
+            .unwrap()
+            .renderer()
+            .render(1, 16)
+            .is_err()
+    );
+    assert_eq!(
+        view(short.clone())
+            .unwrap()
+            .renderer()
+            .render(1, 16)
+            .unwrap()[(6, 4)]
+            .0,
+        [255, 0, 0]
+    );
+    let limited = Document::from_bytes_for_rendering(
+        short,
+        Options {
+            decoded_bytes: RED.len() as u64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        limited.renderer().render(1, 16),
+        Err(Error::Limit(_))
+    ));
+    let mut broken = support::stored(&[RED, b" 1 2 3"].concat());
+    *broken.last_mut().unwrap() ^= 1;
+    assert!(
+        view(page(&broken))
+            .unwrap()
+            .renderer()
+            .render(1, 16)
+            .is_err()
+    );
 }

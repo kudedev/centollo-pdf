@@ -261,7 +261,10 @@ fn inflate_stream(
         if end {
             break;
         }
-        if n == 0 {
+        // Z_OK sin más entrada y con espacio libre indica que se ha
+        // truncado el flujo. Un error de formato o de suma de control
+        // ya ha salido como Invalid. No confundirlo con este caso.
+        if n == 0 || (!sync && n < block.len() && decoder.input_offset() == src.len()) {
             return Err(Incomplete);
         }
     }
@@ -326,13 +329,18 @@ pub(super) struct Predictor {
 }
 #[inline]
 fn paeth(left: u8, up: u8, diag: u8) -> u8 {
-    let x = left as i32 - diag as i32;
-    let y = up as i32 - diag as i32;
-    let near = if x.abs() <= (x + y).abs() { up } else { diag };
-    if y.abs() <= x.abs().min((x + y).abs()) {
-        left
+    // Paeth elige el vecino más cercano a left + up - diag.
+    // El diagonal gana solo en el tercio central abierto entre los
+    // otros dos. Los extremos de ese intervalo favorecen al vecino.
+    let low = left.min(up);
+    let high = left.max(up);
+    let t = 3 * i16::from(diag) - i16::from(up) - i16::from(left);
+    if t <= i16::from(low) {
+        high
+    } else if t >= i16::from(high) {
+        low
     } else {
-        near
+        diag
     }
 }
 
@@ -840,6 +848,26 @@ pub(super) fn content(
 mod tests {
     use super::*;
     use centollo_syntax::Cursor;
+
+    #[test]
+    fn paeth_thresholds_match_distances_and_ties() {
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                for c in [0, 1, 84, 85, 127, 170, 254, 255, a, b] {
+                    let p = i16::from(a) + i16::from(b) - i16::from(c);
+                    let distance = |v| (p - i16::from(v)).abs();
+                    let expected = if distance(a) <= distance(b).min(distance(c)) {
+                        a
+                    } else if distance(b) <= distance(c) {
+                        b
+                    } else {
+                        c
+                    };
+                    assert_eq!(paeth(a, b, c), expected);
+                }
+            }
+        }
+    }
     #[cfg(feature = "flate")]
     #[test]
     fn joined_blocks_keep_only_unfinished_tokens_and_never_count_padding() {

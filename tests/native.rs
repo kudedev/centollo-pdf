@@ -2875,6 +2875,42 @@ fn long_stored_stream_falls_back_without_replaying_marks() {
 
 #[cfg(feature = "jpeg2000")]
 #[test]
+fn jpeg2000_preview_uses_a_bounded_level_and_checks_original_dimensions() {
+    let make = |width: usize, limit| {
+        let data = pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 64 64] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", b"64 0 0 64 0 0 cm /Im Do"),
+            stream(&format!("/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width {width} /Height 521 /Filter /JPXDecode"), include_bytes!("data/bands.jp2")),
+        ]);
+        Document::from_bytes_for_rendering(
+            data,
+            Options {
+                surface_bytes: 256 << 10,
+                decoded_bytes: limit,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let doc = make(575, 1 << 20);
+    let image = doc.renderer().render(1, 64).unwrap();
+    let rgb = image.as_raw();
+    assert!(rgb.iter().any(|&c| c < 64));
+    assert!(rgb.iter().any(|&c| c > 192));
+    assert!(matches!(
+        make(576, 1 << 20).renderer().render(1, 64),
+        Err(Error::Pdf("dimensiones JPEG 2000"))
+    ));
+    assert!(matches!(
+        make(575, 4096).renderer().render(1, 64),
+        Err(Error::Limit(_))
+    ));
+}
+
+#[cfg(feature = "jpeg2000")]
+#[test]
 fn jpeg2000_parallel_block_rows_match_the_lossless_samples() {
     use hayro_jpeg2000::{DecoderContext, Image};
     // Píxeles propios, Pillow 12.1.1 en gris sin pérdidas, num_resolutions=5.

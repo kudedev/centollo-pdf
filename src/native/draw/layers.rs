@@ -780,6 +780,11 @@ impl Draw<'_> {
         {
             let value = pattern.value(self.doc)?;
             let d = value.dict()?;
+            if self.doc.0.preview && patterns::incomplete_tile(d) {
+                // Sin tipo de pintura o paso no hay una malla que recorrer.
+                self.canvas.restore_clip(prior)?;
+                return Ok(());
+            }
             if d.req("PatternType")?.uint()? == 2 {
                 if self.plate.is_some() {
                     return Err(Error::Unsupported("patrón sombreado en plancha"));

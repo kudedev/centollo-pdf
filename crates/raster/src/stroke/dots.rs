@@ -205,10 +205,14 @@ impl Canvas {
                 }
                 rest = &rest[centers.len()..];
             } else if p[1] == q[1] {
-                if !self.horizontal([p, q], m, s.width * 0.5, s.cap, ink) {
+                let count = rest
+                    .iter()
+                    .take_while(|[a, b]| a != b && a[1] == p[1] && b[1] == p[1])
+                    .count();
+                if !self.horizontal_row(&rest[..count], m, s.width * 0.5, s.cap, ink) {
                     return false;
                 }
-                rest = &rest[1..];
+                rest = &rest[count..];
             } else {
                 let count = rest
                     .iter()

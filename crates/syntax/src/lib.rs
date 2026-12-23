@@ -323,7 +323,7 @@ impl<'a> Cursor<'a> {
         Ok(Value::Bytes(out))
     }
     pub fn value(&mut self) -> Result<Value> {
-        self.parse(0, true, &mut 1_000_000)
+        self.parse(0, true, false, &mut 1_000_000)
     }
     // Leer cuatro cifras de una vez. Los bits altos de cada byte
     // detectan signos, separadores y valores fuera de ASCII.
@@ -393,9 +393,15 @@ impl<'a> Cursor<'a> {
         Some(if negative { -n } else { n })
     }
     pub fn operand(&mut self) -> Result<Value> {
-        self.parse(0, false, &mut 1_000_000)
+        self.parse(0, false, false, &mut 1_000_000)
     }
-    fn parse(&mut self, depth: usize, refs: bool, budget: &mut usize) -> Result<Value> {
+    fn parse(
+        &mut self,
+        depth: usize,
+        refs: bool,
+        long_decimals: bool,
+        budget: &mut usize,
+    ) -> Result<Value> {
         if depth > 64 || *budget == 0 {
             return Err(Limit("objetos anidados"));
         }
@@ -414,7 +420,7 @@ impl<'a> Cursor<'a> {
                         break;
                     }
                     let k = self.name()?;
-                    let val = self.parse(depth + 1, refs, budget)?;
+                    let val = self.parse(depth + 1, refs, long_decimals, budget)?;
                     dict.insert(k, val);
                 }
                 Ok(Value::Dict(dict))
@@ -429,7 +435,7 @@ impl<'a> Cursor<'a> {
                         self.pos += 1;
                         break;
                     }
-                    a.push(self.parse(depth + 1, refs, budget)?);
+                    a.push(self.parse(depth + 1, refs, long_decimals, budget)?);
                 }
                 Ok(Value::Array(a))
             }
@@ -438,7 +444,11 @@ impl<'a> Cursor<'a> {
                 b"false" => Ok(Value::Bool(false)),
                 b"null" => Ok(Value::Null),
                 word => {
-                    let n = number(word)?;
+                    let n = if long_decimals && word.len() > 128 && word.contains(&b'.') {
+                        decimal(word)?
+                    } else {
+                        number(word)?
+                    };
                     if refs
                         && n >= 0.
                         && n <= u32::MAX as f64
@@ -460,10 +470,15 @@ impl<'a> Cursor<'a> {
     }
 }
 pub fn number(w: &[u8]) -> Result<f64> {
-    if w.len() > 128
-        || !w
-            .iter()
-            .all(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.'))
+    if w.len() > 128 {
+        return Err(Invalid("número"));
+    }
+    decimal(w)
+}
+fn decimal(w: &[u8]) -> Result<f64> {
+    if !w
+        .iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.'))
     {
         return Err(Invalid("número"));
     }

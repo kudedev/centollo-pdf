@@ -164,6 +164,30 @@ impl Image {
         self.data[y * self.w + x]
     }
 }
+// Al reducir una máscara de un bit, cada celda de salida ya contiene la
+// cobertura media. Incluir también los píxeles de los dos bordes para
+// no descartar una celda completa por la posición de su centro.
+pub(super) fn stencil_grid(m: Matrix, width: usize, height: usize) -> Matrix {
+    let [a, b, c, d, x, y] = m.0;
+    if b != 0. || c != 0. {
+        return m;
+    }
+    let axis = |start: f64, step: f64, n: usize| {
+        if step.abs() < 1. || step.abs() >= n as f64 {
+            return (start, step);
+        }
+        let end = start + step;
+        if step > 0. {
+            (start.floor(), end.ceil() - start.floor())
+        } else {
+            (start.ceil(), end.floor() - start.ceil())
+        }
+    };
+    let (x, a) = axis(x, a, width);
+    let (y, d) = axis(y, d, height);
+    Matrix([a, b, c, d, x, y])
+}
+
 pub(super) fn draw(
     doc: &Document,
     target: &mut Canvas,
@@ -183,6 +207,7 @@ pub(super) fn draw(
     {
         return Ok(());
     }
+    let stencil = d.opt("ImageMask") == Some(&Value::Bool(true));
     let Some(inverse) = matrix.inverse() else {
         return Ok(());
     };
@@ -195,7 +220,7 @@ pub(super) fn draw(
     let key = if let Input::Object(_, range) = &raw {
         let w = doc.resolve(d.req("Width")?)?.uint()?;
         let h = doc.resolve(d.req("Height")?)?.uint()?;
-        let tint = if d.opt("ImageMask") == Some(&Value::Bool(true)) {
+        let tint = if stencil {
             fill.map(|v| v.round() as u8)
         } else {
             [0; 3]
@@ -230,7 +255,7 @@ pub(super) fn draw(
             return Ok(());
         }
         let mut image = read(doc, d, raw, (size, intent), cancelled, stats, cache)?;
-        if d.opt("ImageMask") == Some(&Value::Bool(true)) {
+        if stencil {
             let [r, g, b] = fill.map(|v| v.round() as u8);
             for p in &mut image.data {
                 *p = [r, g, b, 255 - p[0]]
@@ -372,7 +397,7 @@ fn read(
             doc,
             d,
             source,
-            [w, h],
+            [w, h, size[0], size[1]],
             details,
             stats,
             cancelled,
@@ -380,6 +405,8 @@ fn read(
     } else {
         None
     };
+    #[cfg(feature = "jpeg2000")]
+    let [w, h] = jpx.as_ref().map_or([w, h], |j| j.size);
     #[cfg(feature = "jpeg2000")]
     let depth = jpx.as_ref().map(|j| j.depth.min(8));
     #[cfg(not(feature = "jpeg2000"))]
@@ -587,6 +614,9 @@ fn read(
         let samples: Option<std::borrow::Cow<[u8]>> = None;
         match samples {
             Some(samples) => Some(samples),
+            #[cfg(not(any(feature = "jpeg", feature = "ccitt", feature = "jbig2")))]
+            None => None,
+            #[cfg(any(feature = "jpeg", feature = "ccitt", feature = "jbig2"))]
             None => super::codecs::expand(
                 doc,
                 d,
@@ -1051,6 +1081,17 @@ pub(super) fn bilinear(data: &[[u8; 4]], [w, h]: [usize; 2], [x, y]: [f64; 2]) -
         }
     }
     result.map(byte64)
+}
+
+#[test]
+fn stencil_grid_includes_outer_pixels_only_on_reduced_axes() {
+    let m = Matrix([3.5, 0., 0., -2.25, 4.75, 4.125]);
+    assert_eq!(stencil_grid(m, 8, 8).0, [5., 0., 0., -4., 4., 5.]);
+    assert_eq!(stencil_grid(m, 1, 1).0, m.0);
+    let rotated = Matrix([3.5, 1., 0., -2.25, 4.75, 4.125]);
+    assert_eq!(stencil_grid(rotated, 8, 8).0, rotated.0);
+    let tiny = Matrix([0.75, 0., 0., -0.25, 2.1, 3.8]);
+    assert_eq!(stencil_grid(tiny, 8, 8).0, tiny.0);
 }
 
 #[test]

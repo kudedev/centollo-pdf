@@ -387,9 +387,25 @@ fn inner(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<usize>
 }
 
 pub(super) fn resolve(src: &[u8], table: &[u8; 65536], dst: &mut [u8]) {
-    for (pixel, &id) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-        *pixel = table[u16::from_le_bytes(id) as usize];
+    let ids = src.as_chunks::<2>().0;
+    debug_assert_eq!(ids.len(), dst.len());
+    // The first 256 entries map literals to themselves. A run of literals
+    // only needs the low bytes, with no dependent reads from the history.
+    let unpack = |dst: &mut [u8], ids: &[[u8; 2]]| {
+        for (pixel, &id) in dst.iter_mut().zip(ids) {
+            *pixel = table[u16::from_le_bytes(id) as usize];
+        }
+    };
+    let (blocks, tail) = dst.as_chunks_mut::<32>();
+    let (codes, rest) = ids.as_chunks::<32>();
+    for (block, codes) in blocks.iter_mut().zip(codes) {
+        if codes.iter().fold(0u8, |high, s| high | s[1]) == 0 {
+            *block = codes.map(|s| s[0]);
+        } else {
+            unpack(block, codes);
+        }
     }
+    unpack(tail, rest);
 }
 pub(super) fn pack(buf: &mut [u8], n: usize, table: &[u8; 65536]) {
     // Leer desde el doble del desplazamiento de salida permite comprimir

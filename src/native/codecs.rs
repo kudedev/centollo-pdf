@@ -62,6 +62,7 @@ fn encoded<'a>(
 /// Imagen JPEG 2000. Sus datos describen el color y pueden traer opacidad.
 #[cfg(feature = "jpeg2000")]
 pub(super) struct Jpx {
+    pub size: [usize; 2],
     pub samples: Vec<u8>,
     pub alpha: Option<Vec<u8>>,
     pub channels: usize,
@@ -77,7 +78,7 @@ pub(super) fn jpx(
     doc: &Document,
     d: &Dict,
     source: &[u8],
-    [w, h]: [usize; 2],
+    [w, h, tw, th]: [usize; 4],
     (wanted, indexed): (Option<usize>, bool),
     stats: &mut super::Stats,
     stop: &super::Cancel,
@@ -97,10 +98,51 @@ pub(super) fn jpx(
     }
     let own = image.color_space().num_channels() as usize;
     let total = own + usize::from(image.has_alpha());
-    let len = w.checked_mul(h).and_then(|n| n.checked_mul(total));
+    // Validar primero la cabecera a escala completa. Si la superficie
+    // no cabe, pedir al códec un nivel de resolución ya presente en JPX.
+    // El nivel disponible puede seguir siendo mayor que el solicitado.
+    let full = w.checked_mul(h).and_then(|n| n.checked_mul(total));
+    let image = if full.is_none_or(|n| n > limit)
+        && tw > 0
+        && th > 0
+        && tw <= w / 2
+        && th <= h / 2
+        && !indexed
+    {
+        let settings = DecodeSettings {
+            target_resolution: Some((tw as u32, th as u32)),
+            ..settings
+        };
+        let smaller = Image::new(&source, &settings).map_err(|_| Error::Pdf("JPEG 2000"))?;
+        if smaller.width() as usize > w
+            || smaller.height() as usize > h
+            || smaller.width() == 0
+            || smaller.height() == 0
+            || smaller.color_space().num_channels() as usize != own
+            || smaller.has_alpha() != image.has_alpha()
+        {
+            return Err(Error::Pdf("dimensiones JPEG 2000"));
+        }
+        smaller
+    } else {
+        image
+    };
+    let size = [image.width() as usize, image.height() as usize];
+    let len = size[0]
+        .checked_mul(size[1])
+        .and_then(|n| n.checked_mul(total));
     let len = len
         .filter(|n| *n <= limit)
         .ok_or(Error::Limit("códec de imagen"))?;
+    if len as u64
+        > doc
+            .0
+            .options
+            .decoded_bytes
+            .saturating_sub(stats.bytes_decoded)
+    {
+        return Err(Error::Limit("imagen decodificada"));
+    }
     // Un canal de más es la opacidad.
     let channels = wanted.unwrap_or(own);
     if channels == 0 || total < channels || total > channels + 1 {
@@ -127,6 +169,7 @@ pub(super) fn jpx(
         });
     }
     Ok(Jpx {
+        size,
         samples,
         alpha,
         channels,
@@ -138,6 +181,7 @@ pub(super) fn jpx(
     })
 }
 
+#[cfg(any(feature = "jpeg", feature = "ccitt", feature = "jbig2"))]
 pub(super) fn expand(
     doc: &Document,
     d: &Dict,

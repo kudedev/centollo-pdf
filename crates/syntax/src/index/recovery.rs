@@ -130,6 +130,23 @@ impl Index {
         if generation != id.1 {
             return Err(error);
         }
+        // Algunos diccionarios contienen constantes decimales larguísimas.
+        // Reintentar solo un objeto directo y completo de una vista pequeña.
+        // Se conservan el tope de token y los límites de enteros y referencias.
+        if matches!(error, Invalid("número")) {
+            let mut cur = at(bytes, offset)?;
+            if header(&mut cur)? == id
+                && cur.rest().trim_ascii_start().starts_with(b"<<")
+                && let Ok(value @ Value::Dict(_)) = cur.parse(0, true, true, &mut 1_000_000)
+                && cur.expect(b"endobj").is_ok()
+            {
+                return Ok(Object {
+                    value,
+                    stream: None,
+                    source: Some(offset..cur.pos),
+                });
+            }
+        }
         let repairs = repair.repairs.get_or_init(|| {
             let layout = scan(bytes, repair.limit)?;
             if layout.root != self.root {

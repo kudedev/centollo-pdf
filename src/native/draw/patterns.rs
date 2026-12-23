@@ -5,6 +5,12 @@ use super::*;
 use centollo_raster::{Point, byte};
 use std::{collections::BTreeMap, sync::Arc};
 pub(super) const FALLBACK: Error = Error::Unsupported("mosaico vectorial");
+pub(super) fn incomplete_tile(d: &Dict) -> bool {
+    d.opt("PatternType") == Some(&Value::Num(1.))
+        && ["PaintType", "XStep", "YStep"]
+            .iter()
+            .any(|key| d.opt(key).is_none())
+}
 type Box2 = [f64; 4];
 
 /// Patrón elegido como color. Su matriz parte del espacio del contenido que
@@ -268,6 +274,9 @@ impl Draw<'_> {
         }
         let obj = self.doc.object(id)?;
         let d = obj.value.dict()?;
+        if self.doc.0.preview && incomplete_tile(d) {
+            return Err(FALLBACK);
+        }
         if d.req("PatternType")?.uint()? != 1 || d.req("PaintType")?.uint()? != 1 {
             return Err(FALLBACK);
         }
