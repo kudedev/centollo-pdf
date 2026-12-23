@@ -101,7 +101,7 @@ pub(super) fn simple(
                 }
             }
         }
-        None => {
+        None | Some(b"NULL" | b"Identity-H") => {
             let builtin = cmap.encodings().find(|e| {
                 matches!(
                     e.kind(),

@@ -1,8 +1,46 @@
-//! Recuperación explícita del desplazamiento de la tabla de referencias.
-//! No reconstruye objetos ni omite revisiones o validaciones del lector.
-use super::{Document, Error, Options, Result};
+//! Recuperación de lectura. Las rutas de edición conservan la apertura estricta.
+use super::{Bytes, Document, Error, Index, Opening, Options, Result, filters, source};
+use std::{path::Path, sync::Arc};
 
 impl Document {
+    /// Abre para visualizar. Si falla la estructura, admite una única revisión
+    /// clásica de hasta 16 MiB, sin cifrado y con objetos inequívocos.
+    /// Para editar el archivo se debe abrir con `open_with`.
+    pub fn open_for_rendering(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        let bytes = source::read_with(path.as_ref(), options.file_bytes, options.threads)?;
+        Self::view(bytes, options)
+    }
+
+    /// Equivalente a `open_for_rendering` para datos en memoria.
+    pub fn from_bytes_for_rendering(bytes: Vec<u8>, options: Options) -> Result<Self> {
+        if bytes.len() as u64 > options.file_bytes.min(crate::MAX_FILE) {
+            return Err(Error::TooLarge);
+        }
+        Self::view(Arc::new(Bytes::Owned(bytes)), options)
+    }
+
+    fn view(bytes: Arc<Bytes>, options: Options) -> Result<Self> {
+        let mut doc = match Self::load(bytes.clone(), options.clone()) {
+            Ok(doc) => doc,
+            Err(error @ Error::Pdf(_)) => {
+                let index = Index::recover_classic(&bytes, filters::decode, options.objects)
+                    .map_err(|_| error)?;
+                return Self::from_index(bytes, index, options, None, Opening::Reconstructed);
+            }
+            Err(error) => return Err(error),
+        };
+        let inner = Arc::get_mut(&mut doc.0).ok_or(Error::Render)?;
+        inner
+            .index
+            .allow_stream_recovery(inner.bytes.len(), options.objects);
+        inner.preview = true;
+        #[cfg(feature = "write")]
+        {
+            inner.repaired = true;
+        }
+        Ok(doc)
+    }
+
     /// Corrige una desviación de hasta 64 bytes en el último startxref
     /// de un archivo con una única revisión y tabla clásica inequívoca.
     /// La instantánea resultante tiene el número corregido. No se toca

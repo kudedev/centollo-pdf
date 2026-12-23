@@ -343,7 +343,17 @@ pub(super) fn select(
         .dict()?
         .get(key)
         .ok_or(Error::Pdf("espacio de color"))?;
-    load(doc, value, stats, last)
+    let value = doc.resolve(value)?;
+    // Un recurso con patrón coloreado también puede expresarse como
+    // [/Pattern]. No tiene componentes de un espacio de base.
+    let value = match &value {
+        Value::Array(a) if a.len() == 1 => doc.resolve(&a[0])?,
+        _ => value,
+    };
+    if value.name().ok() == Some(b"Pattern") {
+        return Ok((None, [0.; 3], false));
+    }
+    resolved(doc, value, stats, last)
 }
 
 /// Espacio de color por valor, con su color inicial. Los de dispositivo no
@@ -354,13 +364,24 @@ pub(in crate::native) fn load(
     stats: &mut Stats,
     last: &mut LastProfile,
 ) -> Result<(Option<Space>, Color, bool)> {
+    resolved(doc, doc.resolve(value)?, stats, last)
+}
+
+fn resolved(
+    doc: &Document,
+    value: Value,
+    stats: &mut Stats,
+    last: &mut LastProfile,
+) -> Result<(Option<Space>, Color, bool)> {
     #[cfg(not(feature = "icc"))]
     let _ = &last;
-    let value = doc.resolve(value)?;
     if let Value::Name(name) = &value {
         return device_initial(name);
     }
     let items = value.array()?;
+    if let [name] = items {
+        return device_initial(doc.resolve(name)?.name()?);
+    }
     let kind = items
         .first()
         .ok_or(Error::Pdf("espacio de color vacío"))?
@@ -381,8 +402,9 @@ pub(in crate::native) fn load(
                     let object = doc.object(id)?;
                     let dict = object.value.dict()?;
                     let n = dict.req("N")?.uint()?;
-                    if let Some(alt) = dict.opt("Alternate") {
-                        let alt = doc.resolve(alt)?;
+                    if let Some(alt) = dict.opt("Alternate").map(|v| doc.resolve(v)).transpose()?
+                        && !(doc.0.preview && alt == value)
+                    {
                         if let Value::Array(a) = &alt
                             && !matches!(
                                 a.first().and_then(|v| v.name().ok()),
@@ -394,7 +416,7 @@ pub(in crate::native) fn load(
                         if count(doc, &alt)? != n {
                             return Err(Error::Pdf("componentes de perfil alternativo"));
                         }
-                        return load(doc, &alt, stats, last);
+                        return resolved(doc, alt, stats, last);
                     }
                     return device_initial(match n {
                         1 => b"DeviceGray",
@@ -518,7 +540,11 @@ pub(in crate::native) fn count(doc: &Document, space: &Value) -> Result<usize> {
     if let Value::Name(name) = &space {
         return components(name);
     }
-    let [kind, detail, ..] = space.array()? else {
+    let items = space.array()?;
+    if let [name] = items {
+        return components(doc.resolve(name)?.name()?);
+    }
+    let [kind, detail, ..] = items else {
         return Err(Error::Pdf("espacio de color"));
     };
     match kind.name()? {

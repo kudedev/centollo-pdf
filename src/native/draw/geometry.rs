@@ -289,9 +289,21 @@ impl Draw<'_> {
             usize::MAX
         };
         let bytes = &bytes[..bytes.len().min(most)];
-        let Some(parts) = split(bytes, threads, start, minimum) else {
-            return Ok(none);
+        // Los planos pueden alternar series largas de rellenos con trazos.
+        // Si un corte cae en una zona sin rellenos, intentar repartir solo
+        // el prefijo. Cada intento reduce a la mitad los bytes candidatos.
+        let mut size = bytes.len().min(2 << 20);
+        let parts = loop {
+            let lanes = threads.min(size / share).max(1);
+            if let Some(parts) = split(&bytes[..size], lanes, start, minimum) {
+                break parts;
+            }
+            if !long || size / 2 < minimum {
+                return Ok(none);
+            }
+            size /= 2;
         };
+        let threads = parts.len();
         let Some(view) = self.canvas.projection() else {
             return Ok(none);
         };
@@ -450,6 +462,17 @@ mod tests {
         draw.end_row(&mut pool).unwrap();
         (canvas.finish(), stats.geometry_batches)
     }
+    #[test]
+    fn a_run_of_strokes_after_fills_keeps_the_prefix_parallel() {
+        let fills = "0 0 1 rg 0 0 .25 .25 re f\n".repeat(9000);
+        let strokes = "0 0 m .25 .25 l S\n".repeat(6500);
+        let mixed = fills + "1 0 0 RG .1 w\n" + &strokes;
+        let (expected, _) = draw_block(&mixed, 1);
+        let (image, batches) = draw_block(&mixed, 4);
+        assert!(batches > 0);
+        assert_eq!(image, expected);
+    }
+
     #[test]
     fn batches_become_rare_while_no_other_thread_helps() {
         let content = |every: usize| -> String {

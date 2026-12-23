@@ -352,6 +352,11 @@ impl Draw<'_> {
         }
         self.feed(&tail, 0, &mut args, resources, true, pool)?;
         self.end_row(pool)?;
+        // Un grupo marcado sin EMC termina con su flujo. Nunca quitar los
+        // niveles heredados ni continuar una extracción con texto incompleto.
+        if self.doc.0.preview && !self.extracting() {
+            self.visibility.truncate(level);
+        }
         if !args.is_empty()
             || self.clip.is_some()
             || self.bx_depth != 0
@@ -452,6 +457,25 @@ impl Draw<'_> {
                 }
                 let val = match cur.operand() {
                     Ok(v) => v,
+                    Err(centollo_syntax::Error::Invalid("número"))
+                        if self.doc.0.preview
+                            && matches!(c, b'0'..=b'9' | b'+' | b'-' | b'.')
+                            && cur.pos - pos <= 128 =>
+                    {
+                        // Algunos exportadores imprimen exponentes en el
+                        // contenido. No aceptarlos en referencias ni índices.
+                        let raw = &bytes[pos..cur.pos];
+                        let number = std::str::from_utf8(raw)
+                            .ok()
+                            .filter(|s| s.contains(['e', 'E']))
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|n| n.is_finite());
+                        match number {
+                            Some(n) => Value::Num(n),
+                            None if !end => return Ok(pos),
+                            None => return Err(Error::Pdf("número")),
+                        }
+                    }
                     Err(_) if !end => return Ok(pos),
                     Err(e) => return Err(e.into()),
                 };
@@ -464,6 +488,14 @@ impl Draw<'_> {
                 if !end && cur.rest().is_empty() {
                     return Ok(pos);
                 }
+                // Dos bloques de texto contiguos sin separador. Procesar
+                // ambos operadores normalmente, con su coste y estado.
+                let word = if word == b"ETBT" && self.doc.0.preview {
+                    cur.pos -= 2;
+                    &word[..2]
+                } else {
+                    word
+                };
                 self.step()?;
                 if self.active.is_empty()
                     && let Some(l) = &mut self.recording
@@ -699,9 +731,14 @@ impl Draw<'_> {
                     .push((self.state.clone(), self.canvas.snapshot_clip()))
             }
             b"Q" => {
-                let (s, c) = self.stack.pop().ok_or(Error::Pdf("Q sin q"))?;
-                self.state = s;
-                self.canvas.restore_clip(c)?
+                // Un Q de más no puede restaurar el estado de quien llamó
+                // al formulario. Cada flujo anidado tiene su propia pila.
+                if let Some((s, c)) = self.stack.pop() {
+                    self.state = s;
+                    self.canvas.restore_clip(c)?
+                } else if !self.doc.0.preview {
+                    return Err(Error::Pdf("Q sin q"));
+                }
             }
             b"cm" => self.state.matrix = m.concat(Matrix(nums(a)?)),
             b"scn" | b"SCN" if matches!(a.last(), Some(Value::Name(_))) => {
@@ -1016,7 +1053,11 @@ impl Draw<'_> {
             b"ri" => self.state.set_intent(only(a)?.name()?)?,
             b"i" | b"MP" | b"DP" => {}
             b"BDC" | b"BMC" => {
-                let name = a.first().ok_or(Error::Pdf("marca de contenido"))?.name()?;
+                let tag = a.first().ok_or(Error::Pdf("marca de contenido"))?;
+                let name = match tag {
+                    Value::Num(_) if self.doc.0.preview && !self.extracting() => b"".as_slice(),
+                    _ => tag.name()?,
+                };
                 if self.visibility.len() >= 256 {
                     return Err(Error::Limit("marcas de contenido"));
                 }
@@ -1072,6 +1113,9 @@ impl Draw<'_> {
                 }
             }
             b"EMC" => {
+                if self.doc.0.preview && self.visibility.is_empty() {
+                    return Ok(());
+                }
                 #[cfg(feature = "fonts")]
                 if self.extracting() {
                     self.fonts.marked.pop().ok_or(Error::Pdf("EMC"))?;

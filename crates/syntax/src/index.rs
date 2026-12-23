@@ -2,6 +2,7 @@ use super::*;
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+mod recovery;
 
 /// El proveedor debe respetar el máximo de bytes antes de reservar.
 pub type Decode = fn(&Dict, &[u8], usize) -> Result<Vec<u8>>;
@@ -106,6 +107,8 @@ pub struct Index {
     pub root: Id,
     pub info: Option<Value>,
     entries: Vec<Slot>,
+    single_classic: bool,
+    recovery: Option<Box<recovery::Recovery>>,
     #[cfg(feature = "write")]
     revision: Revision,
     decode: Decode,
@@ -300,6 +303,8 @@ impl Index {
             root: Id::default(),
             info: None,
             entries: vec![],
+            single_classic: true,
+            recovery: None,
             #[cfg(feature = "write")]
             revision: Revision {
                 startxref,
@@ -359,6 +364,7 @@ impl Index {
                 let trailer = cur.value()?;
                 empty_table = entries.is_empty() && trailer.dict()?.opt("XRefStm").is_none();
                 if let Some(hybrid) = trailer.dict()?.opt("XRefStm") {
+                    me.single_classic = false;
                     let mut extra = at(data, hybrid.uint()?)?;
                     me.xref_stream(&mut extra, limit, &xref, read)?;
                 }
@@ -367,6 +373,7 @@ impl Index {
                 }
                 trailer
             } else {
+                me.single_classic = false;
                 #[cfg(feature = "write")]
                 if visited.len() == 1 {
                     me.revision.stream = true;
@@ -443,6 +450,7 @@ impl Index {
                 me.root = v.id()?
             }
             next = t.opt("Prev").map(Value::uint).transpose()?;
+            me.single_classic &= next.is_none();
             if empty_table
                 && visited.len() == 1
                 && let Some(prev) = next
@@ -642,7 +650,12 @@ impl Index {
         Ok(obj)
     }
     pub fn get(&self, bytes: &[u8], id: Id) -> Result<Object> {
-        self.lookup(bytes, id, 0)
+        match self.lookup(bytes, id, 0) {
+            Err(error @ (Invalid(_) | Incomplete)) if self.recovery.is_some() => {
+                self.retry_stream(bytes, id, error)
+            }
+            result => result,
+        }
     }
     // Las referencias indefinidas equivalen a null (7.3.10). Los accesos
     // que requieren un objeto físico, como la escritura, siguen siendo estrictos.
@@ -717,7 +730,12 @@ impl Index {
         match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
             Some(Entry::Plain(offset, g)) if g == id.1 => {
                 let obj = Self::plain(bytes, offset, id, |child| {
-                    self.lookup(bytes, child, depth + 1)?.value.uint()
+                    match self.lookup(bytes, child, depth + 1) {
+                        Err(Invalid("número")) if self.recovery.is_some() => {
+                            self.joined_length(bytes, child)
+                        }
+                        result => result?.value.uint(),
+                    }
                 })?;
                 #[cfg(feature = "passwords")]
                 if let Some(p) = &self.protection {

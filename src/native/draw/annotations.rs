@@ -26,14 +26,14 @@ impl Draw<'_> {
         for (i, value) in annotations.into_iter().enumerate() {
             self.base = base;
             self.state.matrix = base;
-            let d = value.dict()?;
+            // Una entrada nula o sin posición no tiene apariencia pintable.
+            // Conservar los índices originales para los campos posteriores.
+            let Value::Dict(ref d) = value else { continue };
+            let Some(rect) = d.opt("Rect") else { continue };
             if !visible(d)? || !self.doc.object_visible(d)? {
                 continue;
             }
-            let [x, y, a, b] = bounds(
-                Matrix::default(),
-                self.doc.resolve(d.req("Rect")?)?.numbers()?,
-            );
+            let [x, y, a, b] = bounds(Matrix::default(), self.doc.resolve(rect)?.numbers()?);
             if x >= a || y >= b {
                 continue;
             }
@@ -44,16 +44,13 @@ impl Draw<'_> {
                 self.base = Matrix([scale, 0., 0., -scale, u - scale * x, v + scale * b]);
                 self.state.matrix = self.base;
             }
-            let widget = if d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Widget")
-                && (need
-                    || d.opt("AP").is_none()
-                    || d.opt("AS").is_none()
-                    || !self.doc.3.is_empty())
-            {
-                Some(self.doc.widget(page, i, d)?)
-            } else {
-                None
-            };
+            let is_widget = d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Widget");
+            let mut widget =
+                if is_widget && (need || d.opt("AP").is_none() || !self.doc.3.is_empty()) {
+                    Some(self.doc.widget(page, i, d)?)
+                } else {
+                    None
+                };
             if let Some(w) = &widget
                 && (d.opt("AP").is_none()
                     || ((w.edited || need)
@@ -66,7 +63,10 @@ impl Draw<'_> {
                 continue;
             }
             let Some(ap) = d.opt("AP") else {
-                match d.req("Subtype")?.name()? {
+                let Some(subtype) = d.opt("Subtype") else {
+                    continue;
+                };
+                match subtype.name()? {
                     b"Text" => {
                         // La nota emergente no tiene una apariencia obligatoria.
                         // Solo se pinta su icono, nunca el comentario almacenado.
@@ -118,13 +118,18 @@ impl Draw<'_> {
                 normal.id()?
             } else {
                 let states = self.doc.resolve(normal)?;
+                // Solo la elección entre apariencias necesita el valor del
+                // campo. Un flujo normal único se pinta sin recorrer padres.
+                if is_widget && widget.is_none() && d.opt("AS").is_none() {
+                    widget = Some(self.doc.widget(page, i, d)?);
+                }
                 let name = if let Some(state) = widget.as_ref().and_then(|w| w.state.as_deref()) {
                     state
                 } else {
                     let Some(state) = d.opt("AS") else { continue };
                     state.name()?
                 };
-                let Some(state) = states.dict()?.get(name) else {
+                let Some(Value::Ref(id)) = states.dict()?.get(name) else {
                     if let Some(w) = &widget
                         && matches!(w.field.kind, FieldKind::Checkbox | FieldKind::Radio)
                     {
@@ -133,10 +138,19 @@ impl Draw<'_> {
                     }
                     continue;
                 };
-                state.id()?
+                *id
             };
             let form = self.doc.object(id)?;
             let dict = form.value.dict()?;
+            if self.doc.0.preview && (form.stream.is_none() || dict.opt("BBox").is_none()) {
+                if is_widget && widget.is_none() {
+                    widget = Some(self.doc.widget(page, i, d)?);
+                }
+                if let Some(w) = &widget {
+                    self.widget_preview(&w.field, [x, y, a, b], d)?;
+                }
+                continue;
+            }
             let m = dict
                 .opt("Matrix")
                 .map(Value::numbers)

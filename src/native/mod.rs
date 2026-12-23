@@ -171,7 +171,14 @@ impl Default for Options {
         }
     }
 }
+enum Opening {
+    Original,
+    RelativeOffsets,
+    Reconstructed,
+}
+
 struct Inner {
+    preview: bool,
     #[cfg(feature = "write")]
     repaired: bool,
     bytes: Arc<Bytes>,
@@ -345,8 +352,8 @@ impl Document {
         // Algunos transportes conservan una cabecera MIME delante del PDF.
         // Primero se prueban los offsets absolutos. Solo si la tabla falla se
         // reintenta desde %PDF-, sin copiar el archivo ni habilitar edición.
-        let (bytes, index, _relative) = match read_index(&bytes) {
-            Ok(index) => (bytes, index, false),
+        let (bytes, index, opening) = match read_index(&bytes) {
+            Ok(index) => (bytes, index, Opening::Original),
             Err(error @ centollo_syntax::Error::Invalid(_)) => {
                 let Some(offset) = bytes[..bytes.len().min(1024)]
                     .windows(5)
@@ -363,23 +370,42 @@ impl Document {
                 }
                 let body = Arc::new(Bytes::Shared(Box::new(Body(bytes, offset))));
                 let idx = read_index(&body)?;
-                (body, idx, true)
+                (body, idx, Opening::RelativeOffsets)
             }
             Err(error) => return Err(error.into()),
         };
+        Self::from_index(bytes, index, options, allocation, opening)
+    }
+
+    fn from_index(
+        bytes: Arc<Bytes>,
+        index: Index,
+        options: Options,
+        allocation: Option<budget::Reservation>,
+        opening: Opening,
+    ) -> Result<Self> {
         let root = index.get(&bytes, index.root)?;
         let root = root.value.dict()?.req("Pages")?.id()?;
         let tree = index.get(&bytes, root)?;
-        let count = index
-            .resolve(&bytes, tree.value.dict()?.req("Count")?.clone())?
-            .uint()?;
+        let pages = tree.value.dict()?;
+        // Algunos catálogos apuntan directamente a una única hoja.
+        let count = if matches!(opening, Opening::Reconstructed)
+            && pages.opt("Type").and_then(|v| v.name().ok()) == Some(b"Page")
+            && pages.opt("Kids").is_none()
+            && pages.opt("Count").is_none()
+        {
+            1
+        } else {
+            index.resolve(&bytes, pages.req("Count")?.clone())?.uint()?
+        };
         if count == 0 || count > options.pages.min(MAX_PAGES) {
             return Err(Error::Limit("páginas"));
         }
         Ok(Self(
             Arc::new(Inner {
+                preview: matches!(opening, Opening::Reconstructed),
                 #[cfg(feature = "write")]
-                repaired: _relative,
+                repaired: !matches!(opening, Opening::Original),
                 bytes,
                 index,
                 options,

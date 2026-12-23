@@ -115,7 +115,13 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<HashMap<u32, String>> {
 }
 impl Font {
     fn load(doc: &Document, d: &Dict) -> Result<Self> {
-        let mut mapping = unicode_mapping(doc, d)?;
+        // ToUnicode es independiente de los códigos que seleccionan los
+        // contornos. Si está dañado, la vista aún puede usar la codificación
+        // propia de la fuente. Los límites de lectura se propagan siempre.
+        let mut mapping = match unicode_mapping(doc, d) {
+            Err(Error::Pdf(_)) if doc.0.preview => HashMap::new(),
+            result => result?,
+        };
         let implicit_encoding = mapping.is_empty() && d.opt("Encoding").is_none();
         let mut custom = None;
         let child;
@@ -152,9 +158,12 @@ impl Font {
         let mut data = None;
         let mut sfnt = false;
         let mut missing = d.opt("Widths").map(|_| 0.);
-        if let Some(desc) = d.opt("FontDescriptor") {
-            let descriptor = doc.resolve(desc)?;
-            let fd = descriptor.dict()?;
+        let descriptor = d
+            .opt("FontDescriptor")
+            .map(|v| doc.resolve(v))
+            .transpose()?;
+        let descriptor = descriptor.as_ref().map(Value::dict).transpose()?;
+        if let Some(fd) = descriptor {
             sfnt = cid.is_none() && fd.opt("FontFile2").is_some();
             if let Some(width) = fd.opt("MissingWidth") {
                 missing = missing.and(Some(width.number()? / 1000.));
@@ -166,9 +175,17 @@ impl Font {
             {
                 let obj = doc.object(file.id()?)?;
                 let src = &doc.stream(file.id()?, &obj, "archivo de fuente")?;
-                let buf = filters::decode(obj.value.dict()?, src, 32 << 20)?;
-
-                data = Some(buf)
+                data = match filters::decode(obj.value.dict()?, src, 32 << 20) {
+                    // Si los contornos están dañados, una fuente simple
+                    // puede conservar su codificación y sus anchuras.
+                    Err(centollo_syntax::Error::Invalid("Flate"))
+                        if doc.0.preview && cid.is_none() =>
+                    {
+                        sfnt = false;
+                        None
+                    }
+                    result => Some(result?),
+                };
             }
         }
         if let (Some(cid), Some(bytes)) = (&mut cid, data.as_deref())
@@ -221,22 +238,11 @@ impl Font {
             Some(bytes) => skrifa::Font::new(bytes, 0),
             None => {
                 let name = d.req("BaseFont")?.name()?;
-                let bytes = substitute::lookup(name);
-                #[cfg(feature = "arabic")]
-                let bytes = if arabic.is_some() && bytes.is_err() {
-                    substitute::lookup(b"Helvetica")
-                } else {
-                    bytes
-                };
+                let serif = custom.as_ref().is_some_and(|m| m.predefined);
                 #[cfg(feature = "cjk")]
-                let predefined = custom.as_ref().is_some_and(|m| m.predefined);
-                #[cfg(feature = "cjk")]
-                let bytes = if (predefined || collection.is_some()) && bytes.is_err() {
-                    substitute::lookup(b"Times-Roman")
-                } else {
-                    bytes
-                };
-                skrifa::Font::new(bytes?, 0)
+                let serif = serif || collection.is_some();
+                let bytes = substitute::lookup(name, descriptor, serif)?;
+                skrifa::Font::new(bytes, 0)
             }
         }
         .ok_or(Error::Unsupported("formato de fuente"))?;

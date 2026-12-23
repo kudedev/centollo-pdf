@@ -292,6 +292,15 @@ impl Draw<'_> {
                         let bc = self.doc.resolve(bc)?;
                         let values = bc.array()?;
                         let space = match group.opt("CS") {
+                            // Un gris único sobre RGB equivale a repetirlo
+                            // en los tres componentes de la luminosidad.
+                            Some(v)
+                                if values.len() == 1
+                                    && self.doc.0.preview
+                                    && self.doc.resolve(v)?.name().ok() == Some(b"DeviceRGB") =>
+                            {
+                                None
+                            }
                             Some(v) if colors::count(self.doc, v)? != values.len() => {
                                 return Err(Error::Pdf("fondo de máscara"));
                             }

@@ -239,28 +239,47 @@ impl Segments {
         depth: usize,
         loading: &mut Loading,
     ) -> Result<Self> {
-        let items = d.req("Functions")?.array()?;
+        // No copiar árboles de subfunciones directos en cada nivel.
+        let array = |key| -> Result<std::borrow::Cow<'_, Value>> {
+            let value = d.req(key)?;
+            Ok(if matches!(value, Value::Ref(_)) {
+                std::borrow::Cow::Owned(doc.resolve(value)?)
+            } else {
+                std::borrow::Cow::Borrowed(value)
+            })
+        };
+        let functions = array("Functions")?;
+        let items = functions.array()?;
         let n = items.len();
         if n == 0 || n > loading.remaining {
             return Err(Error::Limit("subfunciones"));
         }
+        let limits = array("Bounds")?;
+        let limits = limits.array()?;
+        if limits.len() != n - 1 {
+            return Err(Error::Pdf("tramos de función"));
+        }
         let mut bounds = vec![domain[0]];
-        for b in d.req("Bounds")?.array()? {
+        for b in limits {
             let v = b.number()?;
-            if v <= *bounds.last().unwrap() || v >= domain[1] {
+            // Los tramos de ancho cero se saltan con partition_point.
+            if v < *bounds.last().unwrap() || v > domain[1] {
                 return Err(Error::Pdf("Bounds de función"));
             }
             bounds.push(v)
         }
-        if bounds.len() != n {
-            return Err(Error::Pdf("tramos de función"));
-        }
         bounds.push(domain[1]);
-        let encode = pairs(d.req("Encode")?, n)?;
-        let functions = items
+        let mut encode = pairs(array("Encode")?.as_ref(), n)?;
+        let mut functions: Vec<_> = items
             .iter()
             .map(|item| Function::load_at(doc, item, 1, outputs, stats, depth + 1, loading))
             .collect::<Result<_>>()?;
+        // En el extremo derecho se usa el último tramo de ancho positivo.
+        while functions.len() > 1 && bounds[functions.len() - 1] == domain[1] {
+            functions.pop();
+            bounds.pop();
+            encode.pop();
+        }
         Ok(Self {
             bounds,
             encode,

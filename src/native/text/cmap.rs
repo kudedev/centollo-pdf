@@ -52,14 +52,33 @@ pub(super) fn parse(data: &[u8], mut map: HashMap<u32, String>) -> Result<HashMa
     let mut c = Cursor::new(data);
     let mut count = 0usize;
     let mut total = 0usize;
+    let mut dictionaries = 0usize;
     loop {
         c.skip();
         let Some(&next) = c.rest().first() else { break };
+        // El prólogo de un CMap es PostScript. CIDSystemInfo puede contener
+        // «def» tras cada valor, que no es sintaxis de diccionario PDF.
+        if c.rest().starts_with(b"<<") {
+            if dictionaries == 32 {
+                return Err(Error::Limit("diccionarios de CMap"));
+            }
+            dictionaries += 1;
+            c.pos += 2;
+            continue;
+        }
+        if dictionaries != 0 && c.rest().starts_with(b">>") {
+            dictionaries -= 1;
+            c.pos += 2;
+            continue;
+        }
         if matches!(next, b'/' | b'<' | b'[' | b'(') {
             c.operand()?;
             continue;
         }
         let w = c.word()?;
+        if dictionaries != 0 {
+            continue;
+        }
         match w {
             b"beginbfchar" | b"beginbfrange" => {
                 if count > 65536 {
@@ -82,7 +101,7 @@ pub(super) fn parse(data: &[u8], mut map: HashMap<u32, String>) -> Result<HashMa
                     }
                     let v = c.operand()?;
                     if let Value::Array(values) = v {
-                        if values.len() != len {
+                        if values.len() > len {
                             return Err(Error::Pdf("array de CMap"));
                         }
                         for (index, value) in (first..=last).zip(values) {
@@ -115,6 +134,9 @@ pub(super) fn parse(data: &[u8], mut map: HashMap<u32, String>) -> Result<HashMa
                     .unwrap_or(0)
             }
         }
+    }
+    if dictionaries != 0 {
+        return Err(Error::Pdf("diccionario de CMap"));
     }
     Ok(map)
 }
@@ -158,8 +180,17 @@ impl Cid {
             let mut list = value.array()?.iter();
             let mut count = 0;
             while let Some(start) = list.next() {
-                let start = start.uint()?;
                 let entry = list.next().ok_or(Error::Pdf("anchuras CID"))?;
+                // Un rango completamente fuera de los CID de 16 bits no
+                // representa ningún glifo. Consumirlo sin expandirlo.
+                if doc.0.preview
+                    && start.number()? > 65535.
+                    && entry.number().is_ok_and(|v| v > 65535.)
+                {
+                    list.next().ok_or(Error::Pdf("ancho CID"))?.number()?;
+                    continue;
+                }
+                let start = start.uint()?;
                 if let Value::Array(a) = entry {
                     for (i, v) in a.iter().enumerate() {
                         let code = (start + i).try_into().map_err(|_| Error::Pdf("CID"))?;
@@ -220,11 +251,19 @@ impl Vertical {
             let missing = || Error::Pdf("métricas verticales CID");
             let mut total = 0;
             while let Some(first) = list.next() {
-                let first = u16::try_from(first.uint()?).map_err(|_| Error::Pdf("CID"))?;
                 let item = list.next().ok_or_else(missing)?;
                 let triple = |v: &[Value; 3]| -> Result<[f64; 3]> {
                     Ok([v[0].number()?, v[1].number()?, v[2].number()?].map(|x| x / 1000.))
                 };
+                if doc.0.preview
+                    && first.number()? > 65535.
+                    && item.number().is_ok_and(|v| v > 65535.)
+                {
+                    triple(list.as_slice().first_chunk().ok_or_else(missing)?)?;
+                    list.nth(2);
+                    continue;
+                }
+                let first = u16::try_from(first.uint()?).map_err(|_| Error::Pdf("CID"))?;
                 if let Value::Array(values) = item {
                     let (triples, rest) = values.as_chunks::<3>();
                     if !rest.is_empty() || triples.len() + first as usize > 65536 {
@@ -293,4 +332,17 @@ mod tests {
         assert_eq!(m[&0xd840_dc0b], "\u{2000b}");
         assert!(parse(b"1 beginbfrange <00000000> <FFFFFFFF> <0041> endbfrange", m).is_err());
     }
+}
+
+#[test]
+fn postscript_headers_are_skipped_with_bounded_nesting() {
+    let source = b"/CIDSystemInfo << /Registry (Adobe) def /Ordering (UCS) def >> def
+        1 beginbfchar <01> <0041> endbfchar";
+    let map = parse(source, HashMap::new()).unwrap();
+    assert_eq!(map[&1], "A");
+    assert!(matches!(
+        parse(&b"<<".repeat(33), HashMap::new()),
+        Err(Error::Limit(_))
+    ));
+    assert!(parse(b"/CIDSystemInfo <<", HashMap::new()).is_err());
 }

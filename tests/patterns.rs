@@ -176,3 +176,39 @@ fn dashes_join_their_corners() {
         .collect();
     assert_eq!(row, expected);
 }
+
+#[test]
+fn a_colored_pattern_can_be_selected_through_a_named_color_space() {
+    let resources = format!(
+        "/Pattern << /S {} >> /ColorSpace << /C 5 0 R >>",
+        gradient("")
+    );
+    let expected = render(&resources, "/Pattern cs /S scn 0 0 16 16 re f", &[]);
+    for space in ["/Pattern", "[/Pattern]", "[6 0 R]"] {
+        let image = render(
+            &resources,
+            "/C cs /S scn 0 0 16 16 re f",
+            &[space.as_bytes().to_vec(), b"/Pattern".to_vec()],
+        );
+        assert_eq!(image, expected, "{space}");
+    }
+}
+
+#[test]
+fn indirect_stitching_arrays_skip_empty_segments_including_the_endpoint() {
+    let source = "/Shading << /Sh << /ShadingType 2 /Coords [0 0 8 0] /Extend [true true] /ColorSpace [/DeviceRGB] /Function << /FunctionType 3 /Domain [0 1] /Bounds 5 0 R /Encode 6 0 R /Functions 7 0 R >> >> >>";
+    let image = render(
+        source,
+        "/Sh sh",
+        &[
+            b"[0 1]".to_vec(),
+            b"[0 1 0 1 0 1]".to_vec(),
+            b"[8 0 R 9 0 R 8 0 R]".to_vec(),
+            b"<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0] /C1 [1 0 0] >>".to_vec(),
+            b"<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [0 1 0] /C1 [0 1 0] >>".to_vec(),
+        ],
+    );
+    for x in 0..16 {
+        assert_eq!(at(&image, x, 8), GREEN);
+    }
+}

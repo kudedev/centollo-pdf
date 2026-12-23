@@ -243,6 +243,14 @@ fn main() -> Result<(), Error> {
 
 Los identificadores corresponden a la revisión que los emitió. La vista interpreta `OCG`, `BaseState`, `ON`, `OFF` y los cuatro criterios de pertenencia de `OCMD`. Una capa oculta conserva los avances del texto pero se excluye de la búsqueda y el dibujo. La consulta de anotaciones devuelve la visibilidad efectiva. La API no admite expresiones `VE`, selección automática por intención de uso ni grupos de exclusión mutua.
 
+## Visualizar un PDF dañado
+
+Usa `Document::open_for_rendering(ruta, opciones)` o `Document::from_bytes_for_rendering(bytes, opciones)` si quieres mostrar la página aunque el PDF contenga errores. La vista es de solo lectura incluso cuando el archivo es válido. Para editarlo, abre el original con `Document::open_with`.
+
+El motor prueba primero la apertura normal. Si falla el índice, puede reconstruir en memoria una única revisión con tabla clásica, sin cifrado, de hasta 16 MiB y con números de objeto inferiores a 100 000. Si solo falla la longitud de un flujo, el recorrido de recuperación se hace bajo demanda y se reutiliza. Se conservan los límites de recursos y los bytes del archivo.
+
+Esta vista puede sustituir una fuente dañada, usar la apariencia ya dibujada de un formulario u omitir una anotación sin posición. El resultado sirve para previsualizar. La fidelidad del texto y de la imagen puede variar respecto del original.
+
 ## Abrir una instantánea y corregir un desplazamiento
 
 Si el programa ya tiene los bytes, `Document::from_snapshot(origen, opciones)` conserva el propietario sin copiar todo el archivo. Acepta, por ejemplo, un `Arc<[u8]>`. La fuente debe devolver los mismos bytes durante toda la vida del documento. Clonar el documento comparte su índice. Abrir la misma ruta dos veces crea dos revisiones distintas.

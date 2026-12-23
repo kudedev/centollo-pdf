@@ -372,15 +372,6 @@ pub(super) struct Surface {
     pub pixels: Pixels,
     pub mesh: bool,
 }
-fn components(d: &Dict) -> Result<usize> {
-    match d.req("ColorSpace")?.name()? {
-        b"DeviceGray" => Ok(1),
-        b"DeviceRGB" => Ok(3),
-        b"DeviceCMYK" => Ok(4),
-        _ => Err(Error::Unsupported("color de sombreado")),
-    }
-}
-
 // Componentes de la función -> color de pantalla.
 #[derive(Clone, Copy)]
 struct Tone<'a> {
@@ -388,10 +379,10 @@ struct Tone<'a> {
     space: Option<&'a Space>,
 }
 impl<'a> Tone<'a> {
-    fn new(d: &Dict, space: Option<&'a Space>) -> Result<Self> {
+    fn new(doc: &Document, d: &Dict, space: Option<&'a Space>) -> Result<Self> {
         let channels = match space {
             Some(space) => space.channels(),
-            None => components(d)?,
+            None => super::draw::colors::count(doc, d.req("ColorSpace")?)?,
         };
         if channels > CHANNELS {
             return Err(Error::Unsupported("tintas de sombreado"));
@@ -544,7 +535,7 @@ pub(super) fn background(
     };
     let value = doc.resolve(bg)?;
     let values = value.array()?;
-    let tone = Tone::new(d, space)?;
+    let tone = Tone::new(doc, d, space)?;
     if values.len() != tone.channels {
         return Err(Error::Pdf("fondo de sombreado"));
     }
@@ -567,7 +558,7 @@ pub(super) fn raster(
     let value = doc.resolve(v)?;
     let d = value.dict()?;
     let ty = d.req("ShadingType")?.uint()?;
-    let tone = Tone::new(d, space)?;
+    let tone = Tone::new(doc, d, space)?;
     let channels = tone.channels;
     let opts = &doc.0.options;
     if w * h > opts.surface_bytes / 4 {
