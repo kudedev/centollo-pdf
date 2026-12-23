@@ -367,13 +367,16 @@ fn read(
     let stride = w * channels;
     let len = stride.checked_mul(h).ok_or(Error::TooLarge)?;
     let opts = &doc.0.options;
-    stats.bytes_decoded = stats
-        .bytes_decoded
-        .checked_add(len as u64)
-        .filter(|n| *n <= opts.decoded_bytes)
-        .ok_or(Error::Limit("imagen decodificada"))?;
     let row_bytes = (stride * bits).div_ceil(8);
     let packed = row_bytes.checked_mul(h).ok_or(Error::TooLarge)?;
+    let pred = filters::Predictor::image(d)?;
+    let input = pred.map_or(Ok(packed), |p| p.input_len(packed))?;
+    // Incluir los selectores de PNG y las dos mitades de las muestras de 16 bits.
+    stats.bytes_decoded = stats
+        .bytes_decoded
+        .checked_add(len.max(input) as u64)
+        .filter(|n| *n <= opts.decoded_bytes)
+        .ok_or(Error::Limit("imagen decodificada"))?;
     if d.opt("Filter").is_none() && raw.data(doc).len() != packed {
         return Err(Error::Pdf("longitud de imagen"));
     }
@@ -381,7 +384,12 @@ fn read(
     let th = h.min(size[1].max(1));
     let count = tw
         .checked_mul(th)
-        .filter(|&v| v <= opts.surface_bytes / 4)
+        .filter(|&v| {
+            v <= opts
+                .surface_bytes
+                .saturating_sub(pred.map_or(0, |p| p.scratch()))
+                / 4
+        })
         .ok_or(Error::Limit("superficie de imagen"))?;
     #[cfg(feature = "flate")]
     if channels == 3
@@ -559,11 +567,11 @@ fn read(
     let result = if let Some(buf) = decoded {
         consume(&buf).map_err(Error::from)
     } else if bits == 8 {
-        visit_image(doc, d, &raw, len, &mut consume)
+        visit_image(doc, d, &raw, input, pred, &mut consume)
     } else {
         let mut tmp = Vec::with_capacity(row_bytes);
         let mut expanded = vec![0; stride];
-        visit_image(doc, d, &raw, packed, &mut |mut src| {
+        visit_image(doc, d, &raw, input, pred, &mut |mut src| {
             while !src.is_empty() {
                 let take = src.len().min(row_bytes - tmp.len());
                 tmp.extend_from_slice(&src[..take]);
@@ -600,28 +608,32 @@ fn visit_image(
     d: &Dict,
     source: &Input,
     len: usize,
+    pred: Option<filters::Predictor>,
     emit: &mut impl FnMut(&[u8]) -> centollo_syntax::Result<()>,
 ) -> Result<()> {
-    #[cfg(all(
-        feature = "flate",
-        feature = "mapped",
-        any(target_os = "linux", target_os = "macos")
-    ))]
-    if let crate::source::Bytes::Mapped(_, _) = &*doc.0.bytes
-        && let Input::Object(_, range) = source
-        && filters::flate_only(d)
-        && range.len() >= 8 << 20
-    {
-        let mut remaining = len;
-        filters::window(doc, range.clone(), len, |part| {
-            remaining -= part.len();
-            emit(part)
-        })?;
-        return if remaining == 0 {
-            Ok(())
-        } else {
-            Err(Error::Pdf("imagen incompleta"))
+    // El descompresor limita la entrada del predictor. Tanto la vista como
+    // el lector normal verifican el número final de filas y de muestras.
+    if pred.is_some() || (filters::flate_only(d) && d.opt("F").is_none()) {
+        let read = |push: &mut dyn FnMut(&[u8]) -> centollo_syntax::Result<()>| {
+            #[cfg(all(
+                feature = "flate",
+                feature = "mapped",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            if let crate::source::Bytes::Mapped(..) = &*doc.0.bytes
+                && let Input::Object(_, range) = source
+                && range.len() >= 8 << 20
+            {
+                return filters::window(doc, range.clone(), len, |part| push(part));
+            }
+            let _stage = stage(Stage::Inflate);
+            filters::inflate(source.data(doc), len, push)
         };
+        match pred {
+            Some(p) => p.stream(read, emit)?,
+            None => read(emit)?,
+        }
+        return Ok(());
     }
     let limit = if d.opt("DecodeParms").is_some() {
         len.saturating_mul(2).min(doc.0.options.surface_bytes)

@@ -179,8 +179,7 @@ impl List {
         res: &Dict,
         pool: &mut parallel::Pool,
     ) -> Result<()> {
-        let result = self.run(draw, res, pool);
-        draw.settled(result)
+        draw.resource_scope(|draw| self.run(draw, res, pool))
     }
     fn run(&self, draw: &mut Draw, res: &Dict, pool: &mut parallel::Pool) -> Result<()> {
         draw.stats.list_hits += 1;
@@ -218,8 +217,7 @@ impl List {
                 Command::Move(p) => draw.path.begin(m.map(*p))?,
                 Command::Line(p) => draw.path.line(m.map(*p))?,
                 Command::Cubic([a, b, c, d, e, f]) => {
-                    draw.path
-                        .cubic(m.map([*a, *b]), m.map([*c, *d]), m.map([*e, *f]))?
+                    draw.cubic(m.map([*a, *b]), m.map([*c, *d]), m.map([*e, *f]))?
                 }
                 Command::Rect(box_) => draw.path.rect(m, *box_)?,
                 Command::Op(word, args) => draw.apply(pool, word, args, res)?,

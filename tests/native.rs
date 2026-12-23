@@ -250,6 +250,56 @@ fn sample_image(dict: &str, bytes: &[u8]) -> Document {
         )],
     )
 }
+#[cfg(feature = "flate")]
+#[test]
+fn predicted_images_stream_within_surface_and_decoding_budgets() {
+    let pixels: Vec<_> = (0..256 * 257).map(|p| (p * 13 + p / 257) as u8).collect();
+    let mut encoded = vec![];
+    let mut prev = [0u8; 257];
+    for row in pixels.chunks_exact(257) {
+        encoded.push(2);
+        encoded.extend(row.iter().zip(prev).map(|(x, y)| x.wrapping_sub(y)));
+        prev.copy_from_slice(row);
+    }
+    let desc = "/Type /XObject /Subtype /Image /Width 257 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8";
+    let filter = "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 15 /Columns 257 >>]";
+    for matrix in ["32 0 0 32 0 0", "227 0 0 223 -94 -120"] {
+        let body = format!("{matrix} cm /I Do");
+        let data = |extra: &str, bytes: &[u8]| {
+            pdf(&[
+                b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+                b"<</Type/Pages/MediaBox[0 0 32 32]/Count 1/Kids[3 0 R]>>".to_vec(),
+                b"<</Type/Page/Parent 2 0 R/Resources<</XObject<</I 5 0 R>>>>/Contents 4 0 R>>"
+                    .to_vec(),
+                stream("", body.as_bytes()),
+                stream(&format!("{desc} {extra}"), bytes),
+            ])
+        };
+        let expected = Document::from_bytes(data("", &pixels))
+            .unwrap()
+            .renderer()
+            .render(1, 32)
+            .unwrap();
+        let render = |bytes: &[u8], decoded_bytes| {
+            Document::from_bytes_with(
+                data(filter, &stored(bytes)),
+                Options {
+                    surface_bytes: 32 << 10,
+                    decoded_bytes,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .renderer()
+            .render(1, 32)
+        };
+        let budget = (body.len() + encoded.len()) as u64;
+        assert_eq!(render(&encoded, budget).unwrap(), expected);
+        assert!(matches!(render(&encoded, budget - 1), Err(Error::Limit(_))));
+        assert!(render(&encoded[..encoded.len() - 258], budget).is_err());
+        assert!(render(&encoded[..encoded.len() - 1], budget).is_err());
+    }
+}
 #[test]
 fn gray_samples_respect_row_padding_and_decode() {
     let doc = sample_image(
@@ -325,14 +375,15 @@ fn function_shading_is_invariant_across_tiles() {
         assert_eq!(*c, img[(x + 7, y + 1)])
     }
 }
-/// Bloques con un producto y una resta que se deshacen, y bloques de enteros.
-/// Ambos admiten una versión reducida del programa.
-fn long_functions() -> [String; 3] {
+/// Bloques cuadráticos con y sin valor absoluto, y bloques de enteros.
+/// Todos admiten una versión reducida del programa.
+fn long_functions() -> [String; 4] {
     let step = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul sub neg 4 index add exch 3 index add 3 2 roll 1 add 3 1 roll } if ";
     let quadratic = format!(
         "{{ 0 0 0 {} pop pop 301 div 3 1 roll pop pop dup 1 exch sub 0 }}",
         step.repeat(301)
     );
+    let absolute = quadratic.replace("sub neg", "sub neg abs");
     let mut modular = String::from("{ cvi exch cvi exch ");
     for i in 0..400 {
         modular += &format!("dup dup mul {} add 3 2 roll add 997 mod ", 919 * i % 997);
@@ -343,7 +394,7 @@ fn long_functions() -> [String; 3] {
         "997 div exch 997 div exch 2 copy gt { 2 copy sub } { 0 } ifelse }",
     ];
     let [plain, jumps] = tail.map(|t| format!("{modular}{t}"));
-    [quadratic, plain, jumps]
+    [quadratic, absolute, plain, jumps]
 }
 #[test]
 fn an_analysed_function_is_kept_reduced_and_gives_the_same_pixels() {
@@ -362,9 +413,8 @@ fn an_analysed_function_is_kept_reduced_and_gives_the_same_pixels() {
             ]);
             Document::from_bytes_with(bytes, options).unwrap()
         };
-        // Con -0,0 como límite, las muestras negativas necesitan el programa
-        // entero de los bloques cuadráticos.
-        let domains = if kind == 0 {
+        // Solo la resta sin abs necesita el programa entero al sumar -0,0.
+        let domains = if kind < 2 {
             ["-2 2 -2 2", "-0.0 2 -0.0 2"]
         } else {
             ["0 2 0 2", "-0.0 2 -0.0 2"]
@@ -2004,11 +2054,12 @@ fn short_curved_content_uses_batches_with_inherited_color_and_comments() {
     };
     let (expected, control) = render(1);
     assert_eq!(control.geometry_batches, 0);
-    for threads in [4, 9] {
+    // Un flujo sin comprimir admite lotes desde el segundo hilo disponible.
+    for threads in [2, 3, 4, 9] {
         let (image, stats) = render(threads);
         assert!(image == expected);
         assert_eq!(stats.operations, control.operations);
-        assert_eq!(stats.geometry_batches > 0, stats.max_workers >= 4);
+        assert_eq!(stats.geometry_batches > 0, stats.max_workers >= 2);
     }
 }
 
@@ -2729,7 +2780,7 @@ fn inline_fonts_with_reused_local_names_stay_distinct() {
     );
     let nested = resources(
         &res,
-        b"BT /F 4 Tf 0 2 Td (Wi) Tj ET /X Do",
+        b"BT /F 4 Tf 0 2 Td (Wi) Tj ET /X Do BT /F 3 Tf 4 5 Td (Wi) Tj ET",
         &[stream(&form, b"BT /F 4 Tf 8 2 Td (Wi) Tj ET")],
     );
     let flat = resources(
@@ -2738,7 +2789,7 @@ fn inline_fonts_with_reused_local_names_stay_distinct() {
             font("Times-Roman"),
             font("Courier")
         ),
-        b"BT /A 4 Tf 0 2 Td (Wi) Tj ET BT /B 4 Tf 8 2 Td (Wi) Tj ET",
+        b"BT /A 4 Tf 0 2 Td (Wi) Tj ET BT /B 4 Tf 8 2 Td (Wi) Tj ET BT /A 3 Tf 4 5 Td (Wi) Tj ET",
         &[],
     );
     assert_eq!(nested.text(1).unwrap(), flat.text(1).unwrap());

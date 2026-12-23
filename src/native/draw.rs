@@ -268,7 +268,18 @@ impl Draw<'_> {
         resources: &Dict,
         pool: &mut parallel::Pool,
     ) -> Result<()> {
-        let result = self.read(streams, resources, pool);
+        self.resource_scope(|draw| draw.read(streams, resources, pool))
+    }
+    // Los formularios pueden volver a usar un nombre de la página. Restaurar
+    // la tabla del padre incluso si se cancela el flujo o falla un recurso.
+    fn resource_scope(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        #[cfg(feature = "fonts")]
+        let parent = self.fonts.local.replace(Default::default());
+        let result = run(self);
+        #[cfg(feature = "fonts")]
+        {
+            self.fonts.local = parent;
+        }
         self.settled(result)
     }
     fn read(&mut self, streams: &[Id], resources: &Dict, pool: &mut parallel::Pool) -> Result<()> {
@@ -480,11 +491,7 @@ impl Draw<'_> {
                         {
                             self.recording = None;
                         }
-                        self.path.cubic(
-                            matrix.map([a, b]),
-                            matrix.map([c, d]),
-                            matrix.map([e, f]),
-                        )?;
+                        self.cubic(matrix.map([a, b]), matrix.map([c, d]), matrix.map([e, f]))?;
                     }
                 }
                 if word == b"S" && cur.pos >= attempt_dots && cur.rest().len() >= 2048 {
@@ -751,18 +758,16 @@ impl Draw<'_> {
             b"l" => self.path.line(m.map(nums(a)?))?,
             b"c" => {
                 let [i, j, k, l, x, y] = nums(a)?;
-                self.path
-                    .cubic(m.map([i, j]), m.map([k, l]), m.map([x, y]))?
+                self.cubic(m.map([i, j]), m.map([k, l]), m.map([x, y]))?
             }
             b"v" => {
                 let [i, j, x, y] = nums(a)?;
-                self.path
-                    .cubic(self.path.current()?, m.map([i, j]), m.map([x, y]))?
+                self.cubic(self.path.current()?, m.map([i, j]), m.map([x, y]))?
             }
             b"y" => {
                 let [i, j, x, y] = nums(a)?;
                 let p = m.map([x, y]);
-                self.path.cubic(m.map([i, j]), p, p)?
+                self.cubic(m.map([i, j]), p, p)?
             }
             b"h" => self.path.close()?,
             b"re" => self.path.rect(m, nums(a)?)?,
@@ -1187,6 +1192,14 @@ impl Draw<'_> {
                 }
             },
         );
+        Ok(())
+    }
+    fn cubic(&mut self, a: [f64; 2], b: [f64; 2], end: [f64; 2]) -> Result<()> {
+        if self.recorded.is_some() {
+            self.path.cubic(a, b, end)?;
+        } else {
+            self.path.cubic_in(self.canvas, a, b, end)?;
+        }
         Ok(())
     }
     fn stroke(&mut self) -> Result<()> {

@@ -481,6 +481,8 @@ impl TextReader {
 #[derive(Default)]
 pub(super) struct Fonts {
     pub reuse: Reuse,
+    /// Nombres ya resueltos dentro de los recursos del flujo en curso.
+    pub local: Option<HashMap<Vec<u8>, FontKey>>,
     fonts: HashMap<FontKey, Font>,
     direct: Vec<Dict>,
     pub programs: HashMap<FontKey, std::sync::Arc<type3::Programs>>,
@@ -591,6 +593,21 @@ impl Fonts {
             .ok_or(Error::Pdf("métricas verticales de edición"))
     }
     pub fn select(&mut self, doc: &Document, res: &Dict, name: &[u8]) -> Result<FontKey> {
+        if let Some(key) = self.local.as_ref().and_then(|names| names.get(name)) {
+            return Ok(*key);
+        }
+        let key = self.resolve_font(doc, res, name)?;
+        // Limitar también los alias que apuntan a una misma fuente.
+        if let Some(names) = &mut self.local
+            && names.len() < 128
+            && name.len() <= 127
+        {
+            names.insert(name.to_vec(), key);
+        }
+        Ok(key)
+    }
+
+    fn resolve_font(&mut self, doc: &Document, res: &Dict, name: &[u8]) -> Result<FontKey> {
         let fonts = res.req("Font")?;
         let resolved;
         let dict = match fonts {

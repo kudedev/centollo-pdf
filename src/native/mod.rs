@@ -163,7 +163,7 @@ impl Default for Options {
             objects: 6_000_000,
             decoded_bytes: 10 << 30,
             surface_bytes: 256 << 20,
-            operations: 80_000_000,
+            operations: 120_000_000,
             calculations: 1_500_000_000_000,
             cache_bytes: 32 << 20,
             samples: 4,

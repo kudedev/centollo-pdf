@@ -284,3 +284,65 @@ fn dots_beyond_the_surface_do_not_settle_the_background() {
         }
     }
 }
+
+#[test]
+fn compacted_rotated_rectangles_keep_open_tail_and_reject_dashes() {
+    let m = Matrix([0.8, 0.6, -0.6, 0.8, 7., 1.]);
+    let mut path = Path::default();
+    for x in [0., 4.] {
+        path.begin(m.map([x, 1.])).unwrap();
+        for p in [[x + 2., 1.], [x + 3., 1.], [x + 3., 4.], [x, 4.]] {
+            path.line(m.map(p)).unwrap();
+        }
+        path.close().unwrap();
+    }
+    path.begin([2., 12.]).unwrap();
+    path.compact_rotated().unwrap();
+    assert_eq!(path.boxes.len(), 2);
+    assert_eq!(path.current().unwrap(), [2., 12.]);
+    path.line([13., 13.]).unwrap();
+    let mut s = stroke(0.24, 1, 1);
+    let pixels = draw(&path, &s);
+    assert!(pixels[..16 * 10].iter().any(|&p| p != [255; 3]));
+    assert!(pixels[16 * 12..].iter().any(|&p| p != [255; 3]));
+    s.dash = &[2., 2.];
+    let mut canvas = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+    assert!(matches!(canvas.stroke(&path, [0.; 3], &s), Err(Limit)));
+    path.clear();
+    assert!(path.box_axis.is_none());
+    path.rect(m, [1., 1., 2., 3.]).unwrap();
+    path.begin([0., 0.]).unwrap();
+    for p in [[4., 0.], [5., 3.], [1., 3.], [0., 0.]] {
+        path.line(p).unwrap();
+    }
+    path.begin([2., 12.]).unwrap();
+    let before = path.points.clone();
+    assert!(path.compact_rotated().is_err());
+    assert_eq!(path.points, before);
+}
+
+#[test]
+fn external_curve_restores_length_before_dashed_stroke() {
+    let canvas = Canvas::new(16, 16, 4, 1 << 20).unwrap();
+    let mut exact = line(&[[-20., 4.]]);
+    let mut clipped = exact.clone();
+    let [a, b, z] = [[-18000., -80.], [-17000., 20.], [-8., 6.]];
+    exact.cubic(a, b, z).unwrap();
+    clipped.cubic_in(&canvas, a, b, z).unwrap();
+    assert_eq!(clipped.weight(), 2);
+    assert!(exact.weight() > 100);
+    for path in [&mut exact, &mut clipped] {
+        path.line([18., 6.]).unwrap();
+        path.begin([1., 10.]).unwrap();
+        path.line([10., 14.]).unwrap();
+    }
+    assert_eq!(clipped.expanded().unwrap().points, exact.points);
+    let mut s = stroke(1., 0, 0);
+    s.dash = &[500., 200.];
+    assert_eq!(draw(&clipped, &s), draw(&exact, &s));
+    clipped.clear();
+    assert!(clipped.deferred.is_empty());
+    clipped.begin([2., 5.]).unwrap();
+    clipped.cubic_in(&canvas, a, b, z).unwrap();
+    assert!(clipped.deferred.is_empty());
+}

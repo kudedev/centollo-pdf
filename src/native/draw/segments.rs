@@ -122,8 +122,8 @@ impl Draw<'_> {
                     Segment::Line(p) => self.path.line(p)?,
                     Segment::Rect(r) => self.path.rect(m, r)?,
                     Segment::Close => self.path.close()?,
-                    Segment::Cubic(a, b, c) => self.path.cubic(a, b, c)?,
-                    Segment::FromCurrent(b, c) => self.path.cubic(self.path.current()?, b, c)?,
+                    Segment::Cubic(a, b, c) => self.cubic(a, b, c)?,
+                    Segment::FromCurrent(b, c) => self.cubic(self.path.current()?, b, c)?,
                 }
             }
         }

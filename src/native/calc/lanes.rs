@@ -39,6 +39,11 @@ impl Source {
 enum Instr {
     Add(usize, usize),
     Mul(usize, usize),
+    And(usize, usize),
+    Or(usize, usize),
+    Xor(usize, usize),
+    OrConst(usize, u32),
+    XorConst(usize, u32),
     Offset(usize, u32),
     Scale(usize, u32),
     Rem(usize, u32, u32),
@@ -271,8 +276,13 @@ fn contract(code: &mut Vec<(usize, Instr)>, result: &[Source]) {
         }
         live = before
             | match op {
-                Add(x, y) | Mul(x, y) => bit(x) | bit(y),
-                Scale(x, _) | Offset(x, _) | Rem(x, ..) | Mask(x, _) => bit(x),
+                Add(x, y) | Mul(x, y) | And(x, y) | Or(x, y) | Xor(x, y) => bit(x) | bit(y),
+                Scale(x, _)
+                | Offset(x, _)
+                | Rem(x, ..)
+                | Mask(x, _)
+                | OrConst(x, _)
+                | XorConst(x, _) => bit(x),
                 Polynomial(..) => unreachable!(),
             };
         out.push((dst, op));
@@ -337,7 +347,7 @@ impl Batch {
                         stack.push(stack[k.checked_sub(1)?])
                     }
                 }
-                Add | Mul | Mod => {
+                Add | Mul | Mod | And | Or | Xor => {
                     let b = stack.pop()?;
                     let a = stack.pop()?;
                     let (max_a, max_b) = (a.bound()?, b.bound()?);
@@ -349,7 +359,31 @@ impl Batch {
                     if dest >= REGISTERS {
                         return None;
                     }
+                    // El camino SIMD de coma flotante interpreta Mask como resto.
+                    // Las máscaras arbitrarias requieren registros enteros.
+                    if matches!(op, And | Or | Xor) {
+                        narrow = false;
+                    }
+                    let union = || {
+                        u32::MAX
+                            .checked_shr((max_a | max_b).leading_zeros())
+                            .unwrap_or(0)
+                    };
                     let (ins, bound) = match (op, a, b) {
+                        (And, Register(x, _), Register(y, _)) => {
+                            (Instr::And(x, y), max_a.min(max_b))
+                        }
+                        (Or, Register(x, _), Register(y, _)) => (Instr::Or(x, y), union()),
+                        (Xor, Register(x, _), Register(y, _)) => (Instr::Xor(x, y), union()),
+                        (And, Register(x, _), Literal(k)) | (And, Literal(k), Register(x, _)) => {
+                            (Instr::Mask(x, k), max_a.min(max_b))
+                        }
+                        (Or, Register(x, _), Literal(k)) | (Or, Literal(k), Register(x, _)) => {
+                            (Instr::OrConst(x, k), union())
+                        }
+                        (Xor, Register(x, _), Literal(k)) | (Xor, Literal(k), Register(x, _)) => {
+                            (Instr::XorConst(x, k), union())
+                        }
                         (Add, Register(x, _), Register(y, _)) => {
                             (Instr::Add(x, y), max_a.checked_add(max_b)?)
                         }
@@ -391,7 +425,10 @@ impl Batch {
         {
             return None;
         }
-        contract(&mut code, &stack);
+        // Sin SIMD, Rem usa el recíproco precalculado y evita dividir por muestra.
+        if narrow {
+            contract(&mut code, &stack);
+        }
         let operand = |(i, source): (usize, &Source)| match *source {
             Literal(v) => Operand::Constant(f64::from(v)),
             Register(..) | Raw(..) => Operand::Stored(i),
@@ -549,6 +586,7 @@ impl Batch {
                         a.simd_ge(d).select(a - d, a)
                     })
                 }
+                And(..) | Or(..) | Xor(..) | OrConst(..) | XorConst(..) => unreachable!(),
                 Rem(x, k, _) | Mask(x, k) => {
                     let d = if matches!(op, Mask(..)) { k + 1 } else { k } as f32;
                     apply!(i, {
@@ -583,6 +621,11 @@ impl Batch {
             match *op {
                 Add(x, y) => apply!(i, regs[x][i] + regs[y][i]),
                 Mul(x, y) => apply!(i, regs[x][i] * regs[y][i]),
+                And(x, y) => apply!(i, regs[x][i] & regs[y][i]),
+                Or(x, y) => apply!(i, regs[x][i] | regs[y][i]),
+                Xor(x, y) => apply!(i, regs[x][i] ^ regs[y][i]),
+                OrConst(x, k) => apply!(i, regs[x][i] | k),
+                XorConst(x, k) => apply!(i, regs[x][i] ^ k),
                 Offset(x, k) => apply!(i, regs[x][i] + k),
                 Scale(x, k) => apply!(i, regs[x][i] * k),
                 Mask(x, k) => apply!(i, regs[x][i] & k),
@@ -604,6 +647,35 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bitwise_registers_and_constants_match_scalar() {
+        // Máscara no contigua, operandos en ambos órdenes y cola fraccionaria.
+        let body = "2 copy xor 170 and 3 -1 roll or exch 255 xor 1 index and 17 or exch 33 xor ";
+        let src = format!(
+            "{{ cvi exch cvi exch {} 255 div exch 255 div }}",
+            body.repeat(48)
+        );
+        let p = Program::parse(src.as_bytes()).unwrap();
+        let b = Batch::compile(&p, &[[0., 255.]; 2]).unwrap();
+        assert!(!b.narrow);
+        assert!(b.end() > 600);
+        assert!(Batch::compile(&p, &[[-1., 255.]; 2]).is_none());
+        let points: Vec<_> = (0..LANES - 3)
+            .map(|i| [i as f64 + 0.9, (255 - i) as f64])
+            .collect();
+        let mut pixels = [[0.; 4]; LANES - 3];
+        assert!(matches!(
+            b.run(&p, &points, &mut pixels, 2, &|| true),
+            Err(Error::Cancelled)
+        ));
+        b.run(&p, &points, &mut pixels, 2, &|| false).unwrap();
+        for (pt, pixel) in points.iter().zip(pixels) {
+            let mut expected = [0.; 2];
+            p.run(pt, &mut expected).unwrap();
+            assert_eq!(pixel[..2], expected);
+        }
+    }
+
     #[test]
     fn fused_samples_match_scalar_and_leave_live_temporaries_intact() {
         for modulus in [3, 11, 101, 257, 997, 3079, 4094] {

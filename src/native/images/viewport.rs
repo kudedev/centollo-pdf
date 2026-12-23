@@ -12,11 +12,9 @@ pub(super) fn draw(
     stats: &mut Stats,
 ) -> Result<bool> {
     if doc.access().is_some()
-        || ["Mask", "SMask", "Decode", "DecodeParms", "ImageMask", "F"]
+        || ["Mask", "SMask", "Decode", "ImageMask", "F"]
             .iter()
             .any(|k| d.opt(k).is_some())
-        || d.opt("Filter")
-            .is_some_and(|v| v.name().ok() != Some(b"FlateDecode"))
         || d.opt("BitsPerComponent").and_then(|v| v.uint().ok()) != Some(8)
     {
         return Ok(false);
@@ -50,13 +48,19 @@ pub(super) fn draw(
     let stride = w * channels;
     let len = stride.checked_mul(h).ok_or(Error::TooLarge)?;
     let pixels = xs.len().checked_mul(ys.len()).ok_or(Error::TooLarge)?;
-    let scratch = stride + xs.len() * std::mem::size_of::<[u64; 3]>();
+    let pred = filters::Predictor::image(d)?;
+    if d.opt("Filter").is_some() && pred.is_none() && !filters::flate_only(d) {
+        return Ok(false);
+    }
+    let input = pred.map_or(Ok(len), |p| p.input_len(len))?;
+    let extra = pred.map_or(0, |p| p.scratch());
+    let scratch = stride + xs.len() * std::mem::size_of::<[u64; 3]>() + extra;
     if pixels > doc.0.options.surface_bytes.saturating_sub(scratch) / 4 {
         return Ok(false);
     }
     stats.bytes_decoded = stats
         .bytes_decoded
-        .checked_add(len as u64)
+        .checked_add(input as u64)
         .filter(|&n| n <= doc.0.options.decoded_bytes)
         .ok_or(Error::Limit("imagen decodificada"))?;
     let col = |x: usize| (x as u64 * w as u64 / tw as u64) as usize;
@@ -66,7 +70,7 @@ pub(super) fn draw(
     let mut row = Vec::with_capacity(stride);
     let mut y = ys.start;
     let mut count = 0;
-    let result = visit_image(doc, d, raw, len, &mut |mut src| {
+    let result = visit_image(doc, d, raw, input, pred, &mut |mut src| {
         while !src.is_empty() {
             if count >= h {
                 return Err(Syntax::Invalid("exceso de filas"));

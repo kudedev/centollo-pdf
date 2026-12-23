@@ -51,6 +51,63 @@ pub(super) fn bounds(path: &[Point]) -> Option<[f64; 4]> {
 }
 
 impl Path {
+    // Al agotar el espacio de puntos, convertir los contornos completos
+    // al sistema de ejes del plano. El último aún se puede prolongar.
+    pub(super) fn compact_rotated(&mut self) -> Result<()> {
+        if self.starts.len() < 2 || !self.boxes.is_empty() || !self.deferred.is_empty() {
+            return Err(Limit);
+        }
+        let Some(&[p, q, ..]) = self.contours().next() else {
+            return Err(Limit);
+        };
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let len = dx.hypot(dy);
+        if len == 0. {
+            return Err(Limit);
+        }
+        let [a, b] = [dx / len, dy / len];
+        let mut boxes = Vec::new();
+        boxes
+            .try_reserve_exact(self.starts.len())
+            .map_err(|_| Limit)?;
+        for path in self.contours().take(self.starts.len() - 1) {
+            if !(5..=16).contains(&path.len()) || path.first() != path.last() {
+                return Err(Limit);
+            }
+            let mut local = [[0.; 2]; 16];
+            let points = &mut local[..path.len()];
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            for (dst, &[x, y]) in points.iter_mut().zip(path) {
+                *dst = [a * x + b * y, a * y - b * x];
+                for i in 0..2 {
+                    lo[i] = lo[i].min(dst[i]);
+                    hi[i] = hi[i].max(dst[i]);
+                }
+            }
+            // Corregir únicamente el ruido de la proyección en las rectas
+            // de los bordes. bounds valida el orden y los vértices extra.
+            for pt in &mut *points {
+                for i in 0..2 {
+                    for edge in [lo[i], hi[i]] {
+                        if (pt[i] - edge).abs() <= 1e-7 {
+                            pt[i] = edge;
+                        }
+                    }
+                }
+            }
+            boxes.push(bounds(points).ok_or(Limit)?);
+        }
+        self.boxes = boxes;
+        self.box_axis = Some([a, b]);
+        self.mixed = true;
+        let start = self.starts[self.starts.len() - 1];
+        self.points.copy_within(start.., 0);
+        self.points.truncate(self.points.len() - start);
+        self.starts.truncate(1);
+        Ok(())
+    }
+
     pub fn many_boxes(&self) -> bool {
         self.boxes.len() >= 16 << 10
     }
@@ -81,6 +138,9 @@ impl Canvas {
     // Integrar los bordes de cada rectángulo como diferencia de áreas.
     // La caja interior desaparece cuando el trazo supera la anchura.
     pub(super) fn stroke_boxes(&mut self, path: &Path, ink: Ink, s: &Stroke<'_>) -> Result<bool> {
+        if path.box_axis.is_some() {
+            return Err(Limit);
+        }
         if path.boxes.is_empty() && path.starts.len() < 128 {
             return Ok(false);
         }

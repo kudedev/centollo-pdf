@@ -118,6 +118,10 @@ pub struct Path {
     points: Vec<Point>,
     starts: Vec<usize>,
     boxes: Vec<[f64; 4]>,
+    // Dirección del eje local de rectángulos girados compactados.
+    box_axis: Option<Point>,
+    // Índice del extremo y controles de las curvas externas a la vista.
+    deferred: Vec<(usize, [Point; 2])>,
     mixed: bool,
 }
 impl Path {
@@ -126,6 +130,8 @@ impl Path {
     }
     pub fn clear(&mut self) {
         self.boxes.clear();
+        self.box_axis = None;
+        self.deferred.clear();
         self.mixed = false;
         self.points.clear();
         self.starts.clear();
@@ -139,15 +145,14 @@ impl Path {
         })
     }
     pub fn begin(&mut self, p: Point) -> Result<()> {
-        if self.starts.len() == 4096 && !self.mixed {
+        if self.starts.len() == 4096 && !self.mixed && self.deferred.is_empty() {
             self.compact()?
         }
         if self.starts.len() >= 1_500_000 {
             return Err(Limit);
         }
-        let start = self.points.len();
         self.push(p)?;
-        self.starts.push(start);
+        self.starts.push(self.points.len() - 1);
         Ok(())
     }
     fn push(&mut self, p: Point) -> Result<()> {
@@ -155,7 +160,7 @@ impl Path {
             return Err(Geometry);
         }
         if self.points.len() >= 4_000_000 {
-            return Err(Limit);
+            self.compact_rotated()?;
         }
         self.points.push(p);
         Ok(())
@@ -189,6 +194,48 @@ impl Path {
             return self.push(d);
         }
         self.flatten(a, b, c, d, 0)
+    }
+    /// Variante para un trazado que solo se usará en esta vista. La curva y su
+    /// cuerda están en la envolvente convexa de los cuatro puntos. Si todos
+    /// quedan más allá del mismo borde, el relleno y el recorte conservan
+    /// sus vueltas. El trazo sí puede necesitar la longitud y las tangentes.
+    pub fn cubic_in(&mut self, view: &Canvas, b: Point, c: Point, d: Point) -> Result<()> {
+        let points = [self.current()?, b, c, d];
+        if self.boxes.is_empty()
+            && self.deferred.len() < 65536
+            && points.iter().flatten().any(|v| v.abs() > 16384.)
+            && points.iter().flatten().all(|v| v.abs() < 1e24)
+            && [view.width, view.height]
+                .into_iter()
+                .enumerate()
+                .any(|(i, n)| {
+                    points.iter().all(|p| p[i] < -1.) || points.iter().all(|p| p[i] > n as f64 + 1.)
+                })
+        {
+            self.push(d)?;
+            self.deferred.push((self.points.len() - 1, [b, c]));
+            return Ok(());
+        }
+        self.cubic(b, c, d)
+    }
+
+    fn expanded(&self) -> Result<Self> {
+        let mut path = Self {
+            mixed: true,
+            ..Self::default()
+        };
+        let mut starts = self.starts.iter().copied().peekable();
+        let mut curves = self.deferred.iter().copied().peekable();
+        for (i, &p) in self.points.iter().enumerate() {
+            if starts.next_if_eq(&i).is_some() {
+                path.begin(p)?;
+            } else if let Some((_, [a, b])) = curves.next_if(|(end, _)| *end == i) {
+                path.cubic(a, b, p)?;
+            } else {
+                path.line(p)?;
+            }
+        }
+        Ok(path)
     }
     fn flatten(&mut self, a: Point, b: Point, c: Point, d: Point, depth: u8) -> Result<()> {
         fn mid(a: Point, b: Point) -> Point {
