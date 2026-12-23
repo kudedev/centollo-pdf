@@ -116,6 +116,11 @@ pub struct Composite {
     /// Fondo inicial para resolver mezclas dentro de un grupo no aislado.
     /// La capa conserva únicamente el aporte de las marcas del grupo.
     pub backdrop: Option<Arc<Vec<[u8; 4]>>>,
+    /// Curva de salida de cada canal. Solo cuenta en las marcas opacas.
+    pub transfer: Option<Arc<[[u8; 256]; 3]>>,
+    /// La opacidad y la máscara forman parte de la forma de la marca. Solo
+    /// cambia el resultado en un grupo con calado.
+    pub alpha_is_shape: bool,
 }
 impl Default for Composite {
     fn default() -> Self {
@@ -126,6 +131,8 @@ impl Default for Composite {
             blend: Blend::Normal,
             mask: None,
             backdrop: None,
+            transfer: None,
+            alpha_is_shape: false,
         }
     }
 }
@@ -136,6 +143,7 @@ impl Composite {
             && self.opacity == 1.
             && self.blend == Blend::Normal
             && self.mask.is_none()
+            && self.transfer.is_none()
     }
     pub(super) fn write(
         &self,
@@ -145,13 +153,20 @@ impl Composite {
         src: Color,
         coverage: f32,
     ) {
-        let sa =
-            coverage * self.opacity * self.mask.as_ref().map_or(1., |m| m[index] as f32 / 255.);
+        let mask = self.mask.as_ref().map_or(1., |m| m[index] as f32 / 255.);
+        let sa = coverage * self.opacity * mask;
+        let shape = if self.alpha_is_shape { sa } else { coverage };
         // Una celda transparente no necesita evaluar el modo de mezcla.
         // En grupos con calado la forma sí puede borrar la marca anterior.
-        if sa <= 0. && !self.knockout {
+        if sa <= 0. && !(self.knockout && shape > 0.) {
             return;
         }
+        let src = match &self.transfer {
+            Some(curves) if self.opacity * mask == 1. && self.blend == Blend::Normal => {
+                std::array::from_fn(|i| curves[i][usize::from(src[i])])
+            }
+            _ => src,
+        };
         // El modo de mezcla de una marca ve el color real detrás de ella.
         // El fondo heredado no se vuelve a sumar al cerrar el grupo.
         let mut mode = self.blend;
@@ -182,7 +197,7 @@ impl Composite {
         {
             // La forma sustituye el fondo anterior, incluso si la opacidad
             // del nuevo objeto es cero. En los bordes queda cobertura parcial.
-            let keep = f32::from(*alpha) / 255. * (1. - coverage);
+            let keep = f32::from(*alpha) / 255. * (1. - shape);
             let sum = keep + sa;
             if sum > 0. {
                 for (d, s) in dst.iter_mut().zip(src) {
@@ -312,6 +327,10 @@ impl Canvas {
         }
         c.alpha = Some(vec![0; c.pixels.len()]);
         Ok(c)
+    }
+    /// Pintar dos veces el mismo punto puede cambiar el resultado.
+    pub fn blends(&self) -> bool {
+        !self.composite.simple()
     }
     pub(super) fn simple(&self) -> bool {
         self.alpha.is_none() && self.composite.simple()

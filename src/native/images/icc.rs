@@ -1,11 +1,20 @@
 //! Transformaciones de color compartidas por pintura y muestras de imagen.
 //! Solo las imágenes necesitan reservar espacio para filas.
+use super::colors::Intent;
 use super::*;
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor};
-use std::sync::{Arc, LazyLock};
+use moxcms::{RenderingIntent, TransformOptions};
+use std::sync::{Arc, LazyLock, OnceLock};
+
+struct Variants {
+    profile: ColorProfile,
+    layout: Layout,
+    other: [OnceLock<Option<Arc<Transform8BitExecutor>>>; 3],
+}
 
 pub(in crate::native) struct Profile {
     transform: Arc<Transform8BitExecutor>,
+    variants: Option<Box<Variants>>,
     channels: usize,
     limits: [[u8; 2]; 4],
 }
@@ -32,12 +41,9 @@ impl Profile {
         let obj = doc.object(profile.id()?)?;
         let d = obj.value.dict()?;
         let n = doc.resolve(d.req("N")?)?.uint()?;
-        let (space, layout) = match n {
-            1 => (DataColorSpace::Gray, Layout::Gray),
-            3 => (DataColorSpace::Rgb, Layout::Rgb),
-            4 => (DataColorSpace::Cmyk, Layout::Rgba),
-            _ => return Err(Error::Unsupported("canales ICC")),
-        };
+        if !matches!(n, 1 | 3 | 4) {
+            return Err(Error::Unsupported("canales ICC"));
+        }
         let mut limits = [[0, 255]; 4];
         if let Some(range) = d.opt("Range") {
             let range = doc.resolve(range)?;
@@ -63,32 +69,93 @@ impl Profile {
             .min(8 << 20) as usize;
         let bytes = filters::decode(d, &doc.stream(profile.id()?, &obj, "perfil ICC")?, max)?;
         stats.bytes_decoded += bytes.len() as u64;
-        let profile = ColorProfile::new_from_slice(&bytes).map_err(|_| Error::Pdf("perfil ICC"))?;
-        if profile.color_space != space {
-            return Err(Error::Pdf("canales del perfil ICC"));
-        }
-        let mut result = Self::new(profile, layout, n)?;
+        let mut result = Self::parse(&bytes, n)?;
         result.limits = limits;
         Ok(result)
     }
 
+    /// Perfil suelto, como el que puede traer una imagen JPEG 2000.
+    pub(super) fn parse(bytes: &[u8], channels: usize) -> Result<Self> {
+        let (space, layout) = match channels {
+            1 => (DataColorSpace::Gray, Layout::Gray),
+            3 => (DataColorSpace::Rgb, Layout::Rgb),
+            4 => (DataColorSpace::Cmyk, Layout::Rgba),
+            _ => return Err(Error::Unsupported("canales ICC")),
+        };
+        let profile = ColorProfile::new_from_slice(bytes).map_err(|_| Error::Pdf("perfil ICC"))?;
+        if profile.color_space != space {
+            return Err(Error::Pdf("canales del perfil ICC"));
+        }
+        Self::new(profile, layout, channels)
+    }
+
     fn new(profile: ColorProfile, layout: Layout, channels: usize) -> Result<Self> {
-        let transform = profile
-            .create_transform_8bit(
+        let transform = Self::create(&profile, layout, Intent::Relative)
+            .ok_or(Error::Unsupported("conversión ICC"))?;
+        let variants = (profile.lut_a_to_b_colorimetric.is_some()
+            || profile.lut_a_to_b_saturation.is_some())
+        .then(|| {
+            Box::new(Variants {
+                profile,
                 layout,
-                &ColorProfile::new_srgb(),
-                Layout::Rgb,
-                Default::default(),
-            )
-            .map_err(|_| Error::Unsupported("conversión ICC"))?;
+                other: Default::default(),
+            })
+        });
         Ok(Self {
             transform,
+            variants,
             channels,
             limits: [[0, 255]; 4],
         })
     }
 
+    fn create(
+        profile: &ColorProfile,
+        layout: Layout,
+        intent: Intent,
+    ) -> Option<Arc<Transform8BitExecutor>> {
+        let rendering_intent = match intent {
+            Intent::Absolute if profile.lut_a_to_b_colorimetric.is_some() => {
+                RenderingIntent::AbsoluteColorimetric
+            }
+            Intent::Saturation if profile.lut_a_to_b_saturation.is_some() => {
+                RenderingIntent::Saturation
+            }
+            Intent::Perceptual => RenderingIntent::Perceptual,
+            _ if profile.lut_a_to_b_colorimetric.is_some() => RenderingIntent::RelativeColorimetric,
+            _ => RenderingIntent::Perceptual,
+        };
+        profile
+            .create_transform_8bit(
+                layout,
+                &ColorProfile::new_srgb(),
+                Layout::Rgb,
+                TransformOptions {
+                    rendering_intent,
+                    ..Default::default()
+                },
+            )
+            .ok()
+    }
+    fn transform(&self, intent: Intent) -> &Arc<Transform8BitExecutor> {
+        let Some(v) = &self.variants else {
+            return &self.transform;
+        };
+        let index = match intent {
+            Intent::Relative => return &self.transform,
+            Intent::Perceptual => 0,
+            Intent::Absolute => 1,
+            Intent::Saturation => 2,
+        };
+        v.other[index]
+            .get_or_init(|| Self::create(&v.profile, v.layout, intent))
+            .as_ref()
+            .unwrap_or(&self.transform)
+    }
     pub fn single(&self, input: &[u8]) -> Result<[u8; 3]> {
+        self.color(input, Intent::Relative)
+    }
+    pub(in crate::native) fn color(&self, input: &[u8], intent: Intent) -> Result<[u8; 3]> {
         if input.len() != self.channels {
             return Err(Error::Pdf("componentes ICC"));
         }
@@ -99,7 +166,7 @@ impl Profile {
         }
         let input = &clipped[..self.channels];
         let mut output = [0; 3];
-        self.transform
+        self.transform(intent)
             .transform(input, &mut output)
             .map_err(|_| Error::Render)?;
         Ok(output)
@@ -107,14 +174,18 @@ impl Profile {
     pub fn channels(&self) -> usize {
         self.channels
     }
+    /// Entrada Range del perfil, limitada a lo que admite.
+    pub fn range(&self, channel: usize) -> [f64; 2] {
+        self.limits[channel].map(|v| f64::from(v) / 255.)
+    }
 
-    pub(super) fn row(&self, doc: &Document, width: usize) -> Result<Conversion> {
+    pub(super) fn row(&self, doc: &Document, width: usize, intent: Intent) -> Result<Conversion> {
         let n = self.channels;
         if width > doc.0.options.surface_bytes / (n + 3) {
             return Err(Error::Limit("fila ICC"));
         }
         Ok(Conversion {
-            transform: self.transform.clone(),
+            transform: self.transform(intent).clone(),
             input: Vec::with_capacity(width * n),
             output: vec![0; width * 3],
             channels: n,

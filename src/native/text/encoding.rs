@@ -5,11 +5,49 @@ use skrifa::GlyphId;
 use skrifa::font::charmap::EncodingKind;
 use skrifa::raw::ps::{PredefinedEncoding, agl};
 
+/// Nombres de MacExpertEncoding desde el código 32 (ISO 32000-2, tabla D.4). Un
+/// guion marca un código sin carácter.
+const MAC_EXPERT: &str = "\
+    space exclamsmall Hungarumlautsmall centoldstyle dollaroldstyle dollarsuperior \
+    ampersandsmall Acutesmall parenleftsuperior parenrightsuperior twodotenleader \
+    onedotenleader comma hyphen period fraction zerooldstyle oneoldstyle twooldstyle \
+    threeoldstyle fouroldstyle fiveoldstyle sixoldstyle sevenoldstyle eightoldstyle \
+    nineoldstyle colon semicolon - threequartersemdash - questionsmall - - - - Ethsmall - - \
+    onequarter onehalf threequarters oneeighth threeeighths fiveeighths seveneighths \
+    onethird twothirds - - - - - - ff fi fl ffi ffl parenleftinferior - parenrightinferior \
+    Circumflexsmall hypheninferior Gravesmall Asmall Bsmall Csmall Dsmall Esmall Fsmall \
+    Gsmall Hsmall Ismall Jsmall Ksmall Lsmall Msmall Nsmall Osmall Psmall Qsmall Rsmall \
+    Ssmall Tsmall Usmall Vsmall Wsmall Xsmall Ysmall Zsmall colonmonetary onefitted rupiah \
+    Tildesmall - - asuperior centsuperior - - - - Aacutesmall Agravesmall Acircumflexsmall \
+    Adieresissmall Atildesmall Aringsmall Ccedillasmall Eacutesmall Egravesmall \
+    Ecircumflexsmall Edieresissmall Iacutesmall Igravesmall Icircumflexsmall Idieresissmall \
+    Ntildesmall Oacutesmall Ogravesmall Ocircumflexsmall Odieresissmall Otildesmall \
+    Uacutesmall Ugravesmall Ucircumflexsmall Udieresissmall - eightsuperior fourinferior \
+    threeinferior sixinferior eightinferior seveninferior Scaronsmall - centinferior \
+    twoinferior - Dieresissmall - Caronsmall osuperior fiveinferior - commainferior \
+    periodinferior Yacutesmall - dollarinferior - - Thornsmall - nineinferior zeroinferior \
+    Zcaronsmall AEsmall Oslashsmall questiondownsmall oneinferior Lslashsmall - - - - - - \
+    Cedillasmall - - - - - OEsmall figuredash hyphensuperior - - - - exclamdownsmall - \
+    Ydieresissmall - onesuperior twosuperior threesuperior foursuperior fivesuperior \
+    sixsuperior sevensuperior ninesuperior zerosuperior - esuperior rsuperior tsuperior - - \
+    isuperior ssuperior dsuperior - - - - - lsuperior Ogoneksmall Brevesmall Macronsmall \
+    bsuperior nsuperior msuperior commasuperior periodsuperior Dotaccentsmall Ringsmall \
+";
+
+/// Nombre de un carácter en MacExpertEncoding.
+pub(super) fn expert(code: u8) -> Option<&'static str> {
+    let index = usize::from(code).checked_sub(32)?;
+    MAC_EXPERT
+        .split_ascii_whitespace()
+        .nth(index)
+        .filter(|name| *name != "-")
+}
+
 pub(super) fn simple(
     doc: &Document,
     d: &Dict,
     face: &skrifa::Font,
-    unicode_map: &mut HashMap<u16, String>,
+    unicode_map: &mut HashMap<u32, String>,
 ) -> Result<HashMap<u16, GlyphId>> {
     let mut ids = HashMap::new();
     let enc = d.opt("Encoding").map(|v| doc.resolve(v)).transpose()?;
@@ -18,6 +56,16 @@ pub(super) fn simple(
         Some(Value::Dict(dict)) => (dict.opt("BaseEncoding"), dict.opt("Differences")),
         Some(name) => (Some(name), None),
     };
+    let standard = base.is_none()
+        && d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Type1")
+        && d.opt("BaseFont")
+            .and_then(|v| v.name().ok())
+            .is_some_and(|name| {
+                [b"Helvetica".as_slice(), b"Times", b"Courier"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            })
+        && d.opt("FontDescriptor").is_none();
     let cmap = face.charmap();
     let mut builtin_text = HashMap::new();
     let mut names = HashMap::<u16, String>::new();
@@ -28,13 +76,24 @@ pub(super) fn simple(
             // ASCII coincide con WinAnsi. Para los demás códigos separamos
             // la selección del contorno del texto que puede aportar ToUnicode.
             for code in 128..=255u8 {
-                let ch = MacRomanMapping.decode(code);
+                let ch = if code == 0xdb {
+                    '¤'
+                } else {
+                    MacRomanMapping.decode(code)
+                };
                 let key = u16::from(code);
                 ids.insert(key, cmap.map_unicode(ch).unwrap_or(GlyphId::NOTDEF));
                 builtin_text.insert(key, ch.to_string());
             }
         }
-        Some(b"StandardEncoding") => {
+        Some(b"MacExpertEncoding") => {
+            for code in 32..=255 {
+                if let Some(name) = expert(code) {
+                    names.insert(u16::from(code), name.to_owned());
+                }
+            }
+        }
+        _ if standard || base.and_then(|v| v.name().ok()) == Some(b"StandardEncoding") => {
             for code in 0..=255 {
                 let name = PredefinedEncoding::Standard.name(code);
                 if name != ".notdef" && !name.is_empty() {
@@ -86,18 +145,133 @@ pub(super) fn simple(
             }
         }
     }
-    for (code, name) in names {
-        let chars: String = agl::name_to_chars(&name).collect();
+    let sfnt = embedded_truetype(doc, d)?;
+    for (&code, name) in &names {
+        let chars: String = agl::name_to_chars(name).collect();
         if !chars.is_empty() {
-            unicode_map.entry(code).or_insert_with(|| chars.clone());
+            unicode_map
+                .entry(code.into())
+                .or_insert_with(|| chars.clone());
         }
-        let id = face
-            .glyph_by_name(&name)
-            .or_else(|| chars.chars().next().and_then(|ch| cmap.map_unicode(ch)));
-        ids.insert(code, id.unwrap_or(GlyphId::NOTDEF));
+        if sfnt.is_none() {
+            let id = face
+                .glyph_by_name(name)
+                .or_else(|| chars.chars().next().and_then(|ch| cmap.map_unicode(ch)));
+            ids.insert(code, id.unwrap_or(GlyphId::NOTDEF));
+        }
+    }
+    if let Some(flags) = sfnt {
+        ids = truetype(face, enc.as_ref(), &names, flags)?;
     }
     for (code, text) in builtin_text {
-        unicode_map.entry(code).or_insert(text);
+        unicode_map.entry(code.into()).or_insert(text);
+    }
+    Ok(ids)
+}
+
+/// Flags de una fuente simple TrueType que trae su archivo.
+fn embedded_truetype(doc: &Document, d: &Dict) -> Result<Option<usize>> {
+    let Some(descriptor) = d.opt("FontDescriptor") else {
+        return Ok(None);
+    };
+    let descriptor = doc.resolve(descriptor)?;
+    let descriptor = descriptor.dict()?;
+    let embedded = ["FontFile2", "FontFile3"].iter();
+    let embedded = embedded.filter_map(|key| descriptor.opt(key)).count() != 0;
+    if !embedded || d.req("Subtype")?.name()? != b"TrueType" {
+        return Ok(None);
+    }
+    let flags = descriptor.opt("Flags").and_then(|v| v.uint().ok());
+    Ok(Some(flags.unwrap_or(0)))
+}
+
+/// Selección de glifos de una fuente TrueType incrustada (ISO 32000-2, 9.6.5.4).
+/// Recibe los nombres que fijan Encoding y Differences.
+fn truetype(
+    face: &skrifa::Font,
+    encoding: Option<&Value>,
+    names: &HashMap<u16, String>,
+    flags: usize,
+) -> Result<HashMap<u16, GlyphId>> {
+    use skrifa::raw::tables::name::MacRomanMapping;
+    let cmap = face.charmap();
+    let table = |ids| cmap.encodings().find(|e| e.sfnt_ids() == Some(ids));
+    let (symbol, roman) = (table((3, 0)), table((1, 0)));
+    let wide = [(3, 10), (3, 1), (0, 4), (0, 3), (0, 2), (0, 1), (0, 0)];
+    let wide = wide.into_iter().find_map(table);
+    let known = |id: GlyphId| (id != GlyphId::NOTDEF).then_some(id);
+    // Las tablas (3, 0) y (1, 0) reciben el código sin traducir.
+    let raw = |code: u16| {
+        let symbol = symbol.and_then(|e| {
+            let mut ranges = [0, 0xf000, 0xf100, 0xf200].into_iter();
+            ranges.find_map(|high| cmap.map_code(e, high | u32::from(code)).and_then(known))
+        });
+        symbol.or_else(|| cmap.map_code(roman?, u32::from(code)).and_then(known))
+    };
+    let by_char = |ch: char| {
+        if let Some(e) = wide {
+            return cmap.map_code(e, u32::from(ch)).and_then(known);
+        }
+        let code = (0..=255u8).find(|&code| MacRomanMapping.decode(code) == ch)?;
+        cmap.map_code(roman?, u32::from(code)).and_then(known)
+    };
+    let base = match encoding {
+        Some(Value::Dict(dict)) => dict.opt("BaseEncoding"),
+        other => other,
+    };
+    let base = base.map(Value::name).transpose()?;
+    let named = matches!(encoding, Some(Value::Name(_)));
+    let symbolic = flags & 4 != 0;
+    // Con Symbolic se ignora Encoding, salvo que sea un nombre y la fuente
+    // tenga una tabla Unicode a la que aplicarlo.
+    let by_name = if symbolic {
+        named && (wide.is_some() || symbol.is_none())
+    } else {
+        encoding.is_some() || flags & 32 != 0
+    };
+    // Glifo de cada carácter según post. Recorrer sus nombres una vez es mucho
+    // más rápido que buscar los de cada código.
+    let post = std::cell::OnceCell::new();
+    let post = || {
+        post.get_or_init(|| {
+            let named = face.glyph_names();
+            let named = named.filter_map(|(id, name)| {
+                let ch = agl::name_to_char(name.as_str())?;
+                Some((ch, known(id)?))
+            });
+            named.collect::<HashMap<_, _>>()
+        })
+    };
+    let mut ids = HashMap::new();
+    for code in 0..=255u8 {
+        let key = u16::from(code);
+        let fill = match base {
+            Some(b"MacRomanEncoding") => MacRomanMapping.decode(code),
+            None if encoding.is_some() => {
+                agl::name_to_char(PredefinedEncoding::Standard.name(code))
+                    .unwrap_or_else(|| unicode(code, true))
+            }
+            _ => unicode(code, true),
+        };
+        let through_name = || match names.get(&key) {
+            Some(name) => agl::name_to_chars(name)
+                .next()
+                .and_then(by_char)
+                .or_else(|| face.glyph_by_name(name)),
+            None => by_char(fill).or_else(|| post().get(&fill).copied()),
+        };
+        let id = if by_name {
+            through_name().or_else(|| raw(key))
+        } else {
+            raw(key).or_else(|| names.get(&key).and_then(|_| through_name()))
+        };
+        // WinAnsi repite el espacio y el guion en otros dos códigos (D.2).
+        let twin = || match fill {
+            '\u{a0}' => by_char(' '),
+            '\u{ad}' => by_char('-'),
+            _ => None,
+        };
+        ids.insert(key, id.or_else(twin).unwrap_or(GlyphId::NOTDEF));
     }
     Ok(ids)
 }

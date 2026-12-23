@@ -104,8 +104,12 @@ fn image(doc: &Document, xobjects: &Dict, key: &[u8]) -> Result<Option<ImageInfo
 
 // Consumir todos los datos antes de continuar con el siguiente operador.
 // Nunca interpretar los bytes de píxeles como instrucciones.
-fn inline_image(cur: &mut Cursor<'_>) -> Result<Option<ImageInfo>> {
-    let (d, raw) = super::super::super::images::inline(cur)?;
+fn inline_image(
+    cur: &mut Cursor<'_>,
+    doc: &Document,
+    resources: &Dict,
+) -> Result<Option<ImageInfo>> {
+    let (d, raw) = super::super::super::images::inline(cur, doc, resources)?;
     if let Some(filter) = d.opt("Filter") {
         let key = match filter {
             Value::Array(a) => a.first().ok_or(Error::Pdf("filtro en línea"))?.name()?,
@@ -201,7 +205,7 @@ pub(super) fn objects(
             group.step(op, &args, state.matrix)?;
         }
         let inline = if op == b"BI" {
-            inline_image(&mut cur)?
+            inline_image(&mut cur, doc, &page.resources)?
         } else {
             None
         };

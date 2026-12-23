@@ -28,7 +28,7 @@ La similitud usa la subsecuencia común más larga (LCS) de cada página. Se sum
 - `Document::text_page` y `Document::text` mantienen el orden de los operadores. Conviene consultarlos para texto técnico y diseños ambiguos. En páginas con CID vertical o caracteres hebreos y árabes se conserva ese orden también al solicitar el modo de lectura.
 - Las sustituciones `ActualText` nombradas, directas y anidadas conservan los cuadriláteros de todos los glifos asociados. Se aprovechan los anchos declarados aunque no se pueda dibujar el glifo. Se recuperaron tabulaciones y etiquetas UTF-16BE de texto invisible de fuente simple, entre ellas `±1%`.
 - `form_english.pdf` y `form_russian.pdf` tenían grupos con calado cuyo flujo descomprimido estaba vacío. Se comprueba el contenido antes de omitirlos. Si hay marcas, la función continúa indicando que falta esa modalidad de composición.
-- `default-testpage.pdf` se dibuja con la sobreimpresión de negro de proceso al 100 % en RGB. Se mantiene el rechazo explícito a tintas parciales sin soporte. La prueba no acredita separaciones de imprenta.
+- `default-testpage.pdf` se dibuja con la sobreimpresión de negro de proceso al 100 % en RGB. Las tintas parciales que no se pueden simular se pintan sin sobreimpresión (ISO 32000-2, 8.6.7). La prueba no acredita separaciones de imprenta.
 - Las tres páginas de `STM32H7XX_M_schematics.pdf` siguen sin abrirse por cifrado. No se contabilizan como vacías ni como extracciones correctas.
 
 ## Trazos finos

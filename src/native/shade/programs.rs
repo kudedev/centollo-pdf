@@ -19,7 +19,9 @@ pub(super) struct Ready {
 impl Ready {
     pub fn new(function: Function) -> Self {
         let batch = match &function.curve {
-            Curve::Code(program, _) => Batch::compile(program, &function.domain),
+            Curve::Code(program, _) if function.range.len() <= 4 => {
+                Batch::compile(program, &function.domain)
+            }
             _ => None,
         };
         Self { function, batch }

@@ -1,8 +1,10 @@
-//! CMap ToUnicode para códigos de uno y dos bytes.
+//! CMap ToUnicode (ISO 32000-2, 9.10.3) y métricas de las fuentes CID.
 mod embedded;
 use super::*;
 use centollo_syntax::Cursor;
-pub(super) use embedded::Encoding;
+pub(super) use embedded::{Code, Encoding};
+#[cfg(feature = "cjk")]
+pub(super) use embedded::{Rows, Space};
 
 fn bytes(v: Value) -> Result<Vec<u8>> {
     if let Value::Bytes(b) = v
@@ -14,12 +16,21 @@ fn bytes(v: Value) -> Result<Vec<u8>> {
         Err(Error::Pdf("cadena de CMap"))
     }
 }
-fn code(c: &mut Cursor) -> Result<u16> {
+fn number(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0, |n, &b| n << 8 | u32::from(b))
+}
+fn code(c: &mut Cursor) -> Result<u32> {
     let b = bytes(c.operand()?)?;
-    match b.as_slice() {
-        [a] => Ok(*a as u16),
-        [a, b] => Ok(u16::from_be_bytes([*a, *b])),
-        _ => Err(Error::Unsupported("longitud de CMap")),
+    if b.len() > 4 {
+        return Err(Error::Pdf("longitud de CMap"));
+    }
+    Ok(number(&b))
+}
+/// Texto de destino, de hasta 512 bytes. Vacío si el código no representa nada.
+fn target(v: Value) -> Result<Vec<u8>> {
+    match v {
+        Value::Bytes(b) if b.len() <= 512 => Ok(b),
+        _ => Err(Error::Pdf("cadena de CMap")),
     }
 }
 fn utf16(raw: &[u8]) -> Result<String> {
@@ -36,9 +47,9 @@ fn utf16(raw: &[u8]) -> Result<String> {
         .map(|v| v.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect())
 }
-pub(super) fn parse(data: &[u8]) -> Result<HashMap<u16, String>> {
+/// Añade las correspondencias de un CMap a las del que toma como base.
+pub(super) fn parse(data: &[u8], mut map: HashMap<u32, String>) -> Result<HashMap<u32, String>> {
     let mut c = Cursor::new(data);
-    let mut map = HashMap::new();
     let mut count = 0usize;
     let mut total = 0usize;
     loop {
@@ -64,8 +75,8 @@ pub(super) fn parse(data: &[u8]) -> Result<HashMap<u16, String>> {
                     if last < first {
                         return Err(Error::Pdf("intervalo de CMap"));
                     }
-                    let len = usize::from(last - first) + 1;
-                    total += len;
+                    let len = ((last - first) as usize).saturating_add(1);
+                    total = len.saturating_add(total);
                     if total > 65536 {
                         return Err(Error::Limit("entradas CMap"));
                     }
@@ -75,10 +86,10 @@ pub(super) fn parse(data: &[u8]) -> Result<HashMap<u16, String>> {
                             return Err(Error::Pdf("array de CMap"));
                         }
                         for (index, value) in (first..=last).zip(values) {
-                            map.insert(index, utf16(&bytes(value)?)?);
+                            map.insert(index, utf16(&target(value)?)?);
                         }
                     } else {
-                        let mut raw = bytes(v)?;
+                        let mut raw = target(v)?;
                         for index in first..=last {
                             map.insert(index, utf16(&raw)?);
                             for b in raw.iter_mut().rev() {
@@ -96,7 +107,7 @@ pub(super) fn parse(data: &[u8]) -> Result<HashMap<u16, String>> {
                     b"endbfrange"
                 })?;
             }
-            b"usecmap" => return Err(Error::Unsupported("CMap heredado")),
+            // El mapa heredado llega por UseCMap.
             _ => {
                 count = std::str::from_utf8(w)
                     .ok()
@@ -119,7 +130,17 @@ impl Cid {
         if !matches!(d.req("Subtype")?.name()?, b"CIDFontType2" | b"CIDFontType0") {
             return Err(Error::Unsupported("tipo CID"));
         }
-        let ids = if let Some(v) = d.opt("CIDToGIDMap")
+        // Los índices solo se refieren al programa incrustado, nunca al
+        // tipo de letra sustituto del sistema (9.7.4.2).
+        let embedded = if let Some(fd) = d.opt("FontDescriptor") {
+            let descriptor = doc.resolve(fd)?;
+            let fd = descriptor.dict()?;
+            fd.opt("FontFile2").is_some() || fd.opt("FontFile3").is_some()
+        } else {
+            false
+        };
+        let ids = if embedded
+            && let Some(v) = d.opt("CIDToGIDMap")
             && v.name().ok() != Some(b"Identity")
         {
             let obj = doc.object(v.id()?)?;
@@ -168,18 +189,17 @@ impl Cid {
             fallback,
         })
     }
-    pub fn glyph(&self, code: u16) -> Result<skrifa::GlyphId> {
+    /// Glifo de un CID. Los que faltan en CIDToGIDMap usan el del CID 0
+    /// (ISO 32000-2, 9.7.6.3).
+    pub fn glyph(&self, code: u16) -> skrifa::GlyphId {
         let id = if let Some(data) = &self.ids {
-            let p = data
-                .as_chunks::<2>()
-                .0
-                .get(code as usize)
-                .ok_or(Error::Pdf("CID sin glifo"))?;
-            u16::from_be_bytes(*p)
+            let ids = data.as_chunks::<2>().0;
+            let id = ids.get(code as usize).or(ids.first());
+            id.map_or(0, |p| u16::from_be_bytes(*p))
         } else {
             code
         };
-        Ok(skrifa::GlyphId::new(id as u32))
+        skrifa::GlyphId::new(id as u32)
     }
 }
 pub(super) struct Vertical {
@@ -257,10 +277,20 @@ mod tests {
     use super::*;
     #[test]
     fn ranges_and_ligatures() {
-        let m=parse(b"1 beginbfchar <01> <00660069> endbfchar 2 beginbfrange <02> <04> <0041> <06> <07> [<00F1> <D83DDE80>] endbfrange").unwrap();
+        let m=parse(b"1 beginbfchar <01> <00660069> endbfchar 2 beginbfrange <02> <04> <0041> <06> <07> [<00F1> <D83DDE80>] endbfrange", HashMap::new()).unwrap();
         assert_eq!(m[&1], "fi");
         assert_eq!(m[&4], "C");
         assert_eq!(m[&6], "ñ");
         assert_eq!(m[&7], "🚀");
+        // Un mapa derivado cambia o vacía lo que hereda. Un código puede
+        // tener hasta cuatro bytes.
+        let m = parse(
+            b"3 beginbfchar <01> <0042> <04> <> <D840DC0B> <D840DC0B> endbfchar",
+            m,
+        )
+        .unwrap();
+        assert_eq!([&m[&1], &m[&2], &m[&4]], ["B", "A", ""]);
+        assert_eq!(m[&0xd840_dc0b], "\u{2000b}");
+        assert!(parse(b"1 beginbfrange <00000000> <FFFFFFFF> <0041> endbfrange", m).is_err());
     }
 }

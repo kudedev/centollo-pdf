@@ -17,7 +17,7 @@ mod graphics;
 pub use glyphs::PositionedGlyph;
 mod marks;
 mod metadata;
-mod objects;
+pub(super) mod objects;
 mod ocr;
 pub use ocr::OcrWord;
 #[cfg(feature = "flate")]

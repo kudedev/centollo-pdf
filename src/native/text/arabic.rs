@@ -117,7 +117,7 @@ impl Fallback {
 }
 
 impl Font {
-    pub(super) fn arabic_width(&self, code: u16) -> Option<f64> {
+    pub(super) fn arabic_width(&self, code: u32) -> Option<f64> {
         let s = self.mapping.get(&code).filter(|s| mapped(s))?;
         Some(self.arabic.as_ref()?.width(s))
     }
@@ -127,7 +127,6 @@ impl Font {
     pub(super) fn arabic_run(
         &mut self,
         bytes: &mut &[u8],
-        stride: usize,
         t: &Text,
         origin: Matrix,
         target: Target<'_>,
@@ -138,41 +137,30 @@ impl Font {
         let mut visual = String::new();
         let mut width = 0.;
         let mut advance = 0.;
-        while bytes.len() >= stride {
-            let stride = self.custom.as_ref().map_or(stride, |m| m.width(bytes[0]));
-            if bytes.len() < stride {
-                return Err(Error::Pdf("cadena CID"));
-            }
-            let code = if stride == 2 {
-                u16::from_be_bytes([bytes[0], bytes[1]])
-            } else {
-                bytes[0] as u16
-            };
-            let Some(s) = self.mapping.get(&code).filter(|s| mapped(s)) else {
+        while !bytes.is_empty() {
+            let mut rest = *bytes;
+            let code = self.next(&mut rest)?;
+            let Some(s) = self.mapping.get(&code.source).filter(|s| mapped(s)) else {
                 break;
             };
             if visual.len() + s.len() > 16384 {
                 return Err(Error::Limit("tramo árabe"));
             }
-            let cid = match &self.custom {
-                Some(map) => map.cid(code, stride)?,
-                None => code,
-            };
             let w = self
-                .width(cid)
-                .or_else(|| self.arabic_width(code))
+                .width(code.cid)
+                .or_else(|| self.arabic_width(code.source))
                 .ok_or(Error::Render)?;
             width += w;
             advance += (w * t.size
                 + t.spacing
-                + if stride == 1 && code == 32 {
+                + if code.width == 1 && code.source == 32 {
                     t.word
                 } else {
                     0.
                 })
                 * t.horizontal;
             visual.push_str(s);
-            *bytes = &bytes[stride..];
+            *bytes = rest;
             if t.spacing != 0. {
                 break;
             }

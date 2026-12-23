@@ -106,7 +106,7 @@ impl Rows {
             height: h,
             stride,
             scratch,
-            image: Image { w: tw, h: th, data },
+            image: Image::new(tw, th, data),
             next: 0,
             offset: 0,
         })

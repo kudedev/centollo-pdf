@@ -196,7 +196,7 @@ impl Rows {
                 u32::try_from(pos).map_err(|_| Invalid("ObjStm"))?,
                 u32::from(both as u16),
             ),
-            _ => return Err(Unsupported("tipo de referencia")),
+            _ => Entry::Free, // ISO 32000-2, 7.5.8.3: los tipos desconocidos se leen como null.
         })?);
         Ok(())
     }
@@ -631,7 +631,7 @@ impl Index {
                         u32::try_from(v[1]).map_err(|_| Invalid("ObjStm"))?,
                         u32::try_from(v[2]).map_err(|_| Invalid("ObjStm"))?,
                     ),
-                    _ => return Err(Unsupported("tipo de referencia")),
+                    _ => Entry::Free, // ISO 32000-2, 7.5.8.3: los tipos desconocidos se leen como null.
                 };
                 self.put(i, ent, limit)?;
             }
@@ -644,15 +644,41 @@ impl Index {
     pub fn get(&self, bytes: &[u8], id: Id) -> Result<Object> {
         self.lookup(bytes, id, 0)
     }
+    // Las referencias indefinidas equivalen a null (7.3.10). Los accesos
+    // que requieren un objeto físico, como la escritura, siguen siendo estrictos.
+    pub(super) fn undefined(&self, id: Id) -> bool {
+        match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
+            Some(Entry::Plain(_, g)) => id.1 != g,
+            Some(Entry::Packed(..)) => id.1 != 0,
+            _ => true,
+        }
+    }
     pub fn resolve(&self, bytes: &[u8], mut v: Value) -> Result<Value> {
         for _ in 0..32 {
             if let Value::Ref(id) = v {
+                if self.undefined(id) {
+                    return Ok(Value::Null);
+                }
                 v = self.get(bytes, id)?.value
             } else {
                 return Ok(v);
             }
         }
         Err(Limit("referencias encadenadas"))
+    }
+    /// Reconoce un diccionario sin interpretarlo.
+    pub(super) fn starts_dictionary(&self, bytes: &[u8], id: Id) -> bool {
+        let Some(Entry::Plain(offset, _)) =
+            self.entries.get(id.0 as usize).copied().map(Slot::entry)
+        else {
+            return false;
+        };
+        at(bytes, offset).is_ok_and(|mut cur| {
+            header(&mut cur).is_ok() && {
+                cur.skip();
+                cur.rest().starts_with(b"<<")
+            }
+        })
     }
     fn plain(
         bytes: &[u8],
@@ -947,6 +973,27 @@ fn slot_limits() {
 
 #[cfg(all(feature = "passwords", feature = "write"))]
 impl Index {
+    /// Política para copiar objetos con su identificador y cifrado originales.
+    pub fn preserved_encryption(&self) -> Result<Id> {
+        self.protection
+            .as_ref()
+            .ok_or(Invalid("sin cifrado"))?
+            .preserved_reference()
+    }
+    /// Objeto independiente, sin descifrar las cadenas. No se puede extraer un
+    /// objeto empaquetado sin volver a cifrarlo fuera del flujo que lo contiene.
+    pub fn encrypted_object(&self, bytes: &[u8], id: Id) -> Result<Object> {
+        self.preserved_encryption()?;
+        match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
+            Some(Entry::Plain(offset, g)) if g == id.1 => Self::plain(bytes, offset, id, |child| {
+                self.lookup(bytes, child, 1)?.value.uint()
+            }),
+            Some(Entry::Packed(..)) => {
+                Err(Unsupported("reescritura de objeto cifrado empaquetado"))
+            }
+            _ => Err(Invalid("objeto ausente")),
+        }
+    }
     /// Referencia de la política original para una revisión incremental.
     pub fn encryption_reference(&self) -> Result<Id> {
         self.protection

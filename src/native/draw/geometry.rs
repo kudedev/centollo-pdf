@@ -10,6 +10,7 @@ struct Chunk {
     count: u64,
     /// Rellenos anteriores al primer color del fragmento. Usan el vigente.
     inherited: usize,
+    intent: Option<colors::Intent>,
     color: Option<Color>,
     used: usize,
 }
@@ -37,6 +38,7 @@ fn parse(
         marks: view.chunk(budget),
         count: 0,
         inherited: 0,
+        intent: None,
         color: None,
         used: 0,
     };
@@ -63,6 +65,7 @@ fn read(
     let mut clip = None;
     let mut rule = None;
     let mut ink = None;
+    let mut intent = None;
     let mut mode = None;
     loop {
         cur.skip();
@@ -90,7 +93,7 @@ fn read(
                     // El espacio nuevo empieza en negro.
                     ink = Some([0.; 3]);
                 }
-                (b"ri", false) => {}
+                (b"ri", false) => intent = Some(colors::Intent::parse(&name)),
                 (b"BMC", false) | (b"BDC", true) if name != b"OC" && cur.word().ok()? == b"EMC" => {
                     count += 1;
                 }
@@ -137,6 +140,7 @@ fn read(
                     chunk.inherited = chunk.marks.len();
                 }
                 chunk.color = ink;
+                chunk.intent = intent;
                 chunk.count = count;
                 chunk.used = cur.pos;
             }
@@ -256,6 +260,7 @@ impl Draw<'_> {
             || self.state.composite != Default::default()
             || self.state.overprint != Default::default()
             || self.state.pattern.is_some()
+            || self.state.fill_space.is_some()
             || !long && !curved(bytes)
         {
             return Ok(none);
@@ -332,6 +337,9 @@ impl Draw<'_> {
             if let Some(color) = chunk.color {
                 self.state.fill_space = None;
                 self.state.fill = color;
+            }
+            if let Some(intent) = chunk.intent {
+                self.state.change_intent(intent)?;
             }
             groups.push(chunk.marks);
             batch.used = range.start - start + chunk.used;

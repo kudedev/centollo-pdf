@@ -79,3 +79,15 @@ pub fn stored(content: &[u8]) -> Vec<u8> {
     z.extend(((b << 16) | a).to_be_bytes());
     z
 }
+/// Posiciones donde el contenido se puede repartir entre varios flujos. Solo
+/// entre tokens (ISO 32000-2, 7.7.3.3), nunca dentro de un comentario.
+#[allow(dead_code)]
+pub fn boundaries(content: &[u8]) -> Vec<usize> {
+    let blank = |i: usize| content.get(i).is_some_and(u8::is_ascii_whitespace);
+    (0..=content.len())
+        .filter(|&i| {
+            let line = content[..i].rsplit(|&b| b == b'\n').next().unwrap();
+            i == 0 || i == content.len() || (!line.contains(&b'%') && (blank(i) || blank(i - 1)))
+        })
+        .collect()
+}

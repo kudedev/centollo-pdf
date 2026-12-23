@@ -1,6 +1,7 @@
 //! Objetos PDF y referencias. El motor proporciona los filtros de flujo.
 #![forbid(unsafe_code)]
 use std::{collections::BTreeMap, fmt};
+mod direct;
 mod index;
 #[cfg(all(feature = "passwords", feature = "write"))]
 mod protected_output;
@@ -101,6 +102,12 @@ impl Value {
             Self::Dict(n) => Ok(n),
             _ => Err(Invalid("diccionario")),
         }
+    }
+    /// Rectángulo con la esquina menor primero. Un archivo puede dar dos
+    /// esquinas opuestas cualesquiera (ISO 32000-2, 7.9.5).
+    pub fn rectangle(&self) -> Result<[f64; 4]> {
+        let [x, y, a, b] = self.numbers()?;
+        Ok([x.min(a), y.min(b), x.max(a), y.max(b)])
     }
     pub fn numbers<const N: usize>(&self) -> Result<[f64; N]> {
         let a = self.array()?;

@@ -27,8 +27,10 @@ impl Overprint {
         }
         Ok(None)
     }
-    fn simulation(self, stroke: bool) -> Option<Color> {
-        if !self.mode_one {
+    // Sin una simulación posible se pinta sin sobreimpresión, como pide
+    // ISO 32000-2, 8.6.7, a los dispositivos que no la admiten.
+    fn simulation(self, blend: Blend, stroke: bool) -> Option<Color> {
+        if !self.mode_one || !matches!(blend, Blend::Normal | Blend::Multiply) {
             return None;
         }
         if stroke && self.stroke {
@@ -39,17 +41,17 @@ impl Overprint {
             None
         }
     }
-    pub(super) fn composite(self, mut c: Composite, stroke: bool) -> Result<Composite> {
-        if self.simulation(stroke).is_some_and(|v| v != [0.; 3]) {
-            if !matches!(c.blend, Blend::Normal | Blend::Multiply) {
-                return Err(Error::Unsupported("mezcla de sobreimpresión"));
-            }
+    pub(super) fn composite(self, mut c: Composite, stroke: bool) -> Composite {
+        if self
+            .simulation(c.blend, stroke)
+            .is_some_and(|v| v != [0.; 3])
+        {
             c.blend = Blend::Multiply;
         }
-        Ok(c)
+        c
     }
-    pub(super) fn ink(self, color: Color, stroke: bool) -> Color {
-        if let Some(ink) = self.simulation(stroke) {
+    pub(super) fn ink(self, color: Color, blend: Blend, stroke: bool) -> Color {
+        if let Some(ink) = self.simulation(blend, stroke) {
             return ink;
         }
         let overprint = if stroke {
@@ -59,21 +61,26 @@ impl Overprint {
         };
         if overprint { [0.; 3] } else { color }
     }
-    pub(super) fn check_fill(self, pattern: bool) -> Result<()> {
-        if self.fill && (pattern || (!self.fill_black && self.simulation(false).is_none())) {
-            return Err(Error::Unsupported("sobreimpresión de relleno"));
-        }
-        Ok(())
-    }
-    pub(super) fn check_stroke(self) -> Result<()> {
-        if self.stroke && !self.stroke_black && self.simulation(true).is_none() {
-            return Err(Error::Unsupported("sobreimpresión de trazo"));
-        }
-        Ok(())
-    }
-    pub(super) fn check_source(self) -> Result<()> {
-        self.check_fill(true)
-    }
+}
+/// Parámetros para tramas, separaciones o precisión de un dispositivo de
+/// impresión. No cambian un dibujo en RGB de tono continuo.
+pub(super) fn inert(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"Type"
+            | b"SA"
+            | b"RI"
+            | b"FL"
+            | b"SM"
+            | b"BG"
+            | b"BG2"
+            | b"UCR"
+            | b"UCR2"
+            | b"HT"
+            | b"HTO"
+            | b"HTP"
+            | b"UseBlackPtComp"
+    )
 }
 /// Media de varias muestras repartidas a lo ancho del píxel.
 fn average(taps: u32, center: f64, sample: impl Fn(f64) -> Option<[u8; 4]>) -> Option<[u8; 4]> {
@@ -122,7 +129,18 @@ struct Shading {
     _charge: Option<super::super::budget::Reservation>,
 }
 impl Draw<'_> {
-    pub(super) fn shading(&mut self, value: &Value, matrix: Matrix) -> Result<Pixels> {
+    /// Espacio de color del sombreado. `None` si es de dispositivo.
+    pub(super) fn shading_space(&mut self, v: &Value) -> Result<Option<colors::Space>> {
+        let v = self.doc.resolve(v)?;
+        let space = v.dict()?.req("ColorSpace")?;
+        Ok(colors::load(self.doc, space, self.stats, &mut self.last_profile)?.0)
+    }
+    pub(super) fn shading(
+        &mut self,
+        value: &Value,
+        space: Option<&colors::Space>,
+        matrix: Matrix,
+    ) -> Result<Pixels> {
         let size = self.canvas.dimensions();
         let id = value.id().ok();
         if let Some(last) = &self.layers.shading
@@ -139,8 +157,8 @@ impl Draw<'_> {
         let surface = super::super::shade::raster(
             self.doc,
             value,
-            matrix,
-            size,
+            space,
+            (matrix, size),
             self.stats,
             self.cancelled.as_ref(),
             self.memory,
@@ -174,7 +192,7 @@ impl Draw<'_> {
         Ok(pixels)
     }
 }
-fn blend(name: &[u8]) -> Result<Blend> {
+pub(super) fn blend(name: &[u8]) -> Result<Blend> {
     use Blend::*;
     Ok(match name {
         b"Normal" | b"Compatible" => Normal,
@@ -214,10 +232,27 @@ impl Draw<'_> {
         let g = self
             .doc
             .resolve(dict.dict()?.get(name).ok_or(Error::Pdf("ExtGState"))?)?;
-        for (k, v) in g.dict()? {
-            let v = self.doc.resolve(v)?;
+        self.parameters(g.dict()?, resources)
+    }
+    /// Aplica un diccionario de parámetros al estado gráfico.
+    fn parameters(&mut self, g: &Dict, resources: &Dict) -> Result<()> {
+        for (k, source) in g {
+            let v = self.doc.resolve(source)?;
             match k.as_slice() {
-                b"Type" | b"SA" | b"RI" | b"FL" | b"SM" => {}
+                b"RI" => self.state.set_intent(v.name()?)?,
+                k if inert(k) => {}
+                b"TR" | b"TR2" if self.state.colorless => {}
+                #[cfg(feature = "fonts")]
+                b"Font" => self.external_font(&v)?,
+                // El valor inicial es true. Dentro de BT y ET no se modifica.
+                #[cfg(feature = "fonts")]
+                b"TK" if !self.state.text.open => {
+                    self.state.text.separate = v == Value::Bool(false)
+                }
+                // TR2 prevalece cuando aparecen las dos.
+                b"TR" if g.opt("TR2").is_some() => {}
+                b"TR" | b"TR2" => self.state.composite.transfer = self.transfer(source)?,
+                b"AIS" => self.state.composite.alpha_is_shape = v == Value::Bool(true),
                 b"CA" => self.state.stroke_opacity = v.number()?.clamp(0., 1.) as f32,
                 b"ca" => self.state.composite.opacity = v.number()?.clamp(0., 1.) as f32,
                 b"LW" => self.state.width = v.number()?,
@@ -229,7 +264,7 @@ impl Draw<'_> {
                     self.state.composite.blend = if let Value::Array(a) = v {
                         a.iter()
                             .find_map(|n| blend(n.name().ok()?).ok())
-                            .ok_or(Error::Unsupported("fusión"))?
+                            .unwrap_or(Blend::Normal)
                     } else {
                         blend(v.name()?)?
                     }
@@ -251,41 +286,36 @@ impl Draw<'_> {
                         return Err(Error::Unsupported("tipo de grupo de máscara"));
                     }
                     let luminance = |[r, g, b]: [f32; 3]| 0.3 * r + 0.59 * g + 0.11 * b;
+                    // El fondo va en el espacio del grupo (tabla 142). Si este
+                    // no lo indica, lo dice el número de componentes.
                     let backdrop = if lum && let Some(bc) = mask.opt("BC") {
                         let bc = self.doc.resolve(bc)?;
                         let values = bc.array()?;
-                        let space = group.opt("CS").map(|v| self.doc.resolve(v)).transpose()?;
-                        match (space.as_ref().map(Value::name).transpose()?, values.len()) {
-                            (Some(b"DeviceGray"), 1)
-                            | (Some(b"DeviceRGB"), 3)
-                            | (Some(b"DeviceCMYK"), 4) => luminance(color(values)?),
-                            _ => return Err(Error::Unsupported("fondo de máscara")),
-                        }
+                        let space = match group.opt("CS") {
+                            Some(v) if colors::count(self.doc, v)? != values.len() => {
+                                return Err(Error::Pdf("fondo de máscara"));
+                            }
+                            Some(v) => {
+                                colors::load(self.doc, v, self.stats, &mut self.last_profile)?.0
+                            }
+                            None => None,
+                        };
+                        let limit = self.doc.0.options.calculations;
+                        luminance(colors::paint(&space, values, self.stats, limit)?)
                     } else {
                         0.
                     };
-                    let mut transfer: [u8; 256] = std::array::from_fn(|i| i as u8);
-                    if let Some(tr) = mask.opt("TR")
-                        && self.doc.resolve(tr)?.name().ok() != Some(b"Identity")
-                    {
-                        let f =
-                            super::super::shade::Function::load(self.doc, tr, 1, 1, self.stats)?;
-                        self.stats.calculations = self
-                            .stats
-                            .calculations
-                            .saturating_add(256u64.saturating_mul(f.cost() as u64));
-                        if self.stats.calculations > self.doc.0.options.calculations {
-                            return Err(Error::Limit("transferencia de máscara"));
-                        }
-                        for (i, dst) in transfer.iter_mut().enumerate() {
-                            *dst = f.sample([i as f64 / 255., 0.])?[0];
-                        }
-                    }
-                    let Group {
-                        layer,
-                        inverse: inv,
-                        bounds: [left, top, right, bottom],
-                    } = self.group(id, dict, resources, true)?;
+                    let transfer = match mask.opt("TR") {
+                        Some(tr) => self.curve(tr)?,
+                        None => std::array::from_fn(|i| i as u8),
+                    };
+                    // La máscara contiene valores, no colores de salida.
+                    let output = self.state.composite.transfer.take();
+                    let group = self.group(id, dict, resources, true);
+                    self.state.composite.transfer = output;
+                    let group = group?;
+                    // Fuera del grupo la máscara vale lo que su fondo.
+                    let [left, top, right, bottom] = group.as_ref().map_or([0; 4], |g| g.bounds);
                     let (w, h) = self.canvas.dimensions();
                     let mut buffer = vec![transfer[usize::from(byte(backdrop))]; w * h];
                     let threads = self.canvas.workers();
@@ -296,9 +326,9 @@ impl Draw<'_> {
                                 continue;
                             }
                             for (x, dst) in row.iter_mut().enumerate().take(right).skip(left) {
-                                if let Some([r, g, b, a]) =
-                                    layer.at(inv.map([x as f64 + 0.5, y as f64 + 0.5]))
-                                {
+                                if let Some([r, g, b, a]) = group.as_ref().and_then(|g| {
+                                    g.layer.at(g.inverse.map([x as f64 + 0.5, y as f64 + 0.5]))
+                                }) {
                                     let level = if lum {
                                         let color = luminance([r, g, b].map(f32::from));
                                         byte(backdrop + (color - backdrop) * f32::from(a) / 255.)
@@ -319,18 +349,72 @@ impl Draw<'_> {
                     if k == b"OP" {
                         self.state.overprint.stroke = enabled;
                     }
-                    if k == b"op" || g.dict()?.opt("op").is_none() {
+                    if k == b"op" || g.opt("op").is_none() {
                         self.state.overprint.fill = enabled;
                     }
                 }
-                b"AIS" if v == Value::Bool(false) => {}
-                b"OPM" if matches!(v.number()?, 0. | 1.) => {
-                    self.state.overprint.mode_one = v.number()? == 1.
-                }
-                _ => return Err(Error::Unsupported("parámetro de estado gráfico")),
+                b"OPM" => self.state.overprint.mode_one = v.number()? == 1.,
+                // Una clave de una versión posterior o privada no impide dibujar
+                // el resto de la página (ISO 32000-2, anexo I).
+                _ => {}
             }
         }
         Ok(())
+    }
+    #[cfg(feature = "fonts")]
+    fn external_font(&mut self, v: &Value) -> Result<()> {
+        let [font, size] = v.array()? else {
+            return Err(Error::Pdf("Font"));
+        };
+        let name = Value::Name(b"F".to_vec());
+        let fonts = Dict::from([(b"F".to_vec(), font.clone())]);
+        let res = Dict::from([(b"Font".to_vec(), Value::Dict(fonts))]);
+        self.operator(b"Tf", &[name, self.doc.resolve(size)?], &res)
+    }
+    // El texto extraído necesita la fuente, pero no los efectos de la pintura.
+    #[cfg(feature = "fonts")]
+    pub(super) fn extracted_state(&mut self, resources: &Dict, name: &[u8]) -> Result<()> {
+        let Some(states) = resources.opt("ExtGState") else {
+            return Ok(());
+        };
+        let states = self.doc.resolve(states)?;
+        let Some(state) = states.dict()?.get(name) else {
+            return Ok(());
+        };
+        if let Some(font) = self.doc.resolve(state)?.dict()?.opt("Font") {
+            self.external_font(&self.doc.resolve(font)?)?
+        }
+        Ok(())
+    }
+    fn curve(&mut self, source: &Value) -> Result<[u8; 256]> {
+        let mut table = std::array::from_fn(|i| i as u8);
+        if let Ok(b"Identity" | b"Default") = self.doc.resolve(source)?.name() {
+            return Ok(table);
+        }
+        let f = super::super::shade::Function::load(self.doc, source, 1, 1, self.stats)?;
+        self.stats.calculations = self
+            .stats
+            .calculations
+            .saturating_add(256u64.saturating_mul(f.cost() as u64));
+        if self.stats.calculations > self.doc.0.options.calculations {
+            return Err(Error::Limit("función de transferencia"));
+        }
+        for (i, dst) in table.iter_mut().enumerate() {
+            *dst = f.sample([i as f64 / 255., 0.])?[0];
+        }
+        Ok(table)
+    }
+    // Con cuatro funciones, un dispositivo RGB usa las tres primeras.
+    fn transfer(&mut self, source: &Value) -> Result<Option<Arc<[[u8; 256]; 3]>>> {
+        let curves = match self.doc.resolve(source)? {
+            Value::Array(a) => match a.as_slice() {
+                [r, g, b, _] => [self.curve(r)?, self.curve(g)?, self.curve(b)?],
+                _ => return Err(Error::Pdf("función de transferencia")),
+            },
+            _ => [self.curve(source)?; 3],
+        };
+        let identity = |c: &[u8; 256]| c.iter().enumerate().all(|(i, &v)| i == usize::from(v));
+        Ok((!curves.iter().all(identity)).then(|| Arc::new(curves)))
     }
     pub(super) fn draw_group(&mut self, id: Id, d: &Dict, res: &Dict) -> Result<bool> {
         let group = self.doc.resolve(d.req("Group")?)?;
@@ -354,7 +438,17 @@ impl Draw<'_> {
             layer,
             inverse: inv,
             bounds,
-        } = self.group(id, d, res, false)?;
+        } = match self.group(id, d, res, false)? {
+            Some(group) => group,
+            None => return Ok(true),
+        };
+        // Los objetos del grupo ya han aplicado la transferencia.
+        if self.state.composite.transfer.is_some() {
+            self.canvas.set_composite(Composite {
+                transfer: None,
+                ..self.state.composite.clone()
+            })?
+        }
         let _stage = stage(Stage::Compose);
         let [w, h] = layer.size;
         let index = |n: usize| move |v: f64| (0.0..n as f64).contains(&v).then_some(v as usize);
@@ -362,14 +456,36 @@ impl Draw<'_> {
             .shade_nearest(bounds, inv, (&layer.data, w), index(w), index(h));
         Ok(true)
     }
-    fn group(&mut self, id: Id, d: &Dict, res: &Dict, mask: bool) -> Result<Group> {
+    /// Capa de un grupo, o nada si queda fuera de la superficie.
+    fn group(&mut self, id: Id, d: &Dict, res: &Dict, mask: bool) -> Result<Option<Group>> {
         let mut matrix = self.state.matrix;
         if let Some(m) = d.opt("Matrix") {
             matrix = matrix.concat(Matrix(m.numbers()?))
         }
-        let [x, y, a, b] = d.req("BBox")?.numbers()?;
+        let [mut x, mut y, mut a, mut b] = d.req("BBox")?.rectangle()?;
         let [u, v, i, j, ..] = matrix.0;
-        let side = |n: f64| -> usize { (n.ceil() as usize).clamp(32, 2048).next_multiple_of(16) };
+        let Some(inv) = matrix.inverse() else {
+            return Ok(None);
+        };
+        let side = |n: f64| -> usize {
+            // No sumar otro píxel por el redondeo de una medida entera.
+            ((n - 1e-6).ceil() as usize)
+                .clamp(32, 2048)
+                .next_multiple_of(16)
+        };
+        // Una caja que no cabe en la capa perdería resolución. Basta con la
+        // parte que se ve, con un margen para el muestreo de los bordes. El
+        // lado de la ventana es el de la capa, para que casen sus píxeles.
+        if u.hypot(v) * (a - x) > 2048. || i.hypot(j) * (b - y) > 2048. {
+            let (w, h) = self.canvas.dimensions();
+            let far = |n: usize| side(n as f64 + 4.) as f64 - 2.;
+            let window = [-2., -2., far(w), far(h)];
+            let [l, t, r, k] = crate::native::interactive::bounds(inv, window);
+            [x, y, a, b] = [x.max(l), y.max(t), a.min(r), b.min(k)];
+        }
+        if a <= x || b <= y {
+            return Ok(None);
+        }
         // Una máscara alineada con los píxeles no necesita ampliar y
         // volver a muestrear su superficie. La cuadrícula exacta también
         // permite compartir el sombreado que originó la máscara.
@@ -388,10 +504,8 @@ impl Draw<'_> {
             }
         };
         let size = [dim(u.hypot(v) * (a - x)), dim(i.hypot(j) * (b - y))];
-        let (layer, local) = self.layer(id, d, size, Some(res), (!mask).then_some(matrix))?;
-        let inv = matrix
-            .inverse()
-            .ok_or(Error::Pdf("transformación de grupo"))?;
+        let parent = (!mask).then_some(matrix);
+        let (layer, local) = self.layer(id, d, ([x, y, a, b], size), Some(res), parent)?;
         // Usar la matriz original, incluso en teselas rotadas. Un píxel
         // adicional cubre el redondeo del muestreo inverso en los bordes.
         let (w, h) = self.canvas.dimensions();
@@ -406,33 +520,38 @@ impl Draw<'_> {
         } else {
             [0, 0, w, h]
         };
-        Ok(Group {
+        Ok(Some(Group {
             layer,
             inverse: local.concat(inv),
             bounds,
-        })
+        }))
     }
     pub(super) fn layer(
         &mut self,
         id: Id,
         d: &Dict,
-        size: [usize; 2],
+        ([x, y, a, b], size): ([f64; 4], [usize; 2]),
         inherited: Option<&Dict>,
         mut parent: Option<Matrix>,
     ) -> Result<(Arc<Layer>, Matrix)> {
         let [w, h] = size;
-        let [x, y, a, b] = d.req("BBox")?.numbers()?;
-        if a <= x || b <= y {
-            return Err(Error::Pdf("caja de capa"));
-        }
         let sx = w as f64 / (a - x);
         let sy = h as f64 / (b - y);
         let matrix = Matrix([sx, 0., 0., -sy, -x * sx, b * sy]);
         let mut state = self.state.clone();
         state.composite = Composite {
             gray: self.state.composite.gray,
+            alpha_is_shape: self.state.composite.alpha_is_shape,
+            // Una celda de patrón la aplica al pintarse sobre la página.
+            transfer: self
+                .state
+                .composite
+                .transfer
+                .clone()
+                .filter(|_| d.opt("Group").is_some()),
             ..Default::default()
         };
+        let place = parent.and_then(|m| m.inverse());
         if let Some(group) = d.opt("Group") {
             let g = self.doc.resolve(group)?;
             let g = g.dict()?;
@@ -452,7 +571,17 @@ impl Draw<'_> {
         }
         state.stroke_opacity = 1.;
         state.matrix = matrix;
-        state.enter_cell();
+        if d.opt("PatternType").is_some() {
+            state.enter_cell();
+        } else {
+            // Un grupo hereda el patrón del objeto que lo pinta. Una máscara no.
+            for slot in [&mut state.pattern, &mut state.stroke_pattern] {
+                *slot = slot.take().zip(place).map(|(mut pattern, inverse)| {
+                    pattern.base = matrix.concat(inverse).concat(pattern.base);
+                    pattern
+                });
+            }
+        }
         if self.plate.is_none()
             && parent.is_none()
             && let Some((_, _, layer)) = self
@@ -547,23 +676,41 @@ impl Draw<'_> {
 }
 impl State {
     fn enter_cell(&mut self) {
-        if self.pattern.is_some()
+        self.colorless = self.pattern.is_some()
             && self
                 .fill_space
                 .as_ref()
                 .and_then(colors::Space::pattern_channels)
-                .is_some()
-        {
+                .is_some();
+        if self.colorless {
             // Una celda sin color hereda la misma tinta para trazo y relleno.
             self.stroke = self.fill;
             self.stroke_space = None;
             self.fill_space = None;
         }
         self.pattern = None;
+        self.stroke_pattern = None;
     }
 }
+/// Producto de dos máscaras del mismo tamaño.
+pub(super) fn product(a: &Mask, b: &Mask) -> Mask {
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.clone().or_else(|| b.clone());
+    };
+    let both = a.iter().zip(b.iter());
+    let both = both.map(|(&a, &b)| ((u16::from(a) * u16::from(b) + 127) / 255) as u8);
+    Some(Arc::new(both.collect()))
+}
+type Mask = Option<Arc<Vec<u8>>>;
+
 impl Draw<'_> {
-    pub(super) fn pattern(&mut self, id: Id, odd: bool) -> Result<()> {
+    pub(super) fn pattern(&mut self, pattern: &patterns::Pattern, odd: bool) -> Result<()> {
+        let base = std::mem::replace(&mut self.base, pattern.base);
+        let result = self.tiles(pattern, odd);
+        self.base = base;
+        result
+    }
+    fn tiles(&mut self, pattern: &patterns::Pattern, odd: bool) -> Result<()> {
         let _stage = stage(Stage::Pattern);
         let prior = self.canvas.save_clip();
         self.canvas.clip(&self.path, odd)?;
@@ -574,39 +721,69 @@ impl Draw<'_> {
             .and_then(colors::Space::pattern_channels)
             .is_some();
         if !self.canvas.clip_is_empty()
-            && (self.plate.is_some() || stencil || !self.rectangular(id)?)
+            && (self.plate.is_some()
+                || stencil
+                || match pattern.id() {
+                    Some(id) => !self.rectangular(id)?,
+                    None => true,
+                })
         {
-            let obj = self.doc.object(id)?;
-            let d = obj.value.dict()?;
+            let value = pattern.value(self.doc)?;
+            let d = value.dict()?;
             if d.req("PatternType")?.uint()? == 2 {
                 if self.plate.is_some() {
                     return Err(Error::Unsupported("patrón sombreado en plancha"));
-                }
-                if d.opt("ExtGState").is_some() {
-                    return Err(Error::Unsupported("estado de patrón de sombreado"));
                 }
                 let mat = d
                     .opt("Matrix")
                     .map(Value::numbers)
                     .transpose()?
                     .map_or(self.base, |a| self.base.concat(Matrix(a)));
+                if let Some(own) = d.opt("ExtGState") {
+                    // El sombreado forma un grupo aislado. Su opacidad y su
+                    // máscara se suman a las del objeto pintado (11.6.7).
+                    let own = self.doc.resolve(own)?;
+                    let saved = self.state.clone();
+                    self.state.composite = Composite::default();
+                    self.state.matrix = mat;
+                    let result = self.parameters(own.dict()?, &Dict::new());
+                    let own = std::mem::replace(&mut self.state, saved).composite;
+                    result?;
+                    let mut composite = self.state.composite.clone();
+                    composite.opacity *= own.opacity;
+                    composite.mask = product(&composite.mask, &own.mask);
+                    composite.transfer = own.transfer.or(composite.transfer);
+                    self.canvas.set_composite(composite)?;
+                }
                 self.paint_shading(d.req("Shading")?, mat, true)?;
+                self.canvas.set_composite(self.state.composite.clone())?;
                 self.canvas.restore_clip(prior)?;
                 return Ok(());
             }
+            let id = pattern.id().ok_or(Error::Pdf("patrón directo"))?;
             if d.req("PatternType")?.uint()? != 1
                 || d.req("PaintType")?.uint()? != if stencil { 2 } else { 1 }
             {
                 return Err(Error::Unsupported("tipo de patrón"));
             }
-            let [x, y, a, b] = d.req("BBox")?.numbers()?;
+            let [x, y, a, b] = d.req("BBox")?.rectangle()?;
             let (dx, dy) = (
                 d.req("XStep")?.number()?.abs(),
                 d.req("YStep")?.number()?.abs(),
             );
-            if dx == 0. || dy == 0. || a <= x || b <= y || a - x > dx || b - y > dy {
-                return Err(Error::Unsupported("mosaico solapado"));
+            if dx == 0. || dy == 0. {
+                return Err(Error::Pdf("celda de patrón"));
             }
+            if a <= x || b <= y {
+                self.canvas.restore_clip(prior)?;
+                return Ok(());
+            }
+            // Una celda mayor que el paso se solapa con las siguientes.
+            let copies = [(a - x) / dx, (b - y) / dy].map(|n| (n - 1e-9).ceil().max(1.));
+            if copies[0] * copies[1] > 1024. {
+                return Err(Error::Limit("celdas solapadas"));
+            }
+            let copies = copies.map(|n| n as i64);
             let mat = if let Some(v) = d.opt("Matrix") {
                 self.base.concat(Matrix(v.numbers()?))
             } else {
@@ -633,10 +810,11 @@ impl Draw<'_> {
             };
             let (x0, x1) = bounds(0, x, dx);
             let (y0, y1) = bounds(1, y, dy);
+            let (x0, y0) = (x0 - copies[0] + 1, y0 - copies[1] + 1);
             if self.plate.is_none()
                 && pw.max(ph) > 640.
-                && x1.abs_diff(x0) <= 3
-                && y1.abs_diff(y0) <= 3
+                && x1.abs_diff(x0) <= 3 * copies[0] as u64
+                && y1.abs_diff(y0) <= 3 * copies[1] as u64
                 && self.state.composite == Composite::default()
             {
                 if self.active.len() >= 64 || !self.active.insert(id) {
@@ -679,7 +857,7 @@ impl Draw<'_> {
                 let side = |n: f64| -> usize { ((n * scale).round() as usize).clamp(64, 1600) };
                 let size = [side(pw * (a - x) / dx), side(ph * (b - y) / dy)];
                 self.pattern_depth += 1;
-                let (layer, local) = self.layer(id, d, size, None, None)?;
+                let (layer, local) = self.layer(id, d, ([x, y, a, b], size), None, None)?;
                 self.pattern_depth -= 1;
                 if pw.max(ph) < if nested { 6. } else { 1. } {
                     let mut total = [0u64; 4];
@@ -690,31 +868,44 @@ impl Draw<'_> {
                     }
                     let n = layer.data.len() as f64;
                     let mut avg = total.map(|t| (t as f64 / n).round() as u8);
-                    avg[3] = (avg[3] as f64 * (a - x) * (b - y) / (dx * dy)).round() as u8;
+                    let cover = (a - x) * (b - y) / (dx * dy);
+                    avg[3] = (avg[3] as f64 * cover).round().min(255.) as u8;
                     self.canvas.shade(|_| Some(avg))
                 } else {
                     let taps = scale as u32;
-                    let cell = |[u, v]: Point| {
-                        local.map([x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)])
-                    };
-                    if inv.0[1] == 0. && inv.0[2] == 0. {
-                        // Sin giro, la fila de la celda no depende de X.
-                        self.canvas.shade_lines(
-                            [0, 0, usize::MAX, usize::MAX],
-                            |py| {
-                                let v = cell(inv.map([0., py]))[1];
-                                (0.0..layer.size[1] as f64)
-                                    .contains(&v)
-                                    .then_some(v.floor())
-                            },
-                            |&row, px| {
-                                average(taps, px, |px| layer.at([cell(inv.map([px, 0.]))[0], row?]))
-                            },
-                        )
-                    } else {
+                    if copies != [1, 1] {
                         self.canvas.shade(|[px, py]| {
-                            average(taps, px, |px| layer.at(cell(inv.map([px, py]))))
+                            average(taps, px, |x0| {
+                                let [u, v] = inv.map([x0, py]);
+                                let p = [x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)];
+                                stacked(&layer, local, p, [dx, dy], copies)
+                            })
                         })
+                    } else {
+                        let cell = |[u, v]: Point| {
+                            local.map([x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)])
+                        };
+                        if inv.0[1] == 0. && inv.0[2] == 0. {
+                            // Sin giro, la fila de la celda no depende de X.
+                            self.canvas.shade_lines(
+                                [0, 0, usize::MAX, usize::MAX],
+                                |py| {
+                                    let v = cell(inv.map([0., py]))[1];
+                                    (0.0..layer.size[1] as f64)
+                                        .contains(&v)
+                                        .then_some(v.floor())
+                                },
+                                |&row, px| {
+                                    average(taps, px, |px| {
+                                        layer.at([cell(inv.map([px, 0.]))[0], row?])
+                                    })
+                                },
+                            )
+                        } else {
+                            self.canvas.shade(|[px, py]| {
+                                average(taps, px, |px| layer.at(cell(inv.map([px, py]))))
+                            })
+                        }
                     }
                 }
             }
@@ -722,4 +913,36 @@ impl Draw<'_> {
         self.canvas.restore_clip(prior)?;
         Ok(())
     }
+}
+/// Color de un punto donde coinciden varias copias de la celda.
+fn stacked(
+    layer: &Layer,
+    local: Matrix,
+    [x, y]: Point,
+    [dx, dy]: Point,
+    [columns, rows]: [i64; 2],
+) -> Option<[u8; 4]> {
+    let mut found: Option<[u8; 4]> = None;
+    for j in 0..rows {
+        for i in 0..columns {
+            let p = local.map([x + i as f64 * dx, y + j as f64 * dy]);
+            let Some(color) = layer.at(p).filter(|c| c[3] != 0) else {
+                continue;
+            };
+            found = Some(match found {
+                Some(base) if color[3] != 255 => {
+                    let alpha = f32::from(color[3]) / 255.;
+                    let keep = f32::from(base[3]) / 255. * (1. - alpha);
+                    let total = alpha + keep;
+                    std::array::from_fn(|k| match k {
+                        3 => (total * 255.).round() as u8,
+                        _ => ((f32::from(color[k]) * alpha + f32::from(base[k]) * keep) / total)
+                            .round() as u8,
+                    })
+                }
+                _ => color,
+            });
+        }
+    }
+    found
 }

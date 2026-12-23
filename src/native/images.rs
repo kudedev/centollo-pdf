@@ -1,3 +1,4 @@
+use super::draw::colors::{self, Space};
 use super::{Document, Error, Result, Stats, filters};
 use crate::trace::{Stage, stage};
 use centollo_raster::{Canvas, Matrix, byte64};
@@ -13,6 +14,10 @@ mod reduce;
 mod viewport;
 #[cfg(feature = "flate")]
 mod window;
+/// Componentes de color por muestra, como máximo.
+/// Componentes de un color. La norma no pone límite a DeviceN. El modelo de
+/// Adobe, y con él los documentos reales, no pasa de 32.
+pub(super) const INKS: usize = 32;
 pub(super) enum Input<'a> {
     Object(centollo_syntax::Id, std::ops::Range<usize>),
     Inline(&'a [u8]),
@@ -27,6 +32,7 @@ impl Input<'_> {
 }
 #[derive(PartialEq)]
 struct Key {
+    intent: colors::Intent,
     offset: usize,
     size: [usize; 2],
     tint: [u8; 3],
@@ -44,7 +50,7 @@ impl Cache {
     fn take(&mut self, key: &Key) -> Option<Image> {
         let pos = self.images.iter().position(|(k, _)| k == key)?;
         let (_, img) = self.images.remove(pos)?;
-        self.bytes -= img.data.len() * 4;
+        self.bytes -= img.bytes();
         Some(img)
     }
     pub(super) fn trim(&mut self, limit: usize) {
@@ -52,7 +58,7 @@ impl Cache {
         self.trim_scan(limit);
         while self.bytes > limit {
             if let Some((_, last)) = self.images.pop_back() {
-                self.bytes -= last.data.len() * 4
+                self.bytes -= last.bytes()
             } else {
                 break;
             }
@@ -60,14 +66,14 @@ impl Cache {
     }
     fn put(&mut self, key: Key, mut img: Image, limit: usize) {
         let limit = limit.saturating_sub(self.lent);
-        let cost = img.data.len() * 4;
+        let cost = img.bytes();
         if cost > limit {
             return;
         }
         self.trim(limit - cost);
         while self.images.len() >= 256 {
             if let Some((_, last)) = self.images.pop_back() {
-                self.bytes -= last.data.len() * 4
+                self.bytes -= last.bytes()
             } else {
                 break;
             }
@@ -89,12 +95,62 @@ fn row(v: f64, h: usize) -> Option<usize> {
         .contains(&v)
         .then(|| (((1. - v) * h as f64) as usize).min(h - 1))
 }
+/// Conversión de las muestras que no son de dispositivo, ICC ni paleta.
+struct Tones {
+    space: Space,
+    // Los píxeles vecinos suelen repetir el color.
+    last: Option<([u8; INKS], [u8; 3])>,
+}
+impl Tones {
+    fn color(&mut self, sample: impl Fn(usize) -> u8) -> centollo_syntax::Result<[u8; 3]> {
+        let n = self.space.channels();
+        let key = std::array::from_fn(|i| if i < n { sample(i) } else { 0 });
+        if let Some((last, color)) = self.last
+            && last == key
+        {
+            return Ok(color);
+        }
+        let color = self
+            .space
+            .scaled(&key.map(|v| f64::from(v) / 255.)[..n])
+            .map_err(|_| Syntax::Unsupported("color de imagen"))?;
+        self.last = Some((key, color));
+        Ok(color)
+    }
+}
 struct Image {
     w: usize,
     h: usize,
     data: Vec<[u8; 4]>,
+    /// Opacidad con otra resolución, en el canal rojo. Cada una ocupa el
+    /// cuadrado unidad con sus propias muestras (ISO 32000-2, 8.9.6.3).
+    mask: Option<Box<Image>>,
+    smooth: bool,
 }
 impl Image {
+    fn new(w: usize, h: usize, data: Vec<[u8; 4]>) -> Self {
+        Self {
+            w,
+            h,
+            data,
+            mask: None,
+            smooth: false,
+        }
+    }
+    fn bytes(&self) -> usize {
+        self.data.len() * 4 + self.mask.as_ref().map_or(0, |m| m.bytes())
+    }
+    fn sample(&self, u: f64, v: f64, smooth: bool) -> [u8; 4] {
+        let mut p = if smooth {
+            self.bilinear(u, v)
+        } else {
+            self.pixel(u, v)
+        };
+        if let Some(mask) = &self.mask {
+            p[3] = mask.sample(u, v, mask.smooth)[0];
+        }
+        p
+    }
     fn bilinear(&self, u: f64, v: f64) -> [u8; 4] {
         let x = (u * self.w as f64 - 0.5).clamp(0., (self.w - 1) as f64);
         let y = ((1. - v) * self.h as f64 - 0.5).clamp(0., (self.h - 1) as f64);
@@ -134,7 +190,7 @@ pub(super) fn draw(
     target: &mut Canvas,
     d: &Dict,
     raw: Input,
-    (matrix, fill): (Matrix, centollo_raster::Ink),
+    (matrix, fill, inherited): (Matrix, centollo_raster::Ink, colors::Intent),
     cancelled: &super::Cancel,
     (stats, cache): (&mut Stats, &mut Cache),
 ) -> Result<()> {
@@ -143,11 +199,20 @@ pub(super) fn draw(
         stats.culled += 1;
         return Ok(());
     }
+    if let Some(space) = d.opt("ColorSpace")
+        && colors::blank(doc, space)?
+    {
+        return Ok(());
+    }
     let Some(inverse) = matrix.inverse() else {
         return Ok(());
     };
     let [a, b, c, e, ..] = matrix.0;
     let size = [a.hypot(b).ceil() as usize, c.hypot(e).ceil() as usize];
+    let intent = match d.opt("Intent") {
+        Some(v) => colors::Intent::parse(doc.resolve(v)?.name()?),
+        None => inherited,
+    };
     let key = if let Input::Object(_, range) = &raw {
         let w = doc.resolve(d.req("Width")?)?.uint()?;
         let h = doc.resolve(d.req("Height")?)?.uint()?;
@@ -157,6 +222,7 @@ pub(super) fn draw(
             [0; 3]
         };
         Some(Key {
+            intent,
             offset: range.start,
             size: [size[0].min(w), size[1].min(h)],
             tint,
@@ -184,7 +250,7 @@ pub(super) fn draw(
         {
             return Ok(());
         }
-        let mut image = read(doc, d, raw, size, cancelled, stats, cache)?;
+        let mut image = read(doc, d, raw, (size, intent), cancelled, stats, cache)?;
         if d.opt("ImageMask") == Some(&Value::Bool(true)) {
             let [r, g, b] = fill.map(|v| v.round() as u8);
             for p in &mut image.data {
@@ -192,41 +258,54 @@ pub(super) fn draw(
             }
         }
         let soft = d.opt("SMask").filter(|v| v.name().ok() != Some(b"None"));
-        if let Some(mask) = soft.or_else(|| d.opt("Mask").filter(|m| matches!(m, Value::Ref(_)))) {
+        'mask: {
+            let Some(mask) = soft.or_else(|| d.opt("Mask").filter(|m| matches!(m, Value::Ref(_))))
+            else {
+                break 'mask;
+            };
             let mask_id = mask.id()?;
             let mask = doc.object(mask_id)?;
             let dict = mask.value.dict()?;
             let matte = if let Some(v) = dict.opt("Matte") {
-                Some(match v.array()? {
-                    [g] => [g.number()?; 3],
-                    [r, g, b] => [r.number()?, g.number()?, b.number()?],
-                    _ => return Err(Error::Unsupported("color de Matte")),
-                })
+                // Está en el espacio de color de la imagen (11.6.5.2).
+                let (space, ..) = colors::load(doc, d.req("ColorSpace")?, stats, &mut None)?;
+                let limit = doc.0.options.calculations;
+                Some(colors::paint(&space, v.array()?, stats, limit)?.map(f64::from))
             } else {
                 None
             };
-            let alpha = read(
+            let mut alpha = read(
                 doc,
                 dict,
                 Input::Object(mask_id, mask.stream.ok_or(Error::Pdf("SMask"))?),
-                size,
+                (size, intent),
                 cancelled,
                 stats,
                 cache,
             )?;
+            if soft.is_none() {
+                for p in &mut alpha.data {
+                    p[0] = 255 - p[0]
+                }
+            }
+            alpha.smooth = dict.opt("Interpolate") == Some(&Value::Bool(true))
+                && (size[0] > alpha.w || size[1] > alpha.h);
+            // Con Matte ambas tienen las mismas muestras (11.6.5.2).
+            let aligned = image.w.is_multiple_of(alpha.w) && image.h.is_multiple_of(alpha.h);
+            if matte.is_none() && (!aligned || alpha.smooth) {
+                image.mask = Some(Box::new(alpha));
+                break 'mask;
+            }
             for (i, p) in image.data.iter_mut().enumerate() {
                 let x = (i % image.w) as f64 + 0.5;
                 let y = (i / image.w) as f64 + 0.5;
                 p[3] = alpha.pixel(x / image.w as f64, 1. - y / image.h as f64)[0];
-                if soft.is_none() {
-                    p[3] = 255 - p[3]
-                }
                 if let Some(matte) = matte
                     && p[3] != 0
                 {
                     let f = p[3] as f64 / 255.;
                     for i in 0..3 {
-                        p[i] = byte64((p[i] as f64 - (1. - f) * matte[i] * 255.) / f)
+                        p[i] = byte64((p[i] as f64 - (1. - f) * matte[i]) / f)
                     }
                 }
             }
@@ -235,13 +314,13 @@ pub(super) fn draw(
     };
     let filter = d.opt("Interpolate") == Some(&Value::Bool(true))
         && (size[0] > image.w || size[1] > image.h);
-    if filter {
+    if filter || image.mask.is_some() {
         target.shade(|p| {
             let [u, v] = inverse.map(p);
             if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
                 return None;
             }
-            Some(image.bilinear(u, v))
+            Some(image.sample(u, v, filter))
         });
     } else if !target.blit_nearest(&image.data, image.w, inverse) {
         let (w, h) = target.dimensions();
@@ -262,7 +341,7 @@ fn read(
     doc: &Document,
     d: &Dict,
     raw: Input,
-    size: [usize; 2],
+    (size, _intent): ([usize; 2], colors::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
     _cache: &mut Cache,
@@ -290,30 +369,76 @@ fn read(
     if w == 0 || h == 0 || w.max(h) > 262144 {
         return Err(Error::Limit("dimensiones de imagen"));
     }
-    let bits = if stencil {
-        1
-    } else {
-        d.req("BitsPerComponent")?.uint()?
+    let space = match d.opt("ColorSpace") {
+        Some(space) if !stencil => Some(doc.resolve(space)?),
+        _ => None,
     };
-    if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+    // JPEG 2000 puede traer su propio color, profundidad y opacidad.
+    #[cfg(feature = "jpeg2000")]
+    let jpx = if super::codecs::last(d) == Some(b"JPXDecode") {
+        let indexed = matches!(&space, Some(Value::Array(a)) if a.first().is_some_and(|v| v.name().ok() == Some(b"Indexed")));
+        let wanted = match &space {
+            Some(space) => Some(colors::count(doc, space)?),
+            None => stencil.then_some(1),
+        };
+        let source = raw.data(doc);
+        let details = (wanted, indexed);
+        Some(super::codecs::jpx(
+            doc,
+            d,
+            source,
+            [w, h],
+            details,
+            stats,
+            cancelled,
+        )?)
+    } else {
+        None
+    };
+    #[cfg(feature = "jpeg2000")]
+    let depth = jpx.as_ref().map(|j| j.depth.min(8));
+    #[cfg(not(feature = "jpeg2000"))]
+    let depth: Option<usize> = None;
+    let bits = match depth {
+        _ if stencil => 1,
+        // Las muestras ya están en bytes. Una paleta conserva su profundidad.
+        Some(depth) => depth,
+        None => doc.resolve(d.req("BitsPerComponent")?)?.uint()?,
+    };
+    if depth.is_none() && !matches!(bits, 1 | 2 | 4 | 8 | 16) {
         return Err(Error::Unsupported("profundidad de imagen"));
     }
     let mut palette = None;
     #[cfg(feature = "icc")]
     let mut conversion = None;
+    let mut tones = None;
     let tw = w.min(size[0].max(1));
     let channels = if stencil {
         1
     } else {
-        let space = doc.resolve(d.req("ColorSpace")?)?;
-        if let Value::Array(values) = space {
-            if let [kind, profile] = values.as_slice()
+        #[cfg(feature = "jpeg2000")]
+        let own = jpx.as_ref().map(|j| match j.channels {
+            1 => Ok("DeviceGray"),
+            3 => Ok("DeviceRGB"),
+            4 => Ok("DeviceCMYK"),
+            _ => Err(Error::Unsupported("color de JPEG 2000")),
+        });
+        #[cfg(not(feature = "jpeg2000"))]
+        let own: Option<Result<&str>> = None;
+        let space = match (space, own) {
+            (Some(space), _) => space,
+            (None, Some(name)) => Value::Name(name?.as_bytes().to_vec()),
+            (None, None) => return Err(Error::Pdf("ColorSpace")),
+        };
+        if let Value::Array(values) = &space {
+            let kind = values.first().ok_or(Error::Pdf("espacio de color vacío"))?;
+            if let [_, profile] = values.as_slice()
                 && kind.name()? == b"ICCBased"
             {
                 #[cfg(feature = "icc")]
                 {
                     let profile = icc::Profile::load(doc, profile, stats)?;
-                    conversion = Some(profile.row(doc, tw)?);
+                    conversion = Some(profile.row(doc, tw, _intent)?);
                     profile.channels()
                 }
                 #[cfg(not(feature = "icc"))]
@@ -321,9 +446,13 @@ fn read(
                     let _ = profile;
                     return Err(Error::Unsupported("ICC"));
                 }
-            } else {
-                palette = Some(palette::indexed(doc, d, &values, bits)?);
+            } else if kind.name()? == b"Indexed" {
+                palette = Some(palette::indexed(doc, d, values, bits, stats)?);
                 1
+            } else {
+                let (channels, space) = colors::sampled(doc, &space, stats)?;
+                tones = space.map(|space| Tones { space, last: None });
+                channels
             }
         } else {
             match space.name()? {
@@ -332,7 +461,7 @@ fn read(
                 b"DeviceCMYK" => {
                     #[cfg(feature = "icc")]
                     {
-                        conversion = Some(icc::Profile::print()?.row(doc, tw)?);
+                        conversion = Some(icc::Profile::print()?.row(doc, tw, _intent)?);
                     }
                     4
                 }
@@ -340,21 +469,37 @@ fn read(
             }
         }
     };
+    #[cfg(all(feature = "jpeg2000", feature = "icc"))]
+    if let Some(profile) = jpx.as_ref().and_then(|j| j.profile.as_ref())
+        && !stencil
+        && d.opt("ColorSpace").is_none()
+        && let Ok(profile) = icc::Profile::parse(profile, channels)
+    {
+        // Un perfil no compatible deja el espacio de dispositivo (7.4.9).
+        conversion = Some(profile.row(doc, tw, _intent)?);
+    }
+    // Rango de color transparente, en las unidades de las muestras leídas.
     let transparent = if let Some(Value::Array(a)) = d.opt("Mask") {
-        if a.len() != 2 * channels || bits != 8 {
-            return Err(Error::Unsupported("rango de máscara"));
+        if a.len() != 2 * channels {
+            return Err(Error::Pdf("rango de máscara"));
         }
-        let mut bounds = [[0; 2]; 4];
+        let unit = if bits < 8 { 255 / ((1 << bits) - 1) } else { 1 };
+        let mut bounds = [[0; 2]; INKS];
         for (p, [lo, hi]) in bounds.iter_mut().zip(a.as_chunks::<2>().0) {
-            *p = [lo.uint()?, hi.uint()?]
+            *p = [lo.uint()? * unit, hi.uint()? * unit]
         }
         Some(bounds)
     } else {
         None
     };
-    let mut ranges = [[0., 1.]; 4];
+    let keyed = |i: usize, v: usize| match &transparent {
+        Some(bounds) => (bounds[i][0]..=bounds[i][1]).contains(&v),
+        None => false,
+    };
+    let mut ranges = [[0., 1.]; INKS];
     if palette.is_none()
         && let Some(v) = d.opt("Decode")
+        && (stencil || d.opt("ColorSpace").is_some())
     {
         let a = v.array()?;
         if a.len() != channels * 2 {
@@ -362,6 +507,13 @@ fn read(
         }
         for (dest, [lo, hi]) in ranges.iter_mut().zip(a.as_chunks::<2>().0) {
             *dest = [lo.number()?, hi.number()?]
+        }
+        // Decode usa las unidades del espacio. Aquí las muestras van de 0 a 1.
+        if let Some(Tones { space, .. }) = &tones {
+            for (i, range) in ranges[..channels].iter_mut().enumerate() {
+                let [lo, hi] = space.range(i);
+                *range = range.map(|v| if hi > lo { (v - lo) / (hi - lo) } else { 0. });
+            }
         }
     }
     let stride = w * channels;
@@ -391,12 +543,28 @@ fn read(
                 / 4
         })
         .ok_or(Error::Limit("superficie de imagen"))?;
+    if let Some(Tones { space, .. }) = &tones {
+        let single = channels == 1;
+        let colors = if single { 256 } else { count };
+        let cost = space.cost().saturating_mul(colors as u64);
+        colors::charge(cost, stats, doc.0.options.calculations)?;
+        if single {
+            // Un solo componente admite una tabla con todos sus colores.
+            let [lo, hi] = std::mem::replace(&mut ranges[0], [0., 1.]);
+            let table = (0..256).map(|v| {
+                let v = lo + (hi - lo) * f64::from(v) / 255.;
+                space.scaled(&[v.clamp(0., 1.)])
+            });
+            palette = Some(table.collect::<Result<_>>()?);
+            tones = None;
+        }
+    }
     #[cfg(feature = "flate")]
     if channels == 3
-        && d.req("ColorSpace")?.name().ok() == Some(b"DeviceRGB")
+        && matches!(d.opt("ColorSpace"), Some(Value::Name(n)) if n == b"DeviceRGB")
         && bits == 8
         && transparent.is_none()
-        && ranges == [[0., 1.]; 4]
+        && ranges == [[0., 1.]; INKS]
         && filters::flate_only(d)
         && d.opt("F").is_none()
         && let Some(image) = reduce::preview(
@@ -422,16 +590,28 @@ fn read(
         feature = "ccitt",
         feature = "jbig2"
     ))]
-    let decoded = super::codecs::expand(
-        doc,
-        d,
-        raw.data(doc),
-        [w, h, channels, bits],
-        len,
-        stats,
-        cancelled,
-    )
-    .map_err(|e| if cancelled() { Error::Cancelled } else { e })?;
+    let decoded = {
+        #[cfg(feature = "jpeg2000")]
+        let samples = jpx
+            .as_ref()
+            .map(|j| std::borrow::Cow::Borrowed(&j.samples[..]));
+        #[cfg(not(feature = "jpeg2000"))]
+        let samples: Option<std::borrow::Cow<[u8]>> = None;
+        match samples {
+            Some(samples) => Some(samples),
+            None => super::codecs::expand(
+                doc,
+                d,
+                raw.data(doc),
+                [w, h, channels, bits],
+                len,
+                stats,
+                cancelled,
+            )
+            .map_err(|e| if cancelled() { Error::Cancelled } else { e })?
+            .map(std::borrow::Cow::Owned),
+        }
+    };
     #[cfg(not(any(
         feature = "jpeg",
         feature = "jpeg2000",
@@ -444,9 +624,10 @@ fn read(
     #[cfg(any(feature = "jpeg", feature = "jpeg2000"))]
     if let Some(bytes) = decoded.as_deref()
         && bits == 8
+        && !d.contains_key(&b"SMaskInData"[..])
         && matches!(d.opt("ColorSpace"), Some(Value::Name(n)) if matches!(n.as_slice(), b"DeviceRGB" | b"DeviceGray"))
         && transparent.is_none()
-        && ranges == [[0., 1.]; 4]
+        && ranges == [[0., 1.]; INKS]
     {
         data.resize(count, [0; 4]);
         let dims = [w, h, tw, th];
@@ -455,10 +636,16 @@ fn read(
         } else {
             decoded::convert::<1>(bytes, &mut data, dims, stats.max_workers, cancelled)?;
         }
-        return Ok(Image { w: tw, h: th, data });
+        return Ok(Image::new(tw, th, data));
     }
     let mut row = Vec::with_capacity(stride);
-    let mut totals = vec![[0u64; 4]; tw];
+    // Una paleta suma los tres componentes de su color.
+    let slots = channels.max(4);
+    let mut totals = vec![0u64; slots * tw];
+    // Con un rango transparente solo cuentan las muestras visibles.
+    let mut kept = vec![0u64; if transparent.is_some() { tw } else { 0 }];
+    // Con 16 bits, la fila solo guarda el byte alto de cada muestra.
+    let hidden = std::cell::RefCell::new(Vec::new());
     let (mut rows, mut base, mut y) = (0, 0, 0);
     let mut consume = |mut part: &[u8]| {
         if cancelled() {
@@ -478,9 +665,29 @@ fn read(
                 return Err(Syntax::Invalid("exceso de filas"));
             }
             let mut start = 0;
-            for (x, sum) in totals.iter_mut().enumerate() {
+            for (x, sum) in totals.chunks_exact_mut(slots).enumerate() {
                 let end = ((x + 1) as u64 * w as u64 / tw as u64) as usize;
                 let slice = &row[start * channels..end * channels];
+                if transparent.is_some() {
+                    let hidden = hidden.borrow();
+                    for (i, p) in slice.chunks_exact(channels).enumerate() {
+                        let skip = if bits == 16 {
+                            hidden[start + i]
+                        } else {
+                            p.iter().enumerate().all(|(k, &v)| keyed(k, v as usize))
+                        };
+                        if skip {
+                            continue;
+                        }
+                        kept[x] += 1;
+                        let color = palette.as_ref().map(|map| &map[p[0] as usize][..]);
+                        for (s, &v) in sum.iter_mut().zip(color.unwrap_or(p)) {
+                            *s += u64::from(v)
+                        }
+                    }
+                    start = end;
+                    continue;
+                }
                 match channels {
                     1 if palette.is_some() => {
                         let map = palette.as_ref().ok_or(Syntax::Invalid("paleta"))?;
@@ -488,7 +695,6 @@ fn read(
                             for (s, c) in sum.iter_mut().zip(map[v as usize]) {
                                 *s += c as u64
                             }
-                            sum[3] += u64::from(v)
                         }
                     }
                     1 => sum[0] += slice.iter().map(|&v| v as u64).sum::<u64>(),
@@ -503,10 +709,17 @@ fn read(
                             sum[i] += rgb[i] as u64
                         }
                     }
-                    _ => {
+                    4 => {
                         for p in slice.as_chunks::<4>().0 {
                             for i in 0..4 {
                                 sum[i] += p[i] as u64
+                            }
+                        }
+                    }
+                    _ => {
+                        for p in slice.chunks_exact(channels) {
+                            for (s, &v) in sum.iter_mut().zip(p) {
+                                *s += u64::from(v)
                             }
                         }
                     }
@@ -516,10 +729,12 @@ fn read(
             row.clear();
             rows += 1;
             if rows as u64 == (y + 1) as u64 * h as u64 / th as u64 {
-                for (x, sums) in totals.iter_mut().enumerate() {
+                for (x, sums) in totals.chunks_exact_mut(slots).enumerate() {
                     let dx =
                         (x + 1) as u64 * w as u64 / tw as u64 - x as u64 * w as u64 / tw as u64;
-                    let div = (rows - base) as f64 * dx as f64;
+                    let all = (rows - base) as u64 * dx;
+                    let seen = kept.get_mut(x).map_or(all, std::mem::take);
+                    let div = seen.max(1) as f64;
                     let sample = |i: usize| {
                         let [a, b] = ranges[i];
                         byte64(a * 255. + (b - a) * sums[i] as f64 / div)
@@ -531,27 +746,19 @@ fn read(
                         _ => [sample(0), sample(1), sample(2)]
                             .map(|c| 255 - c.saturating_add(sample(3))),
                     };
+                    let mut converted = None;
                     #[cfg(feature = "icc")]
-                    let [r, g, b] = if let Some(t) = &mut conversion {
+                    if let Some(t) = &mut conversion {
                         t.add(sample);
-                        [0; 3] // finish convierte la fila completa y conserva el alfa.
-                    } else {
-                        unprofiled()
-                    };
-                    #[cfg(not(feature = "icc"))]
-                    let [r, g, b] = unprofiled();
-                    let alpha = if let Some(bounds) = transparent
-                        && (0..channels).all(|k| {
-                            let v = (sums[if palette.is_some() { 3 } else { k }] as f64 / div)
-                                .round() as usize;
-                            (bounds[k][0]..=bounds[k][1]).contains(&v)
-                        }) {
-                        0
-                    } else {
-                        255
-                    };
+                        converted = Some([0; 3]) // finish convierte la fila completa y conserva el alfa.
+                    }
+                    if let Some(t) = &mut tones {
+                        converted = Some(t.color(sample)?)
+                    }
+                    let [r, g, b] = converted.unwrap_or_else(unprofiled);
+                    let alpha = ((255 * seen + all / 2) / all) as u8;
                     data.push([r, g, b, alpha]);
-                    *sums = [0; 4];
+                    sums.fill(0);
                 }
                 #[cfg(feature = "icc")]
                 if let Some(t) = &mut conversion {
@@ -577,6 +784,14 @@ fn read(
                 tmp.extend_from_slice(&src[..take]);
                 src = &src[take..];
                 if tmp.len() == row_bytes {
+                    if bits == 16 && transparent.is_some() {
+                        let mut hidden = hidden.borrow_mut();
+                        hidden.clear();
+                        hidden.extend(tmp.chunks_exact(2 * channels).map(|p| {
+                            let mut samples = p.as_chunks::<2>().0.iter().enumerate();
+                            samples.all(|(k, v)| keyed(k, u16::from_be_bytes(*v) as usize))
+                        }));
+                    }
                     for (i, dst) in expanded.iter_mut().enumerate() {
                         *dst = if bits == 16 {
                             tmp[2 * i]
@@ -600,7 +815,38 @@ fn read(
     if data.len() != count || !row.is_empty() || rows != h {
         return Err(Error::Pdf("datos de imagen incompletos"));
     }
-    Ok(Image { w: tw, h: th, data })
+    #[cfg(feature = "jpeg2000")]
+    if let Some(alpha) = jpx.as_ref().and_then(|j| j.alpha.as_deref())
+        && let Some(mode @ 1..) = d.opt("SMaskInData").map(Value::uint).transpose()?
+    {
+        opacity(&mut data, alpha, [w, h, tw, th], mode == 2);
+    }
+    Ok(Image::new(tw, th, data))
+}
+
+/// Aplica la opacidad que viene con las muestras. Con `multiplied`, el color
+/// ya está multiplicado por ella (tabla 87, SMaskInData).
+#[cfg(feature = "jpeg2000")]
+fn opacity(data: &mut [[u8; 4]], alpha: &[u8], [w, h, tw, th]: [usize; 4], multiplied: bool) {
+    for (y, row) in data.chunks_exact_mut(tw).enumerate() {
+        let rows = y * h / th..(y + 1) * h / th;
+        for (x, p) in row.iter_mut().enumerate() {
+            let columns = x * w / tw..(x + 1) * w / tw;
+            let total: u64 = rows
+                .clone()
+                .flat_map(|y| &alpha[y * w..][columns.clone()])
+                .map(|&v| u64::from(v))
+                .sum();
+            let count = (rows.len() * columns.len()) as u64;
+            p[3] = ((total + count / 2) / count) as u8;
+            let visible = u32::from(p[3]);
+            if multiplied && visible != 0 {
+                for c in &mut p[..3] {
+                    *c = (u32::from(*c) * 255 / visible).min(255) as u8;
+                }
+            }
+        }
+    }
 }
 
 fn visit_image(
@@ -645,7 +891,13 @@ fn visit_image(
 
 /// En imágenes sin filtro, la longitud exacta evita interpretar píxeles
 /// que contengan los bytes de «EI» como fin del operador.
-pub(super) fn inline<'a>(cur: &mut centollo_syntax::Cursor<'a>) -> Result<(Dict, &'a [u8])> {
+///
+/// El espacio de color puede ser el nombre de un recurso (8.9.7).
+pub(super) fn inline<'a>(
+    cur: &mut centollo_syntax::Cursor<'a>,
+    doc: &Document,
+    resources: &Dict,
+) -> Result<(Dict, &'a [u8])> {
     use centollo_syntax::space;
     let mut d = Dict::new();
     loop {
@@ -668,16 +920,12 @@ pub(super) fn inline<'a>(cur: &mut centollo_syntax::Cursor<'a>) -> Result<(Dict,
             b"D" => b"Decode",
             b"IM" => b"ImageMask",
             b"I" => b"Interpolate",
+            b"L" => b"Length",
             other => other,
         };
         let mut value = cur.operand()?;
         if key == b"ColorSpace" {
-            value = Value::Name(match value.name()? {
-                b"G" => b"DeviceGray".to_vec(),
-                b"RGB" => b"DeviceRGB".to_vec(),
-                b"CMYK" => b"DeviceCMYK".to_vec(),
-                n => n.to_vec(),
-            })
+            value = inline_space(doc, resources, value)?;
         }
         d.insert(key.to_vec(), value);
     }
@@ -690,17 +938,20 @@ pub(super) fn inline<'a>(cur: &mut centollo_syntax::Cursor<'a>) -> Result<(Dict,
         1
     };
     let bytes = cur.rest();
-    let n = if d.opt("Filter").is_none() {
+    let closed = |n: usize| {
+        let end = bytes.get(n..)?.trim_ascii_start().strip_prefix(b"EI")?;
+        Some(end.first().is_none_or(|&b| space(b)))
+    };
+    let declared = d.opt("Length").and_then(|v| v.uint().ok());
+    let declared = declared.filter(|&n| closed(n) == Some(true));
+    let n = if let Some(n) = declared {
+        n
+    } else if d.opt("Filter").is_none() {
         let stencil = d.opt("ImageMask") == Some(&Value::Bool(true));
         let (channels, bits) = if stencil {
             (1, 1)
         } else {
-            let n = match d.req("ColorSpace")?.name()? {
-                b"DeviceRGB" => 3,
-                b"DeviceGray" => 1,
-                b"DeviceCMYK" => 4,
-                _ => return Err(Error::Unsupported("color en línea")),
-            };
+            let n = colors::count(doc, d.req("ColorSpace")?)?;
             (n, d.req("BitsPerComponent")?.uint()?)
         };
         let w = d.req("Width")?.uint()?;
@@ -714,7 +965,13 @@ pub(super) fn inline<'a>(cur: &mut centollo_syntax::Cursor<'a>) -> Result<(Dict,
             .windows(3)
             .enumerate()
             .find(|(i, w)| {
-                space(w[0]) && &w[1..] == b"EI" && bytes.get(i + 3).is_none_or(|&b| space(b))
+                // Los datos comprimidos pueden contener «EI». Lo que sigue al
+                // operador es texto.
+                let text = |b: &u8| matches!(b, 9 | 10 | 12 | 13 | 32..=126);
+                space(w[0])
+                    && &w[1..] == b"EI"
+                    && bytes.get(i + 3).is_none_or(|&b| space(b))
+                    && bytes[i + 3..].iter().take(12).all(text)
             })
             .ok_or(Error::Pdf("fin de imagen en línea"))?
             .0;
@@ -728,4 +985,37 @@ pub(super) fn inline<'a>(cur: &mut centollo_syntax::Cursor<'a>) -> Result<(Dict,
     cur.pos += n;
     cur.expect(b"EI")?;
     Ok((d, raw))
+}
+
+fn inline_space(doc: &Document, resources: &Dict, value: Value) -> Result<Value> {
+    let full = |name: &[u8]| match name {
+        b"G" | b"DeviceGray" => Some("DeviceGray"),
+        b"RGB" | b"DeviceRGB" => Some("DeviceRGB"),
+        b"CMYK" | b"DeviceCMYK" => Some("DeviceCMYK"),
+        _ => None,
+    };
+    let device = |name: &[u8]| full(name).map(|n| Value::Name(n.as_bytes().to_vec()));
+    match value {
+        // Los nombres de dispositivo nunca se buscan en los recursos.
+        Value::Name(name) => match device(&name) {
+            Some(space) => Ok(space),
+            None => {
+                let spaces = doc.resolve(resources.req("ColorSpace")?)?;
+                let space = spaces.dict()?.get(&name);
+                Ok(space.ok_or(Error::Pdf("espacio de color"))?.clone())
+            }
+        },
+        Value::Array(mut items) => {
+            if let [kind, base, ..] = items.as_mut_slice()
+                && matches!(kind.name(), Ok(b"I" | b"Indexed"))
+            {
+                *kind = Value::Name(b"Indexed".to_vec());
+                if let Some(space) = base.name().ok().and_then(device) {
+                    *base = space;
+                }
+            }
+            Ok(Value::Array(items))
+        }
+        _ => Err(Error::Pdf("espacio de color")),
+    }
 }

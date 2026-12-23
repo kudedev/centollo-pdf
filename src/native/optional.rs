@@ -16,6 +16,17 @@ pub struct Layer {
 
 pub(super) type Groups = BTreeMap<Id, Layer>;
 
+fn intents(doc: &Document, d: &Dict) -> Result<Vec<Vec<u8>>> {
+    match d.opt("Intent").map(|v| doc.resolve(v)).transpose()? {
+        None => Ok(vec![b"View".to_vec()]),
+        Some(Value::Array(a)) if a.len() > 256 => Err(Error::Limit("propósitos de capa")),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| Ok(doc.resolve(v)?.name()?.to_vec()))
+            .collect(),
+        Some(v) => Ok(vec![v.name()?.to_vec()]),
+    }
+}
 impl Document {
     /// Grupos de la configuración de visualización predeterminada, con los
     /// cambios de la vista actual. No modifica el contenido del documento.
@@ -90,19 +101,81 @@ impl Document {
                     }
                 }
             }
+            let mut view = std::collections::HashSet::new();
+            let mut all = false;
+            if let Some(as_list) = config.opt("AS") {
+                let mut left = self.0.options.objects;
+                for setting in self.resolve(as_list)?.array()? {
+                    let setting = self.resolve(setting)?;
+                    let setting = setting.dict()?;
+                    if self.resolve(setting.req("Event")?)?.name()? != b"View"
+                        || !self
+                            .resolve(setting.req("Category")?)?
+                            .array()?
+                            .iter()
+                            .any(|v| {
+                                self.resolve(v)
+                                    .is_ok_and(|v| v.name().ok() == Some(b"View"))
+                            })
+                    {
+                        continue;
+                    }
+                    if let Some(list) = setting.opt("OCGs") {
+                        let list = self.resolve(list)?;
+                        let items = list.array()?;
+                        left = left
+                            .checked_sub(items.len())
+                            .ok_or(Error::Limit("uso de capas"))?;
+                        for item in items {
+                            view.insert(item.id()?);
+                        }
+                    } else {
+                        all = true;
+                        break;
+                    }
+                }
+            }
+            let mut active = intents(self, config)?
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>();
+            // La configuración predeterminada D debe incluir View (tabla 99).
+            // Se conserva la semántica explícita de la lista vacía de 8.11.2.3.
+            if !active.is_empty() {
+                active.insert(b"View".to_vec());
+            }
+            for (id, layer) in &mut groups {
+                let obj = self.object(*id)?;
+                let group = obj.value.dict()?;
+                if !active.contains(b"All".as_slice())
+                    && !intents(self, group)?.iter().any(|key| active.contains(key))
+                {
+                    layer.visible = true;
+                } else if all || view.contains(id) {
+                    // Algunos productores escriben View directamente en el grupo.
+                    let usage = group.opt("Usage").map(|v| self.resolve(v)).transpose()?;
+                    let usage = usage
+                        .as_ref()
+                        .map(Value::dict)
+                        .transpose()?
+                        .unwrap_or(group);
+                    if let Some(view) = usage.opt("View")
+                        && let Some(state) = self.resolve(view)?.dict()?.opt("ViewState")
+                    {
+                        layer.visible = self.resolve(state)?.name()? != b"OFF";
+                    }
+                }
+            }
         }
         Ok(cell.get_or_init(|| groups))
     }
 
-    fn enabled(&self, value: &Value) -> Result<bool> {
-        let id = value.id()?;
-        if let Some(&v) = self.1.get(&id) {
-            return Ok(v);
-        }
-        self.groups()?
-            .get(&id)
-            .map(|g| g.visible)
-            .ok_or(Error::Pdf("grupo de contenido ausente"))
+    /// Estado de un grupo. `None` si no es una referencia a uno declarado.
+    fn enabled(&self, value: &Value) -> Result<Option<bool>> {
+        let Value::Ref(id) = value else {
+            return Ok(None);
+        };
+        let group = self.groups()?.get(id);
+        Ok(group.map(|g| self.1.get(id).copied().unwrap_or(g.visible)))
     }
 
     pub(super) fn object_visible(&self, d: &Dict) -> Result<bool> {
@@ -112,21 +185,25 @@ impl Document {
         }
     }
 
+    /// Solo es contenido opcional el que pertenece a un grupo declarado en el
+    /// catálogo o a un OCMD válido. El resto se ve siempre (ISO 32000-2, 8.11.3.2).
     pub(super) fn property_visible(&self, value: &Value) -> Result<bool> {
-        if let Value::Ref(id) = value
-            && self.groups()?.contains_key(id)
-        {
-            return self.enabled(value);
+        if let Some(visible) = self.enabled(value)? {
+            return Ok(visible);
         }
         let membership = self.resolve(value)?;
-        let d = membership.dict()?;
-        if d.req("Type")?.name()? != b"OCMD" {
-            return Err(Error::Pdf("grupo no declarado"));
+        let Ok(d) = membership.dict() else {
+            return Ok(true);
+        };
+        if d.opt("Type").and_then(|v| v.name().ok()) != Some(b"OCMD") {
+            return Ok(true);
         }
-        if d.opt("VE").is_some() {
-            return Err(Error::Unsupported("expresión de visibilidad"));
+        if let Some(v) = d.opt("VE") {
+            return Ok(self.expression(v, 0, &mut 16_384)?.unwrap_or(true));
         }
-        let members = d.req("OCGs")?;
+        let Some(members) = d.opt("OCGs") else {
+            return Ok(true);
+        };
         let resolved = self.resolve(members)?;
         let entries = if let Value::Array(a) = &resolved {
             a.as_slice()
@@ -136,18 +213,53 @@ impl Document {
         if entries.len() > 16_384 {
             return Err(Error::Limit("grupos de visibilidad"));
         }
-        let mut enabled = 0;
+        // Los nulos y los objetos borrados no cuentan.
+        let (mut enabled, mut total) = (0, 0);
         for v in entries {
-            enabled += usize::from(self.enabled(v)?);
+            if let Some(visible) = self.enabled(v)? {
+                enabled += usize::from(visible);
+                total += 1;
+            }
         }
-        Ok(
-            match d.opt("P").map(Value::name).transpose()?.unwrap_or(b"AnyOn") {
-                b"AnyOn" => enabled > 0,
-                b"AllOn" => enabled == entries.len(),
-                b"AnyOff" => enabled < entries.len(),
-                b"AllOff" => enabled == 0,
-                _ => return Err(Error::Unsupported("política de visibilidad")),
-            },
-        )
+        if total == 0 {
+            return Ok(true);
+        }
+        Ok(match d.opt("P").and_then(|v| v.name().ok()) {
+            Some(b"AllOn") => enabled == total,
+            Some(b"AnyOff") => enabled < total,
+            Some(b"AllOff") => enabled == 0,
+            _ => enabled > 0,
+        })
+    }
+
+    /// Expresión de visibilidad, `None` si no es válida (8.11.2.2).
+    fn expression(&self, v: &Value, depth: usize, remaining: &mut usize) -> Result<Option<bool>> {
+        if depth > 32 || *remaining == 0 {
+            return Err(Error::Limit("expresión de visibilidad"));
+        }
+        *remaining -= 1;
+        if let Some(visible) = self.enabled(v)? {
+            return Ok(Some(visible));
+        }
+        let v = self.resolve(v)?;
+        let Value::Array(items) = &v else {
+            return Ok(None);
+        };
+        let Some((Value::Name(operator), terms)) = items.split_first() else {
+            return Ok(None);
+        };
+        let mut values = Vec::with_capacity(terms.len().min(*remaining));
+        for term in terms {
+            let Some(value) = self.expression(term, depth + 1, remaining)? else {
+                return Ok(None);
+            };
+            values.push(value);
+        }
+        Ok(match (operator.as_slice(), values.as_slice()) {
+            (b"Not", [value]) => Some(!value),
+            (b"And", [_, ..]) => Some(values.iter().all(|v| *v)),
+            (b"Or", [_, ..]) => Some(values.iter().any(|v| *v)),
+            _ => None,
+        })
     }
 }

@@ -198,6 +198,9 @@ impl Plate {
                 if op == b"scn" && matches!(a, [Value::Name(_)]) {
                     return Ok(false);
                 }
+                if matches!(a.last(), Some(Value::Name(_))) {
+                    return Err(Error::Unsupported("patrón de trazo en plancha"));
+                }
                 if i == 0 {
                     state.pattern = None;
                 }
@@ -234,7 +237,8 @@ impl Plate {
                         }
                         (b"ca", _) => state.composite.opacity = v.number()?.clamp(0., 1.) as f32,
                         (b"CA", _) => state.stroke_opacity = v.number()?.clamp(0., 1.) as f32,
-                        (b"Type" | b"OPM", _) => {}
+                        (b"OPM" | b"TK" | b"AIS", _) => {}
+                        (key, _) if layers::inert(key) => {}
                         (b"BM", _) if v.name()? == b"Normal" => {}
                         _ => return Err(Error::Unsupported("estado de plancha")),
                     }
@@ -267,7 +271,7 @@ impl Draw<'_> {
                 self.canvas,
                 d,
                 raw,
-                (matrix, self.state.fill),
+                (matrix, self.state.fill, self.state.intent),
                 self.cancelled,
                 (self.stats, &mut self.images),
             );
@@ -349,7 +353,7 @@ impl Draw<'_> {
             self.canvas,
             &desc,
             images::Input::Inline(&gray),
-            (matrix, self.state.fill),
+            (matrix, self.state.fill, self.state.intent),
             self.cancelled,
             (self.stats, &mut self.images),
         )

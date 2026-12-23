@@ -274,72 +274,99 @@ impl Document {
         password: &str,
     ) -> Result<Self> {
         let _stage = stage(Stage::Index);
-        let index = Index::open_authenticated(
-            &bytes,
-            filters::decode,
-            options.objects,
-            |d, src, limit, _expected| {
-                #[cfg(feature = "flate")]
-                if _expected >= 16 << 20
-                    && _expected <= options.surface_bytes / 2
-                    && options.threads >= 4
-                    && filters::flate_only(d)
-                    && d.opt("F").is_none()
-                {
-                    let quota = crate::workers::Workers::reserve(
-                        options.threads.min(options.surface_bytes / (6 << 20)),
-                    );
-                    let mut out = Vec::new();
-                    if out.try_reserve_exact(_expected).is_ok()
-                        && scan_inflate::parallel(
-                            src,
-                            _expected,
+        let read_index = |bytes: &Bytes| {
+            Index::open_authenticated(
+                bytes,
+                filters::decode,
+                options.objects,
+                |d, src, limit, _expected| {
+                    #[cfg(feature = "flate")]
+                    if _expected >= 16 << 20
+                        && _expected <= options.surface_bytes / 2
+                        && options.threads >= 4
+                        && filters::flate_only(d)
+                        && d.opt("F").is_none()
+                    {
+                        let quota = crate::workers::Workers::reserve(
+                            options.threads.min(options.surface_bytes / (6 << 20)),
+                        );
+                        let mut out = Vec::new();
+                        if out.try_reserve_exact(_expected).is_ok()
+                            && scan_inflate::parallel(
+                                src,
+                                _expected,
+                                quota.0,
+                                filters::run,
+                                |_, parts| {
+                                    for part in parts {
+                                        out.extend_from_slice(part.bytes())
+                                    }
+                                    Some(())
+                                },
+                            )
+                            .is_some()
+                        {
+                            return Ok(out);
+                        }
+                    }
+                    filters::decode(d, src, limit)
+                },
+                &|_dict, _range, _size, _emit| {
+                    #[cfg(feature = "flate")]
+                    if _size >= 16 << 20
+                        && _size <= options.surface_bytes / 2
+                        && options.threads >= 8
+                        && filters::flate_only(_dict)
+                        && _dict.opt("F").is_none()
+                    {
+                        let quota = crate::workers::Workers::reserve(
+                            options.threads.min(options.surface_bytes / (6 << 20)),
+                        );
+                        let start = _range.start;
+                        return scan_inflate::pipeline_at(
+                            &bytes[_range],
+                            _size,
                             quota.0,
-                            filters::run,
+                            &|offset, buf| bytes.read_exact_at(buf, (start + offset) as u64).ok(),
                             |_, parts| {
                                 for part in parts {
-                                    out.extend_from_slice(part.bytes())
+                                    _emit(part.bytes()).ok()?;
                                 }
                                 Some(())
                             },
                         )
-                        .is_some()
-                    {
-                        return Ok(out);
+                        .is_some();
+                    }
+                    false
+                },
+                password,
+            )
+        };
+        // Algunos transportes conservan una cabecera MIME delante del PDF.
+        // Primero se prueban los offsets absolutos. Solo si la tabla falla se
+        // reintenta desde %PDF-, sin copiar el archivo ni habilitar edición.
+        let (bytes, index, _relative) = match read_index(&bytes) {
+            Ok(index) => (bytes, index, false),
+            Err(error @ centollo_syntax::Error::Invalid(_)) => {
+                let Some(offset) = bytes[..bytes.len().min(1024)]
+                    .windows(5)
+                    .position(|w| w == b"%PDF-")
+                    .filter(|&n| n > 0)
+                else {
+                    return Err(error.into());
+                };
+                struct Body(Arc<Bytes>, usize);
+                impl AsRef<[u8]> for Body {
+                    fn as_ref(&self) -> &[u8] {
+                        &self.0[self.1..]
                     }
                 }
-                filters::decode(d, src, limit)
-            },
-            &|_dict, _range, _size, _emit| {
-                #[cfg(feature = "flate")]
-                if _size >= 16 << 20
-                    && _size <= options.surface_bytes / 2
-                    && options.threads >= 8
-                    && filters::flate_only(_dict)
-                    && _dict.opt("F").is_none()
-                {
-                    let quota = crate::workers::Workers::reserve(
-                        options.threads.min(options.surface_bytes / (6 << 20)),
-                    );
-                    let start = _range.start;
-                    return scan_inflate::pipeline_at(
-                        &bytes[_range],
-                        _size,
-                        quota.0,
-                        &|offset, buf| bytes.read_exact_at(buf, (start + offset) as u64).ok(),
-                        |_, parts| {
-                            for part in parts {
-                                _emit(part.bytes()).ok()?;
-                            }
-                            Some(())
-                        },
-                    )
-                    .is_some();
-                }
-                false
-            },
-            password,
-        )?;
+                let body = Arc::new(Bytes::Shared(Box::new(Body(bytes, offset))));
+                let idx = read_index(&body)?;
+                (body, idx, true)
+            }
+            Err(error) => return Err(error.into()),
+        };
         let root = index.get(&bytes, index.root)?;
         let root = root.value.dict()?.req("Pages")?.id()?;
         let tree = index.get(&bytes, root)?;
@@ -352,7 +379,7 @@ impl Document {
         Ok(Self(
             Arc::new(Inner {
                 #[cfg(feature = "write")]
-                repaired: false,
+                repaired: _relative,
                 bytes,
                 index,
                 options,
@@ -368,7 +395,9 @@ impl Document {
     }
     fn object(&self, id: Id) -> Result<Object> {
         let _stage = stage(Stage::Objects);
-        Ok(self.0.index.get(&self.0.bytes, id)?)
+        let mut object = self.0.index.get(&self.0.bytes, id)?;
+        self.0.index.inline(&self.0.bytes, &mut object.value);
+        Ok(object)
     }
     fn stream(
         &self,
@@ -386,7 +415,11 @@ impl Document {
         )?)
     }
     fn resolve(&self, v: &Value) -> Result<Value> {
-        Ok(self.0.index.resolve(&self.0.bytes, v.clone())?)
+        let mut value = self.0.index.resolve(&self.0.bytes, v.clone())?;
+        if matches!(v, Value::Ref(_)) {
+            self.0.index.inline(&self.0.bytes, &mut value);
+        }
+        Ok(value)
     }
     fn page(&self, n: usize) -> Result<pages::Page> {
         self.0.tree.lock().map_err(|_| Error::Render)?.page(self, n)

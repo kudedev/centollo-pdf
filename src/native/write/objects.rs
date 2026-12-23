@@ -205,7 +205,11 @@ impl Document {
 }
 
 /// Los operandos pueden estar repartidos entre varios flujos de Contents.
-fn decoded(doc: &Document, page: &Page, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+pub(in crate::native) fn decoded(
+    doc: &Document,
+    page: &Page,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<u8>> {
     let opts = &doc.0.options;
     let limit = opts
         .surface_bytes
@@ -215,6 +219,10 @@ fn decoded(doc: &Document, page: &Page, cancel: &dyn Fn() -> bool) -> Result<Vec
         if cancel() {
             return Err(Error::Cancelled);
         }
+        // La unión de dos flujos equivale a un blanco, igual que al dibujar.
+        if !bytes.is_empty() {
+            bytes.push(b'\n');
+        }
         let obj = doc.object(id)?;
         let dict = obj.value.dict()?;
         if dict.opt("F").is_some() || dict.opt("UseCMap").is_some() {
@@ -222,12 +230,12 @@ fn decoded(doc: &Document, page: &Page, cancel: &dyn Fn() -> bool) -> Result<Vec
         }
         let raw = doc.stream(id, &obj, "contenido")?;
         let mut stopped = false;
-        let result = filters::visit(dict, &raw, limit - bytes.len(), |part| {
+        let result = filters::visit(dict, &raw, limit.saturating_sub(bytes.len()), |part| {
             stopped = cancel();
             if stopped {
                 return Err(centollo_syntax::Error::Incomplete);
             }
-            if part.len() > limit - bytes.len() {
+            if part.len() > limit.saturating_sub(bytes.len()) {
                 return Err(centollo_syntax::Error::Limit("contenido editable"));
             }
             bytes

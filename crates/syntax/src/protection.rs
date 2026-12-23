@@ -8,6 +8,8 @@ pub(super) struct Protection {
     handler: Handler,
     dictionary: Option<Id>,
     shared_file_filter: bool,
+    /// Filtro de los adjuntos que no indican el suyo.
+    files: Method,
 }
 
 fn integer(value: &Value) -> Result<i64> {
@@ -97,10 +99,15 @@ impl Protection {
         {
             return Err(Unsupported("filtro de cifrado"));
         }
+        let files = match value.dict()?.opt("EFF") {
+            Some(eff) => handler.named(eff.name()?),
+            None => handler.streams().clone(),
+        };
         Ok(Self {
             handler,
             dictionary,
             shared_file_filter,
+            files,
         })
     }
 
@@ -155,6 +162,27 @@ impl Protection {
         Ok(())
     }
 
+    /// Método del filtro Crypt de un flujo, que debe ser el primero
+    /// (ISO 32000-2, 7.4.10).
+    fn named(&self, d: &Dict) -> Result<Option<Method>> {
+        let filter = match d.opt("Filter") {
+            Some(Value::Array(a)) => a.first(),
+            v => v,
+        };
+        if filter.and_then(|v| v.name().ok()) != Some(b"Crypt") {
+            return Ok(None);
+        }
+        let parameters = match d.opt("DecodeParms") {
+            Some(Value::Array(a)) => a.first(),
+            v => v,
+        };
+        let name = match parameters {
+            Some(Value::Dict(d)) => d.opt("Name").map(Value::name).transpose()?,
+            _ => None,
+        };
+        Ok(Some(self.handler.named(name.unwrap_or(b"Identity"))))
+    }
+
     pub(super) fn stream<'a>(
         &self,
         id: Id,
@@ -163,26 +191,32 @@ impl Protection {
         limit: usize,
     ) -> Result<std::borrow::Cow<'a, [u8]>> {
         let ty = d.opt("Type").and_then(|v| v.name().ok());
-        if ty == Some(b"XRef") || (ty == Some(b"Metadata") && !self.handler.encrypts_metadata()) {
-            return Ok(data.into());
-        }
-        if (ty == Some(b"EmbeddedFile") && (!self.shared_file_filter || !self.permissions().copy))
-            || d.opt("Filter").is_some_and(|v| match v {
-                Value::Array(a) => a.iter().any(|f| f.name().ok() == Some(b"Crypt")),
-                _ => v.name().ok() == Some(b"Crypt"),
-            })
+        let own = self.named(d)?;
+        if ty == Some(b"XRef")
+            || own.is_none() && ty == Some(b"Metadata") && !self.handler.encrypts_metadata()
         {
-            return Err(Unsupported("filtro Crypt explícito o adjunto"));
-        }
-        if matches!(self.handler.streams(), Method::Identity | Method::None) {
             return Ok(data.into());
+        }
+        let file = ty == Some(b"EmbeddedFile");
+        if file && !self.permissions().copy {
+            return Err(Unsupported("copia de adjuntos no autorizada"));
+        }
+        let method = match &own {
+            Some(method) => method,
+            None if file => &self.files,
+            None => self.handler.streams(),
+        };
+        match method {
+            Method::Identity | Method::None => return Ok(data.into()),
+            Method::Unknown(_) => return Err(Unsupported("filtro de cifrado")),
+            _ => {}
         }
         if data.len() > limit {
             return Err(Limit("flujo cifrado"));
         }
         let plain = self
             .handler
-            .decrypt_stream((id.0, id.1), data, None)
+            .decrypt_stream((id.0, id.1), data, Some(method))
             .map_err(|_| Invalid("flujo cifrado"))?;
         Ok(plain.into())
     }
@@ -190,6 +224,13 @@ impl Protection {
 
 #[cfg(feature = "write")]
 impl Protection {
+    pub(super) fn preserved_reference(&self) -> Result<Id> {
+        if !self.permissions().modify {
+            return Err(Unsupported("modificación no permitida"));
+        }
+        self.dictionary
+            .ok_or(Unsupported("diccionario de cifrado directo"))
+    }
     pub(super) fn output_reference(&self) -> Result<Id> {
         let p = self.permissions();
         if !(p.modify || p.fill_forms || p.annotate)

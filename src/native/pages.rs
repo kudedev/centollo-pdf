@@ -13,7 +13,6 @@ struct Inherited {
 }
 
 struct Layout {
-    #[cfg(feature = "write")]
     id: Id,
     value: Value,
     state: Inherited,
@@ -255,6 +254,9 @@ impl Tree {
         }
         Err(Invalid("destino ajeno al árbol de páginas").into())
     }
+    pub(super) fn page_id(&mut self, doc: &Document, n: usize) -> Result<Id> {
+        Ok(self.layout(doc, n)?.id)
+    }
     fn layout(&mut self, doc: &Document, n: usize) -> Result<Layout> {
         if self.failed {
             return Err(Invalid("árbol de páginas").into());
@@ -331,7 +333,6 @@ impl Tree {
             .unwrap_or(1.);
         let (matrix, size) = geometry([x, y, a, b], state.rotate, scale)?;
         Ok(Layout {
-            #[cfg(feature = "write")]
             id,
             value,
             state,
@@ -453,7 +454,11 @@ fn boxes(doc: &Document, d: &Dict, state: &mut Inherited) -> Result<()> {
         let Some(value) = d.opt(key) else { continue };
         match key {
             "Rotate" => {
-                let v = doc.resolve(value)?.number()?;
+                let v = doc.resolve(value)?;
+                if v == Value::Null {
+                    continue;
+                }
+                let v = v.number()?;
                 if v.fract() != 0. || v.abs() > i32::MAX as f64 {
                     return Err(Invalid("rotación").into());
                 }

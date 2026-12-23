@@ -1,13 +1,9 @@
-//! Mapas de caracteres Unicode predefinidos. Los rangos verticales
-//! sustituyen entradas del mapa horizontal de su misma colección.
+//! CMap predefinidos de la tabla 116 de ISO 32000-2, texto de las colecciones
+//! de caracteres de Adobe y fuente de sustitución.
+use super::cmap::{Encoding, Rows, Space};
 use super::*;
+use std::borrow::Cow;
 use std::sync::LazyLock;
-
-pub(super) struct Map {
-    data: &'static [u8],
-    vertical: bool,
-    utf16: bool,
-}
 
 fn unpack(bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
     let d = Dict::from([(b"Filter".to_vec(), Value::Name(b"FlateDecode".to_vec()))]);
@@ -41,75 +37,181 @@ macro_rules! table {
                 1 << 20,
             )
         });
-        DATA.as_deref().ok_or(Error::Pdf("tabla CJK"))?
+        DATA.as_deref()
     }};
 }
 
-impl Map {
-    pub fn load(name: &[u8]) -> Result<Self> {
-        let (base, vertical) = if let Some(base) = name.strip_suffix(b"-V") {
-            (base, true)
-        } else {
-            (
-                name.strip_suffix(b"-H")
-                    .ok_or(Error::Unsupported("codificación CID"))?,
-                false,
-            )
-        };
-        let data = match base {
-            b"UniGB-UTF16" => table!("UniGB-UTF16"),
-            b"UniGB-UCS2" => table!("UniGB-UCS2"),
-            b"UniCNS-UTF16" => table!("UniCNS-UTF16"),
-            b"UniCNS-UCS2" => table!("UniCNS-UCS2"),
-            b"UniJIS-UTF16" => table!("UniJIS-UTF16"),
-            b"UniJIS-UCS2" => table!("UniJIS-UCS2"),
-            b"UniKS-UTF16" => table!("UniKS-UTF16"),
-            b"UniKS-UCS2" => table!("UniKS-UCS2"),
-            _ => return Err(Error::Unsupported("codificación CID")),
-        };
-        Ok(Self {
-            data,
-            vertical,
-            utf16: base.ends_with(b"UTF16"),
-        })
-    }
-
-    pub fn decode(&self, first: u16, remaining: &mut &[u8]) -> Result<(u16, char)> {
-        let mut code = u32::from(first);
-        let ch = if self.utf16 && (0xd800..=0xdbff).contains(&first) {
-            let (tail, rest) = remaining
-                .split_first_chunk::<2>()
-                .ok_or(Error::Pdf("UTF-16 incompleto"))?;
-            *remaining = rest;
-            let second = u16::from_be_bytes(*tail);
-            code = (code << 16) | u32::from(second);
-            char::decode_utf16([first, second])
-                .next()
-                .and_then(|v| v.ok())
-        } else {
-            char::from_u32(code)
-        }
-        .ok_or(Error::Pdf("carácter CJK"))?;
-        let (length, rows) = self
-            .data
-            .split_first_chunk::<4>()
-            .ok_or(Error::Pdf("cabecera CMap"))?;
-        let (h, v) = rows
-            .split_at_checked(u32::from_be_bytes(*length) as usize)
-            .ok_or(Error::Pdf("rangos CMap"))?;
-        let cid = if self.vertical { lookup(v, code) } else { None }.or_else(|| lookup(h, code));
-        Ok((cid.unwrap_or(0), ch))
+const fn space(width: usize, first: u32, last: u32) -> Space {
+    Space {
+        width,
+        first: first.to_be_bytes(),
+        last: last.to_be_bytes(),
     }
 }
 
-fn lookup(data: &[u8], code: u32) -> Option<u16> {
-    let (rows, _) = data.as_chunks::<8>();
-    let first = |r: &[u8; 8]| u32::from_be_bytes([r[0], r[1], r[2], r[3]]);
-    let pos = rows.partition_point(|r| first(r) <= code).checked_sub(1)?;
-    let r = &rows[pos];
-    let delta = u16::try_from(code - first(r)).ok()?;
-    if delta > u16::from_be_bytes([r[4], r[5]]) {
-        return None;
+/// CMap predefinido por su nombre.
+pub(super) fn predefined(name: &[u8]) -> Result<Encoding> {
+    let missing = Error::Unsupported("codificación CID");
+    let (base, axis) = name.split_at(name.len().saturating_sub(2));
+    let data = match base {
+        b"UniGB-UTF16" => table!("UniGB-UTF16"),
+        b"UniGB-UCS2" => table!("UniGB-UCS2"),
+        b"UniCNS-UTF16" => table!("UniCNS-UTF16"),
+        b"UniCNS-UCS2" => table!("UniCNS-UCS2"),
+        b"UniJIS-UTF16" => table!("UniJIS-UTF16"),
+        b"UniJIS-UCS2" => table!("UniJIS-UCS2"),
+        b"UniKS-UTF16" => table!("UniKS-UTF16"),
+        b"UniKS-UCS2" => table!("UniKS-UCS2"),
+        _ => return packed(name)?.ok_or(missing),
     }
-    u16::from_be_bytes([r[6], r[7]]).checked_add(delta)
+    .ok_or(Error::Pdf("tabla CJK"))?;
+    let (length, rows) = data
+        .split_first_chunk::<4>()
+        .ok_or(Error::Pdf("cabecera CMap"))?;
+    let (horizontal, vertical) = rows
+        .split_at_checked(u32::from_be_bytes(*length) as usize)
+        .ok_or(Error::Pdf("rangos CMap"))?;
+    // Los pares suplentes y los códigos de dos bytes no coinciden en valor.
+    let both = |rows: &'static [u8]| -> Rows {
+        let rows = Cow::Borrowed(rows);
+        [Cow::default(), rows.clone(), Cow::default(), rows]
+    };
+    let mut spaces = vec![
+        space(2, 0x0000_0000, 0xd7ff_0000),
+        space(2, 0xe000_0000, 0xffff_0000),
+    ];
+    if base.ends_with(b"UTF16") {
+        spaces.push(space(4, 0xd800_dc00, 0xdbff_dfff));
+    }
+    // Los controles se muestran como un espacio.
+    let mut blanks = Rows::default();
+    blanks[1] = Cow::Borrowed(&[0, 0, 0, 0, 0, 0x1f, 0, 1]);
+    let mut map = Encoding::new(spaces, both(horizontal), blanks, None)?;
+    match axis {
+        b"-H" => (),
+        b"-V" => {
+            let base = Some(Box::new(map));
+            map = Encoding::new(Vec::new(), both(vertical), Rows::default(), base)?.with_mode(true);
+        }
+        _ => return Err(missing),
+    }
+    map.unicode = true;
+    map.predefined = true;
+    Ok(map)
+}
+
+/// Mapa del archivo común que genera checks/cjk.py.
+fn packed(name: &[u8]) -> Result<Option<Encoding>> {
+    let data = table!("predefined").ok_or(Error::Pdf("tabla CJK"))?;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let entry = Entry::read(&mut rest).ok_or(Error::Pdf("tabla CJK"))?;
+        if entry.name != name {
+            continue;
+        }
+        let base = match entry.parent {
+            b"" => None,
+            base => Some(Box::new(predefined(base)?)),
+        };
+        let mut map = Encoding::new(entry.spaces, entry.rows, entry.blanks, base)?;
+        map.unicode = name.starts_with(b"Uni");
+        map.predefined = true;
+        return Ok(Some(map.with_mode(name.ends_with(b"V"))));
+    }
+    Ok(None)
+}
+
+struct Entry {
+    name: &'static [u8],
+    parent: &'static [u8],
+    spaces: Vec<Space>,
+    blanks: Rows,
+    rows: Rows,
+}
+impl Entry {
+    fn read(data: &mut &'static [u8]) -> Option<Self> {
+        fn word(data: &mut &'static [u8]) -> Option<&'static [u8]> {
+            let n = *data.split_off_first()?;
+            data.split_off(..usize::from(n))
+        }
+        fn limits(data: &mut &'static [u8]) -> Option<(usize, [u8; 4], [u8; 4])> {
+            let width = usize::from(*data.split_off_first()?);
+            let first = *data.split_off(..4)?.first_chunk()?;
+            let last = *data.split_off(..4)?.first_chunk()?;
+            Some((width, first, last))
+        }
+        let name = word(data)?;
+        let parent = word(data)?;
+        let spaces = (0..*data.split_off_first()?)
+            .map(|_| {
+                let (width, first, last) = limits(data)?;
+                Some(Space { width, first, last })
+            })
+            .collect::<Option<_>>()?;
+        // Los rangos sin glifo de estos mapas son de un byte.
+        let mut blank = Vec::new();
+        for _ in 0..*data.split_off_first()? {
+            let (1, [first, ..], [last, ..]) = limits(data)? else {
+                return None;
+            };
+            blank.extend([0, 0, 0, first, 0, last - first]);
+            blank.extend(data.split_off(..2)?);
+        }
+        let mut blanks = Rows::default();
+        blanks[0] = Cow::Owned(blank);
+        let mut rows = Rows::default();
+        for row in &mut rows {
+            let n = u32::from_be_bytes(*data.split_off(..4)?.first_chunk()?);
+            *row = Cow::Borrowed(data.split_off(..n as usize * 8)?);
+        }
+        Some(Self {
+            name,
+            parent,
+            spaces,
+            blanks,
+            rows,
+        })
+    }
+}
+
+/// Texto de cada CID de una colección de Adobe (9.10.2).
+#[derive(Clone, Copy)]
+pub(super) struct Collection(&'static [&'static str]);
+
+impl Collection {
+    pub fn find(doc: &Document, font: &Dict) -> Option<Self> {
+        macro_rules! lines {
+            ($name:literal) => {{
+                static LINES: LazyLock<Option<Vec<&'static str>>> = LazyLock::new(|| {
+                    let text = std::str::from_utf8(table!($name)?).ok()?;
+                    Some(text.split('\n').collect())
+                });
+                LINES.as_deref()
+            }};
+        }
+        let info = doc.resolve(font.opt("CIDSystemInfo")?).ok()?;
+        let info = info.dict().ok()?;
+        let text = |key| match info.opt(key).map(|v| doc.resolve(v)) {
+            Some(Ok(Value::Bytes(v))) => Some(v),
+            _ => None,
+        };
+        if text("Registry")? != b"Adobe" {
+            return None;
+        }
+        match text("Ordering")?.as_slice() {
+            b"GB1" => lines!("GB1"),
+            b"CNS1" => lines!("CNS1"),
+            b"Japan1" => lines!("Japan1"),
+            b"Korea1" => lines!("Korea1"),
+            b"KR" => lines!("KR"),
+            _ => None,
+        }
+        .map(Self)
+    }
+    pub fn text(self, cid: u16) -> Option<&'static str> {
+        self.0
+            .get(usize::from(cid))
+            .copied()
+            .filter(|s| !s.is_empty())
+    }
 }

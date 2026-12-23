@@ -13,7 +13,7 @@ fn partition_invariance_and_known_pixels() {
     assert_eq!(expected[(14, 0)].0, [255; 3]);
     assert_eq!(expected[(5, 6)].0, [0, 255, 0]);
     assert_eq!(expected[(10, 6)].0, [0, 0, 255]);
-    for cut in 0..=PAINT.len() {
+    for cut in boundaries(PAINT) {
         let a = &PAINT[..cut];
         let b = &PAINT[cut..];
         for parts in [
@@ -42,7 +42,7 @@ fn consecutive_curves_keep_stream_boundaries_replay_and_operator_limits() {
         .renderer();
     let expected = baseline.render(1, 63).unwrap();
     let zoom = baseline.render(1, 121).unwrap();
-    for cut in 0..=path.len() {
+    for cut in boundaries(path) {
         let doc = Document::from_bytes(scene(&[&path[..cut], &path[cut..]], true)).unwrap();
         let mut r = doc.renderer();
         assert_eq!(r.render(1, 63).unwrap(), expected, "corte {cut}");
@@ -59,6 +59,31 @@ fn consecutive_curves_keep_stream_boundaries_replay_and_operator_limits() {
         doc.renderer().render(1, 63),
         Err(Error::Limit("operaciones"))
     ));
+}
+// La unión de dos flujos de Contents equivale a un blanco. Sin él, «10» y
+// «60» se leerían como 1060 y el resultado cambiaría sin ningún aviso.
+#[test]
+fn content_streams_are_joined_with_white_space() {
+    let whole = b"0 0 1 rg 1 1 5 6 re f 1 0 0 rg 8 1 6 6 re f";
+    let mut r = Document::from_bytes(scene(&[whole], false))
+        .unwrap()
+        .renderer();
+    let expected = r.render(1, 64).unwrap();
+    let operations = r.stats().operations;
+    for parts in [
+        [&b"0 0 1 rg 1 1 5"[..], b"6 re f 1 0 0 rg 8 1 6 6 re f"],
+        [b"0 0 1 rg 1 1 5 6 re f 1 0 0 rg 8 1", b"6 6 re f"],
+        [b"0 0 1 rg 1 1 5 6 re", b"f 1 0 0 rg 8 1 6 6 re f"],
+        // Un comentario termina con el flujo que lo contiene.
+        [b"0 0 1 rg 1 1 5 6 re f % azul", b"1 0 0 rg 8 1 6 6 re f"],
+    ] {
+        for flate in [false, cfg!(feature = "flate")] {
+            let doc = Document::from_bytes(encoded_scene(&parts, true, flate)).unwrap();
+            let mut r = doc.renderer();
+            assert_eq!(r.render(1, 64).unwrap(), expected);
+            assert_eq!(r.stats().operations, operations);
+        }
+    }
 }
 #[test]
 fn shared_surfaces_follow_document_lifetime_and_isolate_revisions() {
@@ -617,7 +642,13 @@ fn stencils_inline_bytes_and_stream_boundaries() {
         .unwrap();
     assert_eq!(whole[(0, 1)].0, [0, 0, 255]);
     assert_eq!(whole[(10, 1)].0, [255; 3]);
-    for i in 1..data.len() {
+    // Los datos de la imagen, entre ID y EI, forman parte de un solo operador.
+    let find = |key: &[u8]| data.windows(2).position(|w| w == key).unwrap();
+    let samples = find(b"ID") + 2..find(b"EI");
+    for i in boundaries(data)
+        .into_iter()
+        .filter(|i| !samples.contains(i))
+    {
         let (a, b) = data.split_at(i);
         let doc = Document::from_bytes(scene(&[a, b], true)).unwrap();
         assert_eq!(whole, doc.renderer().render(1, 16).unwrap());
@@ -1040,6 +1071,53 @@ fn layer_views_keep_their_own_paint_and_annotations() {
 }
 
 #[test]
+fn membership_dictionaries_follow_expressions_and_ignore_missing_groups() {
+    // El grupo 5 está visible y el 6 oculto. El 9 no existe y el 7 no está declarado.
+    let shown = |membership: &str| {
+        let doc = Document::from_bytes(pdf(&[
+            b"<</Type/Catalog/Pages 2 0 R/OCProperties <</OCGs[5 0 R 6 0 R]/D <</OFF[6 0 R]>>>>>>".to_vec(),
+            b"<</Type/Pages/MediaBox[0 0 16 8]/Count 1/Kids[3 0 R]>>".to_vec(),
+            format!("<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Properties<</M {membership}>>>>>>").into_bytes(),
+            stream("", b"/OC /M BDC 0 0 16 8 re f EMC"),
+            b"<</Type/OCG/Name(A)>>".to_vec(),
+            b"<</Type/OCG/Name(B)>>".to_vec(),
+            b"<</Type/OCG/Name(C)>>".to_vec(),
+            b"[/Or 6 0 R [/Not 6 0 R]]".to_vec(),
+        ]))
+        .unwrap();
+        doc.renderer().render(1, 16).map(|p| p[(3, 3)].0 == [0; 3])
+    };
+    for (membership, expected) in [
+        ("/VE [/And 5 0 R [/Not 6 0 R]]", true),
+        ("/VE [/Or 6 0 R [/Not 5 0 R]]", false),
+        ("/VE [/And 5 0 R 6 0 R]", false),
+        ("/VE [/And 5 0 R 8 0 R]", true),
+        // VE tiene prioridad sobre OCGs y P.
+        ("/VE [/Not 6 0 R] /OCGs [6 0 R] /P /AllOn", true),
+        // Una expresión mal formada no oculta nada.
+        ("/VE [/Not 5 0 R 6 0 R]", true),
+        ("/VE [/Xor 6 0 R]", true),
+        ("/P /AllOff", true),
+        ("/OCGs [] /P /AnyOff", true),
+        ("/OCGs [null 9 0 R]", true),
+        ("/OCGs [null 9 0 R 6 0 R]", false),
+        ("/OCGs [null 5 0 R] /P /AllOn", true),
+        ("/OCGs 6 0 R", false),
+    ] {
+        let found = shown(&format!("<</Type/OCMD {membership}>>")).unwrap();
+        assert_eq!(found, expected, "{membership}");
+    }
+    // Un grupo sin declarar o de otro tipo no es contenido opcional.
+    assert!(shown("7 0 R").unwrap() && shown("<</MCID 1>>").unwrap());
+    let deep = format!(
+        "<</Type/OCMD/VE {}5 0 R{}>>",
+        "[/Not ".repeat(40),
+        "]".repeat(40)
+    );
+    assert!(matches!(shown(&deep), Err(Error::Limit(_))));
+}
+
+#[test]
 #[cfg(feature = "fonts")]
 fn hidden_text_advances_without_appearing_in_search_or_paint() {
     let a = layers(b"BT /F 6 Tf 0 1 Td /OC /Ink BDC (X) Tj EMC (Y) Tj ET");
@@ -1420,16 +1498,179 @@ fn overprint_of_process_black_respects_mode_and_save_restore() {
     assert!((126..=129).contains(&im[(4, 4)].0[0]));
     assert_eq!(im[(4, 4)].0[1..], [0, 0]);
     assert_eq!(im[(12, 4)].0, [255, 0, 0]);
-    for op in [
-        b"/Ink gs 0.2 0 0 0.9 k 0 0 8 8 re f".as_slice(),
-        b"/Ink gs 0 0 0 1 k 0 0 1 rg 0 0 8 8 re f",
-        b"/Outline gs 1 0 0 0 K 0 0 8 8 re S",
+    // Lo que no se puede simular se pinta como si no hubiera sobreimpresión
+    // (ISO 32000-2, 8.6.7), sin perder la página.
+    for (state, op) in [
+        ("/Ink gs", "0.2 0 0 0.9 k 0 0 8 8 re f"),
+        ("/Ink gs", "0 0 0 1 k 0 0 1 rg 0 0 8 8 re f"),
+        ("/Outline gs", "1 0 0 0 K 0 0 8 8 re S"),
+        ("/Ink gs /Dark gs", "0 0 0 0.5 k 0 0 8 8 re f"),
+        ("/Ink gs", "0 0 0 0.5 k /S sh 8 0 0 8 0 0 cm /I Do"),
     ] {
-        assert!(matches!(
-            resources(states, op, &[]).renderer().render(1, 16),
-            Err(Error::Unsupported(_))
-        ));
+        let draw = |state: &str| {
+            let body = format!("0 1 0 rg 0 0 16 8 re f /Darken gs {state} {op}");
+            let states = states.replace("/Ink", "/Darken << >> /Dark << /BM /Darken >> /Ink");
+            let res = format!("{states} /XObject << /I 5 0 R >> /Shading << /S 6 0 R >>");
+            resources(
+                &res,
+                body.as_bytes(),
+                &[
+                    stream("/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", &[200, 100, 50]),
+                    b"<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [8 0 16 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>".to_vec(),
+                ],
+            )
+            .renderer()
+            .render(1, 16)
+            .unwrap()
+        };
+        let plain = state
+            .replace("/Ink", "/Darken")
+            .replace("/Outline", "/Darken");
+        assert_eq!(draw(state), draw(&plain), "{state} {op}");
     }
+}
+
+// Tramas, separaciones y claves ajenas: la página es la misma sin ellas.
+#[test]
+fn printing_and_unknown_state_parameters_keep_the_page() {
+    let function = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
+    let body = b"0.2 0.6 0.4 rg /G gs 0 0 9 8 re f 0.1 0.2 0.3 0.1 k 9 0 7 8 re f";
+    let draw = |state: &str| {
+        let res = format!("/ExtGState << /G << {state} >> >>");
+        resources(&res, body, &[]).renderer().render(1, 16).unwrap()
+    };
+    let expected = draw("");
+    for state in [
+        "/TK true",
+        "/TK false",
+        &format!("/BG {function} /UCR {function}"),
+        "/BG2 /Default /UCR2 /Default",
+        "/HT /Default /HTO [0 0]",
+        "/HT << /HalftoneType 1 /Frequency 60 /Angle 45 /SpotFunction /Round >>",
+        "/TR /Identity",
+        &format!("/TR {function} /TR2 /Default"),
+        "/UseBlackPtComp /ON",
+        "/AIS true",
+        "/OP true /op true /OPM 0",
+        "/PRIV_Clave << /Dato 1 >>",
+    ] {
+        assert_eq!(draw(state), expected, "{state}");
+    }
+}
+
+#[test]
+fn transfer_functions_change_opaque_marks_once() {
+    let invert = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
+    let zero = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >>";
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 16 8]";
+    let paint = b"1 0 0 rg 0 0 8 8 re f";
+    let draw = |state: &str, body: &[u8]| {
+        let res = format!(
+            "/ExtGState << /G << {state} >> /Half << /ca 0.5 >> /Off << /TR2 /Default >> >> /XObject << /I 5 0 R /F 6 0 R /T 7 0 R >>"
+        );
+        let image = "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+        resources(
+            &res,
+            body,
+            &[
+                stream(image, &[255, 0, 0]),
+                stream(form, paint),
+                stream(
+                    &format!("{form} /Group << /S /Transparency /I true >>"),
+                    paint,
+                ),
+            ],
+        )
+        .renderer()
+        .render(1, 16)
+        .unwrap()[(3, 3)]
+            .0
+    };
+    let whole = format!("/TR {invert}");
+    for body in [
+        b"/G gs 1 0 0 rg 0 0 8 8 re f".as_slice(),
+        b"/G gs 1 0 0 RG 8 w 0 4 m 8 4 l S",
+        b"/G gs q 8 0 0 8 0 0 cm /I Do Q",
+        b"/G gs /F Do",
+        b"/G gs /T Do",
+    ] {
+        assert_eq!(draw(&whole, body), [0, 255, 255]);
+    }
+    let red = b"/G gs 1 0 0 rg 0 0 8 8 re f";
+    // Una función por canal. La cuarta es para dispositivos grises.
+    let split = format!("/TR [{invert} /Identity {invert} {zero}]");
+    assert_eq!(draw(&split, red), [0, 0, 255]);
+    assert_eq!(
+        draw(&format!("/TR {zero} /TR2 {invert}"), red),
+        [0, 255, 255]
+    );
+    // Un objeto translúcido usa la transferencia predeterminada.
+    let half = draw(&whole, b"/G gs /Half gs 1 0 0 rg 0 0 8 8 re f");
+    assert_eq!(half[0], 255);
+    assert!(half[1].abs_diff(128) <= 1);
+    assert_eq!(
+        draw(&whole, b"/G gs /Off gs 1 0 0 rg 0 0 8 8 re f"),
+        [255, 0, 0]
+    );
+}
+
+#[test]
+fn alpha_as_shape_keeps_part_of_the_previous_mark_in_a_knockout_group() {
+    let draw = |state: &str| {
+        resources(
+            &format!("/ExtGState << /H << /ca 0.5 {state} >> >> /XObject << /F 5 0 R >>"),
+            b"/F Do",
+            &[stream(
+                &format!("/Type /XObject /Subtype /Form /BBox [0 0 16 8] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /H << /ca 0.5 {state} >> >> >>"),
+                b"1 0 0 rg 0 0 16 8 re f /H gs 0 0 1 rg 0 0 8 8 re f",
+            )],
+        )
+        .renderer()
+        .render(1, 16)
+        .unwrap()
+    };
+    // Opacidad: el rojo desaparece y se ve el papel. Forma: queda la mitad.
+    for (state, expected) in [("", [128, 128, 255]), ("/AIS true", [128, 0, 128])] {
+        let image = draw(state);
+        for (a, b) in image[(3, 3)].0.into_iter().zip(expected) {
+            assert!(a.abs_diff(b) <= 1, "{state} {:?}", image[(3, 3)].0);
+        }
+        assert_eq!(image[(12, 3)].0, [255, 0, 0]);
+    }
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn state_dictionaries_select_the_font_and_control_text_knockout() {
+    let font = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec();
+    let page = |state: &str, body: &str| {
+        let res = format!("/Font << /F 5 0 R >> /ExtGState << /G << {state} >> >>");
+        resources(&res, body.as_bytes(), std::slice::from_ref(&font))
+    };
+    let draw = |state: &str, body: &str| {
+        let doc = page(state, body);
+        (doc.renderer().render(1, 64).unwrap(), doc.text(1).unwrap())
+    };
+    let expected = draw("", "BT /F 7 Tf 1 1 Td (Ag) Tj ET");
+    assert_eq!(expected.1, "Ag\n");
+    assert_eq!(
+        draw("/Font [5 0 R 7]", "/G gs BT 1 1 Td (Ag) Tj ET"),
+        expected
+    );
+    // Dos letras en el mismo sitio y a media opacidad.
+    let twice = "BT /F 9 Tf -6.003 Tc 2 1 Td (HH) Tj ET";
+    let once = draw("/ca 0.5", "/G gs BT /F 9 Tf 2 1 Td (H) Tj ET").0;
+    let darkest = |image: &centollo_pdf::native::RgbImage| *image.as_raw().iter().min().unwrap();
+    assert!(darkest(&once).abs_diff(127) <= 1);
+    for state in ["/ca 0.5", "/ca 0.5 /TK true"] {
+        let joined = draw(state, &format!("/G gs {twice}")).0;
+        assert!(darkest(&joined).abs_diff(127) <= 1, "{state}");
+    }
+    let separate = draw("/ca 0.5 /TK false", &format!("/G gs {twice}")).0;
+    assert!(darkest(&separate).abs_diff(63) <= 1);
+    // Un cambio dentro de BT y ET no tiene efecto.
+    let late = draw("/ca 0.5 /TK false", &twice.replace("(HH)", "/G gs (HH)")).0;
+    assert!(darkest(&late).abs_diff(127) <= 1);
 }
 
 #[test]
@@ -1550,7 +1791,8 @@ mod reading {
         let text = doc.reading_page(1).unwrap();
         assert_eq!(text.content, "fifi\n");
         assert_eq!(text.selection(1..3).count(), 2);
-        assert!(doc.renderer().render(1, 16).is_err());
+        // Sin glifo se dibuja .notdef (ISO 32000-2, 9.6.5.2).
+        doc.renderer().render(1, 16).unwrap();
     }
     #[test]
     fn labels_do_not_interrupt_a_paragraph_or_cross_its_footer() {
@@ -1871,14 +2113,12 @@ fn streamed_geometry_matches_serial_including_mixed_content_and_budget() {
         assert_eq!(a, b);
         assert_eq!(sa.operations, sb.operations);
         assert_eq!(sa.bytes_decoded, sb.bytes_decoded);
-        // En este flujo de más de 4 MiB, Flate ocupa un hilo y los lotes
-        // necesitan otros cuatro. Con cuatro solo puede haberlos en el último
-        // bloque, si Flate ya ha terminado. El cupo concedido puede ser menor
-        // al solicitado.
-        if sb.max_workers != 4 {
+        // La geometría se reparte desde dos puestos. Con dos en total,
+        // depende de que Flate ya haya liberado el suyo en el último bloque.
+        if sb.max_workers != 2 {
             assert_eq!(
                 sb.geometry_batches > 0,
-                sb.max_workers >= 5,
+                sb.max_workers >= 3,
                 "hilos solicitados: {threads}, concedidos: {}",
                 sb.max_workers
             );
@@ -1929,12 +2169,14 @@ fn nested_clips_keep_the_valid_fragments_before_an_unsupported_operator() {
     let (image, stats) = render(8);
     assert!(image == serial);
     assert_eq!(stats.operations, control.operations);
-    assert_eq!(
-        stats.geometry_batches > 0,
-        stats.max_workers >= 5,
-        "hilos concedidos: {}",
-        stats.max_workers
-    );
+    if stats.max_workers != 2 {
+        assert_eq!(
+            stats.geometry_batches > 0,
+            stats.max_workers >= 3,
+            "hilos concedidos: {}",
+            stats.max_workers
+        );
+    }
 }
 
 // Estrella con curvas, bastante más cara de rellenar que de leer.
@@ -2224,7 +2466,7 @@ fn logical_arabic_and_cjk_actual_text_keep_selection_ranges() {
 }
 #[test]
 fn polygon_streams_keep_order_limits_and_fallback() {
-    // Caben varios grupos paralelos, con un token partido en el segundo flujo.
+    // Caben varios grupos paralelos y el segundo flujo empieza en un operando.
     let mut body = "0.01 w 0.1 0.3 0.2 RG ".to_owned();
     for _ in 0..9000 {
         body.push_str("0.5 0.5 m 1 0.5 l 1 1 l 0.5 1 l h 3 2 0.25 0.25 re ");
@@ -2236,7 +2478,8 @@ fn polygon_streams_keep_order_limits_and_fallback() {
         body.push_str("2 2 m 2 2 3 2 3 2 c 3 3 3 3 v 2 3 2 3 y h ");
     }
     body.push('S');
-    let (a, b) = body.as_bytes().split_at(217_103);
+    let cut = 217_103 + body[217_103..].find(' ').unwrap();
+    let (a, b) = body.as_bytes().split_at(cut);
     let bytes = scene(&[a, b], true);
     let render = |threads, operations| {
         let doc = Document::from_bytes_with(
@@ -3224,9 +3467,12 @@ fn layout_inherits_boxes_and_defers_unrelated_streams() {
         b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
         b"<</Type/Pages/MediaBox 5 0 R/CropBox[10 10 90 60]/Rotate 90/Count 2/Kids[3 0 R 4 0 R]>>"
             .to_vec(),
-        b"<</Type/Page/Parent 2 0 R/UserUnit 2/Contents 99 0 R>>".to_vec(),
+        // Una referencia indefinida equivale a null en 7.3.10. Para comprobar
+        // la validación diferida, apuntamos a un objeto real que no es un flujo.
+        b"<</Type/Page/Parent 2 0 R/UserUnit 2/Contents 6 0 R>>".to_vec(),
         b"<</Type/Page/Parent 2 0 R/Rotate 0/CropBox[0 0 42 21]>>".to_vec(),
         b"[0 0 100 80]".to_vec(),
+        b"<</Length 0>>".to_vec(),
     ]))
     .unwrap();
     let first = doc.page_info(1).unwrap();
@@ -3652,7 +3898,18 @@ fn devicen_overprint_respects_named_process_channels_and_restores_state() {
             paint,
             std::slice::from_ref(&transform),
         );
-        assert!(other.renderer().render(1, 16).is_err());
+        // Una tinta directa o repetida no se puede simular en RGB. Se pinta
+        // con su color alternativo, igual que sin sobreimpresión.
+        let plain = String::from_utf8_lossy(paint).replace("/Ink gs", "");
+        let plain = resources(
+            &res.replace("Magenta /Cyan", names),
+            plain.as_bytes(),
+            std::slice::from_ref(&transform),
+        );
+        assert_eq!(
+            other.renderer().render(1, 16).unwrap(),
+            plain.renderer().render(1, 16).unwrap()
+        );
     }
 }
 

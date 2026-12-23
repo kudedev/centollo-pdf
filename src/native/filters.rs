@@ -182,6 +182,8 @@ pub fn visit(
                 lzw(&buf, &mut out, param(p, "EarlyChange", 1)?, limit)?;
                 predict(&mut out, p)?
             }
+            // El índice ya ha entregado los datos descifrados.
+            b"Crypt" if i == 0 => continue,
             _ => return Err(Unsupported("filtro de flujo")),
         }
         buf = Cow::Owned(out);

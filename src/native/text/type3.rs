@@ -5,7 +5,8 @@ use skrifa::raw::ps::{PredefinedEncoding, agl};
 pub(in crate::native) struct Programs {
     pub matrix: Matrix,
     pub resources: Option<Dict>,
-    pub chars: HashMap<u8, Character>,
+    /// Un carácter por código.
+    pub chars: Vec<Character>,
 }
 pub(in crate::native) struct Character {
     pub id: Option<Id>,
@@ -50,24 +51,34 @@ impl Programs {
             _ => Some(enc.name()?),
         };
         let map = unicode_mapping(doc, d)?;
-        let mut chars = HashMap::new();
-        for (i, width) in widths.iter().enumerate() {
-            let code = (i + first) as u8;
+        let listed = listed(procedures);
+        let mut chars = Vec::with_capacity(256);
+        for code in 0..=255u8 {
+            // Un código fuera de Widths no avanza, pero puede tener glifo.
+            let width = usize::from(code).checked_sub(first);
+            let width = width.and_then(|i| widths.get(i));
+            let width = width.map_or(Ok(0.), Value::number)?;
             let name = match names.get(&code) {
                 Some(name) => name.as_slice(),
+                None if base == Some(b"MacExpertEncoding") => {
+                    encoding::expert(code).unwrap_or(".notdef").as_bytes()
+                }
                 None if matches!(base, None | Some(b"StandardEncoding"))
                     || (32..=126).contains(&code) =>
                 {
                     PredefinedEncoding::Standard.name(code).as_bytes()
                 }
-                _ => return Err(Error::Unsupported("codificación Type 3")),
+                None => {
+                    let named = listed.get(&character(base, code));
+                    named.copied().unwrap_or(b".notdef")
+                }
             };
             let id = procedures
                 .get(name)
                 .or_else(|| procedures.opt(".notdef"))
                 .map(Value::id)
                 .transpose()?;
-            let text = map.get(&u16::from(code)).cloned().unwrap_or_else(|| {
+            let text = map.get(&u32::from(code)).cloned().unwrap_or_else(|| {
                 let inferred: String = std::str::from_utf8(name)
                     .ok()
                     .into_iter()
@@ -79,19 +90,34 @@ impl Programs {
                     inferred
                 }
             });
-            chars.insert(
-                code,
-                Character {
-                    id,
-                    width: width.number()? * matrix.0[0],
-                    text,
-                },
-            );
+            chars.push(Character {
+                id,
+                width: width * matrix.0[0],
+                text,
+            });
         }
         Ok(Self {
             matrix,
             resources,
             chars,
         })
+    }
+}
+
+/// Nombres de CharProcs por carácter, para los códigos de WinAnsiEncoding y
+/// MacRomanEncoding. Un mismo carácter puede tener varios nombres.
+fn listed(procedures: &Dict) -> HashMap<char, &[u8]> {
+    let named = procedures.keys().filter_map(|name| {
+        let ch = agl::name_to_char(std::str::from_utf8(name).ok()?)?;
+        Some((ch, name.as_slice()))
+    });
+    named.collect()
+}
+fn character(base: Option<&[u8]>, code: u8) -> char {
+    use skrifa::raw::tables::name::MacRomanMapping;
+    if base == Some(b"MacRomanEncoding") {
+        MacRomanMapping.decode(code)
+    } else {
+        unicode(code, false)
     }
 }

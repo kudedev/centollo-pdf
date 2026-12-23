@@ -148,8 +148,141 @@ fn cjk_horizontal_vertical_and_supplementary_characters() {
         )
     };
     assert_eq!(test("D840DC004E2D").text(1).unwrap().trim(), "𠀀中");
-    assert!(test("D8400041").text_page(1).is_err());
+    // Un par suplente mal formado es un código sin definir (9.7.6.3).
+    assert_eq!(test("D84000414E2D").text(1).unwrap().trim(), "\u{fffd}中");
     assert!(test("D840").text_page(1).is_err());
+}
+
+// Todos los mapas de la tabla 116 de ISO 32000-2 que no son Unicode.
+#[cfg(feature = "cjk")]
+#[test]
+fn every_legacy_encoding_reaches_its_characters() {
+    let render = |ordering: &str, name: &str, text: &str, extra: &str| {
+        page(
+            &format!("<< /Subtype /Type0 /Encoding /{name} /DescendantFonts [6 0 R] {extra} >>"),
+            format!("BT /F 16 Tf 30 60 Td <{text}> Tj ET").as_bytes(),
+            &[format!(
+                "<< /Subtype /CIDFontType0 /BaseFont /Sin-Incrustar /DW 1000 /CIDSystemInfo \
+                 << /Registry (Adobe) /Ordering ({ordering}) /Supplement 2 >> >>"
+            )
+            .into_bytes()],
+        )
+    };
+    for (ordering, names, text, expected) in [
+        (
+            "GB1",
+            "GB-EUC GBpc-EUC GBK-EUC GBKp-EUC GBK2K",
+            "41D6D0CEC4",
+            "A中文",
+        ),
+        ("GB1", "GBK2K", "8139EE394181408130813020", "㐀A丂\u{fffd} "),
+        (
+            "CNS1",
+            "B5pc HKscs-B5 ETen-B5 ETenms-B5",
+            "41A4A4A4E5",
+            "A中文",
+        ),
+        ("CNS1", "CNS-EUC", "41C4E3C5C68EA1C4E3", "A中文中"),
+        (
+            "Japan1",
+            "83pv-RKSJ 90ms-RKSJ 90msp-RKSJ 90pv-RKSJ Add-RKSJ Ext-RKSJ",
+            "41928695B6B1",
+            "A中文ｱ",
+        ),
+        ("Japan1", "EUC", "41C3E6CAB88EB1", "A中文ｱ"),
+        ("Japan1", "UniJIS-UCS2-HW", "00414E2D6587", "A中文"),
+        (
+            "Korea1",
+            "KSC-EUC KSCms-UHC KSCms-UHC-HW KSCpc-EUC",
+            "41C7D1F1E9",
+            "A한中",
+        ),
+    ] {
+        for name in names.split(' ') {
+            for axis in ["H", "V"] {
+                let name = format!("{name}-{axis}");
+                if name == "83pv-RKSJ-V" {
+                    continue; // No existe.
+                }
+                let doc = render(ordering, &name, text, "");
+                let found = doc.text_page(1).unwrap();
+                assert_eq!(found.content.trim_end_matches('\n'), expected, "{name}");
+                let [a, b] = [0, 1].map(|i| found.glyphs[i].quad[0]);
+                assert_eq!(axis == "V", b[1] > a[1], "{name}");
+                let image = doc.renderer().render(1, 320).unwrap();
+                assert!(
+                    image.enumerate_pixels().any(|(_, _, p)| p.0 == [0; 3]),
+                    "{name}"
+                );
+            }
+        }
+    }
+    for name in ["H", "V"] {
+        let doc = render("Japan1", name, "43664A38", "");
+        assert_eq!(doc.text(1).unwrap().trim(), "中文");
+    }
+    // ToUnicode manda sobre la colección, también con códigos de dos bytes.
+    let map = stream("", b"1 beginbfchar <D6D0> <005800590059> endbfchar");
+    let doc = page(
+        "<< /Subtype /Type0 /Encoding /GBK-EUC-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>",
+        b"BT /F 16 Tf 30 60 Td <D6D0CEC4> Tj ET",
+        &[
+            b"<< /Subtype /CIDFontType0 /BaseFont /Sin /CIDSystemInfo \
+              << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> >>"
+                .to_vec(),
+            map,
+        ],
+    );
+    assert_eq!(doc.text(1).unwrap().trim(), "XYY文");
+}
+
+// Un CMap incrustado puede partir de uno predefinido y cambiar parte.
+#[cfg(feature = "cjk")]
+#[test]
+fn embedded_maps_extend_predefined_ones() {
+    let render = |dict: &str, program: &str, body: &str| {
+        page(
+            "<< /Subtype /Type0 /Encoding 7 0 R /DescendantFonts [6 0 R] >>",
+            body.as_bytes(),
+            &[
+                b"<< /Subtype /CIDFontType0 /BaseFont /Sin /DW 1000 /CIDSystemInfo \
+                  << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>"
+                    .to_vec(),
+                stream(dict, program.as_bytes()),
+                stream(
+                    "/UseCMap /90ms-RKSJ-H",
+                    b"1 begincidchar <42> 34 endcidchar",
+                ),
+            ],
+        )
+    };
+    let show = "BT /F 16 Tf 30 60 Td <41429286> Tj ET";
+    // El CID 264 es la A de media anchura y el 34 la proporcional.
+    let direct = render(
+        "/UseCMap /90ms-RKSJ-H",
+        "/90ms-RKSJ-H usecmap 1 begincidchar <41> 35 endcidchar",
+        show,
+    );
+    assert_eq!(direct.text(1).unwrap().trim(), "BB中");
+    // Por medio de otro mapa incrustado y sin repetir los espacios.
+    let nested = render("/UseCMap 8 0 R", "1 begincidchar <41> 35 endcidchar", show);
+    assert_eq!(nested.text(1).unwrap().trim(), "BA中");
+    // Una cadena circular se rechaza sin agotar la pila.
+    let endless = render("/UseCMap 7 0 R", "", show);
+    assert!(endless.text(1).is_err());
+
+    // El espacio entre palabras solo cuenta con el código 32 de un byte, y
+    // también al escribir en vertical (9.3.3 y 9.4.4).
+    let gap = |dict: &str, text: &str| {
+        let body = format!("BT /F 10 Tf 7 Tw 30 60 Td <{text}> Tj ET");
+        let page = render(dict, "", &body).text_page(1).unwrap();
+        let [a, b] = [0, 1].map(|i| page.glyphs[i].quad[0]);
+        [(b[0] - a[0]).round(), (b[1] - a[1]).round()]
+    };
+    assert_eq!(gap("/UseCMap /90ms-RKSJ-H", "2041"), [17., 0.]);
+    assert_eq!(gap("/UseCMap /90ms-RKSJ-H", "4120"), [10., 0.]);
+    assert_eq!(gap("/UseCMap /UniJIS-UCS2-H", "00200041"), [10., 0.]);
+    assert_eq!(gap("/UseCMap /90ms-RKSJ-H /WMode 1", "2041"), [0., 3.]);
 }
 
 #[test]

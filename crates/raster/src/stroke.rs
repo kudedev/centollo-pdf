@@ -135,20 +135,20 @@ fn outside(points: &[Point], [dx, dy]: Point, w: usize, h: usize) -> bool {
 // internos y el cierre usan la unión aunque el remate sea redondo.
 fn continuous(
     out: &mut Path,
-    points: &[Point],
+    vertices: impl Iterator<Item = Point>,
+    closed: bool,
     m: Matrix,
-    inv: Matrix,
     r: f64,
     s: &Stroke<'_>,
 ) -> Result<()> {
-    let mut vertices = points.iter().map(|&p| inv.map(p)).peekable();
+    let mut vertices = vertices.peekable();
     let Some(first) = vertices.next() else {
         return Ok(());
     };
     let mut a = first;
     let mut prev = None;
     let mut second = None;
-    let closed = points.first() == points.last();
+    let single = vertices.peek().is_none();
     while let Some(b) = vertices.next() {
         if a == b {
             continue;
@@ -175,13 +175,135 @@ fn continuous(
         if closed {
             connect(out, m, [p, first, b], r, s)?;
         }
-    } else if points.len() > 1 && s.cap == 1 {
+    } else if !single && s.cap == 1 {
         disk(out, m, first, r)?;
     }
     Ok(())
 }
 
+/// Un tramo de guion puede doblar una o varias esquinas. Cada una lleva su
+/// unión y los remates quedan en los extremos del tramo (ISO 32000-2, 8.4.3.6).
+fn dashed(
+    out: &mut Path,
+    contour: &[Point],
+    pattern: &[f64],
+    (m, inv, r): (Matrix, Matrix, f64),
+    s: &Stroke<'_>,
+) -> Result<()> {
+    let mut k = 0;
+    let mut phase = s.phase.rem_euclid(pattern.iter().sum());
+    for _ in 0..pattern.len() {
+        // Un guion de longitud nula al principio también deja su remate.
+        if phase < pattern[k] || phase == 0. && pattern[k] == 0. {
+            break;
+        }
+        phase -= pattern[k];
+        k = (k + 1) % pattern.len()
+    }
+    let mut run: Vec<Point> = Vec::new();
+    let mut steps = 0;
+    for pair in contour.windows(2) {
+        let a = inv.map(pair[0]);
+        let b = inv.map(pair[1]);
+        let Some((v, distance)) = direction(a, b) else {
+            continue;
+        };
+        let mut pos = 0.;
+        while pos < distance {
+            steps += 1;
+            if steps > 200_000 {
+                return Err(Limit);
+            }
+            let take = (pattern[k] - phase).min(distance - pos);
+            if k % 2 == 0 {
+                if pattern[k] == 0. && s.cap == 2 {
+                    // Un punto cuadrado se orienta según el trazado.
+                    let p = shift(a, v, pos);
+                    segment(out, m, shift(p, v, -r), shift(p, v, r), r, [0; 2])?;
+                } else {
+                    if run.is_empty() {
+                        run.push(shift(a, v, pos));
+                    }
+                    run.push(if pos + take >= distance {
+                        b
+                    } else {
+                        shift(a, v, pos + take)
+                    });
+                }
+            }
+            phase += take;
+            pos += take;
+            if phase >= pattern[k] {
+                k = (k + 1) % pattern.len();
+                phase = 0.;
+                finish(out, &mut run, m, r, s)?;
+            }
+        }
+    }
+    finish(out, &mut run, m, r, s)
+}
+fn finish(out: &mut Path, run: &mut Vec<Point>, m: Matrix, r: f64, s: &Stroke<'_>) -> Result<()> {
+    match run.as_slice() {
+        [] => return Ok(()),
+        &[a, b] => segment(out, m, a, b, r, [s.cap; 2])?,
+        points => continuous(out, points.iter().copied(), false, m, r, s)?,
+    }
+    run.clear();
+    Ok(())
+}
+
+/// Matriz, inversa y radio del trazo. Con anchura nula mide un píxel.
+fn brush(s: &Stroke<'_>, inv: Matrix) -> (Matrix, Matrix, f64) {
+    if s.width == 0. {
+        (Matrix::default(), Matrix::default(), 0.5)
+    } else {
+        (s.matrix, inv, s.width * 0.5)
+    }
+}
+
 impl Canvas {
+    /// Contorno que se rellena para dibujar el trazo, `None` si no deja marca.
+    /// Un guion mucho menor que un píxel se traza seguido y devuelve además
+    /// la fracción de tinta que le corresponde.
+    pub fn outline(&self, path: &Path, s: &Stroke<'_>) -> Result<Option<(Path, Option<f64>)>> {
+        let Some(inv) = s.matrix.inverse() else {
+            return Ok(None);
+        };
+        let [a, b, c, d, ..] = s.matrix.0;
+        let scale = a.hypot(b).max(c.hypot(d));
+        let (m, inv, r) = brush(s, inv);
+        let mut pattern = s.dash.to_vec();
+        if pattern.len() % 2 == 1 {
+            pattern.extend_from_slice(s.dash)
+        }
+        let total: f64 = pattern.iter().sum();
+        if !pattern.is_empty() && (total <= 0. || !total.is_finite()) {
+            return Err(Geometry);
+        }
+        // Un período mucho menor que un píxel se integra por su fracción de tinta.
+        let dense = (total > 0. && total * scale < 0.01).then(|| {
+            if s.cap == 0 {
+                pattern.iter().step_by(2).sum::<f64>() / total
+            } else {
+                1.
+            }
+        });
+        let mut outline = Path::default();
+        let margin = extent(m, r, s);
+        for contour in path.contours() {
+            if dense.is_some() || pattern.is_empty() {
+                if !outside(contour, margin, self.width, self.height) {
+                    let closed = contour.first() == contour.last();
+                    let vertices = contour.iter().map(|&p| inv.map(p));
+                    continuous(&mut outline, vertices, closed, m, r, s)?;
+                }
+                continue;
+            }
+            dashed(&mut outline, contour, &pattern, (m, inv, r), s)?;
+        }
+        Ok((!outline.is_empty()).then_some((outline, dense)))
+    }
+
     pub fn stroke(&mut self, path: &Path, color: Ink, s: &Stroke<'_>) -> Result<()> {
         if s.width < 0. || s.cap > 2 || s.join > 2 || s.dash.iter().any(|&v| v < 0.) {
             return Err(Geometry);
@@ -204,13 +326,7 @@ impl Canvas {
         let Some(inv) = s.matrix.inverse() else {
             return Ok(());
         };
-        let [a, b, c, d, ..] = s.matrix.0;
-        let scale = a.hypot(b).max(c.hypot(d));
-        let (m, inv, r) = if s.width == 0. {
-            (Matrix::default(), Matrix::default(), 0.5)
-        } else {
-            (s.matrix, inv, s.width * 0.5)
-        };
+        let (m, _, r) = brush(s, inv);
         if s.dash.is_empty()
             && path.starts.len() == 1
             && path.boxes.is_empty()
@@ -223,79 +339,11 @@ impl Canvas {
         {
             return Ok(());
         }
-        let mut pattern = s.dash.to_vec();
-        if pattern.len() % 2 == 1 {
-            pattern.extend_from_slice(s.dash)
-        }
-        let total: f64 = pattern.iter().sum();
-        if !pattern.is_empty() && (total <= 0. || !total.is_finite()) {
-            return Err(Geometry);
-        }
-        // Un período mucho menor que un píxel se integra por su fracción de tinta.
-        let dense = total > 0. && total * scale < 0.01;
-        let alpha = if dense {
-            if s.cap == 0 {
-                pattern.iter().step_by(2).sum::<f64>() / total
-            } else {
-                1.
-            }
-        } else {
-            1.
-        };
-        let mut outline = Path::default();
-        let margin = extent(m, r, s);
-        for contour in path.contours() {
-            if dense || pattern.is_empty() {
-                if !outside(contour, margin, self.width, self.height) {
-                    continuous(&mut outline, contour, m, inv, r, s)?;
-                }
-                continue;
-            }
-            let mut k = 0;
-            let mut phase = s.phase.rem_euclid(total);
-            for _ in 0..pattern.len() {
-                if phase < pattern[k] {
-                    break;
-                }
-                phase -= pattern[k];
-                k = (k + 1) % pattern.len()
-            }
-            let mut steps = 0;
-            for pair in contour.windows(2) {
-                let a = inv.map(pair[0]);
-                let b = inv.map(pair[1]);
-                let Some((v, distance)) = direction(a, b) else {
-                    continue;
-                };
-                let mut pos = 0.;
-                while pos < distance {
-                    steps += 1;
-                    if steps > 200_000 {
-                        return Err(Limit);
-                    }
-                    let take = (pattern[k] - phase).min(distance - pos);
-                    if k % 2 == 0 {
-                        segment(
-                            &mut outline,
-                            m,
-                            shift(a, v, pos),
-                            shift(a, v, pos + take),
-                            r,
-                            [s.cap; 2],
-                        )?
-                    }
-                    phase += take;
-                    pos += take;
-                    if phase >= pattern[k] {
-                        k = (k + 1) % pattern.len();
-                        phase = 0.
-                    }
-                }
-            }
-        }
-        if outline.is_empty() {
+        let Some((outline, alpha)) = self.outline(path, s)? else {
             return Ok(());
-        }
+        };
+        let dense = alpha.is_some();
+        let alpha = alpha.unwrap_or(1.);
         if dense && !self.simple() {
             let opacity = self.composite.opacity;
             self.composite.opacity *= alpha as f32;

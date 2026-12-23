@@ -1,5 +1,5 @@
 mod annotations;
-mod colors;
+pub(super) mod colors;
 mod deferred;
 mod dots;
 pub(super) mod forms;
@@ -8,6 +8,7 @@ mod geometry;
 mod labels;
 mod layers;
 pub(super) mod list;
+mod markup;
 pub(super) mod parallel;
 mod patterns;
 mod plate;
@@ -22,6 +23,9 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, PartialEq)]
 struct State {
+    intent: colors::Intent,
+    #[cfg(feature = "icc")]
+    icc_samples: [[u8; 4]; 2],
     matrix: Matrix,
     fill: Color,
     fill_space: Option<colors::Space>,
@@ -29,7 +33,11 @@ struct State {
     overprint: layers::Overprint,
     composite: centollo_raster::Composite,
     stroke_opacity: f32,
-    pattern: Option<Id>,
+    /// El contenido solo aporta la forma: un glifo Type 3 con d1 o una celda
+    /// de mosaico sin color.
+    colorless: bool,
+    pattern: Option<patterns::Pattern>,
+    stroke_pattern: Option<patterns::Pattern>,
     stroke: Color,
     width: f64,
     cap: u8,
@@ -48,7 +56,6 @@ struct Draw<'a> {
     memory: &'a Memory,
     state: State,
     layers: layers::Layers,
-    #[cfg(feature = "icc")]
     last_profile: colors::LastProfile,
     images: images::Cache,
     recording: Option<list::List>,
@@ -138,7 +145,6 @@ fn setup<'a>(
         stats,
         memory,
         layers: Default::default(),
-        #[cfg(feature = "icc")]
         last_profile: None,
         images: Default::default(),
         recording: None,
@@ -152,9 +158,14 @@ fn setup<'a>(
         recorded: None,
         base: matrix,
         state: State {
+            intent: Default::default(),
+            #[cfg(feature = "icc")]
+            icc_samples: [[0; 4]; 2],
             composite: Default::default(),
             stroke_opacity: 1.,
+            colorless: false,
             pattern: None,
+            stroke_pattern: None,
             matrix,
             fill: [0.; 3],
             fill_space: None,
@@ -318,21 +329,11 @@ impl Draw<'_> {
                             draw.canvas.set_threads(workers);
                             draw.stats.max_workers = maximum;
                         }
-                        let (start, added) = part.append(std::sync::Arc::make_mut(&mut tail));
-                        draw.stats.bytes_decoded += added as u64;
-                        match draw.feed(&tail, start, &mut args, resources, false, pool) {
-                            Ok(consumed) => {
-                                std::sync::Arc::make_mut(&mut tail).drain(..consumed);
-                                if tail.len() > 1 << 20 {
-                                    return Err(centollo_syntax::Error::Limit("operando"));
-                                }
-                                Ok(())
-                            }
-                            Err(e) => {
+                        draw.receive(part, &mut tail, &mut args, resources, pool)
+                            .map_err(|e| {
                                 failed = Some(e);
-                                Err(centollo_syntax::Error::Incomplete)
-                            }
-                        }
+                                centollo_syntax::Error::Incomplete
+                            })
                     },
                 )
                 .map_err(Error::from)
@@ -342,6 +343,12 @@ impl Draw<'_> {
             }
             result?;
             pool.trim(3);
+            // Los flujos de Contents se unen con un blanco en medio: «10» al
+            // final de uno y «60» al principio del siguiente son dos números
+            // (ISO 32000-2, 7.7.3.3). Sin resto pendiente no hace falta.
+            if !tail.is_empty() {
+                std::sync::Arc::make_mut(&mut tail).push(b'\n');
+            }
         }
         self.feed(&tail, 0, &mut args, resources, true, pool)?;
         self.end_row(pool)?;
@@ -353,6 +360,25 @@ impl Draw<'_> {
             return Err(Error::Pdf("contenido incompleto"));
         }
         self.bx_depth = prior;
+        Ok(())
+    }
+    // Un bloque del decodificador puede partir un token. Lo que falte por leer
+    // espera en `tail` y se une sin separación al bloque siguiente.
+    fn receive(
+        &mut self,
+        part: filters::Piece<'_>,
+        tail: &mut std::sync::Arc<Vec<u8>>,
+        args: &mut Vec<Value>,
+        resources: &Dict,
+        pool: &mut parallel::Pool,
+    ) -> Result<()> {
+        let (start, added) = part.append(std::sync::Arc::make_mut(tail));
+        self.stats.bytes_decoded += added as u64;
+        let consumed = self.feed(tail, start, args, resources, false, pool)?;
+        std::sync::Arc::make_mut(tail).drain(..consumed);
+        if tail.len() > 1 << 20 {
+            return Err(Error::Limit("operando"));
+        }
         Ok(())
     }
     #[inline]
@@ -388,6 +414,9 @@ impl Draw<'_> {
             if after_fill
                 && self.plate.is_none()
                 && cur.rest().len() >= geometry::SHORT
+                && res.opt("ColorSpace").is_none_or(
+                    |v| matches!(v,Value::Dict(spaces) if spaces.opt("DefaultRGB").is_none()),
+                )
                 && cur.pos >= attempt
                 && args.is_empty()
                 && self.path.is_empty()
@@ -451,7 +480,7 @@ impl Draw<'_> {
                     if self.recorded.is_some() {
                         return Err(Error::Unsupported("mosaico vectorial"));
                     }
-                    let (dict, data) = match images::inline(&mut cur) {
+                    let (dict, data) = match images::inline(&mut cur, self.doc, res) {
                         Ok(x) => x,
                         Err(_) if !end => return Ok(pos),
                         Err(e) => return Err(e),
@@ -461,20 +490,7 @@ impl Draw<'_> {
                     }
                     if !self.extracting() && self.visible() {
                         self.canvas.set_composite(self.state.composite.clone())?;
-                        self.state.overprint.check_source()?;
-                        if self.plate.is_some() {
-                            self.plate_image(&dict, images::Input::Inline(data), res)?;
-                        } else {
-                            images::draw(
-                                self.doc,
-                                self.canvas,
-                                &dict,
-                                images::Input::Inline(data),
-                                (self.state.matrix, self.state.fill),
-                                self.cancelled,
-                                (self.stats, &mut self.images),
-                            )?;
-                        }
+                        self.image(&dict, images::Input::Inline(data), res)?;
                     }
                 } else {
                     self.apply(pool, word, args, res)?;
@@ -544,6 +560,29 @@ impl Draw<'_> {
         self.visibility.last().copied().unwrap_or(true)
     }
     fn operator(&mut self, op: &[u8], a: &[Value], res: &Dict) -> Result<()> {
+        // Sin efecto en un contenido que solo aporta la forma (ISO 32000-2,
+        // 8.6.8).
+        if self.state.colorless
+            && matches!(
+                op,
+                b"CS"
+                    | b"cs"
+                    | b"SC"
+                    | b"SCN"
+                    | b"sc"
+                    | b"scn"
+                    | b"G"
+                    | b"g"
+                    | b"RG"
+                    | b"rg"
+                    | b"K"
+                    | b"k"
+                    | b"ri"
+                    | b"sh"
+            )
+        {
+            return Ok(());
+        }
         if let Some(plate) = self.plate.as_mut()
             && plate.process(self.doc, &mut self.state, op, a, res)?
         {
@@ -627,11 +666,14 @@ impl Draw<'_> {
                 | b"'"
                 | b"\""
         ) {
-            self.canvas.set_composite(
-                self.state
-                    .overprint
-                    .composite(self.state.composite.clone(), false)?,
-            )?
+            let composite = self.state.composite.clone();
+            // La sobreimpresión depende del color actual. No afecta a imágenes,
+            // formularios ni sombreados, que traen los suyos.
+            self.canvas.set_composite(if matches!(op, b"Do" | b"sh") {
+                composite
+            } else {
+                self.state.overprint.composite(composite, false)
+            })?
         }
         #[cfg(feature = "fonts")]
         if self.charproc == Some(false) {
@@ -641,6 +683,7 @@ impl Draw<'_> {
                 }
                 b"d1" => {
                     nums::<6>(a)?;
+                    self.state.colorless = true;
                 }
                 _ => return Err(Error::Pdf("operador inicial Type 3")),
             }
@@ -661,19 +704,21 @@ impl Draw<'_> {
                 self.canvas.restore_clip(c)?
             }
             b"cm" => self.state.matrix = m.concat(Matrix(nums(a)?)),
-            b"scn" if matches!(a.last(), Some(Value::Name(_))) => {
+            b"scn" | b"SCN" if matches!(a.last(), Some(Value::Name(_))) => {
+                let stroke = op == b"SCN";
                 let (name, args) = a.split_last().ok_or(Error::Pdf("patrón"))?;
                 let patterns = self.doc.resolve(res.req("Pattern")?)?;
-                let id = patterns
+                let pattern = patterns
                     .dict()?
                     .get(name.name()?)
-                    .ok_or(Error::Pdf("patrón"))?
-                    .id()?;
-                let channels = self
-                    .state
-                    .fill_space
-                    .as_ref()
-                    .and_then(colors::Space::pattern_channels);
+                    .ok_or(Error::Pdf("patrón"))?;
+                let pattern = patterns::Pattern::new(pattern, self.base);
+                let space = if stroke {
+                    self.state.stroke_space.clone()
+                } else {
+                    self.state.fill_space.clone()
+                };
+                let channels = space.as_ref().and_then(colors::Space::pattern_channels);
                 if args.len() != channels.unwrap_or(0) {
                     return Err(Error::Pdf("componentes del patrón"));
                 }
@@ -681,60 +726,89 @@ impl Draw<'_> {
                     if self.recorded.is_some() {
                         return Err(patterns::FALLBACK);
                     }
-                    let obj = self.doc.object(id)?;
-                    let dict = obj.value.dict()?;
+                    let value = pattern.value(self.doc)?;
+                    let dict = value.dict()?;
                     if dict.req("PatternType")?.uint()? != 1 || dict.req("PaintType")?.uint()? != 2
                     {
                         return Err(Error::Pdf("tipo de pintura del patrón"));
                     }
-                    self.state.fill = color(args)?;
+                    let color = colors::paint(
+                        space.as_ref().map_or(&None, colors::Space::underlying),
+                        args,
+                        self.stats,
+                        self.doc.0.options.calculations,
+                    )?;
+                    if stroke {
+                        self.state.stroke = color;
+                    } else {
+                        self.state.fill = color;
+                    }
                 }
-                self.state.pattern = Some(id);
+                if stroke {
+                    self.state.stroke_pattern = Some(pattern);
+                } else {
+                    self.state.pattern = Some(pattern);
+                }
             }
             b"rg" | b"g" | b"k" | b"sc" | b"scn" => {
                 if !matches!(op, b"sc" | b"scn") {
-                    self.state.fill_space = None;
+                    self.state.fill_space = if res.opt("ColorSpace").is_some() {
+                        let key: &[u8] = match op {
+                            b"g" | b"G" => b"DeviceGray",
+                            b"rg" | b"RG" => b"DeviceRGB",
+                            _ => b"DeviceCMYK",
+                        };
+                        colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?.0
+                    } else {
+                        None
+                    };
                 }
                 self.state.overprint.fill_ink =
                     layers::Overprint::process(a, &self.state.fill_space)?;
                 self.state.overprint.fill_black =
                     self.state.fill_space.is_none() && a.len() == 4 && a[3].number()? >= 1.;
-                self.state.fill = colors::paint(
-                    &self.state.fill_space,
-                    a,
-                    self.stats,
-                    self.doc.0.options.calculations,
-                )?;
+                self.state.fill =
+                    self.state
+                        .ink_color(false, a, self.stats, self.doc.0.options.calculations)?;
                 self.state.pattern = None
             }
             b"RG" | b"G" | b"K" | b"SC" | b"SCN" => {
                 if !matches!(op, b"SC" | b"SCN") {
-                    self.state.stroke_space = None;
+                    self.state.stroke_space = if res.opt("ColorSpace").is_some() {
+                        let key: &[u8] = match op {
+                            b"g" | b"G" => b"DeviceGray",
+                            b"rg" | b"RG" => b"DeviceRGB",
+                            _ => b"DeviceCMYK",
+                        };
+                        colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?.0
+                    } else {
+                        None
+                    };
                 }
                 self.state.overprint.stroke_ink =
                     layers::Overprint::process(a, &self.state.stroke_space)?;
                 self.state.overprint.stroke_black =
                     self.state.stroke_space.is_none() && a.len() == 4 && a[3].number()? >= 1.;
-                self.state.stroke = colors::paint(
-                    &self.state.stroke_space,
-                    a,
-                    self.stats,
-                    self.doc.0.options.calculations,
-                )?;
+                self.state.stroke =
+                    self.state
+                        .ink_color(true, a, self.stats, self.doc.0.options.calculations)?;
+                self.state.stroke_pattern = None;
             }
             b"cs" | b"CS" => {
                 let key = only(a)?.name()?;
-                let (space, c, black_ink) = if key == b"Pattern" && op == b"cs" {
+                let (space, c, black_ink) = if key == b"Pattern" {
                     (None, [0.; 3], false)
                 } else {
-                    colors::select(
-                        self.doc,
-                        res,
-                        key,
-                        self.stats,
-                        #[cfg(feature = "icc")]
-                        &mut self.last_profile,
-                    )?
+                    colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?
+                };
+                #[cfg(feature = "icc")]
+                {
+                    self.state.icc_samples[usize::from(op == b"CS")] = [0; 4];
+                }
+                #[cfg(feature = "icc")]
+                let c = match &space {
+                    Some(s) => s.initial(self.state.intent, c)?,
+                    None => c,
                 };
                 if op == b"cs" {
                     self.state.pattern = None;
@@ -744,6 +818,7 @@ impl Draw<'_> {
                     self.state.overprint.fill_black = black_ink;
                     self.state.fill = c;
                 } else {
+                    self.state.stroke_pattern = None;
                     self.state.stroke_space = space;
                     self.state.overprint.stroke_ink = self
                         .state
@@ -804,18 +879,6 @@ impl Draw<'_> {
                 if matches!(op, b"s" | b"b" | b"b*") {
                     self.path.close()?
                 }
-                if visible
-                    && !self
-                        .state
-                        .fill_space
-                        .as_ref()
-                        .is_some_and(colors::Space::non_marking)
-                    && !matches!(op, b"n" | b"S" | b"s")
-                {
-                    self.state
-                        .overprint
-                        .check_fill(self.state.pattern.is_some())?;
-                }
                 if self.recorded.is_some() {
                     if self
                         .state
@@ -844,13 +907,17 @@ impl Draw<'_> {
                         && self.plate.as_ref().is_some_and(|p| p.omit(false))
                     {
                         // Una tinta ajena con sobreimpresión conserva el fondo.
-                    } else if let Some(id) = self.state.pattern {
-                        self.pattern(id, op.ends_with(b"*"))?
+                    } else if let Some(pattern) = self.state.pattern.clone() {
+                        self.pattern(&pattern, op.ends_with(b"*"))?
                     } else {
                         let _stage = stage(Stage::Fill);
                         self.canvas.fill_ink(
                             &self.path,
-                            self.state.overprint.ink(self.state.fill, false),
+                            self.state.overprint.ink(
+                                self.state.fill,
+                                self.state.composite.blend,
+                                false,
+                            ),
                             op.ends_with(b"*"),
                         )?
                     }
@@ -865,7 +932,6 @@ impl Draw<'_> {
                 self.path.clear()
             }
             b"Do" => {
-                self.state.overprint.check_source()?;
                 let objects = self.doc.resolve(res.req("XObject")?)?;
                 let id = objects
                     .dict()?
@@ -890,20 +956,10 @@ impl Draw<'_> {
                             self.fonts.image_area += (a * d - b * c).abs();
                         }
                     }
-                    b"Image" if self.plate.is_some() => self.plate_image(
-                        d,
-                        images::Input::Object(id, object.stream.ok_or(Error::Pdf("imagen"))?),
-                        res,
-                    )?,
-                    b"Image" => images::draw(
-                        self.doc,
-                        self.canvas,
-                        d,
-                        images::Input::Object(id, object.stream.ok_or(Error::Pdf("imagen"))?),
-                        (m, self.state.fill),
-                        self.cancelled,
-                        (self.stats, &mut self.images),
-                    )?,
+                    b"Image" => {
+                        let stream = object.stream.ok_or(Error::Pdf("imagen"))?;
+                        self.image(d, images::Input::Object(id, stream), res)?
+                    }
                     b"Form" => {
                         if d.opt("Group").is_some()
                             && !self.extracting()
@@ -932,7 +988,7 @@ impl Draw<'_> {
                         if let Some(v) = d.opt("Matrix") {
                             self.state.matrix = m.concat(Matrix(v.numbers()?))
                         }
-                        let [x, y, a, b] = d.req("BBox")?.numbers()?;
+                        let [x, y, a, b] = d.req("BBox")?.rectangle()?;
                         self.path.rect(self.state.matrix, [x, y, a - x, b - y])?;
                         self.canvas.clip(&self.path, false)?;
                         self.path.clear();
@@ -957,24 +1013,27 @@ impl Draw<'_> {
                     _ => return Err(Error::Unsupported("XObject")),
                 }
             }
-            b"ri" | b"i" | b"MP" | b"DP" => {}
+            b"ri" => self.state.set_intent(only(a)?.name()?)?,
+            b"i" | b"MP" | b"DP" => {}
             b"BDC" | b"BMC" => {
                 let name = a.first().ok_or(Error::Pdf("marca de contenido"))?.name()?;
                 if self.visibility.len() >= 256 {
                     return Err(Error::Limit("marcas de contenido"));
                 }
                 let enabled = if name == b"OC" && visible {
-                    let property = a.get(1).ok_or(Error::Pdf("propiedad de capa"))?;
-                    if let Value::Name(key) = property {
-                        let props = self.doc.resolve(res.req("Properties")?)?;
-                        self.doc.property_visible(
-                            props
+                    // Sin una propiedad válida es una marca como las demás.
+                    match a.get(1) {
+                        Some(Value::Name(key)) => match res.opt("Properties") {
+                            Some(v) => self
+                                .doc
+                                .resolve(v)?
                                 .dict()?
                                 .get(key)
-                                .ok_or(Error::Pdf("propiedad de capa"))?,
-                        )?
-                    } else {
-                        self.doc.property_visible(property)?
+                                .map_or(Ok(true), |v| self.doc.property_visible(v))?,
+                            None => true,
+                        },
+                        Some(property) => self.doc.property_visible(property)?,
+                        None => true,
                     }
                 } else {
                     visible
@@ -1004,6 +1063,11 @@ impl Draw<'_> {
                         .map(|v| super::interactive::string(&self.doc.resolve(v)?))
                         .transpose()?
                         .map(super::text::Replacement::new);
+                    if name == b"ReversedChars" {
+                        self.fonts
+                            .reverse_depth
+                            .get_or_insert(self.fonts.marked.len());
+                    }
                     self.fonts.marked.push(replacement)
                 }
             }
@@ -1011,6 +1075,9 @@ impl Draw<'_> {
                 #[cfg(feature = "fonts")]
                 if self.extracting() {
                     self.fonts.marked.pop().ok_or(Error::Pdf("EMC"))?;
+                    if self.fonts.reverse_depth == Some(self.fonts.marked.len()) {
+                        self.fonts.reverse_depth = None;
+                    }
                 }
                 self.visibility.pop().ok_or(Error::Pdf("EMC"))?;
             }
@@ -1023,9 +1090,11 @@ impl Draw<'_> {
                 match op {
                     b"BT" => {
                         t.line = Matrix::default();
-                        t.cursor = t.line
+                        t.cursor = t.line;
+                        t.open = true
                     }
                     b"ET" => {
+                        t.open = false;
                         self.fonts.end(self.canvas)?;
                         if visible && let Some(s) = &mut self.fonts.extracted {
                             s.content.push('\n')
@@ -1085,11 +1154,6 @@ impl Draw<'_> {
                                 _ => saved_mode,
                             };
                         }
-                        if visible && t.mode.is_multiple_of(2) {
-                            self.state
-                                .overprint
-                                .check_fill(self.state.pattern.is_some())?;
-                        }
                         if let Some(font) =
                             t.font.and_then(|id| self.fonts.programs.get(&id)).cloned()
                         {
@@ -1104,6 +1168,7 @@ impl Draw<'_> {
                         let fill_pattern = self
                             .state
                             .pattern
+                            .clone()
                             .filter(|_| visible && t.mode.is_multiple_of(2) && t.mode <= 6);
                         let stroke = visible && matches!(t.mode, 1 | 2 | 5 | 6);
                         if fill_pattern.is_some() {
@@ -1114,7 +1179,11 @@ impl Draw<'_> {
                             t,
                             value,
                             m,
-                            self.state.overprint.ink(self.state.fill, false),
+                            self.state.overprint.ink(
+                                self.state.fill,
+                                self.state.composite.blend,
+                                false,
+                            ),
                             self.canvas,
                             visible,
                         )?;
@@ -1124,8 +1193,8 @@ impl Draw<'_> {
                             let glyphs = self.fonts.take_path();
                             if glyphs.current().is_ok() {
                                 let saved = std::mem::replace(&mut self.path, glyphs);
-                                if let Some(id) = fill_pattern {
-                                    self.pattern(id, false)?;
+                                if let Some(pattern) = fill_pattern {
+                                    self.pattern(&pattern, false)?;
                                 }
                                 if stroke {
                                     self.stroke()?;
@@ -1137,7 +1206,6 @@ impl Draw<'_> {
                 }
             }
             b"sh" => {
-                self.state.overprint.check_source()?;
                 let objects = self.doc.resolve(res.req("Shading")?)?;
                 let v = objects
                     .dict()?
@@ -1145,7 +1213,8 @@ impl Draw<'_> {
                     .ok_or(Error::Pdf("sombreado"))?;
                 self.paint_shading(v, m, false)?
             }
-            b"gs" if self.extracting() => {}
+            #[cfg(feature = "fonts")]
+            b"gs" if self.extracting() => self.extracted_state(res, only(a)?.name()?)?,
             b"gs" => self.external(res, only(a)?.name()?)?,
             b"BX" => self.bx_depth += 1,
             b"EX" => {
@@ -1171,27 +1240,52 @@ impl Draw<'_> {
     }
     fn paint_shading(&mut self, v: &Value, m: Matrix, pattern: bool) -> Result<()> {
         let dim = self.canvas.dimensions();
-        let px = self.shading(v, m)?;
+        let space = self.shading_space(v)?;
+        if space.as_ref().is_some_and(colors::Space::non_marking) {
+            return Ok(());
+        }
+        let px = self.shading(v, space.as_ref(), m)?;
+        let value = self.doc.resolve(v)?;
+        let area = value.dict()?.opt("BBox").map(Value::numbers).transpose()?;
         // El operador sh ignora Background. La misma malla puede estar en
         // caché y usarse con ambos métodos de pintado.
         let background = if pattern {
-            super::shade::background(self.doc, v)?
+            super::shade::background(self.doc, v, space.as_ref())?
         } else {
             None
         };
         let _stage = stage(Stage::Compose);
+        let prior = self.canvas.save_clip();
+        let mut inside = None;
+        if let Some([x, y, a, b]) = area {
+            // La caja limita el sombreado, pero no el fondo del patrón.
+            let (l, r, t, k) = (x.min(a), x.max(a), y.min(b), y.max(b));
+            if background.is_some() {
+                let inverse = m.inverse().ok_or(Error::Pdf("matriz de sombreado"))?;
+                inside = Some((inverse, l..=r, t..=k));
+            } else {
+                let mut path = Path::default();
+                path.rect(m, [l, t, r - l, k - t])?;
+                self.canvas.clip(&path, false)?;
+            }
+        }
         self.canvas.shade_lines(
             [0, 0, dim.0, dim.1],
-            |y| y as usize * dim.0,
-            |&row, x| {
+            |y| (y as usize * dim.0, inside.as_ref().map(|_| y)),
+            |&(row, y), x| {
                 let color = px[row + x as usize];
-                if color[3] == 0 {
+                let shown = inside.as_ref().is_none_or(|(inverse, columns, rows)| {
+                    let [x, y] = inverse.map([x, y.unwrap()]);
+                    columns.contains(&x) && rows.contains(&y)
+                });
+                if color[3] == 0 || !shown {
                     background
                 } else {
                     Some(color)
                 }
             },
         );
+        self.canvas.restore_clip(prior)?;
         Ok(())
     }
     fn cubic(&mut self, a: [f64; 2], b: [f64; 2], end: [f64; 2]) -> Result<()> {
@@ -1201,6 +1295,58 @@ impl Draw<'_> {
             self.path.cubic_in(self.canvas, a, b, end)?;
         }
         Ok(())
+    }
+    fn image(&mut self, d: &Dict, input: images::Input, res: &Dict) -> Result<()> {
+        if self.plate.is_some() {
+            return self.plate_image(d, input, res);
+        }
+        let stencil = d.opt("ImageMask") == Some(&Value::Bool(true));
+        if !stencil && self.state.colorless {
+            return Ok(());
+        }
+        let blank = |s: &colors::Space| s.non_marking();
+        if stencil && self.state.fill_space.as_ref().is_some_and(blank) {
+            return Ok(());
+        }
+        let pattern = self.state.pattern.clone().filter(|_| stencil);
+        let Some(pattern) = pattern else {
+            return images::draw(
+                self.doc,
+                self.canvas,
+                d,
+                input,
+                (self.state.matrix, self.state.fill, self.state.intent),
+                self.cancelled,
+                (self.stats, &mut self.images),
+            );
+        };
+        // La máscara es un molde por el que pasa el patrón (8.9.6.2).
+        let (w, h) = self.canvas.dimensions();
+        let charge = self.doc.reserve(w.saturating_mul(h).saturating_mul(6))?;
+        let mut mold = Canvas::isolated(w, h, 1, self.doc.0.options.surface_bytes)?;
+        mold.set_threads(self.stats.max_workers);
+        images::draw(
+            self.doc,
+            &mut mold,
+            d,
+            input,
+            (self.state.matrix, [0.; 3], self.state.intent),
+            self.cancelled,
+            (self.stats, &mut self.images),
+        )?;
+        let mold = mold.rgba().iter().map(|p| p[3]).collect();
+        let saved = self.state.composite.mask.clone();
+        self.state.composite.mask = layers::product(&saved, &Some(std::sync::Arc::new(mold)));
+        self.canvas.set_composite(self.state.composite.clone())?;
+        let mut page = Path::default();
+        page.rect(Matrix::default(), [0., 0., w as f64, h as f64])?;
+        let path = std::mem::replace(&mut self.path, page);
+        let result = self.pattern(&pattern, false);
+        self.path = path;
+        self.state.composite.mask = saved;
+        self.canvas.set_composite(self.state.composite.clone())?;
+        drop(charge);
+        result
     }
     fn stroke(&mut self) -> Result<()> {
         let _stage = stage(Stage::Stroke);
@@ -1215,27 +1361,45 @@ impl Draw<'_> {
         {
             return Ok(());
         }
-        self.state.overprint.check_stroke()?;
         self.canvas.set_composite(centollo_raster::Composite {
             opacity: self.state.stroke_opacity,
             ..self
                 .state
                 .overprint
-                .composite(self.state.composite.clone(), true)?
+                .composite(self.state.composite.clone(), true)
         })?;
         let s = &self.state;
+        let stroke = centollo_raster::Stroke {
+            matrix: s.matrix,
+            width: s.width,
+            cap: s.cap,
+            join: s.join,
+            miter: s.miter,
+            dash: &s.dash,
+            phase: s.phase,
+        };
+        if let Some(pattern) = &s.stroke_pattern {
+            let Some((outline, ink)) = self.canvas.outline(&self.path, &stroke)? else {
+                return Ok(());
+            };
+            // El contorno del trazo se rellena con su color y su opacidad.
+            let pattern = pattern.clone();
+            let saved = self.state.clone();
+            self.state.fill = saved.stroke;
+            self.state.fill_space = saved.stroke_space.clone();
+            self.state.composite.opacity = saved.stroke_opacity * ink.unwrap_or(1.) as f32;
+            self.state.pattern = Some(pattern.clone());
+            self.canvas.set_composite(self.state.composite.clone())?;
+            let path = std::mem::replace(&mut self.path, outline);
+            let result = self.pattern(&pattern, false);
+            self.path = path;
+            self.state = saved;
+            return result;
+        }
         self.canvas.stroke(
             &self.path,
-            s.overprint.ink(s.stroke, true),
-            &centollo_raster::Stroke {
-                matrix: s.matrix,
-                width: s.width,
-                cap: s.cap,
-                join: s.join,
-                miter: s.miter,
-                dash: &s.dash,
-                phase: s.phase,
-            },
+            s.overprint.ink(s.stroke, s.composite.blend, true),
+            &stroke,
         )?;
         Ok(())
     }

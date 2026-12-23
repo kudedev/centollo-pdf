@@ -27,6 +27,10 @@ pub(super) struct Table {
     encode: Vec<[f64; 2]>,
     decode: Vec<[f64; 2]>,
     data: Vec<u8>,
+    /// Order 3 en alguna dimensión con cuatro muestras o más.
+    pub cubic: bool,
+    /// Muestras que intervienen en cada valor.
+    pub nodes: usize,
 }
 impl Table {
     pub fn load(
@@ -37,15 +41,17 @@ impl Table {
         range: &[[f64; 2]],
         stats: &mut Stats,
     ) -> Result<Self> {
-        if d.opt("Order").map(Value::uint).transpose()?.unwrap_or(1) != 1 {
-            return Err(Error::Unsupported("interpolación cúbica de función"));
-        }
+        let cubic = match d.opt("Order").map(Value::uint).transpose()? {
+            None | Some(1) => false,
+            Some(3) => true,
+            _ => return Err(Error::Pdf("Order de función")),
+        };
         let bits = d.req("BitsPerSample")?.uint()?;
         if !matches!(bits, 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32) {
             return Err(Error::Pdf("BitsPerSample"));
         }
         let a = d.req("Size")?.array()?;
-        if a.len() != inputs || !(1..=8).contains(&inputs) {
+        if a.len() != inputs || !(1..=super::CHANNELS).contains(&inputs) {
             return Err(Error::Pdf("Size de función"));
         }
         let mut size = vec![1; inputs.max(2)];
@@ -79,10 +85,15 @@ impl Table {
             range.to_vec()
         };
         let data = stream(doc, v, d, stats, &|| false)?;
-        if data.len() != bytes {
+        if data.len() < bytes {
             return Err(Error::Pdf("longitud de tabla de función"));
         }
+        let cubic = cubic && size.iter().any(|&n| n >= 4);
+        // Nunca más que las muestras de la tabla, que ya están acotadas.
+        let node = |n: &usize| if cubic && *n >= 4 { 4 } else { 2.min(*n) };
         Ok(Self {
+            cubic,
+            nodes: size.iter().map(node).product(),
             size,
             bits,
             encode,
@@ -101,9 +112,50 @@ impl Table {
         }
         value as f64 / ((1u64 << self.bits) - 1) as f64
     }
+    /// Interpolación con N dimensiones como mucho. Con Order 3, un spline de
+    /// Catmull-Rom en cada una. Con menos de cuatro muestras es lineal
+    /// (ISO 32000-2, 7.10.2). La norma no fija la curva y esta es la que
+    /// también usa Ghostscript.
+    fn spline<const N: usize>(&self, args: &[f64], domain: &[[f64; 2]], dest: &mut [f64]) {
+        let mut nodes = [[(0usize, 0.); 4]; N];
+        let mut stride = self.decode.len();
+        for (i, &interval) in domain.iter().enumerate() {
+            let last = self.size[i] - 1;
+            let at = map(args[i], interval, self.encode[i]).clamp(0., last as f64);
+            let low = (at as usize).min(last.saturating_sub(1));
+            let t = at - low as f64;
+            let weights = if last < 3 || !self.cubic {
+                [0., 1. - t, t, 0.]
+            } else {
+                [
+                    t * (t * (2. - t) - 1.) / 2.,
+                    (t * t * (3. * t - 5.) + 2.) / 2.,
+                    t * (t * (4. - 3. * t) + 1.) / 2.,
+                    t * t * (t - 1.) / 2.,
+                ]
+            };
+            nodes[i] = std::array::from_fn(|k| {
+                let index = (low + k).saturating_sub(1).min(last);
+                (index * stride, weights[k])
+            });
+            stride *= self.size[i];
+        }
+        for (k, (dest, &[lo, hi])) in dest.iter_mut().zip(&self.decode).enumerate() {
+            let value = self.blend(&nodes[..domain.len()], k);
+            *dest = lo + value * (hi - lo)
+        }
+    }
+    fn blend(&self, nodes: &[[(usize, f64); 4]], index: usize) -> f64 {
+        let Some((first, rest)) = nodes.split_first() else {
+            return self.value(index);
+        };
+        let used = first.iter().filter(|(_, weight)| *weight != 0.);
+        used.map(|(offset, weight)| weight * self.blend(rest, index + offset))
+            .sum()
+    }
     // Hasta 256 esquinas. Las dimensiones con fracción nula no
     // duplican el trabajo y el presupuesto cubre el peor caso.
-    fn multidimensional(&self, args: &[f64], domain: &[[f64; 2]], dest: &mut [f64; 4]) {
+    fn multidimensional(&self, args: &[f64], domain: &[[f64; 2]], dest: &mut [f64]) {
         let mut corners = [(0usize, 0.); 256];
         corners[0].1 = 1.;
         let mut count = 1;
@@ -142,7 +194,13 @@ impl Table {
             dest[k] = lo + value * (hi - lo)
         }
     }
-    pub fn eval(&self, args: &[f64], domain: &[[f64; 2]], dest: &mut [f64; 4]) {
+    pub fn eval(&self, args: &[f64], domain: &[[f64; 2]], dest: &mut [f64]) {
+        if domain.len() > 8 {
+            return self.spline::<{ super::CHANNELS }>(args, domain, dest);
+        }
+        if self.cubic {
+            return self.spline::<8>(args, domain, dest);
+        }
         if domain.len() > 2 {
             return self.multidimensional(args, domain, dest);
         }
@@ -209,14 +267,14 @@ impl Segments {
             functions,
         })
     }
-    pub fn eval(&self, x: f64) -> Result<[f64; 4]> {
+    pub fn eval(&self, x: f64, dest: &mut [f64]) -> Result<()> {
         let i = self
             .bounds
             .partition_point(|&b| b <= x)
             .saturating_sub(1)
             .min(self.functions.len() - 1);
         let x = map(x, [self.bounds[i], self.bounds[i + 1]], self.encode[i]);
-        self.functions[i].eval([x, 0.])
+        self.functions[i].evaluate(&mut [x, 0.], dest)
     }
     pub fn cost(&self) -> usize {
         self.functions

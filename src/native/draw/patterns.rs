@@ -6,6 +6,41 @@ use centollo_raster::{Point, byte};
 use std::{collections::BTreeMap, sync::Arc};
 pub(super) const FALLBACK: Error = Error::Unsupported("mosaico vectorial");
 type Box2 = [f64; 4];
+
+/// Patrón elegido como color. Su matriz parte del espacio del contenido que
+/// lo define, aunque lo herede un formulario o un glifo (ISO 32000-2, 8.7.2).
+#[derive(Clone, PartialEq)]
+pub(super) struct Pattern {
+    source: Source,
+    pub base: Matrix,
+}
+#[derive(Clone, PartialEq)]
+enum Source {
+    Object(Id),
+    /// Un patrón de sombreado puede ser un diccionario directo.
+    Direct(Arc<Value>),
+}
+impl Pattern {
+    pub fn new(value: &Value, base: Matrix) -> Self {
+        let source = match value {
+            Value::Ref(id) => Source::Object(*id),
+            _ => Source::Direct(Arc::new(value.clone())),
+        };
+        Self { source, base }
+    }
+    pub fn id(&self) -> Option<Id> {
+        match self.source {
+            Source::Object(id) => Some(id),
+            Source::Direct(_) => None,
+        }
+    }
+    pub fn value(&self, doc: &Document) -> Result<Value> {
+        match &self.source {
+            Source::Object(id) => Ok(doc.object(*id)?.value.clone()),
+            Source::Direct(value) => Ok(value.as_ref().clone()),
+        }
+    }
+}
 pub(super) struct Command {
     bounds: Box2,
     color: Color,
@@ -22,6 +57,13 @@ impl Draw<'_> {
         let wx = self.state.width * u.abs() * 0.5;
         let wy = self.state.width * s.abs() * 0.5;
         let start = cmd.len();
+        let nested = match &self.state.pattern {
+            Some(pattern) => Some(pattern.id().ok_or(FALLBACK)?),
+            None => None,
+        };
+        if stroke && self.state.stroke_pattern.is_some() {
+            return Err(FALLBACK);
+        }
         for points in self.path.contours() {
             if cmd.len() > 96
                 || !(points.len() == 4 || points.len() == 5 && points.first() == points.last())
@@ -69,7 +111,7 @@ impl Draw<'_> {
                 cmd.push(Command {
                     bounds: [l, t, h, k],
                     color: self.state.fill,
-                    nested: self.state.pattern,
+                    nested,
                 })
             }
         }
@@ -229,7 +271,7 @@ impl Draw<'_> {
         if d.req("PatternType")?.uint()? != 1 || d.req("PaintType")?.uint()? != 1 {
             return Err(FALLBACK);
         }
-        let bounds = d.req("BBox")?.numbers()?;
+        let bounds = d.req("BBox")?.rectangle()?;
         let [l, t, a, b] = bounds;
         let (w, h) = (a - l, b - t);
         if w <= 0. || h <= 0. || d.req("XStep")?.number()? != w || d.req("YStep")?.number()? != h {

@@ -70,6 +70,10 @@ struct Glyph {
 struct Font {
     scaler: ScalerFont,
     embedded: bool,
+    /// Fuente simple con un archivo TrueType.
+    sfnt: bool,
+    /// Anchura de los códigos que no están en Widths.
+    missing: Option<f64>,
     #[cfg(feature = "arabic")]
     arabic: Option<arabic::Fallback>,
     ids: HashMap<u16, GlyphId>,
@@ -77,53 +81,57 @@ struct Font {
     first: usize,
     glyphs: HashMap<(u16, Option<char>), Glyph>,
     custom: Option<cmap::Encoding>,
+    /// Texto de los CID cuando ToUnicode no lo da.
     #[cfg(feature = "cjk")]
-    cjk: Option<cjk::Map>,
+    collection: Option<cjk::Collection>,
     #[cfg(feature = "cjk")]
     substitute: std::sync::OnceLock<ScalerFont>,
     simple: Vec<Option<Glyph>>,
     cid: Option<cmap::Cid>,
-    mapping: HashMap<u16, String>,
+    implicit_encoding: bool,
+    mapping: HashMap<u32, String>,
 }
-fn unicode_mapping(doc: &Document, d: &Dict) -> Result<HashMap<u16, String>> {
-    Ok(if let Some(v) = d.opt("ToUnicode") {
-        let o = doc.object(v.id()?)?;
-        let data = filters::decode(
-            o.value.dict()?,
-            &doc.stream(v.id()?, &o, "ToUnicode")?,
+fn unicode_mapping(doc: &Document, d: &Dict) -> Result<HashMap<u32, String>> {
+    // Cada mapa puede partir de otro. El más general se lee primero.
+    let mut chain = Vec::new();
+    let mut next = d.opt("ToUnicode").cloned();
+    while let Some(Value::Ref(id)) = next {
+        let o = doc.object(id)?;
+        let Value::Dict(d) = &o.value else { break };
+        if chain.len() == 8 {
+            return Err(Error::Limit("CMap heredados"));
+        }
+        chain.push(filters::decode(
+            d,
+            &doc.stream(id, &o, "ToUnicode")?,
             8 << 20,
-        )?;
-        cmap::parse(&data)?
-    } else {
-        HashMap::new()
-    })
+        )?);
+        next = d.opt("UseCMap").cloned();
+    }
+    chain
+        .iter()
+        .rev()
+        .try_fold(HashMap::new(), |map, data| cmap::parse(data, map))
 }
 impl Font {
     fn load(doc: &Document, d: &Dict) -> Result<Self> {
         let mut mapping = unicode_mapping(doc, d)?;
+        let implicit_encoding = mapping.is_empty() && d.opt("Encoding").is_none();
         let mut custom = None;
         let child;
         #[cfg(feature = "cjk")]
-        let mut cjk = None;
-        let (d, cid) = match d.req("Subtype")?.name()? {
+        let mut collection = None;
+        let (d, mut cid) = match d.req("Subtype")?.name()? {
             b"Type0" => {
                 let encoding = doc.resolve(d.req("Encoding")?)?;
                 let vertical = if matches!(encoding, Value::Dict(_)) {
                     let map = cmap::Encoding::load(doc, d.req("Encoding")?.id()?)?;
-                    let vertical = map.vertical;
-                    custom = Some(map);
-                    vertical
+                    custom.insert(map).vertical
                 } else {
                     match encoding.name()? {
                         b"Identity-H" => false,
                         b"Identity-V" => true,
-                        #[cfg(feature = "cjk")]
-                        name => {
-                            cjk = Some(cjk::Map::load(name)?);
-                            name.ends_with(b"-V")
-                        }
-                        #[cfg(not(feature = "cjk"))]
-                        _ => return Err(Error::Unsupported("codificación CID")),
+                        name => custom.insert(cmap::Encoding::named(name)?).vertical,
                     }
                 };
                 let descendants = doc.resolve(d.req("DescendantFonts")?)?;
@@ -132,15 +140,25 @@ impl Font {
                 };
                 child = doc.resolve(v)?;
                 let child = child.dict()?;
+                #[cfg(feature = "cjk")]
+                {
+                    collection = cjk::Collection::find(doc, child);
+                }
                 (child, Some(cmap::Cid::load(doc, child, vertical)?))
             }
             b"Type1" | b"TrueType" | b"MMType1" => (d, None),
             _ => return Err(Error::Unsupported("tipo de fuente")),
         };
         let mut data = None;
+        let mut sfnt = false;
+        let mut missing = d.opt("Widths").map(|_| 0.);
         if let Some(desc) = d.opt("FontDescriptor") {
             let descriptor = doc.resolve(desc)?;
             let fd = descriptor.dict()?;
+            sfnt = cid.is_none() && fd.opt("FontFile2").is_some();
+            if let Some(width) = fd.opt("MissingWidth") {
+                missing = missing.and(Some(width.number()? / 1000.));
+            }
             if let Some(file) = fd
                 .opt("FontFile2")
                 .or_else(|| fd.opt("FontFile3"))
@@ -151,6 +169,31 @@ impl Font {
                 let buf = filters::decode(obj.value.dict()?, src, 32 << 20)?;
 
                 data = Some(buf)
+            }
+        }
+        if let (Some(cid), Some(bytes)) = (&mut cid, data.as_deref())
+            && d.req("Subtype")?.name()? == b"CIDFontType0"
+        {
+            use skrifa::raw::{FontRef, ps::cff::CffFontRef, types::Tag};
+            let cff = FontRef::new(bytes)
+                .ok()
+                .and_then(|face| face.table_data(Tag::new(b"CFF ")))
+                .map(|table| table.as_bytes())
+                .unwrap_or(bytes);
+            // En una fuente CFF con ROS, el charset asocia cada GID a un CID.
+            if let Ok(font) = CffFontRef::new_cff(cff, 0, None)
+                && font.is_cid()
+                && let Some(charset) = font.charset()
+            {
+                let mut ids = Vec::new();
+                for (glyph, sid) in charset.iter().take(65536) {
+                    let i = usize::from(sid.to_u16()) * 2;
+                    if ids.len() < i + 2 {
+                        ids.resize(i + 2, 0);
+                    }
+                    ids[i..i + 2].copy_from_slice(&(glyph.to_u32() as u16).to_be_bytes());
+                }
+                cid.ids = Some(ids);
             }
         }
         let mut first = d
@@ -186,7 +229,9 @@ impl Font {
                     bytes
                 };
                 #[cfg(feature = "cjk")]
-                let bytes = if cjk.is_some() && bytes.is_err() {
+                let predefined = custom.as_ref().is_some_and(|m| m.predefined);
+                #[cfg(feature = "cjk")]
+                let bytes = if (predefined || collection.is_some()) && bytes.is_err() {
                     substitute::lookup(b"Times-Roman")
                 } else {
                     bytes
@@ -214,6 +259,8 @@ impl Font {
         Ok(Self {
             scaler: ScalerFont::force_unhinted(face, Some(1.)),
             embedded,
+            sfnt,
+            missing,
             #[cfg(feature = "arabic")]
             arabic,
             ids,
@@ -222,11 +269,12 @@ impl Font {
             glyphs: HashMap::new(),
             custom,
             #[cfg(feature = "cjk")]
-            cjk,
+            collection,
             #[cfg(feature = "cjk")]
             substitute: Default::default(),
             simple: Vec::new(),
             cid,
+            implicit_encoding,
             mapping,
         })
     }
@@ -234,9 +282,9 @@ impl Font {
         if let Some(cid) = &self.cid {
             Some(cid.widths.get(&code).copied().unwrap_or(cid.fallback))
         } else {
-            self.widths
-                .get((code as usize).checked_sub(self.first)?)
-                .copied()
+            let index = (code as usize).checked_sub(self.first);
+            let width = index.and_then(|i| self.widths.get(i)).copied();
+            width.or(self.missing)
         }
     }
     fn plain_text_path(&self) -> bool {
@@ -246,26 +294,84 @@ impl Font {
         }
         self.cid.is_none()
     }
-    fn decode_source(
-        &self,
-        source: u16,
-        width: usize,
-        _remaining: &mut &[u8],
-    ) -> Result<(u16, Option<char>)> {
+    /// Bytes de cada código, si todos tienen la misma longitud.
+    fn stride(&self) -> Option<usize> {
+        match &self.custom {
+            Some(map) => map.stride,
+            None => Some(if self.cid.is_some() { 2 } else { 1 }),
+        }
+    }
+    /// Extrae el siguiente código de una cadena.
+    fn next(&self, bytes: &mut &[u8]) -> Result<cmap::Code> {
         if let Some(map) = &self.custom {
-            let ch = self
-                .mapping
-                .get(&source)
-                .and_then(|s| s.chars().next())
-                .unwrap_or(char::REPLACEMENT_CHARACTER);
-            return Ok((map.cid(source, width)?, Some(ch)));
+            let mut code = map.next(bytes)?;
+            // Si la fuente no tiene el glifo se usa el que indique el mapa.
+            if self.embedded
+                && let Some(cid) = map.blank(code.source, code.width)
+                && !self.contains(code.cid)
+            {
+                code.cid = cid;
+            }
+            return Ok(code);
+        }
+        let width = if self.cid.is_some() { 2 } else { 1 };
+        let raw = bytes.split_off(..width).ok_or(Error::Pdf("cadena CID"))?;
+        let code = raw.iter().fold(0, |n, &b| n << 8 | u16::from(b));
+        Ok(cmap::Code {
+            source: code.into(),
+            width,
+            cid: code,
+        })
+    }
+    /// Si una fuente incrustada tiene glifo para el CID.
+    fn contains(&self, cid: u16) -> bool {
+        let font = self.scaler.font();
+        match &self.cid {
+            Some(_) if font.is_cid_keyed() => font.glyph_by_cid(cid.into()).is_some(),
+            Some(map) => {
+                let id = map.glyph(cid);
+                id != GlyphId::NOTDEF && self.scaler.outline(id).is_some()
+            }
+            None => true,
+        }
+    }
+    /// Texto de un código de una fuente compuesta, en el orden de 9.10.2.
+    /// La colección normaliza los códigos de uso privado y los radicales.
+    fn text<'a>(&'a self, code: &cmap::Code, buf: &'a mut [u8; 4]) -> Option<&'a str> {
+        if let Some(text) = self.mapping.get(&code.source) {
+            return Some(text);
         }
         #[cfg(feature = "cjk")]
-        if let Some(map) = &self.cjk {
-            let (cid, ch) = map.decode(source, _remaining)?;
-            return Ok((cid, Some(ch)));
+        if let Some(text) = self.collection.and_then(|c| c.text(code.cid)) {
+            return Some(text);
         }
-        Ok((source, None))
+        Some(self.character(code)?.encode_utf8(buf))
+    }
+    /// Carácter que el propio código representa en un mapa Unicode.
+    fn character(&self, code: &cmap::Code) -> Option<char> {
+        self.custom.as_ref().filter(|m| m.unicode)?;
+        let units = [(code.source >> 16) as u16, code.source as u16];
+        let units = &units[if code.width == 4 { 0 } else { 1 }..];
+        let ch = char::decode_utf16(units.iter().copied()).next()?.ok()?;
+        (!ch.is_control()).then_some(ch)
+    }
+    /// Carácter con el que se busca el glifo en una fuente de sustitución.
+    fn scalar(&self, code: &cmap::Code) -> Option<char> {
+        if self.embedded || self.cid.is_none() {
+            return None;
+        }
+        // ToUnicode describe texto lógico y puede diferir del glifo visible.
+        if let Some(ch) = self.character(code) {
+            return Some(ch);
+        }
+        let mut buf = [0; 4];
+        let mut chars = self.text(code, &mut buf)?.chars();
+        let first = chars.next()?;
+        // Un glifo con varios caracteres, como 1/9, puede tener uno propio.
+        match chars.next() {
+            Some(_) => self.character(code).or(Some(first)),
+            None => Some(first),
+        }
     }
 
     fn glyph(&mut self, code: u16, scalar: Option<char>) -> Result<&Glyph> {
@@ -292,10 +398,7 @@ impl Font {
         let ch = if let Some(ch) = scalar {
             ch
         } else if self.cid.is_some() {
-            self.mapping
-                .get(&code)
-                .and_then(|s| s.chars().next())
-                .unwrap_or(char::REPLACEMENT_CHARACTER)
+            char::REPLACEMENT_CHARACTER
         } else {
             unicode(code as u8, self.embedded)
         };
@@ -319,23 +422,32 @@ impl Font {
         {
             if font.is_cid_keyed() {
                 font.glyph_by_cid(u32::from(code))
-                    .ok_or(Error::Unsupported("glifo CID"))?
+                    .or_else(|| font.glyph_by_cid(0))
+                    .unwrap_or(GlyphId::NOTDEF)
             } else {
-                cid.glyph(code)?
+                // Un índice que no está en la fuente usa el del CID 0.
+                let id = cid.glyph(code);
+                scaler.outline(id).map_or_else(|| cid.glyph(0), |_| id)
             }
         } else if let Some(&id) = self.ids.get(&code) {
-            if id == GlyphId::NOTDEF {
-                return Err(Error::Unsupported("nombre de glifo"));
-            }
             id
         } else if !self.embedded && ch == char::REPLACEMENT_CHARACTER {
             // Liberation carece de U+FFFD. El glifo .notdef mantiene el
             // avance y la extracción conserva el carácter de sustitución.
             font.charmap().map_unicode(ch).unwrap_or(GlyphId::NOTDEF)
         } else {
-            font.charmap()
-                .map_unicode(ch)
-                .ok_or(Error::Unsupported("glifo sin correspondencia"))?
+            let map = font.charmap();
+            // WinAnsi repite el espacio y el guion en dos códigos y asigna la
+            // viñeta a los libres (ISO 32000-2, D.2).
+            let twin = match ch {
+                '\u{a0}' => ' ',
+                '\u{ad}' => '-',
+                char::REPLACEMENT_CHARACTER => '•',
+                _ => ch,
+            };
+            map.map_unicode(ch)
+                .or_else(|| map.map_unicode(twin))
+                .unwrap_or(GlyphId::NOTDEF)
         };
         let advance = width.unwrap_or_else(|| {
             let raw = f64::from(scaler.linear_glyph_metrics().h_advance(id));
@@ -348,12 +460,16 @@ impl Font {
             }
         });
         let mut outline = Outline::default();
-        if let Some(shape) = scaler.outline(id) {
+        // Un carácter sin glifo se dibuja con .notdef. En TrueType la norma lo
+        // deja libre y, como un espacio ausente, solo ocupa su anchura.
+        let hidden = id == GlyphId::NOTDEF
+            && self.cid.is_none()
+            && (self.sfnt || ch.is_whitespace() || ch == '\u{ad}');
+        if hidden {
+        } else if let Some(shape) = scaler.outline(id) {
             shape
                 .draw(DrawMemory::Scratch, &mut outline)
                 .map_err(|_| Error::Pdf("contorno"))?;
-        } else if !ch.is_whitespace() {
-            return Err(Error::Unsupported("contorno de fuente"));
         }
         let mut shape = Path::default();
         outline.append(&mut shape, Matrix([16., 0., 0., 16., 0., 0.]))?;
@@ -413,6 +529,10 @@ pub(super) struct Text {
     pub size: f64,
     pub mode: usize,
     pub font: Option<FontKey>,
+    /// Entre BT y ET.
+    pub open: bool,
+    /// TK false: cada glifo se compone sobre los anteriores.
+    pub separate: bool,
 }
 impl Text {
     fn glyph_transform(&self, base: Matrix) -> Matrix {
@@ -443,6 +563,8 @@ impl Default for Text {
             size: 0.,
             mode: 0,
             font: None,
+            open: false,
+            separate: false,
         }
     }
 }
@@ -492,6 +614,7 @@ pub(super) struct Fonts {
     pub image_area: f64,
     pub vertical_positions: Vec<usize>,
     pub marked: Vec<Option<Replacement>>,
+    pub reverse_depth: Option<usize>,
 }
 /// ActualText describe el conjunto completo de glifos de una marca.
 /// Todos sus cuadriláteros remiten al mismo intervalo UTF-8.
@@ -550,38 +673,46 @@ impl Fonts {
         std::mem::take(&mut self.path)
     }
 
+    /// Si los códigos de un CMap incrustado son de dos bytes y si es vertical.
     #[cfg(feature = "write")]
     pub fn custom_format(&self, key: FontKey) -> Option<(bool, bool)> {
         let map = self.fonts.get(&key)?.custom.as_ref()?;
-        Some((map.stride? == 2, map.vertical))
+        let wide = match map.stride? {
+            _ if map.predefined => return None,
+            1 => false,
+            2 => true,
+            _ => return None,
+        };
+        Some((wide, map.vertical))
     }
 
     #[cfg(feature = "write")]
     pub fn editing_glyph(
         &mut self,
         key: FontKey,
-        source: u16,
-        remaining: &mut &[u8],
+        bytes: &mut &[u8],
     ) -> Result<(u16, Option<char>, f64)> {
         let font = self
             .fonts
             .get_mut(&key)
             .ok_or(Error::Pdf("fuente de edición"))?;
-        let (code, scalar) = font.decode_source(
-            source,
-            font.custom.as_ref().and_then(|m| m.stride).unwrap_or(1),
-            remaining,
-        )?;
-        let ch = font.mapping.get(&source).map_or(scalar, |s| {
-            let mut chars = s.chars();
-            let ch = chars.next()?;
-            chars.next().is_none().then_some(ch)
-        });
-        let advance = match font.width(code) {
-            Some(w) => w,
-            None => font.glyph(code, scalar)?.advance,
+        let code = font.next(bytes)?;
+        let ch = match font.mapping.get(&code.source) {
+            Some(s) => {
+                let mut chars = s.chars();
+                chars.next().filter(|_| chars.next().is_none())
+            }
+            None if font.custom.is_some() => {
+                let ch = font.character(&code);
+                Some(ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+            }
+            None => None,
         };
-        Ok((code, ch, advance))
+        let advance = match font.width(code.cid) {
+            Some(w) => w,
+            None => font.glyph(code.cid, None)?.advance,
+        };
+        Ok((code.cid, ch, advance))
     }
 
     #[cfg(feature = "write")]
@@ -756,21 +887,23 @@ impl Fonts {
             let Value::Bytes(bytes) = item else {
                 return Err(Error::Pdf("cadena de texto"));
             };
-            let stride = glyphs
-                .custom
-                .as_ref()
-                .map_or(if glyphs.cid.is_some() { 2 } else { 1 }, |m| {
-                    m.stride.unwrap_or(1)
-                });
+            let reverse = if self.reverse_depth.is_some() && self.marked.iter().all(Option::is_none)
+            {
+                self.extracted
+                    .as_ref()
+                    .map(|t| (t.content.len(), t.glyphs.len()))
+            } else {
+                None
+            };
+            let stride = glyphs.stride().unwrap_or(1);
             if !bytes.len().is_multiple_of(stride) {
                 return Err(Error::Pdf("cadena CID"));
             }
             let mut label = if self.extracted.is_some()
                 && t.mode == 3
                 && !glyphs.embedded
-                && stride == 1
                 && glyphs.cid.is_none()
-                && glyphs.mapping.is_empty()
+                && (glyphs.mapping.is_empty() || glyphs.implicit_encoding)
             {
                 Replacement::label(bytes)
             } else {
@@ -786,26 +919,13 @@ impl Fonts {
                         fill: (visible && t.mode % 4 != 3).then_some(&mut self.path),
                         clip: (t.mode >= 4).then(|| self.clip.get_or_insert_with(Path::default)),
                     };
-                    if let Some(dx) =
-                        glyphs.arabic_run(&mut remaining, stride, t, transform, target)?
-                    {
+                    if let Some(dx) = glyphs.arabic_run(&mut remaining, t, transform, target)? {
                         x += dx;
                         continue;
                     }
                 }
-                let stride = glyphs
-                    .custom
-                    .as_ref()
-                    .map_or(stride, |m| m.width(remaining[0]));
-                let item = remaining
-                    .split_off(..stride)
-                    .ok_or(Error::Pdf("cadena CID"))?;
-                let source = if stride == 2 {
-                    u16::from_be_bytes([item[0], item[1]])
-                } else {
-                    u16::from(item[0])
-                };
-                let (code, scalar) = glyphs.decode_source(source, stride, &mut remaining)?;
+                let item = glyphs.next(&mut remaining)?;
+                let code = item.cid;
                 let metrics = glyphs.cid.as_ref().and_then(|c| c.vertical_metrics(code));
                 let [_, vx, vy] = metrics.unwrap_or_default();
                 let [u, v] = base.map([x - vx * t.size * t.horizontal, y + t.rise - vy * t.size]);
@@ -816,12 +936,12 @@ impl Fonts {
                         Some(w) => w,
                         None => {
                             #[cfg(feature = "arabic")]
-                            let arabic = glyphs.arabic_width(source);
+                            let arabic = glyphs.arabic_width(item.source);
                             #[cfg(not(feature = "arabic"))]
                             let arabic: Option<f64> = None;
                             match arabic {
                                 Some(w) => w,
-                                None => glyphs.glyph(code, scalar)?.advance,
+                                None => glyphs.glyph(code, None)?.advance,
                             }
                         }
                     };
@@ -829,22 +949,21 @@ impl Fonts {
                         let replacement =
                             self.marked.iter_mut().flatten().next().or(label.as_mut());
                         let mut buf = [0; 4];
-                        let fallback = if t.mode == 3
-                            && !glyphs.embedded
-                            && stride == 1
-                            && glyphs.cid.is_none()
-                            && matches!(code, 9 | 10 | 13)
-                        {
-                            char::from(code as u8)
-                        } else if glyphs.cid.is_none() {
-                            unicode(code as u8, glyphs.embedded)
-                        } else {
-                            scalar.unwrap_or(char::REPLACEMENT_CHARACTER)
+                        let value = match glyphs.mapping.get(&item.source) {
+                            Some(text) => text.as_str(),
+                            None if glyphs.cid.is_some() => {
+                                glyphs.text(&item, &mut buf).unwrap_or("\u{fffd}")
+                            }
+                            None => {
+                                let hidden = t.mode == 3 && !glyphs.embedded;
+                                let ch = if hidden && matches!(code, 9 | 10 | 13) {
+                                    char::from(code as u8)
+                                } else {
+                                    unicode(code as u8, glyphs.embedded)
+                                };
+                                ch.encode_utf8(&mut buf)
+                            }
                         };
-                        let value = glyphs
-                            .mapping
-                            .get(&source)
-                            .map_or_else(|| &*fallback.encode_utf8(&mut buf), String::as_str);
                         if vertical {
                             self.vertical_positions.push(text.glyphs.len());
                         }
@@ -852,6 +971,7 @@ impl Fonts {
                     }
                     advance
                 } else {
+                    let scalar = glyphs.scalar(&item);
                     let g = glyphs.glyph(code, scalar)?;
                     if t.mode >= 4 {
                         g.outline
@@ -864,23 +984,41 @@ impl Fonts {
                                 canvas.speck(transform.map(g.center), area, color);
                             }
                         } else {
-                            g.outline.append(&mut self.path, transform)?
+                            g.outline.append(&mut self.path, transform)?;
+                            if t.separate && t.mode.is_multiple_of(4) && canvas.blends() {
+                                canvas.fill_ink(&self.path, color, false)?;
+                                self.path.clear();
+                            }
                         }
                     }
                     g.advance
                 };
-                if let Some([dy, ..]) = metrics {
-                    y += dy * t.size + t.spacing;
+                // Solo el código 32 de un byte separa palabras (9.3.3).
+                let word = if item.source == 32 && item.width == 1 {
+                    t.word
                 } else {
-                    x += (advance * t.size
-                        + t.spacing
-                        + if source == 32 && stride == 1 {
-                            t.word
-                        } else {
-                            0.
-                        })
-                        * t.horizontal;
+                    0.
+                };
+                if let Some([dy, ..]) = metrics {
+                    y += dy * t.size + t.spacing + word;
+                } else {
+                    x += (advance * t.size + t.spacing + word) * t.horizontal;
                 }
+            }
+            if let Some((offset, first)) = reverse
+                && label.is_none()
+                && let Some(out) = &mut self.extracted
+            {
+                // Invertir glifos completos conserva ligaduras, UTF-8 y sus cuadriláteros.
+                let mut logical = String::with_capacity(out.content.len() - offset);
+                out.glyphs[first..].reverse();
+                for glyph in &mut out.glyphs[first..] {
+                    let start = offset + logical.len();
+                    logical.push_str(&out.content[glyph.range.clone()]);
+                    glyph.range = start..offset + logical.len();
+                }
+                out.content.truncate(offset);
+                out.content.push_str(&logical);
             }
         }
         if t.mode.is_multiple_of(2) && self.path.current().is_ok() {
@@ -989,11 +1127,8 @@ impl Document {
         if font.cid.as_ref().is_some_and(|c| c.vertical.is_some()) {
             return Err(Error::Unsupported("edición vertical"));
         }
-        #[cfg(feature = "cjk")]
-        if font.cjk.is_some() {
-            return Err(Error::Unsupported("edición CMap variable"));
-        }
-        if font.custom.as_ref().is_some_and(|m| m.stride.is_none()) {
+        let fixed = |m: &cmap::Encoding| !m.predefined && matches!(m.stride, Some(1 | 2));
+        if font.custom.as_ref().is_some_and(|m| !fixed(m)) {
             return Err(Error::Unsupported("edición CMap variable"));
         }
         Ok(PageFont { fonts, key })
@@ -1011,19 +1146,19 @@ impl PageFont {
         if font.cid.is_none() && code > 255 {
             return Err(Error::Pdf("código simple"));
         }
-        let value = match font.mapping.get(&code) {
+        let value = match font.mapping.get(&code.into()) {
             Some(s) => s.clone(),
             None if font.cid.is_none() => unicode(code as u8, font.embedded).to_string(),
             _ => return Err(Error::Unsupported("código sin Unicode")),
         };
-        let (cid, scalar) = font.decode_source(
-            code,
-            font.custom.as_ref().and_then(|m| m.stride).unwrap_or(1),
-            &mut &[][..],
-        )?;
+        let raw = code.to_be_bytes();
+        let cid = match font.stride() {
+            Some(1) => font.next(&mut &raw[1..])?.cid,
+            _ => font.next(&mut &raw[..])?.cid,
+        };
         let width = match font.width(cid) {
             Some(w) => w,
-            None => font.glyph(cid, scalar)?.advance,
+            None => font.glyph(cid, None)?.advance,
         };
         Ok((value, width))
     }

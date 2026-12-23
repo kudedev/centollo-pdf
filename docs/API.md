@@ -18,7 +18,7 @@ centollo-pdf = { path = "../centollo-pdf", default-features = false, features = 
 | Ninguna | Sintaxis y dibujo con `std`. Vectores, regiones e imágenes básicas sin Flate |
 | `flate` | Lectura de flujos comprimidos con `scan-inflate`. En combinación con `write` permite [optimizar la copia](escritura-avanzada.md#reducir-el-tamaño) |
 | `fonts`, `jpeg`, `mapped` | Texto, JPEG y mapas de archivos privados. Se pueden elegir por separado |
-| `cjk` | Activa `fonts` y `flate`. Incluye mapas Unicode de Adobe y una fuente de sustitución para caracteres asiáticos |
+| `cjk` | Activa `fonts` y `flate`. Incluye los CMap predefinidos de Adobe y una fuente de sustitución para caracteres asiáticos |
 | `arabic` | Activa `fonts` y añade Noto Sans Arabic y composición contextual con HarfRust |
 | `passwords` | Apertura con contraseña y consulta de permisos. Los flujos comprimidos necesitan su códec habitual |
 | `font-styles` | Activa `fonts` y añade negrita, cursiva y negrita cursiva a las tres familias de sustitución |
@@ -151,6 +151,25 @@ El ejemplo escribe un archivo UTF-8 por página en una carpeta nueva. El segundo
 cargo run --release --locked --no-default-features --features habitual --example text_pages -- ejemplo.pdf lectura
 cargo run --release --locked --no-default-features --features habitual --example text_pages -- ejemplo.pdf flujo --raw
 ```
+
+## Estructura lógica y metadatos
+
+Con la característica `write`, las consultas siguientes devuelven datos de la instantánea actual. Los tipos públicos se encuentran en `centollo_pdf::native::structure`.
+
+| Método de `Document` | Resultado |
+| --- | --- |
+| `page_boxes(n)`, `thumbnail_size(n)` | Cajas de página en coordenadas PDF y dimensiones de la miniatura incrustada |
+| `language()`, `file_identifiers()`, `viewer_preferences()` | Idioma del catálogo, identificadores del archivo y preferencias declaradas |
+| `signature_info()` | Subfiltro, rangos y motivo declarados. La validez de la firma requiere una verificación independiente |
+| `structure_elements()` | Elementos en orden de lectura, roles, idioma efectivo, atributos y referencias de contenido |
+| `articles()`, `document_parts()` | Artículos con sus regiones de lectura y particiones con páginas y metadatos |
+| `associated_files()`, `page_associated_files(n)` | Asociaciones de documento y de página con su procedencia |
+| `related_files(clave)` | Nombres y referencias de los flujos relacionados con un adjunto |
+| `cid_descriptors(n)` | Clasificación Panose y métricas de los descriptores CID en los recursos de la página |
+
+Las páginas se numeran desde 1. Los índices de hijos y de propietarios de archivos remiten a la posición en el vector correspondiente, desde 0. En cada elemento, los atributos de clase preceden a los atributos propios. Los recorridos comprueban permisos de extracción y aplican límites de profundidad, número de objetos y memoria.
+
+Con `write` y `passwords`, `Document::rotate_protected_page(n, grados, modo, clave)` devuelve una copia en memoria. Requiere permiso de modificación y un giro múltiplo de 90 grados. Admite `SaveMode::Incremental` y `SaveMode::Full`. Conserva los bytes cifrados y los identificadores de objeto, y vuelve a abrir la copia para verificar el acceso y el giro. Rechaza documentos reparados, firmados, XFA y operaciones que exijan extraer objetos de un flujo cifrado para reescribirlos por separado.
 
 ## Organización de páginas
 

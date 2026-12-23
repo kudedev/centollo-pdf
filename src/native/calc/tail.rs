@@ -166,7 +166,7 @@ fn apply(op: Op, a: &Column, b: &Column, dest: &mut Column) -> bool {
         };
     }
     each!(Add Sub Mul Div IDiv Mod Exp Atan Neg Abs Sqrt Round Floor Ceil Trunc
-        Sin Cos Ln Log Eq Ne Lt Le Gt Ge Not And Or Xor)
+        Sin Cos Ln Log Eq Ne Lt Le Gt Ge Not And Or Xor Shift)
 }
 
 #[cfg(test)]
