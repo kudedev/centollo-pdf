@@ -127,7 +127,7 @@ impl Rounds {
             (factor * y + (term & 0xffff) + x) % self.modulus
         };
         let [mut a, mut b] = unpack(state);
-        for pair in self.terms.chunks_exact(2) {
+        for pair in self.terms.as_chunks::<2>().0 {
             a = next(a, b, pair[0]);
             b = next(b, a, pair[1]);
         }

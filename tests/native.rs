@@ -281,7 +281,7 @@ fn predicted_images_stream_within_surface_and_decoding_budgets() {
     let pixels: Vec<_> = (0..256 * 257).map(|p| (p * 13 + p / 257) as u8).collect();
     let mut encoded = vec![];
     let mut prev = [0u8; 257];
-    for row in pixels.chunks_exact(257) {
+    for row in pixels.as_chunks::<257>().0 {
         encoded.push(2);
         encoded.extend(row.iter().zip(prev).map(|(x, y)| x.wrapping_sub(y)));
         prev.copy_from_slice(row);
@@ -2404,8 +2404,8 @@ fn invisible_ink_leaves_no_marks_after_a_fragment_outside_the_page() {
     let expected = render(1);
     // Solo se ve la estrella azul del final.
     let marks = |image: &[u8]| {
-        let other = |p: &&[u8]| p != &[230, 255, 255];
-        image.chunks_exact(3).filter(other).count()
+        let other = |p: &&[u8; 3]| **p != [230, 255, 255];
+        image.as_chunks::<3>().0.iter().filter(other).count()
     };
     let visible = marks(&expected);
     assert!((500..5000).contains(&visible), "{visible}");
@@ -2471,7 +2471,7 @@ fn a_function_is_not_evaluated_outside_the_gradient() {
     ];
     let doc = Document::from_bytes(pdf(&objects)).unwrap();
     let image = doc.renderer().render(1, 160).unwrap().as_raw();
-    let pixels: Vec<_> = image.chunks_exact(3).collect();
+    let pixels = image.as_chunks::<3>().0;
     let blank = |x: usize| (0..80).all(|y| pixels[y * 160 + x] == [255; 3]);
     assert!((80..160).all(blank));
     assert!(!(0..80).any(blank));

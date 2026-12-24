@@ -131,7 +131,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Instalar pyHanko
-        run: /opt/firmas/bin/pip install --require-hashes --only-binary :all: -r checks/signatures.txt
+        run: '/opt/firmas/bin/pip install --require-hashes --only-binary :all: -r checks/signatures.txt'
       - name: Comprobar las firmas que escribe el motor
         run: /opt/firmas/bin/python -B checks/signatures.py vendor/tests/pdfs/*/*.pdf
       - name: Contrastar la verificación, la revocación y los niveles PAdES

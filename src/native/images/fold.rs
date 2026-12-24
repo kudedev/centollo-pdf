@@ -356,7 +356,7 @@ mod tests {
                 let columns = shares(x, rows[0].len() / 3);
                 let mut sums = [0u32; 3];
                 for (row, line) in rows.iter().zip(&lines) {
-                    for (p, column) in row.chunks_exact(3).zip(&columns) {
+                    for (p, column) in row.as_chunks::<3>().0.iter().zip(&columns) {
                         for (sum, &v) in sums.iter_mut().zip(p) {
                             *sum += u32::from(v) * line * column;
                         }

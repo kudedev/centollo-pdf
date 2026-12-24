@@ -401,7 +401,7 @@ impl Canvas {
         let simple = path.deferred.is_empty() && path.boxes.is_empty() && path.starts.len() < 128;
         let [a, b, c, d, ..] = s.matrix.0;
         let period = s.dash.iter().sum::<f64>() * a.hypot(b).max(c.hypot(d));
-        if !usual || !simple || !self.simple() || !(period > 0. && period < 0.005) {
+        if !(usual && simple && self.simple() && period > 0. && period < 0.005) {
             return Ok(None);
         }
         // Sin contorno queda fuera de la superficie.

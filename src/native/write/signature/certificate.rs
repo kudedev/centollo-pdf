@@ -95,8 +95,10 @@ fn text(tag: u8, bytes: &[u8]) -> String {
     let raw = match tag {
         0x1e => {
             let units: Vec<_> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
                 .collect();
             String::from_utf16_lossy(&units)
         }
@@ -125,7 +127,7 @@ pub(super) fn seconds(tag: u8, text: &[u8]) -> Result<i64> {
         year += if year < 50 { 2000 } else { 1900 };
     }
     let mut part = [0; 5];
-    for (n, digits) in part.iter_mut().zip(rest.chunks_exact(2)) {
+    for (n, digits) in part.iter_mut().zip(rest.as_chunks::<2>().0) {
         *n = number(digits)?;
     }
     let [month, day, hour, minute, second] = part;

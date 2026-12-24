@@ -47,7 +47,7 @@ type Vectors<S> = [f64x4<S>; VECTORS];
 #[inline(always)]
 fn read<S: Simd>(level: S, lanes: &Lanes) -> Vectors<S> {
     let mut vectors = [f64x4::splat(level, 0.); VECTORS];
-    for (vector, lanes) in vectors.iter_mut().zip(lanes.chunks_exact(4)) {
+    for (vector, lanes) in vectors.iter_mut().zip(lanes.as_chunks::<4>().0) {
         *vector = f64x4::from_slice(level, lanes);
     }
     vectors

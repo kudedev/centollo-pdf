@@ -1042,8 +1042,8 @@ impl Engine {
         }
         let states = {
             let view = slice.get_mapped_range().map_err(|_| Failure::Lost)?;
-            let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            view.chunks_exact(4).map(word).collect()
+            let words = view.as_chunks::<4>().0;
+            words.iter().map(|&b| u32::from_le_bytes(b)).collect()
         };
         buffers.readback.unmap();
         self.spare.push(buffers);
