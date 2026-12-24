@@ -3,6 +3,8 @@ use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 mod recovery;
+#[cfg(feature = "write")]
+mod strict;
 
 /// El proveedor debe respetar el máximo de bytes antes de reservar.
 pub type Decode = fn(&Dict, &[u8], usize) -> Result<Vec<u8>>;
@@ -63,6 +65,8 @@ impl Block {
 #[derive(Default)]
 struct Cache {
     loads: u64,
+    /// Suma de lo descomprimido en esas cargas.
+    bytes: u64,
     size: usize,
     blocks: VecDeque<(u32, Arc<Block>)>,
 }
@@ -76,6 +80,7 @@ impl Cache {
     }
     fn put(&mut self, n: u32, block: Arc<Block>) {
         self.loads = self.loads.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(block.bytes.len() as u64);
         let cost = block.cost();
         if cost > 64 << 20 {
             return;
@@ -101,6 +106,8 @@ pub struct Revision {
     pub trailer: Dict,
     pub repaired: bool,
     pub depth: usize,
+    /// Todos los programas encuentran y leen igual sus cierres.
+    pub exact: bool,
 }
 
 pub struct Index {
@@ -336,6 +343,7 @@ impl Index {
                 // El índice puede ser legible aun cuando se haya perdido
                 // el cierre. En ese caso no se puede ampliar esta revisión.
                 repaired: preview || !tail[last + 9..].windows(5).any(|s| s == b"%%EOF"),
+                exact: tail.len() - last <= 1024 && strict::ends(&tail[last..]),
                 ..Default::default()
             },
             decode,
@@ -386,6 +394,10 @@ impl Index {
                         entries.push((i, ent))
                     }
                 }
+                #[cfg(feature = "write")]
+                {
+                    me.revision.exact &= strict::closes(data, cur.pos, visited.len() == 1);
+                }
                 let trailer = cur.value()?;
                 // Solo el tramo de origen coincide con todos sus objetos.
                 // put preserva las bajas y reemplazos de tramos más nuevos.
@@ -393,6 +405,14 @@ impl Index {
                     recovery::align_rows(data, trailer.dict()?, &mut entries);
                 }
                 empty_table = entries.is_empty() && trailer.dict()?.opt("XRefStm").is_none();
+                // La tabla manda sobre el suplemento, que completa los objetos
+                // que ella oculta como libres (ISO 32000-2, 7.5.8.4).
+                let (used, free): (Vec<_>, Vec<_>) = entries
+                    .into_iter()
+                    .partition(|(_, e)| !matches!(e, Entry::Free));
+                for (i, e) in used {
+                    me.put(i, e, limit)?
+                }
                 if let Some(hybrid) = trailer.dict()?.opt("XRefStm") {
                     me.single_classic = false;
                     let mut extra = at(data, hybrid.uint()?)?;
@@ -403,15 +423,18 @@ impl Index {
                     };
                     me.xref_stream(&mut extra, limit, &xref, read, size)?;
                 }
-                for (i, e) in entries {
+                for (i, e) in free {
                     me.put(i, e, limit)?
                 }
                 trailer
             } else {
                 me.single_classic = false;
                 #[cfg(feature = "write")]
-                if visited.len() == 1 {
-                    me.revision.stream = true;
+                {
+                    let mut own = cur;
+                    header(&mut own)?;
+                    me.revision.exact &= strict::closes(data, own.pos, visited.len() == 1);
+                    me.revision.stream |= visited.len() == 1;
                 }
                 me.xref_stream(&mut cur, limit, &xref, read, None)?
             };
@@ -420,11 +443,11 @@ impl Index {
             {
                 let rev = &mut me.revision;
                 rev.depth = visited.len();
-                rev.size = rev.size.max(
-                    t.opt("Size")
-                        .and_then(|v| v.uint().ok())
-                        .unwrap_or_default(),
-                );
+                let size = t.opt("Size").and_then(|v| v.uint().ok());
+                let size = size.unwrap_or_default();
+                // El último Size decide qué objetos existen.
+                rev.exact &= rev.depth == 1 || size <= rev.size;
+                rev.size = rev.size.max(size);
                 // Nunca trasladar parámetros del flujo de referencias a una tabla clásica.
                 for (key, value) in t {
                     if matches!(
@@ -747,11 +770,20 @@ impl Index {
         id: Id,
         length: impl FnOnce(Id) -> Result<usize>,
     ) -> Result<Object> {
+        Self::plain_with(bytes, offset, id, Cursor::value, length)
+    }
+    fn plain_with<'a>(
+        bytes: &'a [u8],
+        offset: usize,
+        id: Id,
+        read: impl FnOnce(&mut Cursor<'a>) -> Result<Value>,
+        length: impl FnOnce(Id) -> Result<usize>,
+    ) -> Result<Object> {
         let mut cur = at(bytes, offset)?;
         if header(&mut cur)? != id {
             return Err(Invalid("identidad de objeto"));
         }
-        let value = cur.value()?;
+        let value = read(&mut cur)?;
         let range = match cur.word()? {
             b"stream" => {
                 let len = match value.dict()?.req("Length")? {
@@ -794,14 +826,7 @@ impl Index {
                 Ok(obj)
             }
             Some(Entry::Packed(n, i)) if id.1 == 0 => {
-                let block = self.block(bytes, n, depth)?;
-                let &(object, offset) = block
-                    .offsets
-                    .get(i as usize)
-                    .ok_or(Invalid("posición en ObjStm"))?;
-                if object != id.0 {
-                    return Err(Invalid("número en ObjStm"));
-                }
+                let (block, offset) = self.packed(bytes, id, n, i, depth)?;
                 Ok(Object {
                     value: at(&block.bytes, offset)?.value()?,
                     stream: None,
@@ -810,6 +835,25 @@ impl Index {
             }
             _ => Err(Invalid("objeto ausente")),
         }
+    }
+    /// Flujo que guarda el objeto y lugar que ocupa dentro.
+    fn packed(
+        &self,
+        bytes: &[u8],
+        id: Id,
+        n: u32,
+        i: u32,
+        depth: usize,
+    ) -> Result<(Arc<Block>, usize)> {
+        let block = self.block(bytes, n, depth)?;
+        let &(object, offset) = block
+            .offsets
+            .get(i as usize)
+            .ok_or(Invalid("posición en ObjStm"))?;
+        if object != id.0 {
+            return Err(Invalid("número en ObjStm"));
+        }
+        Ok((block, offset))
     }
     fn block(&self, bytes: &[u8], n: u32, depth: usize) -> Result<Arc<Block>> {
         if let Some(block) = self.cache.lock().map_err(|_| Invalid("caché"))?.find(n) {
@@ -864,6 +908,32 @@ impl Index {
                 Entry::Packed(_, _) => Some(Id(n as u32, 0)),
                 _ => None,
             })
+    }
+    /// Objetos que otra revisión de los mismos bytes guarda en otro lugar, con
+    /// su identificador en cada una. Compara posiciones sin leer los objetos.
+    #[cfg(feature = "write")]
+    pub fn moved<'a>(
+        &'a self,
+        later: &'a Self,
+    ) -> impl Iterator<Item = (Option<Id>, Option<Id>)> + 'a {
+        let slot = |index: &Self, n: usize| index.entries.get(n).copied().unwrap_or_default();
+        let id = |n: usize, slot: Slot| match slot.entry() {
+            Entry::Plain(_, g) => Some(Id(n as u32, g)),
+            Entry::Packed(..) => Some(Id(n as u32, 0)),
+            _ => None,
+        };
+        (0..self.entries.len().max(later.entries.len())).filter_map(move |n| {
+            let (a, b) = (slot(self, n), slot(later, n));
+            let same = a.0 == b.0
+                && match a.entry() {
+                    Entry::Packed(block, _) => {
+                        slot(self, block as usize).0 == slot(later, block as usize).0
+                    }
+                    _ => true,
+                };
+            let pair = (id(n, a), id(n, b));
+            (!same && pair != (None, None)).then_some(pair)
+        })
     }
     #[cfg(feature = "write")]
     pub fn revision(&self) -> &Revision {

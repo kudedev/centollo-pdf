@@ -157,7 +157,7 @@ fn signature_covers_everything_but_its_own_value() {
         position(&message, &value);
         let signing_time = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 5];
         assert!(!message.windows(9).any(|w| w == signing_time));
-        let signed = Document::from_bytes(bytes).unwrap();
+        let signed = Document::from_bytes(bytes.clone()).unwrap();
         assert_eq!(signed.page_count(), 1);
         let a = signed.renderer().render(1, 200).unwrap();
         assert!(a == doc.renderer().render(1, 200).unwrap());
@@ -165,7 +165,13 @@ fn signature_covers_everything_but_its_own_value() {
             signed.edit(),
             Err(Error::Unsupported("formulario firmado"))
         ));
-        assert_eq!(reason(&signed), "Capacidad pendiente (formulario firmado)");
+        // Se puede añadir otra firma, que conserva intacta la primera.
+        let again = sign(&signed).unwrap();
+        assert!(again.starts_with(&bytes));
+        let fields = Document::from_bytes(again).unwrap();
+        let names = fields.form_fields(1).unwrap();
+        let names: Vec<_> = names.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Firma1", "Firma2"]);
     }
 }
 
@@ -274,12 +280,29 @@ fn ambiguous_or_restricted_documents_are_refused() {
         &[&widget(""), "<< /FT /Sig /T (b) >>"],
     );
     assert!(reason(&two).contains("varios campos de firma"));
-    for extra in ["/Lock << /Action /All >>", "/SV << /Ff 1 >>", "/Ff 1"] {
+    for extra in ["/SV << /Ff 1 >>", "/Ff 1"] {
         let doc = form("/Fields [4 0 R]", &[&widget(extra)]);
         assert!(reason(&doc).contains("condiciones"), "{extra}");
     }
-    let signed = form("/Fields [4 0 R]", &[&widget("/V << /Type /Sig >>")]);
-    assert!(reason(&signed).contains("formulario firmado"));
+    // Un bloqueo se acepta al firmar. El de otra firma se respeta.
+    let lock = form(
+        "/Fields [4 0 R]",
+        &[&widget("/Lock << /Action /Include /Fields [(x)] >>")],
+    );
+    position(&sign(&lock).unwrap(), b"/TransformMethod /FieldMDP");
+    let broken = form("/Fields [4 0 R]", &[&widget("/Lock << /Action /Otra >>")]);
+    assert!(sign(&broken).is_err());
+    let closed = "/V << /Type /Sig >> /Lock << /Action /All /P 1 >>";
+    let closed = form("/Fields [4 0 R]", &[&widget(closed)]);
+    assert!(reason(&closed).contains("documento cerrado"));
+    let rights = [
+        b"<< /Type /Catalog /Pages 2 0 R /Perms << /UR3 4 0 R >> >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 200 100] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+        b"<< /Type /Sig >>".to_vec(),
+    ];
+    let rights = Document::from_bytes(pdf(&rights)).unwrap();
+    assert!(reason(&rights).contains("permisos"));
     let flags = form("/SigFlags 3 /Fields []", &["null"]);
     assert!(reason(&flags).contains("formulario firmado"));
     let xfa = form("/XFA (x) /Fields []", &["null"]);

@@ -44,6 +44,8 @@ Los paquetes locales `centollo-syntax`, `centollo-raster` y `centollo-gpu` se di
 | [roxmltree 0.21.3](LICENSE-ROXMLTREE) | Lectura estructural de paquetes XMP durante la escritura | MIT o Apache-2.0 |
 | zlib-rs 0.6.10 | Compresión de flujos PDF en la copia optimizada | Zlib |
 | libz-rs-sys 0.6.10 | Interfaz de zlib-rs para scan-inflate | Zlib |
+| rsa 0.10.0, p256 0.14.0 y p384 0.14.0 | Comprobación de firmas con `verification`. Solo usan claves públicas | MIT o Apache-2.0 |
+| sha1 0.11.0 | Firmas antiguas y respuestas OCSP con `verification` | MIT o Apache-2.0 |
 | wgpu 30.0.2, con naga 30.0.2 | Acceso a Vulkan, Metal o DirectX 12 con `gpu` | MIT o Apache-2.0 |
 | bytemuck 1.25 | Copia de enteros a los búferes de la GPU con `gpu` | Zlib, Apache-2.0 o MIT |
 

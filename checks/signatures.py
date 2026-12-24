@@ -94,8 +94,6 @@ def fields(path):
     zero, before, after, rest = map(int, data[at:data.index(b"]", at)].split())
     if zero or after + rest != len(data) or data[before:before + 1] + data[after - 1:after] != b"<>":
         raise ValueError("ByteRange no cubre el archivo")
-    if data.count(b"/ByteRange") != 1:
-        raise ValueError("Hay más de una firma")
     return data[:before] + data[after:], bytes.fromhex(data[before + 1:after - 1].decode()), data
 
 
@@ -132,7 +130,8 @@ def hanko(ca, path):
 
     root = x509.Certificate.load((ca / "raiz.der").read_bytes())
     with path.open("rb") as stream:
-        [sig] = PdfFileReader(stream).embedded_signatures
+        # Las demás ya estaban en el documento. Solo la última lo cubre entero.
+        sig = PdfFileReader(stream).embedded_signatures[-1]
         status = validate_pdf_signature(sig, ValidationContext(trust_roots=[root], allow_fetching=False))
         if not (status.intact and status.valid and status.trusted and status.bottom_line
                 and status.coverage.name == "ENTIRE_FILE"):
@@ -182,7 +181,7 @@ def main():
                 shutil.copy(ca / f"{name}.der", FIXTURES)
             return
         run("cargo", "build", "--release", "--locked", "--example", "sign_pdf",
-            "--no-default-features", "--features", "codecs", cwd=ROOT)
+            "--no-default-features", "--features", "codecs,verification", cwd=ROOT)
         tool = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release/examples/sign_pdf"
         reasons, broken = {}, []
         with ThreadPoolExecutor(args.jobs) as pool:

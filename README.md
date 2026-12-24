@@ -15,8 +15,11 @@ El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se 
 ## Cambios de la rama experimental 1.5.0
 
 - Añade la [firma digital PAdES B-B](docs/firmas.md) con certificados RSA y de curva elíptica. El motor prepara la copia y los bytes que hay que firmar, y otro programa o el almacén del sistema firma con la clave, que nunca llega al motor.
-- `Document::check_signable` indica si un documento admite una firma y, si no, el motivo.
-- La opción `signatures` está incluida en `codecs`. Se admite una firma por documento, invisible y sin sello de tiempo.
+- Admite firmas visibles con texto e imagen y varias personas en el mismo documento, dentro de lo que permiten las firmas anteriores. `Document::check_signable` devuelve el motivo si no se puede firmar.
+- La opción nueva `verification` [comprueba firmas](docs/firmas.md#comprobar-firmas), cadenas de certificados y revocación con las raíces que elige la aplicación. También añade sellos de tiempo y datos de validación hasta PAdES B-LTA. El motor prepara las consultas y la aplicación se conecta a la red.
+- `signatures` está incluida en `codecs`. `verification` se activa aparte porque añade bibliotecas criptográficas.
+- En los PDF híbridos, la tabla de referencias clásica prevalece sobre su suplemento `XRefStm`, como indica la norma. Antes se leía al revés y un objeto actualizado podía mostrar su versión anterior.
+- Un [informe de conformidad](docs/conformidad-firmas.md) recoge qué se ha probado, con qué programas y qué queda fuera.
 
 ## Correcciones de 1.4.1
 
@@ -146,7 +149,7 @@ cargo test --release --locked --test large_document -- --ignored --nocapture
 
 ## Alcance y límites
 
-La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Con `signatures` se puede [firmar una copia con un certificado](docs/firmas.md) cuya clave guarda otro programa. Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
+La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Con `signatures` se puede [firmar una copia con un certificado](docs/firmas.md) cuya clave guarda otro programa, y con `verification` [comprobar sus firmas](docs/firmas.md#comprobar-firmas). Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
 
 - Hasta 2816 MiB de entrada y 1 000 000 de páginas, según la memoria disponible.
 - De 1 a 4096 píxeles por lado de salida. La región debe empezar dentro de la página.

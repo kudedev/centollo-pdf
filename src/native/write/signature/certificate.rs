@@ -1,17 +1,21 @@
 //! Datos de un certificado X.509 que hacen falta para firmar y para que la
 //! persona reconozca el suyo. No comprueba su cadena ni si está revocado.
-use super::{der, der::Reader, *};
+use super::{
+    der,
+    der::{Item, Reader},
+    *,
+};
 
 const BROKEN: Error = Error::Pdf("certificado");
 
 const COMMON_NAME: &[u8] = &[0x55, 4, 3];
 const IDENTIFIER: &[u8] = &[0x55, 4, 5];
 const ORGANIZATION: &[u8] = &[0x55, 4, 10];
-const KEY_USAGE: &[u8] = &[0x55, 0x1d, 15];
-const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
-const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
+pub(super) const KEY_USAGE: &[u8] = &[0x55, 0x1d, 15];
+pub(super) const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
+pub(super) const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
 // 1.3.6.1.5.5.7.1.3, qcStatements.
-const QUALIFIED: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 1, 3];
+pub(super) const QUALIFIED: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 1, 3];
 // ETSI EN 319 412-5: certificado cualificado y sus usos.
 const QC_COMPLIANCE: &[u8] = &[4, 0, 0x8e, 0x46, 1, 1];
 const QC_TYPE: &[u8] = &[4, 0, 0x8e, 0x46, 1, 6];
@@ -45,7 +49,7 @@ pub struct Certificate {
     pub(super) key: Option<Key>,
     subject: Names,
     authority: Names,
-    validity: [i64; 2],
+    pub(super) validity: [i64; 2],
     signs: bool,
     qualified: bool,
 }
@@ -103,7 +107,7 @@ fn text(tag: u8, bytes: &[u8]) -> String {
 }
 
 // Segundos desde 1970. UTCTime y GeneralizedTime terminan siempre en Z.
-fn seconds(tag: u8, text: &[u8]) -> Result<i64> {
+pub(super) fn seconds(tag: u8, text: &[u8]) -> Result<i64> {
     let (year, rest) = match (tag, text.len()) {
         (0x17, 13) => text.split_at(2),
         (0x18, 15) => text.split_at(4),
@@ -186,18 +190,46 @@ fn qualified(statements: &[u8]) -> Result<bool> {
     Ok(compliant && signs.unwrap_or(true))
 }
 
-impl Certificate {
-    pub fn from_der(bytes: &[u8]) -> Result<Self> {
+pub(super) struct Extension<'a> {
+    pub kind: &'a [u8],
+    #[cfg(feature = "verification")]
+    pub critical: bool,
+    pub value: &'a [u8],
+}
+
+/// Elementos de un certificado, sin interpretar los que solo usa quien lo valida.
+pub(super) struct Parts<'a> {
+    /// Lo que firma el emisor, con su etiqueta.
+    #[cfg(feature = "verification")]
+    pub body: &'a [u8],
+    pub serial: Item<'a>,
+    pub issuer: Item<'a>,
+    pub validity: [i64; 2],
+    pub subject: Item<'a>,
+    pub key: Item<'a>,
+    pub extensions: Vec<Extension<'a>>,
+    /// Algoritmo declarado dentro de lo firmado y fuera. Deben coincidir.
+    #[cfg(feature = "verification")]
+    pub algorithms: [&'a [u8]; 2],
+    #[cfg(feature = "verification")]
+    pub signature: &'a [u8],
+}
+impl<'a> Parts<'a> {
+    pub fn read(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() > 64 << 10 {
             return Err(Error::Limit("certificado"));
         }
         let mut file = Reader(bytes);
         let mut whole = file.take(der::SEQUENCE)?.inside();
         file.end()?;
-        let mut body = whole.take(der::SEQUENCE)?.inside();
+        let signed = whole.take(der::SEQUENCE)?;
+        let _outer = whole.take(der::SEQUENCE)?.raw;
+        let _signature = whole.take(der::BIT_STRING)?.bits()?;
+        whole.end()?;
+        let mut body = signed.inside();
         body.maybe(0xa0)?;
         let serial = body.take(der::INTEGER)?;
-        body.take(der::SEQUENCE)?;
+        let _inner = body.take(der::SEQUENCE)?.raw;
         let issuer = body.take(der::SEQUENCE)?;
         let mut dates = body.take(der::SEQUENCE)?.inside();
         let mut validity = [0; 2];
@@ -206,40 +238,77 @@ impl Certificate {
             *date = seconds(item.tag, item.body)?;
         }
         let subject = body.take(der::SEQUENCE)?;
-        let key = key(&mut body.take(der::SEQUENCE)?.inside())?;
+        let key = body.take(der::SEQUENCE)?;
         body.maybe(0x81)?;
         body.maybe(0x82)?;
-        // Sin la extensión KeyUsage el emisor no limita el uso de la clave.
-        let (mut signs, mut is_qualified) = (true, false);
-        if let Some(extensions) = body.maybe(0xa3)? {
-            let mut list = extensions.inside().take(der::SEQUENCE)?.inside();
-            while let Some(extension) = list.next()? {
-                let mut extension = extension.inside();
-                let kind = extension.take(der::OID)?.body;
-                extension.maybe(der::BOOLEAN)?;
-                let value = extension.take(der::OCTET_STRING)?.body;
-                match kind {
-                    // digitalSignature o contentCommitment (nonRepudiation).
-                    KEY_USAGE => {
-                        let bits = Reader(value).take(der::BIT_STRING)?.body;
-                        signs = bits.get(1).is_some_and(|b| b & 0xc0 != 0);
-                    }
-                    QUALIFIED => is_qualified = qualified(value)?,
-                    _ => {}
-                }
+        let mut extensions = Vec::new();
+        if let Some(list) = body.maybe(0xa3)? {
+            let mut list = list.inside().take(der::SEQUENCE)?.inside();
+            while let Some(item) = list.next()? {
+                extensions.push(Extension::read(&item)?);
             }
         }
         Ok(Self {
-            serial: serial.raw.to_vec(),
-            issuer: issuer.raw.to_vec(),
-            key,
-            subject: Names::read(subject.body)?,
-            authority: Names::read(issuer.body)?,
+            #[cfg(feature = "verification")]
+            body: signed.raw,
+            serial,
+            issuer,
             validity,
+            subject,
+            key,
+            extensions,
+            #[cfg(feature = "verification")]
+            algorithms: [_inner, _outer],
+            #[cfg(feature = "verification")]
+            signature: _signature,
+        })
+    }
+}
+impl<'a> Extension<'a> {
+    pub fn read(item: &Item<'a>) -> Result<Self> {
+        let mut item = item.inside();
+        let kind = item.take(der::OID)?.body;
+        let _critical = item.maybe(der::BOOLEAN)?.is_some_and(|v| v.body != [0]);
+        Ok(Self {
+            kind,
+            #[cfg(feature = "verification")]
+            critical: _critical,
+            value: item.take(der::OCTET_STRING)?.body,
+        })
+    }
+}
+
+impl Certificate {
+    pub fn from_der(bytes: &[u8]) -> Result<Self> {
+        let parts = Parts::read(bytes)?;
+        // Sin la extensión KeyUsage el emisor no limita el uso de la clave.
+        let (mut signs, mut is_qualified) = (true, false);
+        for extension in &parts.extensions {
+            match extension.kind {
+                // digitalSignature o contentCommitment (nonRepudiation).
+                KEY_USAGE => {
+                    let bits = Reader(extension.value).take(der::BIT_STRING)?.body;
+                    signs = bits.get(1).is_some_and(|b| b & 0xc0 != 0);
+                }
+                QUALIFIED => is_qualified = qualified(extension.value)?,
+                _ => {}
+            }
+        }
+        Ok(Self {
+            serial: parts.serial.raw.to_vec(),
+            issuer: parts.issuer.raw.to_vec(),
+            key: key(&mut parts.key.inside())?,
+            subject: Names::read(parts.subject.body)?,
+            authority: Names::read(parts.issuer.body)?,
+            validity: parts.validity,
             signs,
             qualified: is_qualified,
             der: bytes.to_vec(),
         })
+    }
+    /// Certificado completo en DER.
+    pub fn as_der(&self) -> &[u8] {
+        &self.der
     }
 
     /// Nombre del titular tal como lo escribió el emisor.

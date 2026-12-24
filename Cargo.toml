@@ -20,6 +20,8 @@ offload = ["dep:centollo-gpu"]
 gpu = ["offload", "centollo-gpu/device"]
 write = ["dep:subsetter", "dep:roxmltree", "dep:tempfile", "dep:getrandom", "centollo-syntax/write"]
 signatures = ["write", "dep:sha2"]
+# Comprueba firmas y completa las propias con sellos de tiempo y datos de validación.
+verification = ["signatures", "dep:rsa", "dep:p256", "dep:p384", "dep:sha1", "sha2?/oid"]
 flate = ["dep:scan-inflate", "dep:zlib-rs"]
 fonts = ["dep:skrifa", "dep:unicode-normalization", "dep:unicode-bidi", "dep:unicode-segmentation"]
 passwords = ["centollo-syntax/passwords"]
@@ -62,7 +64,11 @@ required-features = ["write", "fonts","flate"]
 
 [[example]]
 name = "sign_pdf"
-required-features = ["signatures"]
+required-features = ["verification"]
+
+[[example]]
+name = "validate_pdf"
+required-features = ["verification"]
 
 [[example]]
 name = "revision_probe"
@@ -83,6 +89,10 @@ roxmltree = { version = "0.21.3", optional = true }
 zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator"], optional = true }
 getrandom = { version = "0.4", optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
+sha1 = { version = "0.11", default-features = false, features = ["oid"], optional = true }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 tempfile = { version = "3.27", optional = true }
 harfrust = { version = "0.15", optional = true }
 unicode-normalization = { version = "0.1.26", optional = true }

@@ -6,6 +6,7 @@ use skrifa::{
     instance::{LocationRef, Size},
     raw::TableProvider,
 };
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 
 /// Una aparición de un glifo ya compuesto en la vista, en puntos.
@@ -90,7 +91,14 @@ impl Run {
         page: &mut Page,
         ops: &mut Vec<u8>,
     ) -> Result<()> {
-        let (label, codes) = register(rev, page, &self.font, &self.name, &self.glyphs, false)?;
+        let (label, codes) = register(
+            rev,
+            &mut page.resources,
+            &self.font,
+            &self.name,
+            &self.glyphs,
+            false,
+        )?;
         let [r, g, b] = self.color.map(|v| f64::from(v) / 255.);
         writeln!(
             ops,
@@ -107,9 +115,43 @@ impl Run {
     }
 }
 
+/// Registra solo los glifos que se usan de una fuente incluida en el motor.
+pub(super) fn register_subset(
+    rev: &mut Revision,
+    resources: &mut Dict,
+    (font, title): (&[u8], &str),
+    glyphs: &[PositionedGlyph],
+    vertical: bool,
+) -> Result<(String, Vec<usize>)> {
+    let mut ids = subsetter::GlyphRemapper::new();
+    let mapped: Vec<_> = glyphs
+        .iter()
+        .map(|g| PositionedGlyph {
+            id: ids.remap(g.id),
+            unicode: g.unicode.clone(),
+            baseline: g.baseline,
+        })
+        .collect();
+    let data = subsetter::subset(font, 0, &ids).map_err(|_| Error::Pdf("subconjunto TrueType"))?;
+    let mut h = DefaultHasher::new();
+    data.hash(&mut h);
+    let prefix: String = h.finish().to_le_bytes()[..6]
+        .iter()
+        .map(|v| char::from(b'A' + v % 26))
+        .collect();
+    register(
+        rev,
+        resources,
+        &data,
+        &format!("{prefix}+{title}"),
+        &mapped,
+        vertical,
+    )
+}
+
 pub(super) fn register(
     rev: &mut Revision,
-    page: &mut Page,
+    resources: &mut Dict,
     font_bytes: &[u8],
     font_name: &str,
     glyphs: &[PositionedGlyph],
@@ -212,7 +254,7 @@ pub(super) fn register(
         ]),
         None,
     )?;
-    let mut fonts = match page.resources.opt("Font") {
+    let mut fonts = match resources.opt("Font") {
         Some(v) => rev.document.resolve(v)?.dict()?.clone(),
         None => Dict::new(),
     };
@@ -224,7 +266,7 @@ pub(super) fn register(
         }
     }
     put(&mut fonts, &label, Value::Ref(font));
-    put(&mut page.resources, "Font", Value::Dict(fonts));
+    put(resources, "Font", Value::Dict(fonts));
 
     let encoded = glyphs.iter().map(|g| codes[&(g.id, &g.unicode)]).collect();
     Ok((label, encoded))

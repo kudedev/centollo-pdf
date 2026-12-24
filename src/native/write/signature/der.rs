@@ -23,6 +23,13 @@ impl<'a> Item<'a> {
     pub fn inside(&self) -> Reader<'a> {
         Reader(self.body)
     }
+    /// Contenido de una cadena de bits formada por bytes completos.
+    pub fn bits(&self) -> Result<&'a [u8]> {
+        match self.body {
+            [0, rest @ ..] => Ok(rest),
+            _ => Err(BROKEN),
+        }
+    }
 }
 
 pub struct Reader<'a>(pub &'a [u8]);
@@ -98,4 +105,70 @@ pub fn encode(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
 pub fn set(tag: u8, mut items: Vec<Vec<u8>>) -> Vec<u8> {
     items.sort();
     encode(tag, &items.iter().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+/// Primer elemento de un mensaje y lo que le sigue. Algunos programas escriben
+/// longitudes indefinidas y cadenas troceadas (BER). Solo se reescribe el
+/// elemento que las contiene: el resto conserva los bytes que alguien firmó.
+#[cfg(feature = "verification")]
+pub fn first(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, &[u8])> {
+    let (len, rewritten) = rewrite(bytes, 0)?;
+    let (item, rest) = bytes.split_at(len);
+    Ok((rewritten.map_or(item.into(), Into::into), rest))
+}
+
+#[cfg(feature = "verification")]
+fn rewrite(bytes: &[u8], depth: usize) -> Result<(usize, Option<Vec<u8>>)> {
+    let &[tag, first, ..] = bytes else {
+        return Err(BROKEN);
+    };
+    if tag & 31 == 31 || depth > 32 {
+        return Err(BROKEN);
+    }
+    let compound = tag & 0x20 != 0;
+    let mut at = 2;
+    let end = match first {
+        0x80 if compound => None,
+        0..=0x7f => Some(at + usize::from(first)),
+        0x81..=0x84 => {
+            let size = bytes.get(2..2 + usize::from(first & 127)).ok_or(BROKEN)?;
+            at += size.len();
+            Some(at + size.iter().fold(0, |n, &b| n << 8 | usize::from(b)))
+        }
+        _ => return Err(BROKEN),
+    };
+    if end.is_some_and(|end| end > bytes.len()) {
+        return Err(BROKEN);
+    }
+    if !compound {
+        return Ok((end.ok_or(BROKEN)?, None));
+    }
+    // Una cadena de octetos troceada equivale a la unión de sus partes.
+    let pieces = tag == 0x24;
+    let mut changed = pieces || end.is_none();
+    let mut parts = Vec::new();
+    let len = loop {
+        match end {
+            Some(end) if at == end => break end,
+            None if bytes[at..].starts_with(&[0, 0]) => break at + 2,
+            _ => {}
+        }
+        let inner = &bytes[at..end.unwrap_or(bytes.len())];
+        let (len, new) = rewrite(inner, depth + 1)?;
+        changed |= new.is_some();
+        parts.push(new.map_or(std::borrow::Cow::Borrowed(&inner[..len]), Into::into));
+        at += len;
+    };
+    if !changed {
+        return Ok((len, None));
+    }
+    if pieces {
+        let bodies = parts
+            .iter()
+            .map(|p| Ok(Reader(p).take(OCTET_STRING)?.body))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((len, Some(encode(OCTET_STRING, &bodies))));
+    }
+    let parts: Vec<_> = parts.iter().map(|p| p.as_ref()).collect();
+    Ok((len, Some(encode(tag, &parts))))
 }

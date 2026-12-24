@@ -10,7 +10,7 @@ PACKAGES = ["-p", "centollo-syntax", "-p", "centollo-raster", "-p", "centollo-gp
 # Los perfiles con `gpu` no necesitan una GPU. Las pruebas que la usan se omiten
 # sin ella, salvo que CENTOLLO_GPU_TEST exija un adaptador por su nombre.
 PROFILES = ("default", "minimal", "flate", "write", "habitual", "codecs", "codecs,arena",
-            "offload", "gpu", "codecs,gpu", "codecs,arena,gpu")
+            "verification", "codecs,verification", "offload", "gpu", "codecs,gpu", "codecs,arena,gpu")
 
 
 def run(*cmd):
@@ -28,7 +28,7 @@ def main():
         if profile not in ("default","minimal"):
             extra.extend(["--features",profile])
         run("cargo", "test", "--release", "--locked", *extra)
-    for features in ("codecs,arena", "codecs,arena,gpu"):
+    for features in ("codecs,arena", "codecs,arena,verification,gpu"):
         run("cargo", "clippy", "--locked", *PACKAGES, "--no-default-features",
             "--features", features, "--all-targets", "--no-deps", "--", "-D", "warnings")
         run("cargo", "doc", "--locked", "--release", "--no-default-features",

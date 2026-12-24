@@ -8,6 +8,8 @@ const CONTENT_TYPE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 3];
 const MESSAGE_DIGEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 4];
 // signing-certificate-v2, RFC 5035.
 const SIGNING_CERTIFICATE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 16, 2, 47];
+/// Sello de tiempo sobre el valor de la firma, RFC 3161, apéndice A.
+pub const TIMESTAMP: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 16, 2, 14];
 const SHA256: &[u8] = &[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1];
 const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
 const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2];
@@ -65,7 +67,14 @@ pub fn value_capacity(key: Key) -> usize {
     }
 }
 
-pub fn signed_data(chain: &[Certificate], key: Key, attributes: &[u8], value: &[u8]) -> Vec<u8> {
+/// `stamp` es un sello de tiempo sobre el valor, que va sin firmar.
+pub fn signed_data(
+    chain: &[Certificate],
+    key: Key,
+    attributes: &[u8],
+    value: &[u8],
+    stamp: Option<&[u8]>,
+) -> Vec<u8> {
     let signer = &chain[0];
     let version = der::encode(der::INTEGER, &[&[1]]);
     let hash = sequence(&[&oid(SHA256)]);
@@ -76,6 +85,10 @@ pub fn signed_data(chain: &[Certificate], key: Key, attributes: &[u8], value: &[
     // Dentro del mensaje la etiqueta es [0]. La firma cubre la de conjunto.
     let mut signed = attributes.to_vec();
     signed[0] = 0xa0;
+    let unsigned = stamp.map(|token| {
+        let set = der::encode(der::SET, &[token]);
+        der::encode(0xa1, &[&sequence(&[&oid(TIMESTAMP), &set])])
+    });
     let info = sequence(&[
         &version,
         &sequence(&[&signer.issuer, &signer.serial]),
@@ -83,6 +96,7 @@ pub fn signed_data(chain: &[Certificate], key: Key, attributes: &[u8], value: &[
         &signed,
         &algorithm,
         &der::encode(der::OCTET_STRING, &[value]),
+        &unsigned.unwrap_or_default(),
     ]);
     let content = sequence(&[
         &version,

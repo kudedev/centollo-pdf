@@ -67,41 +67,6 @@ fn select_face(c: char) -> Result<usize> {
     Err(Error::Unsupported("carácter sin fuente de sustitución"))
 }
 
-fn register_subset(
-    rev: &mut Revision,
-    page: &mut Page,
-    face: usize,
-    glyphs: &[PositionedGlyph],
-    vertical: bool,
-) -> Result<(String, Vec<usize>)> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut ids = subsetter::GlyphRemapper::new();
-    let mapped: Vec<_> = glyphs
-        .iter()
-        .map(|g| PositionedGlyph {
-            id: ids.remap(g.id),
-            unicode: g.unicode.clone(),
-            baseline: g.baseline,
-        })
-        .collect();
-    let data =
-        subsetter::subset(bytes(face)?, 0, &ids).map_err(|_| Error::Pdf("subconjunto TrueType"))?;
-    let mut h = DefaultHasher::new();
-    data.hash(&mut h);
-    let prefix: String = h.finish().to_le_bytes()[..6]
-        .iter()
-        .map(|v| char::from(b'A' + v % 26))
-        .collect();
-    glyphs::register(
-        rev,
-        page,
-        &data,
-        &format!("{prefix}+{}", FACES[face]),
-        &mapped,
-        vertical,
-    )
-}
-
 struct Placed {
     face: usize,
     start: usize,
@@ -343,7 +308,13 @@ impl Block {
         let mut resources = [const { None }; 4];
         for (face, glyphs) in self.fonts.iter().enumerate() {
             if !glyphs.is_empty() {
-                resources[face] = Some(register_subset(rev, page, face, glyphs, self.vertical)?);
+                resources[face] = Some(glyphs::register_subset(
+                    rev,
+                    &mut page.resources,
+                    (bytes(face)?, FACES[face]),
+                    glyphs,
+                    self.vertical,
+                )?);
             }
         }
         let matrix = |out: &mut Vec<u8>, m: Matrix| -> Result<()> {

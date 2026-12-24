@@ -126,6 +126,32 @@ fn compressed_object_in_hybrid_or_stream_table() {
 }
 
 #[test]
+fn the_classic_table_prevails_over_its_supplement() {
+    let mut data = b"%PDF-1.5\n".to_vec();
+    let hidden = object(&mut data, 1, 0, "(suplemento)");
+    let shown = object(&mut data, 1, 0, "<< /Type /Catalog >>");
+    let extra = object(&mut data, 2, 0, "(solo en el suplemento)");
+    let xref = data.len();
+    writeln!(
+        data,
+        "3 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /Length 12 /Index [1 2] /W [1 4 1] >>\nstream"
+    )
+    .unwrap();
+    for pos in [hidden, extra] {
+        data.push(1);
+        data.extend((pos as u32).to_be_bytes());
+        data.push(0);
+    }
+    writeln!(data, "\nendstream\nendobj").unwrap();
+    let start = data.len();
+    writeln!(data, "xref\n0 3\n0000000000 65535 f \n{shown:010} 00000 n \n0000000000 00000 f \ntrailer\n<< /Size 4 /Root 1 0 R /XRefStm {xref} >>\nstartxref\n{start}\n%%EOF").unwrap();
+    let index = Index::open(&data, decode, 32).unwrap();
+    assert!(index.get(&data, Id(1, 0)).unwrap().value.dict().is_ok());
+    let extra = index.get(&data, Id(2, 0)).unwrap().value;
+    assert_eq!(extra, Value::Bytes(b"solo en el suplemento".to_vec()));
+}
+
+#[test]
 fn empty_update_can_reference_the_immediately_preceding_trailer() {
     fn sample(table: &str, prior: &str, intervening: &str, root: usize) -> Vec<u8> {
         let mut data = b"%PDF-1.4\n".to_vec();

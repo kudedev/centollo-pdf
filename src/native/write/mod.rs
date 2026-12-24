@@ -33,7 +33,9 @@ mod signature;
 #[cfg(feature = "passwords")]
 pub use protected::ProtectedEditor;
 #[cfg(feature = "signatures")]
-pub use signature::{Certificate, Obstacle, PendingSignature};
+pub use signature::{Certificate, Obstacle, PendingSignature, SignatureOptions};
+#[cfg(feature = "verification")]
+pub use signature::{PendingDocumentTimestamp, PendingTimestamp, verify};
 mod xfa;
 use super::{
     Document, Error, FieldKind, Id, Keys, Matrix, Result, Value, interactive::fields::Edit,

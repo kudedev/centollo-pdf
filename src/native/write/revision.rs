@@ -19,9 +19,6 @@ pub(super) fn check_catalog(doc: &Document, synchronized_xfa: bool) -> Result<Op
     }
     let root = doc.object(doc.0.index.root)?;
     let catalog = root.value.dict()?;
-    if catalog.opt("Perms").is_some() {
-        return Err(Error::Unsupported("permisos o firma de documento"));
-    }
     let Some(value) = catalog.opt("AcroForm") else {
         return Ok(None);
     };
@@ -33,7 +30,12 @@ pub(super) fn check_catalog(doc: &Document, synchronized_xfa: bool) -> Result<Op
 }
 
 pub(super) fn check_structure(doc: &Document, synchronized_xfa: bool) -> Result<usize> {
-    let Some(form) = check_catalog(doc, synchronized_xfa)? else {
+    let form = check_catalog(doc, synchronized_xfa)?;
+    let root = doc.object(doc.0.index.root)?;
+    if root.value.dict()?.opt("Perms").is_some() {
+        return Err(Error::Unsupported("permisos o firma de documento"));
+    }
+    let Some(form) = form else {
         return Ok(0);
     };
     if let Some(flags) = form.opt("SigFlags")

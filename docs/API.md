@@ -25,6 +25,7 @@ centollo-pdf = { path = "../centollo-pdf", default-features = false, features = 
 | `icc` | Convierte perfiles ICC de gris, RGB y CMYK a sRGB en imágenes y pintura vectorial. Emplea CGATS001 para DeviceCMYK |
 | `write` | [Crear y guardar PDF](escritura.md), anotar, insertar imágenes, [organizar páginas](paginas.md), editar [formularios y adjuntos](formularios.md) y escribir [propiedades, gráficos, enlaces y capas OCR](escritura-avanzada.md). Añade `fonts` para escribir texto visible y modificar listas |
 | `signatures` | Activa `write` y añade la [firma digital con certificado](firmas.md) |
+| `verification` | Activa `signatures` y añade la [comprobación de firmas](firmas.md#comprobar-firmas), los sellos de tiempo y la conservación a largo plazo. Ningún perfil la incluye |
 | `habitual` | Reúne `flate`, `fonts`, `jpeg`, `icc` y `mapped` |
 | `codecs` | Añade `write`, `signatures`, `arabic`, `cjk`, `passwords`, `font-styles`, `ccitt`, `jbig2`, `jpeg2000` y `simd` a `habitual` |
 | `arena` | Adaptador de línea de órdenes con salida JSON y PPM |
@@ -161,7 +162,7 @@ Con la característica `write`, las consultas siguientes devuelven datos de la i
 | --- | --- |
 | `page_boxes(n)`, `thumbnail_size(n)` | Cajas de página en coordenadas PDF y dimensiones de la miniatura incrustada |
 | `language()`, `file_identifiers()`, `viewer_preferences()` | Idioma del catálogo, identificadores del archivo y preferencias declaradas |
-| `signature_info()` | Subfiltro, rangos y motivo declarados. La validez de la firma requiere una verificación independiente |
+| `signature_info()` | Subfiltro, rangos y motivo declarados. Para saber si la firma es válida usa [`verify_signatures`](firmas.md#comprobar-firmas) |
 | `structure_elements()` | Elementos en orden de lectura, roles, idioma efectivo, atributos y referencias de contenido |
 | `articles()`, `document_parts()` | Artículos con sus regiones de lectura y particiones con páginas y metadatos |
 | `associated_files()`, `page_associated_files(n)` | Asociaciones de documento y de página con su procedencia |
