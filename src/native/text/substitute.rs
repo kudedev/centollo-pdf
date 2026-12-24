@@ -160,16 +160,25 @@ pub(super) fn lookup(
 #[cfg(all(test, feature = "font-styles"))]
 #[test]
 fn names_resolve_to_the_original_faces() {
-    for (name, family) in [
-        ("Helvetica", "Sans"),
-        ("Times", "Serif"),
-        ("Courier", "Mono"),
+    // En Android se copia el ejecutable de prueba sin el árbol de fuentes.
+    macro_rules! faces {
+        ($family:literal) => {
+            faces!($family, "Bold", "Italic", "BoldItalic")
+        };
+        ($family:literal, $($style:literal),+) => {
+            [$(($style, include_bytes!(concat!(
+                "../../../assets/liberation/", $family, "-", $style, ".ttf"
+            )).as_slice())),+]
+        };
+    }
+    for (name, originals) in [
+        ("Helvetica", faces!("LiberationSans")),
+        ("Times", faces!("LiberationSerif")),
+        ("Courier", faces!("LiberationMono")),
     ] {
-        for style in ["Bold", "Italic", "BoldItalic"] {
+        for (style, original) in originals {
             let bytes = lookup(format!("{name}-{style}").as_bytes(), None, false).unwrap();
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-            let file = root.join(format!("assets/liberation/Liberation{family}-{style}.ttf"));
-            assert!(bytes == std::fs::read(file).unwrap());
+            assert!(bytes == original, "{name}-{style}");
             assert!(std::ptr::eq(
                 bytes,
                 lookup(format!("ABCXYZ+{name}-{style}").as_bytes(), None, false).unwrap()

@@ -27,7 +27,7 @@ fn cases() -> Vec<(Case, Vec<u8>)> {
     };
     let same = |name, space: String, color: &[f64]| case(name, space, color, color);
     let lab = format!("[/Lab << {D50} /Range [-100 100 -50 150] >>]");
-    let mut all = vec![
+    let all = vec![
         (
             same(
                 "CalGray",
@@ -74,8 +74,9 @@ fn cases() -> Vec<(Case, Vec<u8>)> {
         ),
     ];
     #[cfg(feature = "icc")]
-    {
+    let all = {
         use moxcms::ColorProfile;
+        let mut all = all;
         let icc = |n: usize, bytes: &[u8]| stream(&format!("/N {n}"), bytes);
         let gray = ColorProfile::new_gray_with_gamma(1.).encode().unwrap();
         let rgb = ColorProfile::new_adobe_rgb().encode().unwrap();
@@ -87,7 +88,8 @@ fn cases() -> Vec<(Case, Vec<u8>)> {
             same("ICC CMYK", space(), &[0.6, 0.2, 0., 0.2]),
             icc(4, cmyk),
         ));
-    }
+        all
+    };
     all
 }
 /// Función de tinta con código de calculadora.

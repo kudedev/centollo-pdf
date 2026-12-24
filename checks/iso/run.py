@@ -13,6 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 SUITES = ("dibujo", "comprobado", "tolerancia", "cmaps", "referencias", "equivalencias")
 PENDING = "9.7.4.2#b146c9\tmotor\t"
 PATTERN = "^TrueType externa (con CMap predefinido|distingue caracteres con CMap predefinido)"
@@ -44,9 +45,8 @@ def prepare(src, work):
         shutil.copyfile(file, build / "src" / file.name)
     subprocess.run(["cargo", "build", "--release", "--offline", "--target-dir", "target"],
                    cwd=build, check=True)
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     config = json.loads((src / "motores/centollo/motor.json").read_text())
-    config.update(sonda=str(build / "target/release/sonda"), version=f"echo Experimental-{version}")
+    config.update(sonda=str(build / "target/release/sonda"), version=f"echo {VERSION}")
     (motor / "motor.json").write_text(json.dumps(config))
     return suite
 
@@ -112,7 +112,7 @@ def verify(original, extended):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evaluador", type=Path, default=ROOT.parent / "pdf-rust/iso/evaluar")
-    parser.add_argument("--salida", type=Path, default=ROOT / "plan/centollo-1.4.0/mediciones/iso")
+    parser.add_argument("--salida", type=Path, default=ROOT / f"plan/centollo-{VERSION}/mediciones/iso")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="centollo-iso-") as tmp:
         suite = prepare(args.evaluador.resolve(), Path(tmp))

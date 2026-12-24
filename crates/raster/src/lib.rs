@@ -694,12 +694,13 @@ impl Canvas {
     /// Relleno opaco de piezas pequeñas sin construir un trayecto. El
     /// llamador conserva la ruta general para recortes no rectangulares.
     pub fn fill_small_rect(&mut self, [x, y, u, v]: [f64; 4], ink: Ink) -> bool {
+        let small = (x - u).abs() <= 8. && (y - v).abs() <= 8.;
         if !self.simple()
             || !self.clip.2
             || self.pending.is_some()
             || self.flat
             || !self.integrated.is_empty()
-            || !((x - u).abs() <= 8. && (y - v).abs() <= 8.)
+            || !small
             || [x, y, u, v].iter().any(|a| a.abs() >= 1e24)
             || self.width <= 8
             || self.height <= 8

@@ -272,7 +272,7 @@ fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
             cur.expect(b"stream")?;
             let start = cur;
             let declared = d.opt("Length").and_then(|v| v.uint().ok());
-            if !declared.is_some_and(|len| stream(&mut cur, len).is_ok()) {
+            if declared.is_none_or(|len| stream(&mut cur, len).is_err()) {
                 cur = start;
                 let len = stream_length(&mut cur)?;
                 repairs.insert(offset, Repair::Stream(len));

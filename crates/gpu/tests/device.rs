@@ -418,18 +418,29 @@ fn the_process_can_end_right_after_dropping_it() {
 
 #[test]
 fn only_validated_devices_start_without_a_request() {
-    let device = Device::new(choice());
+    let options = choice();
+    let required = options.name.is_some();
+    let device = Device::new(options);
     device.prepare(Policy::Validated);
     assert!(device.settle(LONG));
     let first = device.status();
     device.prepare(Policy::Any);
     assert!(device.settle(LONG));
-    match first {
-        Status::Off(Reason::Unvalidated) => {
-            assert!(matches!(device.status(), Status::Ready(c) if !c.validated))
+    let second = device.status();
+    match (first, second) {
+        (Status::Ready(c), Status::Ready(_)) => {
+            assert!(c.validated);
+            assert_eq!(second, first);
         }
-        Status::Ready(c) => assert!(c.validated),
-        other => assert_eq!(device.status(), other),
+        (Status::Off(Reason::Unvalidated), Status::Ready(c)) => assert!(!c.validated),
+        // El filtro previo puede descartar la plataforma sin cargar el controlador.
+        // Solo al pedir cualquier GPU se comprueba si hay alguna disponible.
+        (Status::Off(Reason::Unvalidated | Reason::Missing), Status::Off(Reason::Missing))
+            if !required =>
+        {
+            assert!(device.info().is_none())
+        }
+        _ => panic!("GPU con Validated: {first:?}, con Any: {second:?}"),
     }
 }
 
@@ -458,6 +469,12 @@ fn an_unknown_adapter_is_reported() {
         name: Some("adaptador que no existe".into()),
         ..Choice::default()
     });
+    device.prepare(Policy::Validated);
+    assert!(device.settle(LONG));
+    assert!(matches!(
+        device.status(),
+        Status::Off(Reason::Unvalidated | Reason::Missing)
+    ));
     device.prepare(Policy::Any);
     assert!(device.settle(LONG));
     assert_eq!(device.status(), Status::Off(Reason::Missing));

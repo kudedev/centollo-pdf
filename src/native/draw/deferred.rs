@@ -317,10 +317,17 @@ mod tests {
             assert!(image == expected);
             if r.stats().max_workers == 4 {
                 assert_eq!(r.parsers.submitted, deferred, "{fills}");
-                // La experiencia vale para el siguiente dibujo.
-                r.render(1, 64).unwrap();
-                let again = if fills < 4 { 0 } else { 8 * fills };
+                // La experiencia se conserva, pero el máximo es acumulativo y
+                // el segundo dibujo puede recibir menos puestos que el primero.
+                r.stats.max_workers = 0;
+                let next = r.render(1, 64).unwrap();
+                let again = if fills >= 4 && r.stats().max_workers == 4 {
+                    8 * fills
+                } else {
+                    0
+                };
                 assert_eq!(r.parsers.submitted, deferred + again, "{fills}");
+                assert!(next.as_raw() == draw(&content, 1, 64).0);
             }
         }
     }
