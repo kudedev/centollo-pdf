@@ -9,7 +9,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin",
            "aarch64-linux-android", "aarch64-apple-ios")
-PROFILES = ("minimal", "flate", "jpeg", "fonts", "font-styles", "cjk", "arabic", "write", "passwords", "mapped", "ccitt", "jbig2", "jpeg2000", "icc",
+PROFILES = ("minimal", "flate", "jpeg", "fonts", "font-styles", "cjk", "arabic", "write", "signatures", "passwords", "mapped", "ccitt", "jbig2", "jpeg2000", "icc",
             "habitual", "codecs", "codecs,arena", "default", "offload", "gpu", "codecs,gpu",
             "codecs,arena,gpu")
 OLD = {"hayro", "hayro-font", "hayro-syntax", "hayro-interpret", "vello", "image",

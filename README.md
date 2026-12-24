@@ -1,6 +1,6 @@
 # CENTOLLO PDF
 
-**1.4.1** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Conformidad y rendimiento de 1.1.0](arena/lectura-1.1.md)
+**1.5.0 experimental** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Conformidad y rendimiento de 1.1.0](arena/lectura-1.1.md)
 
 Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos. De forma opcional, reparte con la GPU los sombreados con miles de operaciones por píxel, con el mismo resultado byte a byte.
 
@@ -11,6 +11,12 @@ Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página 
 ## Motor nativo
 
 El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
+
+## Cambios de la rama experimental 1.5.0
+
+- Añade la [firma digital PAdES B-B](docs/firmas.md) con certificados RSA y de curva elíptica. El motor prepara la copia y los bytes que hay que firmar, y otro programa o el almacén del sistema firma con la clave, que nunca llega al motor.
+- `Document::check_signable` indica si un documento admite una firma y, si no, el motivo.
+- La opción `signatures` está incluida en `codecs`. Se admite una firma por documento, invisible y sin sello de tiempo.
 
 ## Correcciones de 1.4.1
 
@@ -140,7 +146,7 @@ cargo test --release --locked --test large_document -- --ignored --nocapture
 
 ## Alcance y límites
 
-La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
+La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Con `signatures` se puede [firmar una copia con un certificado](docs/firmas.md) cuya clave guarda otro programa. Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
 
 - Hasta 2816 MiB de entrada y 1 000 000 de páginas, según la memoria disponible.
 - De 1 a 4096 píxeles por lado de salida. La región debe empezar dentro de la página.

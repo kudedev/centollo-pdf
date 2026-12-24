@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "centollo-pdf"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "centollo-gpu",
  "centollo-raster",
@@ -153,6 +153,7 @@ dependencies = [
  "rustix",
  "scan-inflate",
  "serde_json",
+ "sha2",
  "skrifa",
  "subsetter",
  "tempfile",

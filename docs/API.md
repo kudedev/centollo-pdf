@@ -24,8 +24,9 @@ centollo-pdf = { path = "../centollo-pdf", default-features = false, features = 
 | `font-styles` | Activa `fonts` y añade negrita, cursiva y negrita cursiva a las tres familias de sustitución |
 | `icc` | Convierte perfiles ICC de gris, RGB y CMYK a sRGB en imágenes y pintura vectorial. Emplea CGATS001 para DeviceCMYK |
 | `write` | [Crear y guardar PDF](escritura.md), anotar, insertar imágenes, [organizar páginas](paginas.md), editar [formularios y adjuntos](formularios.md) y escribir [propiedades, gráficos, enlaces y capas OCR](escritura-avanzada.md). Añade `fonts` para escribir texto visible y modificar listas |
+| `signatures` | Activa `write` y añade la [firma digital con certificado](firmas.md) |
 | `habitual` | Reúne `flate`, `fonts`, `jpeg`, `icc` y `mapped` |
-| `codecs` | Añade `write`, `arabic`, `cjk`, `passwords`, `font-styles`, `ccitt`, `jbig2`, `jpeg2000` y `simd` a `habitual` |
+| `codecs` | Añade `write`, `signatures`, `arabic`, `cjk`, `passwords`, `font-styles`, `ccitt`, `jbig2`, `jpeg2000` y `simd` a `habitual` |
 | `arena` | Adaptador de línea de órdenes con salida JSON y PPM |
 | `gpu` | Reparte con la GPU los sombreados con miles de restos enteros por píxel. Ningún perfil la incluye. Consulta la [guía](gpu.md) |
 | `offload` | El mismo reparto con un ejecutor que aporta el programa, sin enlazar bibliotecas gráficas |

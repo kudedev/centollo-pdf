@@ -1,6 +1,6 @@
 [package]
 name = "centollo-pdf"
-version = "1.4.1"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Motor de lectura, escritura y rasterización de PDF"
@@ -19,6 +19,7 @@ offload = ["dep:centollo-gpu"]
 # Ejecutor sobre la GPU del equipo. Se activa expresamente.
 gpu = ["offload", "centollo-gpu/device"]
 write = ["dep:subsetter", "dep:roxmltree", "dep:tempfile", "dep:getrandom", "centollo-syntax/write"]
+signatures = ["write", "dep:sha2"]
 flate = ["dep:scan-inflate", "dep:zlib-rs"]
 fonts = ["dep:skrifa", "dep:unicode-normalization", "dep:unicode-bidi", "dep:unicode-segmentation"]
 passwords = ["centollo-syntax/passwords"]
@@ -32,7 +33,7 @@ jbig2 = ["dep:hayro-jbig2"]
 icc = ["dep:moxcms"]
 habitual = ["icc", "mapped", "fonts", "flate", "jpeg"]
 simd = ["dep:fearless_simd", "hayro-jpeg2000?/simd", "hayro-jbig2?/simd", "zune-jpeg?/x86", "zune-jpeg?/neon"]
-codecs = ["habitual", "write", "cjk", "arabic", "passwords", "font-styles", "simd", "jpeg2000", "ccitt", "jbig2"]
+codecs = ["habitual", "write", "signatures", "cjk", "arabic", "passwords", "font-styles", "simd", "jpeg2000", "ccitt", "jbig2"]
 
 [[bin]]
 name = "centollo-arena"
@@ -60,6 +61,10 @@ name = "advanced"
 required-features = ["write", "fonts","flate"]
 
 [[example]]
+name = "sign_pdf"
+required-features = ["signatures"]
+
+[[example]]
 name = "revision_probe"
 path = "checks/revision_probe.rs"
 required-features = ["write", "fonts", "passwords", "flate"]
@@ -77,6 +82,7 @@ subsetter = {version = "0.2.6", default-features = false, optional = true}
 roxmltree = { version = "0.21.3", optional = true }
 zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator"], optional = true }
 getrandom = { version = "0.4", optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
 tempfile = { version = "3.27", optional = true }
 harfrust = { version = "0.15", optional = true }
 unicode-normalization = { version = "0.1.26", optional = true }
@@ -101,6 +107,7 @@ rustix = { version = "1.1", features = ["fs"], optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+sha2 = { version = "0.11", default-features = false }
 tempfile = "3.27"
 
 [workspace]

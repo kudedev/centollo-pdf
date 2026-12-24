@@ -28,8 +28,12 @@ pub use organize::PageEditor;
 #[cfg(feature = "passwords")]
 mod protected;
 mod revision;
+#[cfg(feature = "signatures")]
+mod signature;
 #[cfg(feature = "passwords")]
 pub use protected::ProtectedEditor;
+#[cfg(feature = "signatures")]
+pub use signature::{Certificate, Obstacle, PendingSignature};
 mod xfa;
 use super::{
     Document, Error, FieldKind, Id, Keys, Matrix, Result, Value, interactive::fields::Edit,

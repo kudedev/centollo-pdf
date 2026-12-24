@@ -52,7 +52,7 @@ Las páginas se numeran desde 1. Los índices de anotación empiezan en 0. Cada 
 | `rotate_page` | Giro adicional en múltiplos de 90 grados |
 | `set_button`, `set_text`, `set_choice` | Casillas, opciones, una línea de texto y selección única. La lista recibe el valor de exportación. Se guardan los valores, los estados y las apariencias de los controles admitidos |
 
-Los modos incremental y completo ordinario incorporan las imágenes nuevas sin comprimir. El [modo optimizado](escritura-avanzada.md#reducir-el-tamaño) puede comprimirlas sin pérdida. Si hay píxeles parcialmente transparentes o invisibles, el motor genera una máscara de grises. La sesión comparte los datos entre usos de la misma imagen, incluidos los recortes. Una imagen de una firma es una marca gráfica y carece de firma digital.
+Los modos incremental y completo ordinario incorporan las imágenes nuevas sin comprimir. El [modo optimizado](escritura-avanzada.md#reducir-el-tamaño) puede comprimirlas sin pérdida. Si hay píxeles parcialmente transparentes o invisibles, el motor genera una máscara de grises. La sesión comparte los datos entre usos de la misma imagen, incluidos los recortes. Una imagen de una firma es una marca gráfica y carece de firma digital. Para firmar con un certificado consulta [Firmar documentos](firmas.md).
 
 Para añadir nuevos controles, actualizar sus propiedades o incluir archivos en el PDF, consulta [diseño de formularios y adjuntos](formularios.md).
 
