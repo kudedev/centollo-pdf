@@ -1,8 +1,81 @@
 //! Preparación de geometría independiente sobre un recorte inmutable.
 use super::*;
 
-/// Cruces de un trazado que admite la superficie.
+/// Máximo de cruces simultáneos en un barrido.
 pub(super) const CROSSINGS: usize = 4_000_000;
+
+/// Cada contorno repetido ocupa un solo juego de cruces. El cálculo de
+/// las franjas y el barrido deben contar exactamente las mismas aristas.
+fn grouped_contours(path: &Path) -> impl Iterator<Item = (&[Point], i32)> {
+    let mut contours = path.contours().peekable();
+    std::iter::from_fn(move || {
+        let points = contours.find(|p| p.len() >= 3)?;
+        let mut copies = 1;
+        while contours.next_if(|next| *next == points).is_some() {
+            copies += 1;
+        }
+        Some((points, copies))
+    })
+}
+
+/// Distribuye un trazado grande por subfilas sin separar los cruces de
+/// una misma muestra. Un resultado vacío indica que basta el barrido normal.
+pub(super) fn fill_bands(
+    path: &Path,
+    samples: usize,
+    clip: std::ops::Range<usize>,
+) -> Result<Vec<std::ops::Range<usize>>> {
+    const MAX_WORK: usize = 4 * CROSSINGS;
+    const TARGET: usize = CROSSINGS / 4;
+    if path.points.len() < density::DENSE || !path.boxes.is_empty() || clip.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Marcar el inicio y el fin de cada lado. La suma acumulada da el
+    // número de cruces de cada subfila sin construirlos todavía.
+    let mut delta = Vec::new();
+    delta.try_reserve_exact(clip.len() + 1).map_err(|_| Limit)?;
+    delta.resize(clip.len() + 1, 0i32);
+    let row =
+        |p: Point| first_sample(p[1] * samples as f64).clamp(clip.start, clip.end) - clip.start;
+    let mut work = 0;
+    for (points, _) in grouped_contours(path) {
+        let mut last = row(points[points.len() - 1]);
+        for &p in points {
+            let next = row(p);
+            if last != next {
+                work += last.abs_diff(next);
+                if work > MAX_WORK {
+                    return Err(Limit);
+                }
+                delta[last.min(next)] += 1;
+                delta[last.max(next)] -= 1;
+                last = next;
+            }
+        }
+    }
+    if work <= CROSSINGS {
+        return Ok(Vec::new());
+    }
+    let mut bands = Vec::new();
+    let (mut start, mut count, mut live) = (clip.start, 0usize, 0i32);
+    for (i, diff) in clip.clone().zip(delta) {
+        live += diff;
+        let row = live as usize;
+        if row > CROSSINGS {
+            return Err(Limit);
+        }
+        // Una sola subfila puede superar el objetivo, pero no el límite
+        // del barrido. Comprobar todas antes de pintar la primera franja.
+        if count > 0 && count + row > TARGET {
+            bands.push(start..i);
+            start = i;
+            count = 0;
+        }
+        count += row;
+    }
+    bands.push(start..clip.end);
+    Ok(bands)
+}
 
 /// La primera de `rows` corresponde a la subfila `base`.
 #[allow(clippy::too_many_arguments)]
@@ -32,17 +105,7 @@ pub(super) fn scan(
         end: 0,
     };
     let mut total = 0usize;
-    // Un mismo contorno puede aparecer miles de veces en la misma
-    // operación. Acumular sus vueltas sin materializar los mismos cruces.
-    let mut contours = path.contours().peekable();
-    while let Some(points) = contours.next() {
-        if points.len() < 3 {
-            continue;
-        }
-        let mut copies = 1;
-        while contours.next_if(|next| *next == points).is_some() {
-            copies += 1
-        }
+    for (points, copies) in grouped_contours(path) {
         let mut last = points[points.len() - 1];
         // Dos aristas consecutivas comparten una muestra extrema. Cuantizar
         // cada vértice una sola vez y omitir aristas sin ninguna subfila.
@@ -386,6 +449,50 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_fill_keeps_winding_across_bands_and_limits_total_work() {
+        let triangles = |count: usize| {
+            let mut path = Path::default();
+            for i in 0..count {
+                let x = 1.25 + (i % 2) as f64;
+                path.begin([x, 0.125]).unwrap();
+                path.line([12.75, 58.25]).unwrap();
+                path.line([x, 63.75]).unwrap();
+                path.close().unwrap();
+            }
+            path
+        };
+        let many = triangles(13_002);
+        let few = triangles(2);
+        let cuts = fill_bands(&many, 4, 3..252).unwrap();
+        assert!(cuts.len() > 1);
+        assert_eq!(
+            cuts.into_iter().flatten().collect::<Vec<_>>(),
+            (3..252).collect::<Vec<_>>()
+        );
+        let mut limited = Canvas::new(16, 64, 16, 1 << 20).unwrap();
+        assert!(matches!(limited.fill(&many, [0; 3], true), Err(Limit)));
+        assert!(limited.finish().iter().all(|p| *p == [255; 3]));
+        let pixels = |path: &Path, odd| {
+            let mut canvas = Canvas::new(16, 64, 4, 1 << 20).unwrap();
+            let mut clip = Path::default();
+            clip.rect(Matrix::default(), [0., 0.75, 16., 62.25])
+                .unwrap();
+            canvas.clip(&clip, false).unwrap();
+            canvas.fill(path, [30, 60, 90], odd).unwrap();
+            if path.points.len() >= density::DENSE {
+                assert!(canvas.rows.iter().all(|row| row.extra.capacity() == 0));
+            }
+            canvas.finish()
+        };
+        // Se repite cada triángulo un número impar de veces.
+        for odd in [false, true] {
+            let expected = pixels(&few, odd);
+            assert!(expected.iter().any(|p| *p != [255; 3]));
+            assert_eq!(pixels(&many, odd), expected);
+        }
+    }
+
     #[test]
     fn reused_rows_keep_a_bounded_reservation() {
         let canvas = Canvas::new(60, 200, 4, 8 << 20).unwrap();

@@ -704,15 +704,15 @@ impl Canvas {
         Ok(())
     }
     fn crossings(&mut self, path: &Path) -> Result<()> {
-        self.crossings_at(path, self.samples)
+        self.crossings_in(path, self.clip.1.clone())
     }
-    fn crossings_at(&mut self, path: &Path, samples: usize) -> Result<()> {
+    fn crossings_in(&mut self, path: &Path, band: std::ops::Range<usize>) -> Result<()> {
         self.active = batch::scan(
             path,
-            samples,
+            self.samples,
             self.samples,
             self.height,
-            &self.clip.1,
+            &band,
             0,
             batch::CROSSINGS,
             &mut self.rows,
@@ -846,7 +846,23 @@ impl Canvas {
         if self.runs.is_some() && self.initial_strip(path, color) {
             return Ok(());
         }
-        self.crossings(path)?;
+        let bands = batch::fill_bands(path, self.samples, self.clip.1.clone())?;
+        if bands.is_empty() {
+            self.crossings(path)?;
+            self.paint_crossings(color, odd);
+        } else {
+            for band in bands {
+                self.crossings_in(path, band)?;
+                self.paint_crossings(color, odd);
+                // Las reservas de una franja no se acumulan en las siguientes.
+                for row in &mut self.rows[self.active.clone()] {
+                    *row = Crossings::default();
+                }
+            }
+        }
+        Ok(())
+    }
+    fn paint_crossings(&mut self, color: Color, odd: bool) {
         let mut spans = Vec::new();
         for i in self.active.clone() {
             let line = &mut self.rows[i];
@@ -868,7 +884,6 @@ impl Canvas {
                 }
             }
         }
-        Ok(())
     }
     /// Área por debajo de la cual `speck` no puede tocar píxeles ni
     /// cambiar el estado de una superficie ya materializada.

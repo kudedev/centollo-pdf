@@ -42,6 +42,8 @@ La primera reducción de una imagen RGB de 8 bits con Flate puede conservar un �
 
 ## Cobertura y composición
 
+En los rellenos simples de trazados densos, incluidos los contornos de trazos gruesos, el rasterizador cuenta primero los cruces de las aristas con las subfilas visibles. Si superan los cuatro millones, divide el trabajo en franjas y libera los cruces de cada una antes de pasar a la siguiente. Mantiene juntos los de una misma subfila para conservar la regla de relleno. El límite es de cuatro millones de cruces simultáneos y dieciséis millones en total por trazado en esta vía.
+
 El rasterizador de trazos finos densos recorre las fronteras de píxel e integra el ancho sobre cada tramo. La acumulación de solapes continúa siendo aproximada. Cada hilo acumula una parte de los trazos en su propia superficie. Después las superficies se suman en un orden fijo y se mezclan por franjas, así que el número de hilos no cambia el resultado. Los trazos simples fuera de la vista se descartan con margen para el ancho transformado, las uniones y los extremos. Cuando los límites son inciertos se conserva el dibujo.
 
 Una imagen o una capa sin giro aporta el mismo color a varias subfilas del píxel. El motor calcula la primera y copia las demás cuando también coinciden el recorte y la opacidad. Con giro, cada subfila parte de un punto distinto y se calcula por separado.
