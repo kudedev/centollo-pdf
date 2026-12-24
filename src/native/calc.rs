@@ -1,10 +1,13 @@
 //! Funciones de calculadora PDF. Programa cerrado sin llamadas al sistema.
 pub(super) mod lanes;
+mod pieces;
 pub(super) mod repeat;
 mod tail;
 use super::{Error, Result};
 use centollo_syntax::Cursor;
 const STACK: usize = 128;
+/// Operaciones de un programa.
+const LONGEST: usize = 2_000_000;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     Number(f64),
@@ -159,7 +162,48 @@ fn word(w: &[u8]) -> Result<Op> {
         ),
     })
 }
-fn parse(c: &mut Cursor, depth: usize, out: &mut Vec<Op>) -> Result<()> {
+/// Tramos ya leídos. Al desenrollar un bucle, los mismos se repiten miles de
+/// veces y basta con copiar sus operaciones.
+struct Known<'a> {
+    source: &'a [u8],
+    /// Texto, hasta un `if` incluido, y dónde empiezan y acaban sus operaciones.
+    parts: Vec<(&'a [u8], usize, usize)>,
+}
+impl<'a> Known<'a> {
+    const PARTS: usize = 16;
+    const LONGEST: usize = 4096;
+    fn learn(&mut self, text: std::ops::Range<usize>, from: usize, to: usize) {
+        if self.parts.len() < Self::PARTS && text.len() <= Self::LONGEST {
+            self.parts.push((&self.source[text], from, to));
+        }
+    }
+    /// Copia el tramo que empieza en esta posición, si ya se conoce.
+    fn repeat(&self, c: &mut Cursor, out: &mut Vec<Op>) -> bool {
+        let rest = &self.source[c.pos..];
+        let same = |part: &&(&[u8], usize, usize)| {
+            rest.strip_prefix(part.0).is_some_and(|next| {
+                let end = |b: &u8| b.is_ascii_whitespace() || b"{}%".contains(b);
+                next.first().is_none_or(end)
+            })
+        };
+        let Some(&(text, from, to)) = self.parts.iter().find(same) else {
+            return false;
+        };
+        // Los saltos no salen del tramo.
+        let shift = out.len() - from;
+        for i in from..to {
+            out.push(match out[i] {
+                Jump(to) => Jump(to + shift),
+                Skip(to) => Skip(to + shift),
+                op => op,
+            });
+        }
+        c.pos += text.len();
+        true
+    }
+}
+/// Lee un grupo desde su llave.
+fn group(c: &mut Cursor, depth: usize, known: &mut Known, out: &mut Vec<Op>) -> Result<()> {
     if depth > 32 {
         return Err(Error::Limit("función anidada"));
     }
@@ -167,31 +211,46 @@ fn parse(c: &mut Cursor, depth: usize, out: &mut Vec<Op>) -> Result<()> {
         return Err(Error::Pdf("función"));
     }
     c.pos += 1;
+    parse(c, depth, known, out)?;
+    if c.rest().is_empty() {
+        return Err(centollo_syntax::Error::Incomplete.into());
+    }
+    c.pos += 1;
+    Ok(())
+}
+/// Lee operaciones hasta la llave que las cierra o hasta el final del texto.
+fn parse(c: &mut Cursor, depth: usize, known: &mut Known, out: &mut Vec<Op>) -> Result<()> {
+    let mut part = (c.pos, out.len());
     loop {
+        if depth == 0 && part.0 == c.pos {
+            while out.len() < LONGEST && known.repeat(c, out) {}
+            part = (c.pos, out.len());
+        }
         c.skip();
-        if out.len() >= 2_000_000 {
+        if out.len() >= LONGEST {
             return Err(Error::Limit("programa de función"));
         }
         match c.rest().first() {
-            Some(b'}') => {
-                c.pos += 1;
-                return Ok(());
-            }
+            Some(b'}') | None => return Ok(()),
             Some(b'{') => {
                 let start = out.len();
                 out.push(Skip(0));
-                parse(c, depth + 1, out)?;
+                group(c, depth + 1, known, out)?;
                 c.skip();
                 if c.rest().starts_with(b"{") {
                     let second = out.len();
                     out[start] = Skip(second + 1);
                     out.push(Jump(0));
-                    parse(c, depth + 1, out)?;
+                    group(c, depth + 1, known, out)?;
                     out[second] = Jump(out.len());
                     c.expect(b"ifelse")?
                 } else {
                     out[start] = Skip(out.len());
                     c.expect(b"if")?
+                }
+                if depth == 0 {
+                    known.learn(part.0..c.pos, part.1, out.len());
+                    part = (c.pos, out.len());
                 }
             }
             _ => {
@@ -204,11 +263,22 @@ fn parse(c: &mut Cursor, depth: usize, out: &mut Vec<Op>) -> Result<()> {
     }
 }
 impl Program {
+    /// Lee un programa, si es largo entre varios hilos.
+    pub fn read(bytes: &[u8], workers: usize) -> Result<Self> {
+        match pieces::read(bytes, workers) {
+            Some(ops) => Ok(Self(ops, 0)),
+            None => Self::parse(bytes),
+        }
+    }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut c = Cursor::new(bytes);
         c.skip();
         let mut ops = vec![];
-        parse(&mut c, 0, &mut ops)?;
+        let mut known = Known {
+            source: bytes,
+            parts: vec![],
+        };
+        group(&mut c, 0, &mut known, &mut ops)?;
         c.skip();
         if !c.rest().is_empty() {
             return Err(Error::Pdf("final de función"));

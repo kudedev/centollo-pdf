@@ -49,11 +49,14 @@ impl Canvas {
             }
             first = first.min(l);
             end = end.max(r);
-            let dx = (b[0] - a[0]) / (b[1] - a[1]);
-            let mut x = a[0] + ((l as f64 + 0.5) / s - a[1]) * dx;
-            for edge in &mut self.edges[l..r] {
-                edge[up as usize] = x;
-                x += dx / s;
+            let origin = if l == band.start {
+                first_sample(a[1] * s)
+            } else {
+                l
+            };
+            let side = stripes::Side::new([a, b], [origin, r], s);
+            for (edge, row) in self.edges[l..r].iter_mut().zip(l..) {
+                edge[up as usize] = side.at(row);
             }
         }
         self.integrate()?;

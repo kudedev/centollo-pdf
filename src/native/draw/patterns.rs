@@ -125,10 +125,16 @@ impl Draw<'_> {
         Ok(())
     }
     pub(super) fn rectangular(&mut self, id: Id) -> Result<bool> {
+        if self.layers.irregular.contains(&id) {
+            return Ok(false);
+        }
         let mut cache = BTreeMap::new();
         let cell = match self.cell(id, &mut cache, 0) {
             Ok(cell) => cell,
-            Err(Error::Unsupported("mosaico vectorial")) => return Ok(false),
+            Err(Error::Unsupported("mosaico vectorial")) => {
+                self.layers.irregular.insert(id);
+                return Ok(false);
+            }
             Err(e) => return Err(e),
         };
         let inv = self.base.inverse().ok_or(Error::Pdf("matriz de patrón"))?;

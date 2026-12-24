@@ -1,6 +1,7 @@
 use super::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 mod recovery;
 #[cfg(feature = "write")]
@@ -113,7 +114,8 @@ pub struct Revision {
 pub struct Index {
     pub root: Id,
     pub info: Option<Value>,
-    entries: Vec<Slot>,
+    /// Un `Slot` por objeto. Como enteros, la tabla nace a cero sin tocarla.
+    entries: Vec<u64>,
     single_classic: bool,
     recovery: Option<Box<recovery::Recovery>>,
     #[cfg(feature = "write")]
@@ -185,18 +187,40 @@ fn stream(cur: &mut Cursor<'_>, len: usize) -> Result<Range<usize>> {
     Ok(start..end)
 }
 
-// Una tabla completa admite filas contiguas. Conservar como máximo una
-// fila incompleta entre tramos, sin retener todo el flujo descomprimido.
-struct Rows {
-    slots: Vec<Slot>,
-    carry: [u8; 9],
-    pending: usize,
+/// Filas de cada tramo de una tabla que se rellena a la vez.
+const SHARE: usize = 1 << 14;
+
+/// Tabla completa que se rellena por partes, en cualquier orden y desde varios
+/// hilos. Solo se retienen las filas que quedan cortadas entre dos partes.
+struct Rows<'a> {
+    shares: Vec<Mutex<&'a mut [u64]>>,
+    stride: usize,
     size: usize,
+    /// Bytes de las filas cortadas y cuántos han llegado.
+    seams: Mutex<HashMap<usize, ([u8; 9], usize)>>,
+    done: AtomicUsize,
+    failed: Mutex<Option<Error>>,
 }
-impl Rows {
-    fn append(&mut self, kind: u8, both: u64) -> Result<()> {
+impl<'a> Rows<'a> {
+    fn new(entries: &'a mut [u64], stride: usize) -> Self {
+        Self {
+            size: entries.len(),
+            shares: entries.chunks_mut(SHARE).map(Mutex::new).collect(),
+            stride,
+            seams: Mutex::default(),
+            done: AtomicUsize::new(0),
+            failed: Mutex::default(),
+        }
+    }
+    fn slot(row: &[u8]) -> Result<u64> {
+        let kind = row[0];
+        let both = match *row {
+            [_, a, b, c, d, e, f, g, h] => u64::from_be_bytes([a, b, c, d, e, f, g, h]),
+            [_, a, b, c, d, e, f] => u64::from_be_bytes([0, 0, a, b, c, d, e, f]),
+            _ => return Err(Invalid("longitud de tabla")),
+        };
         let pos = both >> 16;
-        self.slots.push(Slot::new(match kind {
+        let slot = Slot::new(match kind {
             0 => Entry::Free,
             1 => Entry::Plain(
                 usize::try_from(pos).map_err(|_| Invalid("posición"))?,
@@ -207,53 +231,98 @@ impl Rows {
                 u32::from(both as u16),
             ),
             _ => Entry::Free, // ISO 32000-2, 7.5.8.3: los tipos desconocidos se leen como null.
-        })?);
+        })?;
+        Ok(slot.0)
+    }
+    /// Filas enteras y seguidas a partir de una.
+    fn fill<const N: usize>(&self, mut first: usize, mut rows: &[[u8; N]]) -> Result<()> {
+        self.done.fetch_add(rows.len(), Relaxed);
+        while !rows.is_empty() {
+            let (share, at) = (first / SHARE, first % SHARE);
+            let (part, rest) = rows.split_at(rows.len().min(SHARE - at));
+            let mut slots = self.shares[share].lock().map_err(|_| Incomplete)?;
+            for (slot, row) in slots[at..at + part.len()].iter_mut().zip(part) {
+                *slot = Self::slot(row)?;
+            }
+            first += part.len();
+            rows = rest;
+        }
         Ok(())
     }
-    fn push(&mut self, mut data: &[u8], stride: usize) -> Result<()> {
-        if data.len() > (self.size - self.slots.len()) * stride - self.pending {
-            return Err(Invalid("longitud de tabla"));
+    /// Trozo de una fila cortada, desde uno de sus bytes.
+    fn join(&self, row: usize, at: usize, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
         }
-        if self.slots.is_empty() && !data.is_empty() {
-            self.slots
-                .try_reserve_exact(self.size)
-                .map_err(|_| Limit("referencias"))?;
-        }
-        if self.pending > 0 {
-            let n = data.len().min(stride - self.pending);
-            self.carry[self.pending..self.pending + n].copy_from_slice(&data[..n]);
-            self.pending += n;
-            if self.pending < stride {
+        let whole = {
+            let mut seams = self.seams.lock().map_err(|_| Incomplete)?;
+            let (data, count) = seams.entry(row).or_default();
+            data[at..at + bytes.len()].copy_from_slice(bytes);
+            *count += bytes.len();
+            if *count < self.stride {
                 return Ok(());
             }
-            let both = self.carry[1..stride]
-                .iter()
-                .fold(0u64, |v, &b| v << 8 | u64::from(b));
-            self.append(self.carry[0], both)?;
-            data = &data[n..];
-            self.pending = 0;
-        }
-        let rest = if stride == 9 {
-            let (rows, rest) = data.as_chunks::<9>();
-            for &[kind, a, b, c, d, e, f, g, h] in rows {
-                self.append(kind, u64::from_be_bytes([a, b, c, d, e, f, g, h]))?;
-            }
-            rest
-        } else {
-            let (rows, rest) = data.as_chunks::<7>();
-            for &[kind, a, b, c, d, e, f] in rows {
-                self.append(kind, u64::from_be_bytes([0, 0, a, b, c, d, e, f]))?;
-            }
-            rest
+            let whole = *data;
+            seams.remove(&row);
+            whole
         };
-        self.pending = rest.len();
-        self.carry[..rest.len()].copy_from_slice(rest);
+        match self.stride {
+            9 => self.fill(row, &[whole]),
+            _ => self.fill(row, whole[..7].as_chunks::<7>().0),
+        }
+    }
+    fn put(&self, offset: usize, data: &[u8]) -> Result<()> {
+        let result = self.split(offset, data);
+        if let Err(error) = &result
+            && let Ok(mut failed) = self.failed.lock()
+        {
+            failed.get_or_insert(*error);
+        }
+        result
+    }
+    fn split(&self, offset: usize, data: &[u8]) -> Result<()> {
+        let stride = self.stride;
+        if offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > self.size * stride)
+        {
+            return Err(Invalid("longitud de tabla"));
+        }
+        let at = offset % stride;
+        let head = if at > 0 { stride - at } else { 0 };
+        let (head, data) = data.split_at(head.min(data.len()));
+        self.join(offset / stride, at, head)?;
+        let first = offset.div_ceil(stride);
+        let rest = match stride {
+            9 => {
+                let (rows, rest) = data.as_chunks::<9>();
+                self.fill(first, rows)?;
+                rest
+            }
+            _ => {
+                let (rows, rest) = data.as_chunks::<7>();
+                self.fill(first, rows)?;
+                rest
+            }
+        };
+        self.join(first + data.len() / stride, 0, rest)
+    }
+    /// Comprueba que han llegado todas las filas.
+    fn finish(self) -> Result<()> {
+        if let Some(error) = self.failed.into_inner().map_err(|_| Incomplete)? {
+            return Err(error);
+        }
+        if self.done.into_inner() != self.size {
+            return Err(Invalid("longitud de tabla"));
+        }
         Ok(())
     }
 }
 
-type Batch<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
-type StreamTable<'a> = dyn Fn(&Dict, Range<usize>, usize, &mut Batch<'_>) -> bool + 'a;
+/// Recibe la posición de cada trozo descomprimido y sus bytes, en cualquier
+/// orden y desde cualquier hilo.
+type Batch<'a> = dyn Fn(usize, &[u8]) -> Result<()> + Sync + 'a;
+type StreamTable<'a> = dyn Fn(&Dict, Range<usize>, usize, &Batch<'_>) -> bool + 'a;
 
 impl Index {
     pub fn open(data: &[u8], decode: Decode, limit: usize) -> Result<Self> {
@@ -575,10 +644,10 @@ impl Index {
             self.entries
                 .try_reserve(i + 1 - self.entries.len())
                 .map_err(|_| Limit("referencias"))?;
-            self.entries.resize(i + 1, Slot::default())
+            self.entries.resize(i + 1, 0)
         }
-        if matches!(self.entries[i].entry(), Entry::Missing) {
-            self.entries[i] = Slot::new(e)?
+        if matches!(Slot(self.entries[i]).entry(), Entry::Missing) {
+            self.entries[i] = Slot::new(e)?.0
         }
         Ok(())
     }
@@ -647,30 +716,20 @@ impl Index {
             && pairs == [[0, size]]
             && matches!(widths, [1, 6, 2] | [1, 4, 2])
         {
-            let mut rows = Rows {
-                slots: Vec::new(),
-                carry: [0; 9],
-                pending: 0,
-                size,
-            };
-            let mut valid = Ok(());
-            if read(d, range.clone(), expected, &mut |buf| {
-                if valid.is_ok() {
-                    valid = rows.push(buf, stride);
-                }
-                valid
-            }) {
-                valid?;
+            Vec::<u64>::new()
+                .try_reserve_exact(size)
+                .map_err(|_| Limit("referencias"))?;
+            let mut entries = vec![0; size];
+            let rows = Rows::new(&mut entries, stride);
+            if read(d, range.clone(), expected, &|at, part| rows.put(at, part)) {
+                rows.finish()?;
             } else {
-                rows.slots.clear();
-                rows.pending = 0;
                 let raw = decode(d, &cur.buf[range], maximum, expected)?;
-                rows.push(&raw, stride)?;
+                let rows = Rows::new(&mut entries, stride);
+                rows.put(0, &raw)?;
+                rows.finish()?;
             }
-            if rows.slots.len() != size || rows.pending != 0 {
-                return Err(Invalid("longitud de tabla"));
-            }
-            self.entries = rows.slots;
+            self.entries = entries;
             return Ok(obj);
         }
         let raw = decode(d, &cur.buf[range], maximum, expected)?;
@@ -731,7 +790,7 @@ impl Index {
     // Las referencias indefinidas equivalen a null (7.3.10). Los accesos
     // que requieren un objeto físico, como la escritura, siguen siendo estrictos.
     pub(super) fn undefined(&self, id: Id) -> bool {
-        match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
+        match self.entries.get(id.0 as usize).map(|&v| Slot(v).entry()) {
             Some(Entry::Plain(_, g)) => id.1 != g,
             Some(Entry::Packed(..)) => id.1 != 0,
             _ => true,
@@ -753,7 +812,7 @@ impl Index {
     /// Reconoce un diccionario sin interpretarlo.
     pub(super) fn starts_dictionary(&self, bytes: &[u8], id: Id) -> bool {
         let Some(Entry::Plain(offset, _)) =
-            self.entries.get(id.0 as usize).copied().map(Slot::entry)
+            self.entries.get(id.0 as usize).map(|&v| Slot(v).entry())
         else {
             return false;
         };
@@ -807,7 +866,7 @@ impl Index {
         if depth >= 16 {
             return Err(Limit("referencias indirectas"));
         }
-        match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
+        match self.entries.get(id.0 as usize).map(|&v| Slot(v).entry()) {
             Some(Entry::Plain(offset, g)) if g == id.1 => {
                 let obj = Self::plain(bytes, offset, id, |child| {
                     match self.lookup(bytes, child, depth + 1) {
@@ -903,7 +962,7 @@ impl Index {
         self.entries
             .iter()
             .enumerate()
-            .filter_map(|(n, slot)| match slot.entry() {
+            .filter_map(|(n, &slot)| match Slot(slot).entry() {
                 Entry::Plain(_, g) => Some(Id(n as u32, g)),
                 Entry::Packed(_, _) => Some(Id(n as u32, 0)),
                 _ => None,
@@ -916,7 +975,7 @@ impl Index {
         &'a self,
         later: &'a Self,
     ) -> impl Iterator<Item = (Option<Id>, Option<Id>)> + 'a {
-        let slot = |index: &Self, n: usize| index.entries.get(n).copied().unwrap_or_default();
+        let slot = |index: &Self, n: usize| Slot(index.entries.get(n).copied().unwrap_or(0));
         let id = |n: usize, slot: Slot| match slot.entry() {
             Entry::Plain(_, g) => Some(Id(n as u32, g)),
             Entry::Packed(..) => Some(Id(n as u32, 0)),
@@ -942,26 +1001,57 @@ impl Index {
     pub fn capacity(&self) -> usize {
         self.entries.len()
     }
+    #[cfg(test)]
+    fn slot(&self, n: usize) -> Entry {
+        Slot(self.entries[n]).entry()
+    }
     pub fn block_loads(&self) -> u64 {
         self.cache.lock().map_or(u64::MAX, |cache| cache.loads)
     }
-    pub fn packed_blocks(&self) -> Vec<u32> {
-        let mut ids = vec![0u64; self.entries.len().div_ceil(64)];
-        for entry in &self.entries {
-            if let Entry::Packed(id, _) = entry.entry()
-                && let Some(bits) = ids.get_mut(id as usize / 64)
-            {
-                *bits |= 1 << (id % 64);
+    pub fn packed_blocks(&self, tasks: usize) -> Vec<u32> {
+        /// Entradas con las que compensa crear un hilo.
+        const SHARE: usize = 1 << 17;
+        let last = self.entries.len();
+        // Los dos tipos de objeto se alternan sin orden, y saltar según el tipo
+        // costaría más que marcar: lo que no cuenta va a la última posición.
+        let mark = |entries: &[u64]| {
+            let mut used = vec![0u64; last / 64 + 1];
+            for entry in entries {
+                let packed = entry >> 62 == 2;
+                let block = (*entry as u32 as usize).min(last);
+                let place = if packed { block } else { last };
+                used[place / 64] |= 1 << (place % 64);
+            }
+            used
+        };
+        let mut used = std::thread::scope(|scope| {
+            let share = last.div_ceil(tasks.max(1)).max(SHARE);
+            let mut shares = self.entries.chunks(share);
+            let first = shares.next().unwrap_or_default();
+            let rest: Vec<_> = shares
+                .map(|part| {
+                    let job = std::thread::Builder::new().spawn_scoped(scope, || mark(part));
+                    (part, job)
+                })
+                .collect();
+            let mut used = mark(first);
+            for (part, job) in rest {
+                let other = job.ok().and_then(|job| job.join().ok());
+                for (word, other) in used.iter_mut().zip(other.unwrap_or_else(|| mark(part))) {
+                    *word |= other;
+                }
+            }
+            used
+        });
+        used[last / 64] &= !(1 << (last % 64));
+        let mut blocks = Vec::new();
+        for (i, mut word) in used.into_iter().enumerate() {
+            while word != 0 {
+                blocks.push((i * 64) as u32 + word.trailing_zeros());
+                word &= word - 1;
             }
         }
-        let mut list = vec![];
-        for (i, mut bits) in ids.into_iter().enumerate() {
-            while bits != 0 {
-                list.push(i as u32 * 64 + bits.trailing_zeros());
-                bits &= bits - 1;
-            }
-        }
-        list
+        blocks
     }
     /// Recorrido físico para índices secundarios. Se omiten objetos
     /// reemplazados en revisiones más recientes, igual que en get().
@@ -984,7 +1074,7 @@ impl Index {
         f: impl FnMut(Id, Cursor<'_>),
     ) -> Result<usize> {
         if let Some(Entry::Plain(start, 0)) =
-            self.entries.get(id as usize).copied().map(Slot::entry)
+            self.entries.get(id as usize).map(|&v| Slot(v).entry())
         {
             let len = scratch.len().min(bytes.len().saturating_sub(start));
             let part = &mut scratch[..len];
@@ -1001,10 +1091,18 @@ impl Index {
         self.visit(id, self.parse_block(bytes, id, 0)?, f)
     }
     fn visit(&self, id: u32, block: Block, mut f: impl FnMut(Id, Cursor<'_>)) -> Result<usize> {
-        for (i, &(num, offset)) in block.offsets.iter().enumerate() {
-            if matches!(self.entries.get(num as usize).copied().map(Slot::entry),Some(Entry::Packed(n,j)) if n==id&&j as usize==i)
-            {
-                f(Id(num, 0), at(&block.bytes, offset)?)
+        // Los números pueden estar repartidos por toda la tabla. Consultarla
+        // antes de leer los objetos deja al procesador solapar los accesos.
+        let mut valid = [false; 256];
+        for (k, part) in block.offsets.chunks(valid.len()).enumerate() {
+            for (i, (valid, &(num, _))) in valid.iter_mut().zip(part).enumerate() {
+                let i = k * 256 + i;
+                *valid = matches!(self.entries.get(num as usize).map(|&v| Slot(v).entry()),Some(Entry::Packed(n,j)) if n==id&&j as usize==i);
+            }
+            for (&valid, &(num, offset)) in valid.iter().zip(part) {
+                if valid {
+                    f(Id(num, 0), at(&block.bytes, offset)?)
+                }
             }
         }
         Ok(block.bytes.len())
@@ -1030,12 +1128,9 @@ fn xref_batches_cover_split_rows_and_discard_failed_attempts() {
         data.extend(format!("\nendstream\nendobj\nstartxref\n{start}\n%%EOF\n").bytes());
         let check = |index: Index| {
             assert_eq!(index.entries.len(), 3);
-            assert!(matches!(index.entries[0].entry(), Entry::Free));
-            assert!(matches!(index.entries[1].entry(), Entry::Plain(42, 19)));
-            assert!(matches!(
-                index.entries[2].entry(),
-                Entry::Packed(1234567, 11)
-            ));
+            assert!(matches!(index.slot(0), Entry::Free));
+            assert!(matches!(index.slot(1), Entry::Plain(42, 19)));
+            assert!(matches!(index.slot(2), Entry::Packed(1234567, 11)));
         };
         for size in 1..=raw.len() {
             check(
@@ -1046,8 +1141,12 @@ fn xref_batches_cover_split_rows_and_discard_failed_attempts() {
                     |_, _, _, _| panic!("relectura"),
                     &|_, range, n, emit| {
                         assert_eq!(n, raw.len());
-                        for part in data[range].chunks(size) {
-                            emit(part).unwrap();
+                        // Primero las partes impares, como si otro hilo fuera por delante.
+                        let parts = data[range].chunks(size).enumerate();
+                        for turn in [1, 0] {
+                            for (i, part) in parts.clone().filter(|(i, _)| i % 2 == turn) {
+                                emit(i * size, part).unwrap();
+                            }
                         }
                         true
                     },
@@ -1062,7 +1161,7 @@ fn xref_batches_cover_split_rows_and_discard_failed_attempts() {
                 8,
                 |d, s, m, _| identity(d, s, m),
                 &|_, _, _, emit| {
-                    emit(&[0; 12]).unwrap();
+                    emit(0, &[0; 12]).unwrap();
                     false
                 },
             )
@@ -1076,7 +1175,7 @@ fn xref_batches_cover_split_rows_and_discard_failed_attempts() {
                     8,
                     |_, _, _, _| panic!("relectura"),
                     &|_, _, _, emit| {
-                        let _ = emit(&vec![0; len]);
+                        let _ = emit(0, &vec![0; len]);
                         true
                     }
                 )
@@ -1120,7 +1219,7 @@ impl Index {
     /// objeto empaquetado sin volver a cifrarlo fuera del flujo que lo contiene.
     pub fn encrypted_object(&self, bytes: &[u8], id: Id) -> Result<Object> {
         self.preserved_encryption()?;
-        match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
+        match self.entries.get(id.0 as usize).map(|&v| Slot(v).entry()) {
             Some(Entry::Plain(offset, g)) if g == id.1 => Self::plain(bytes, offset, id, |child| {
                 self.lookup(bytes, child, 1)?.value.uint()
             }),

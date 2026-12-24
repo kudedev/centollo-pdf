@@ -7,8 +7,11 @@
 //! produces equal bytes and a reference produces a unique pair of unequal
 //! bytes. Resolve the last window in order, then all other bytes in parallel.
 //! Fall back to the normal decoder on any mismatch.
-mod symbols;
+pub(crate) mod symbols;
 use super::{Decoder, InflateFlush, adler32, adler32_combine};
+use crate::blocks::{Blocks, Filler, Targets};
+use crate::pipeline::Gate;
+use std::sync::OnceLock;
 
 const WINDOW: usize = 32768;
 const PREFIX: usize = 4;
@@ -32,16 +35,26 @@ const HISTORY: &[u8; WINDOW] = &[0; WINDOW];
 #[derive(Default)]
 pub struct Part {
     bytes: Vec<u8>,
+    /// Position of the final bytes in the buffer.
+    base: usize,
     window: Vec<u8>,
     start: usize,
     end: usize,
     history: Vec<u8>,
-    len: usize,
-    checksum: u32,
-    symbolic: bool,
+    pub(super) len: usize,
+    pub(super) checksum: u32,
+    symbolic: Option<symbols::Output>,
     symbol_limit: usize,
     maximum: usize,
+    /// Position in the uncompressed stream, known once connected.
+    offset: usize,
+    rejected: bool,
+    /// Where the final bytes go, if the output is assembled in blocks.
+    pub(super) targets: Targets,
 }
+/// Extra work on a finished part, given its position and its final bytes.
+/// It runs on the worker that finished it, in no particular order.
+type Finish<'a> = &'a (dyn Fn(usize, &mut [u8]) -> Option<()> + Sync);
 
 // Four 3-bit code lengths at a time. Zero is an unused symbol.
 // Each nonzero length consumes 128 >> length leaves of the prefix tree.
@@ -63,11 +76,18 @@ const WEIGHTS: [u16; 4096] = {
     weights
 };
 
+/// Bits where a dynamic, non-final block can start. Only the low 48 are
+/// meaningful. The first bits in wire order must be 0,0,1. Two alphabet sizes
+/// follow, five bits each, and neither can have its four high bits set.
+#[inline(always)]
+fn starts(word: u64) -> u64 {
+    let run = word & (word >> 1);
+    let run = run & (run >> 2);
+    !word & !(word >> 1) & (word >> 2) & !(run >> 4) & !(run >> 9)
+}
+/// Whether the code lengths of the block that starts here form a full tree.
 #[inline(always)]
 fn header(bits: u128) -> bool {
-    if (bits >> 3) & 31 > 29 || (bits >> 8) & 31 > 29 {
-        return false;
-    }
     let n = 4 + ((bits >> 13) & 15) as usize;
     let codes = (bits >> 17) as u64 & ((1u64 << (3 * n)) - 1);
     let at = |i: usize| WEIGHTS[((codes >> i) & 4095) as usize];
@@ -79,13 +99,12 @@ fn locate(data: &[u8], start: usize) -> Option<usize> {
     let end = start
         .saturating_add(131072)
         .min(data.len().saturating_sub(16));
-    // First bits in wire order must be 0,0,1. Check 48 possible starts
-    // per load, leaving room even for a full 19-symbol alphabet.
+    // Check 48 possible starts per load, leaving room even for a full
+    // 19-symbol alphabet.
     for byte in (start..end).step_by(6) {
         let bits = u128::from_le_bytes(data[byte..byte + 16].try_into().ok()?);
         let word = bits as u64;
-        let mut candidates =
-            !word & !(word >> 1) & (word >> 2) & ((1 << (8 * (end - byte).min(6))) - 1);
+        let mut candidates = starts(word) & ((1 << (8 * (end - byte).min(6))) - 1);
         while candidates != 0 {
             let shift = candidates.trailing_zeros() as usize;
             candidates &= candidates - 1;
@@ -110,7 +129,7 @@ fn locate(data: &[u8], start: usize) -> Option<usize> {
 impl Part {
     /// Portion of a provisional batch, in uncompressed byte order.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        &self.bytes[self.base..self.base + self.len]
     }
 
     fn decode(&mut self, data: &[u8], history: &[u8]) -> Option<usize> {
@@ -182,6 +201,7 @@ impl Part {
         &mut self,
         data: &[u8],
         range: std::ops::Range<usize>,
+        found: [&OnceLock<usize>; 2],
         read: Option<ReadAt<'_>>,
         window: &mut Vec<u8>,
         limit: usize,
@@ -192,13 +212,19 @@ impl Part {
         } else {
             0
         };
-        let boundary = |bytes: &[u8], pos: usize| {
+        // Neighboring parts share a boundary. Whichever gets there first
+        // searches for it, and the other one takes it if it is ready.
+        let boundary = |bytes: &[u8], pos: usize, found: &OnceLock<usize>| {
             if pos == 0 {
                 Some(16)
             } else if pos == data.len() {
                 Some(bytes.len() * 8)
+            } else if let Some(bit) = found.get() {
+                bit.checked_sub(origin * 8)
             } else {
-                locate(bytes, pos.checked_sub(origin)?)
+                let bit = locate(bytes, pos.checked_sub(origin)?)?;
+                let _ = found.set(bit + origin * 8);
+                Some(bit)
             }
         };
         let mut available = 0;
@@ -224,8 +250,8 @@ impl Part {
             } else {
                 data
             };
-            self.start = boundary(bytes, range.start)?;
-            let Some(bit) = boundary(bytes, range.end) else {
+            self.start = boundary(bytes, range.start, found[0])?;
+            let Some(bit) = boundary(bytes, range.end, found[1]) else {
                 if read.is_some() {
                     continue;
                 }
@@ -250,7 +276,8 @@ impl Part {
     }
 
     fn expand(&mut self, data: &[u8]) -> Option<usize> {
-        self.symbolic = false;
+        self.symbolic = None;
+        self.base = 0;
         if self.start == 16 {
             return self.decode(data, &[]);
         }
@@ -258,14 +285,15 @@ impl Part {
             if self.bytes.len() < self.symbol_limit {
                 self.bytes.resize(self.symbol_limit, 0);
             }
-            if let Some(count) = symbols::expand(
+            if let Some(output) = symbols::expand(
                 data,
                 self.start,
                 self.end,
                 &mut self.bytes[..self.symbol_limit],
             ) {
-                self.symbolic = true;
-                return Some(count);
+                self.symbolic = Some(output);
+                self.base = output.symbols.map_or(0, symbols::bytes_at);
+                return Some(output.count);
             }
         }
         let mut history = [0; WINDOW];
@@ -292,16 +320,28 @@ impl Part {
     }
 
     pub(super) fn repair(&mut self) {
-        if self.symbolic {
-            symbols::pack(
-                &mut self.bytes,
-                self.len,
-                self.history.as_slice().try_into().unwrap(),
-            );
+        if let Some(output) = self.symbolic {
+            let table = self.history.as_slice().try_into().unwrap();
+            match output.symbols {
+                Some(count) => symbols::complete(&mut self.bytes, count, table),
+                None => symbols::pack(&mut self.bytes, output.count, table),
+            }
         } else if self.start != 16 {
             self.patch_range(0..self.len - WINDOW);
         }
         self.checksum = adler32(1, self.bytes());
+    }
+    /// Repairs the part and writes it to its targets, if any.
+    fn settle(&mut self) {
+        // Pending symbols can be resolved straight into their final place.
+        if self.symbolic.is_some_and(|output| output.symbols.is_none()) && self.targets.any() {
+            let symbols = &self.bytes[symbols::bytes_at(0)..symbols::bytes_at(self.len)];
+            let table = self.history.as_slice().try_into().unwrap();
+            self.checksum = self.targets.resolve(symbols, table);
+            return;
+        }
+        self.repair();
+        self.deliver();
     }
 }
 
@@ -326,7 +366,7 @@ pub fn parallel(
     expected: usize,
     threads: usize,
     run: impl Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync)),
-    mut consume: impl FnMut(usize, &[Part]) -> Option<()>,
+    consume: impl FnMut(usize, &[Part]) -> Option<()>,
 ) -> Option<Vec<(usize, Decoder)>> {
     decode_batches(
         data,
@@ -334,8 +374,8 @@ pub fn parallel(
         Stream::Exact,
         threads,
         None,
-        Some(&run),
-        &mut consume,
+        Runner::Pool(&run),
+        consume,
     )
 }
 
@@ -362,7 +402,7 @@ pub fn append_stream(
         Stream::Content,
         threads,
         None,
-        Some(&run),
+        Runner::Pool(&run),
         |_, parts| {
             for p in parts {
                 if output.len() - saved + p.len > limit {
@@ -381,7 +421,7 @@ pub fn append_stream(
     result.map(|_| ())
 }
 
-type ReadAt<'a> = &'a (dyn Fn(usize, &mut [u8]) -> Option<()> + Sync);
+pub type ReadAt<'a> = &'a (dyn Fn(usize, &mut [u8]) -> Option<()> + Sync);
 
 /// Decode the same immutable stream via positional reads for the working
 /// set. Only the header, trailer and checkpoint bytes touch the mapping.
@@ -402,7 +442,7 @@ pub fn parallel_at(
         Stream::Exact,
         threads,
         Some(read_at),
-        Some(&run),
+        Runner::Pool(&run),
         consume,
     )
 }
@@ -428,7 +468,11 @@ pub fn dense_at(
         Stream::Dense,
         threads,
         Some(read_at),
-        if threads >= 8 { None } else { Some(&run) },
+        if threads >= 8 {
+            Runner::Own(None, None)
+        } else {
+            Runner::Pool(&run)
+        },
         |_, parts| {
             for p in parts {
                 let end = output.len().checked_add(p.len)?;
@@ -463,35 +507,110 @@ pub fn pipeline_at(
         Stream::Exact,
         threads,
         Some(read_at),
-        None,
+        Runner::Own(None, None),
         consume,
     )
 }
 
-/// Stream a large content object whose decoded length is not known.
-/// A callback sees only contiguous blocks connected to the initial zlib
-/// header. As with streaming inflate, the trailer is checked at the end.
-/// On failure discard tentative output or validate the immutable input
-/// with the serial decoder before publishing any result.
-pub fn content_at(
+/// As in pipeline_at, but the workers also consume their own parts. Results
+/// stay provisional until this returns, as the trailer is checked last.
+pub fn fold_at(
+    data: &[u8],
+    expected: usize,
+    threads: usize,
+    read_at: ReadAt<'_>,
+    finish: Finish<'_>,
+) -> Option<Vec<(usize, Decoder)>> {
+    decode_batches(
+        data,
+        expected,
+        Stream::Exact,
+        threads,
+        Some(read_at),
+        Runner::Own(Some(finish), None),
+        |_, _| Some(()),
+    )
+}
+
+/// As in dense_at, but the workers consume their own parts, in any order. The
+/// decoded length is not known in advance: `finish` rejects what does not fit.
+pub fn dense_fold_at(
     data: &[u8],
     threads: usize,
     read_at: ReadAt<'_>,
-    consume: impl FnMut(usize, &[Part]) -> Option<()>,
+    finish: Finish<'_>,
 ) -> Option<()> {
-    if !(16 * MIB..=128 * MIB).contains(&data.len()) {
+    if !(16 * MIB..=128 * MIB).contains(&data.len()) || threads < 8 {
         return None;
     }
     decode_batches(
+        data,
+        data.len() + data.len() / 4,
+        Stream::Dense,
+        threads,
+        Some(read_at),
+        Runner::Own(Some(finish), None),
+        |_, _| Some(()),
+    )
+    .map(|_| ())
+}
+
+/// Stream a large content object whose decoded length is not known, in blocks
+/// connected to the initial zlib header. As with streaming inflate, the
+/// trailer is checked at the end. On failure discard tentative output or
+/// validate the immutable input with the serial decoder before publishing any
+/// result. `gate` can share the processor with other work.
+pub fn content_at(
+    data: &[u8],
+    threads: usize,
+    gate: Option<&dyn Gate>,
+    read_at: ReadAt<'_>,
+    shape: Blocks,
+    mut consume: impl FnMut(&mut Vec<u8>) -> Option<()>,
+) -> Option<()> {
+    if !(2 * MIB..=1024 * MIB).contains(&data.len()) {
+        return None;
+    }
+    let mut filler = Filler::new(shape);
+    decode_into(
         data,
         data.len() * 5,
         Stream::Content,
         threads.min(8),
         Some(read_at),
-        None,
-        consume,
-    )
-    .map(|_| ())
+        Runner::Own(None, gate),
+        &mut Blocked(&mut filler, &mut consume),
+    )?;
+    filler.finish(&mut consume)
+}
+
+/// What happens to the parts, in stream order: once their history is known,
+/// and once their bytes are final.
+trait Output {
+    /// Whether parts have to be taken in stream order. Otherwise a part can be
+    /// reused as soon as it is finished.
+    const ORDERED: bool = true;
+    fn place(&mut self, _: &mut Part) -> Option<()> {
+        Some(())
+    }
+    fn take(&mut self, offset: usize, batch: &[Part]) -> Option<()>;
+}
+impl<F: FnMut(usize, &[Part]) -> Option<()>> Output for F {
+    fn take(&mut self, offset: usize, batch: &[Part]) -> Option<()> {
+        self(offset, batch)
+    }
+}
+struct Blocked<'a, F>(&'a mut Filler, &'a mut F);
+impl<F: FnMut(&mut Vec<u8>) -> Option<()>> Output for Blocked<'_, F> {
+    const ORDERED: bool = false;
+    fn place(&mut self, part: &mut Part) -> Option<()> {
+        self.0.assign(part)
+    }
+    fn take(&mut self, _: usize, batch: &[Part]) -> Option<()> {
+        batch
+            .iter()
+            .try_for_each(|part| self.0.complete(part, self.1))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -501,29 +620,52 @@ enum Stream {
     Content,
 }
 
-type Runner<'a> = &'a dyn Fn(&mut [Part], &(dyn Fn(usize, &mut Part) + Sync));
+/// Work on each part of a batch.
+type Job<'a> = &'a (dyn Fn(usize, &mut Part) + Sync);
+enum Runner<'a> {
+    /// The caller's pool, one batch at a time.
+    Pool(&'a dyn Fn(&mut [Part], Job<'_>)),
+    /// Scoped workers that overlap both phases.
+    Own(Option<Finish<'a>>, Option<&'a dyn Gate>),
+}
 fn decode_batches(
     data: &[u8],
     expected: usize,
     kind: Stream,
     threads: usize,
     read_at: Option<ReadAt<'_>>,
-    run: Option<Runner<'_>>,
+    run: Runner<'_>,
     mut consume: impl FnMut(usize, &[Part]) -> Option<()>,
+) -> Option<Vec<(usize, Decoder)>> {
+    decode_into(data, expected, kind, threads, read_at, run, &mut consume)
+}
+fn decode_into<O: Output>(
+    data: &[u8],
+    expected: usize,
+    kind: Stream,
+    threads: usize,
+    read_at: Option<ReadAt<'_>>,
+    run: Runner<'_>,
+    output: &mut O,
 ) -> Option<Vec<(usize, Decoder)>> {
     // Short, size-checked streams (e.g. dense cross-reference tables)
     // need finer partitions to use the pool without image-sized buffers.
+    let own = matches!(run, Runner::Own(..));
+    let ordered = match run {
+        Runner::Pool(_) => true,
+        Runner::Own(finish, _) => finish.is_none() && O::ORDERED,
+    };
     let dense = kind == Stream::Dense;
     let exact = kind == Stream::Exact;
     let small = dense || exact && expected <= 64 * MIB;
     let per_lane = if small { 2 * MIB } else { 24 * MIB };
-    let wide = exact && expected >= 512 * MIB && run.is_none() && threads >= 25;
+    let wide = exact && expected >= 512 * MIB && own && threads >= 25;
     let lanes = threads
         .min(if dense {
             16
         } else if wide {
             27
-        } else if run.is_none() {
+        } else if own {
             22
         } else {
             21
@@ -544,7 +686,7 @@ fn decode_batches(
     // Parallel scheduling and history repair cost more than serial decoding on
     // small pools. Keep the serial pipeline there.
     if lanes < 4
-        || expected < 32 * target
+        || (kind != Stream::Content && expected < 32 * target)
         || data.len() < MIB
         || data.len() > u32::MAX as usize
         || data.len().checked_mul(8).is_none()
@@ -573,71 +715,73 @@ fn decode_batches(
     // remaining MiB of the 10 MiB per-lane allowance for this path.
     let roomy = exact
         && !small
-        && run.is_none()
+        && own
         && lanes <= 12
         && data.len().div_ceil(count) <= MIB.saturating_sub(PREFIX + MAX_SEARCH + VALIDATION);
-    let mut parts = Vec::with_capacity(lanes);
-    for _ in 0..lanes {
-        let span = 2 * target
-            + if wide || roomy {
-                512 * KIB
-            } else if exact && !small {
-                128 * KIB
-            } else {
-                0
-            };
+    // Parts wait for the previous one to be linked. When nothing is emitted in
+    // order, a few spare slots keep every worker busy meanwhile.
+    let slots = if ordered { lanes } else { lanes + lanes / 2 };
+    let span = 2 * target
+        + if wide || roomy {
+            512 * KIB
+        } else if exact && !small {
+            128 * KIB
+        } else {
+            0
+        };
+    let new_part = || Part {
+        maximum: span,
+        // A symbolic byte occupies two bytes and also needs a window.
+        // Limit the working set when the content length is unknown.
+        symbol_limit: if roomy || exact && small {
+            // Use three quarters of the reserved space for symbols. Compact
+            // tables, such as cross-references, barely vary in ratio. Keep the
+            // remaining pages untouched unless zlib needs them.
+            span + span / 2
+        } else if kind == Stream::Content {
+            // Parts of a content stream expand unevenly.
+            span + span / 2
+        } else {
+            span
+        },
+        ..Default::default()
+    };
+    let mut parts: Vec<_> = (0..slots).map(|_| new_part()).collect();
+    // The worker that first uses a part also allocates it. Touching all that
+    // memory takes longer than decoding the first parts.
+    let allocate = |p: &mut Part| {
         // A symbolic expansion and the two synthetic histories are
         // mutually exclusive. Share their allocation. In fallback mode
         // each decoder remains confined to its own half, even on reuse.
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(2 * span).ok()?;
-        bytes.resize(
-            if wide || kind == Stream::Content {
-                target
-            } else {
-                span
-            },
-            0,
-        );
-        let mut history = vec![0; 65536];
-        for (i, x) in history[..256].iter_mut().enumerate() {
+        // The pages of a fresh allocation are not touched until needed.
+        p.bytes = crate::blocks::zeroed(2 * span)?;
+        p.history = vec![0; 65536];
+        for (i, x) in p.history[..256].iter_mut().enumerate() {
             *x = i as u8;
         }
-        parts.push(Part {
-            maximum: span,
-            // A symbolic byte occupies two bytes and also needs a window.
-            // Avoid re-decoding compact cross-reference tables, and limit
-            // the working set when the content length is unknown.
-            symbol_limit: if exact && small {
-                0
-            } else if roomy {
-                // Use three quarters of the reserved space for symbols.
-                // Keep the remaining pages untouched unless zlib needs them.
-                span + span / 2
-            } else if kind == Stream::Content {
-                3 * MIB
-            } else {
-                span
-            },
-            bytes,
-            history,
-            ..Default::default()
-        });
-    }
+        Some(())
+    };
     let mut prev = vec![0; WINDOW];
     let mut bit = 16usize;
+    let mut placed = 0usize;
     let mut done = 0usize;
     let mut checksum = 1;
     let interval = (32 * MIB).max(expected.div_ceil(192));
     let mut next = interval;
     let mut points = Vec::new();
     let offset = |index: usize| (data.len() as u64 * index as u64 / count as u64) as usize;
+    let found: Vec<_> = (0..=count).map(|_| OnceLock::new()).collect();
     let expand = |at: usize, p: &mut Part| {
+        if p.history.is_empty() && allocate(p).is_none() {
+            p.len = 0;
+            return;
+        }
         let mut window = std::mem::take(&mut p.window);
         p.len = p
             .expand_range(
                 data,
                 offset(at)..offset(at + 1),
+                [&found[at], &found[at + 1]],
                 read_at,
                 &mut window,
                 if roomy { MIB } else { (64 << 20) / lanes },
@@ -645,14 +789,28 @@ fn decode_batches(
             .unwrap_or(0);
         p.window = window;
     };
-    // These two operations are ordered in both scheduling strategies.
+    // These two operations are ordered in both scheduling strategies. The
+    // coordinator runs them one at a time.
+    let output = std::cell::RefCell::new(output);
     let mut connect = |part: &mut Part| {
         if part.len < WINDOW || bit != part.start {
             return None;
         }
         bit = part.end;
         part.history[256..256 + WINDOW].copy_from_slice(&prev);
-        if part.symbolic {
+        if exact && placed >= next {
+            next = placed.saturating_add(interval);
+            points.push((placed, Decoder::raw(data, part.start, &prev)?));
+        }
+        part.offset = placed;
+        placed = placed.checked_add(part.len)?;
+        output.borrow_mut().place(part)?;
+        // Once bytes are final, so is the last window.
+        if part.symbolic.is_some_and(|output| output.symbols.is_some()) {
+            prev.copy_from_slice(&part.bytes()[part.len - WINDOW..]);
+            return Some(());
+        }
+        if part.symbolic.is_some() {
             symbols::resolve(
                 &part.bytes[part.len * 2..(part.len + WINDOW) * 2],
                 part.history.as_slice().try_into().unwrap(),
@@ -667,7 +825,17 @@ fn decode_batches(
 
         Some(())
     };
-    let mut emit = |batch: &[Part]| {
+    let mut checksums = vec![(0, 0); if ordered { 0 } else { count }];
+    let mut emit = |index: usize, batch: &[Part]| {
+        if !ordered {
+            let part = &batch[0];
+            checksums[index] = (part.checksum, part.len as u64);
+            done += part.len;
+            if part.rejected || exact && done > expected {
+                return None;
+            }
+            return output.borrow_mut().take(part.offset, batch);
+        }
         let base = done;
         for part in batch.iter() {
             let end = done.checked_add(part.len)?;
@@ -675,30 +843,38 @@ fn decode_batches(
                 return None;
             }
             checksum = adler32_combine(checksum, part.checksum, part.len as u64);
-            if exact && done >= next {
-                next = done.saturating_add(interval);
-                points.push((
-                    done,
-                    Decoder::raw(data, part.start, &part.history[256..256 + WINDOW])?,
-                ));
-            }
             done = end;
         }
 
-        consume(base, batch)
+        output.borrow_mut().take(base, batch)
     };
-    if let Some(run) = run {
-        for first in (0..count).step_by(lanes) {
-            let batch = &mut parts[..lanes.min(count - first)];
-            run(batch, &|i, p| expand(first + i, p));
-            for p in batch.iter_mut() {
-                connect(p)?;
+    match run {
+        Runner::Pool(run) => {
+            for first in (0..count).step_by(lanes) {
+                let batch = &mut parts[..lanes.min(count - first)];
+                run(batch, &|i, p| expand(first + i, p));
+                for p in batch.iter_mut() {
+                    connect(p)?;
+                }
+                run(batch, &|_, p| p.repair());
+                emit(first, batch)?;
             }
-            run(batch, &|_, p| p.repair());
-            emit(batch)?;
         }
-    } else {
-        super::pipeline::run(parts, count, threads, expand, connect, emit)?;
+        Runner::Own(finish, gate) => {
+            let repair = |part: &mut Part| {
+                part.settle();
+                if let Some(finish) = finish {
+                    let (offset, range) = (part.offset, part.base..part.base + part.len);
+                    part.rejected = finish(offset, &mut part.bytes[range]).is_none();
+                }
+            };
+            // The coordinator only links parts, so it is not worth a worker.
+            let workers = (threads + usize::from(!ordered), ordered, gate);
+            super::pipeline::run(parts, count, workers, expand, repair, connect, emit)?;
+        }
+    }
+    for (part, len) in checksums {
+        checksum = adler32_combine(checksum, part, len);
     }
     ((!exact || done == expected) && checksum.to_be_bytes() == data[data.len() - 4..])
         .then_some(points)
@@ -741,7 +917,10 @@ mod tests {
                 .map(|v| 128 >> v)
                 .sum();
             let valid = (bits >> 3) & 31 < 30 && (bits >> 8) & 31 < 30 && sum == 128;
-            assert_eq!(header(bits), valid, "candidate {i}");
+            for shift in [0, 1, 47] {
+                let start = starts((bits << shift) as u64) >> shift & 1 == 1;
+                assert_eq!(start && header(bits), valid, "candidate {i}");
+            }
         }
     }
 
@@ -875,25 +1054,42 @@ mod tests {
             Some(())
         };
         let mut cursor = 0;
-        content_at(encoded, 6, &read, |base, parts| {
-            assert_eq!(base, cursor);
-            for p in parts {
-                assert_eq!(p.bytes(), &input[cursor..cursor + p.len]);
-                cursor += p.len;
-            }
-            Some(())
-        })
-        .expect("streaming content with no declared length");
-        assert_eq!(cursor, input.len());
-        cursor = 0;
-        assert!(
-            content_at(encoded, 6, &read, |_, _| {
-                cursor += 1;
-                None
+        // Blocks shorter and longer than a part, and one for everything.
+        for size in [300_007, 5 << 20, input.len(), input.len() + 1] {
+            let shape = |limit| Blocks {
+                size,
+                prefix: 77,
+                limit,
+            };
+            let mut kept = Vec::new();
+            cursor = 0;
+            content_at(encoded, 6, None, &read, shape(input.len()), |block| {
+                let (prefix, bytes) = block.split_at(77);
+                assert_eq!(prefix, [0; 77]);
+                assert_eq!(bytes.len(), size.min(input.len() - cursor));
+                assert!(bytes == &input[cursor..cursor + bytes.len()]);
+                cursor += bytes.len();
+                // Keep some blocks, return others with foreign contents.
+                if kept.len() < 2 {
+                    kept.push(std::mem::replace(block, vec![7; 99]));
+                }
+                Some(())
             })
-            .is_none()
-        );
-        assert_eq!(cursor, 1);
+            .expect("streaming content with no declared length");
+            assert_eq!(cursor, input.len());
+            let mut calls = 0;
+            let mut consume = |_: &mut Vec<u8>| {
+                calls += 1;
+                None
+            };
+            assert!(
+                content_at(encoded, 6, None, &read, shape(input.len()), &mut consume).is_none()
+            );
+            assert_eq!(calls, 1);
+            let short = shape(input.len() - 1);
+            assert!(content_at(encoded, 6, None, &read, short, |_| Some(())).is_none());
+        }
+        assert_eq!(cursor, input.len());
         cursor = 0;
         let piped = pipeline_at(encoded, input.len(), 4, &read, |base, parts| {
             assert_eq!(parts.len(), 1);

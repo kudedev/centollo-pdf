@@ -50,6 +50,9 @@ pub(super) fn bounds(path: &[Point]) -> Option<[f64; 4]> {
     (turns == 4 + usize::from(first == last) && x < r && y < b).then_some([x, y, r, b])
 }
 
+/// Rectángulos o puntos desde los que compensa repartir un trazado.
+const MANY: usize = 16 << 10;
+
 impl Path {
     // Al agotar el espacio de puntos, convertir los contornos completos
     // al sistema de ejes del plano. El último aún se puede prolongar.
@@ -108,8 +111,53 @@ impl Path {
         Ok(())
     }
 
+    /// Quita el último contorno, que aún se puede prolongar, y lo devuelve.
+    pub fn split_last(&mut self) -> Path {
+        let start = self.starts.pop().unwrap_or(self.points.len());
+        let points = self.points.split_off(start);
+        Path {
+            starts: points.first().map(|_| 0).into_iter().collect(),
+            points,
+            ..Self::default()
+        }
+    }
+    /// Añade los contornos de otro trazado, con los mismos límites que si se
+    /// hubieran leído seguidos.
+    pub fn append(&mut self, other: &Path) -> Result<()> {
+        if other.box_axis.is_some() || self.boxes.len() + other.boxes.len() > 2_000_000 {
+            return Err(Limit);
+        }
+        self.boxes.extend_from_slice(&other.boxes);
+        // Una curva externa se refiere a su punto por el índice.
+        self.mixed |= other.mixed || !other.deferred.is_empty();
+        let mut curves = other.deferred.iter().peekable();
+        for (contour, &start) in other.contours().zip(&other.starts) {
+            let [first, rest @ ..] = contour else {
+                continue;
+            };
+            self.begin(*first)?;
+            if self.points.len() + rest.len() > 4_000_000 {
+                self.compact_rotated()?;
+            }
+            let base = self.points.len() - 1;
+            while let Some((i, controls)) = curves.next_if(|(i, _)| *i < start + contour.len()) {
+                self.deferred.push((base + i - start, *controls));
+            }
+            self.points.extend_from_slice(rest);
+        }
+        Ok(())
+    }
+    /// Memoria aproximada, para no guardar fragmentos sin límite.
+    pub fn bytes(&self) -> usize {
+        size_of_val(&self.points[..]) + size_of_val(&self.boxes[..])
+    }
+
     pub fn many_boxes(&self) -> bool {
-        self.boxes.len() >= 16 << 10
+        self.boxes.len() >= MANY
+    }
+    /// Si su contorno da trabajo a más de un hilo.
+    pub fn many_segments(&self) -> bool {
+        self.many_boxes() || self.points.len() >= MANY
     }
 
     pub(super) fn compact(&mut self) -> Result<()> {

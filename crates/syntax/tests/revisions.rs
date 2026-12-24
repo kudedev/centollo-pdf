@@ -83,7 +83,7 @@ fn compressed_object_in_hybrid_or_stream_table() {
         }
         writeln!(data, "startxref\n{start}\n%%EOF").unwrap();
         let index = Index::open(&data, decode, 32).unwrap();
-        assert_eq!(index.packed_blocks(), vec![2]);
+        assert_eq!(index.packed_blocks(4), vec![2]);
         for _ in 0..2 {
             let root = index.get(&data, index.root).unwrap();
             assert_eq!(
@@ -114,7 +114,7 @@ fn compressed_object_in_hybrid_or_stream_table() {
         };
         if hybrid {
             let index = preview(&data).unwrap();
-            assert_eq!(index.packed_blocks(), vec![2]);
+            assert_eq!(index.packed_blocks(4), vec![2]);
             assert!(index.get(&data, index.root).is_ok());
             let first = data.windows(9).position(|w| w == b"/Index [1").unwrap() + 8;
             data[first] = b'4';

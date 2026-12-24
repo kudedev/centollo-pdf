@@ -83,3 +83,39 @@ fn circular_and_repeated_references_stay_bounded() {
     objects.push(b"1".to_vec());
     assert_eq!(render(&objects)[(8, 8)].0, RED);
 }
+
+#[test]
+fn a_palette_cannot_be_its_own_base() {
+    let object = |text: &str| text.as_bytes().to_vec();
+    let palette = format!("[/Indexed 6 0 R 255 <{}>]", "00".repeat(768));
+    let doc = Document::from_bytes(pdf(&[
+        object("<< /Type /Catalog /Pages 2 0 R >>"),
+        object("<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 16] >>"),
+        object("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /ColorSpace << /C 6 0 R >> /XObject << /Im 5 0 R >> >> >>"),
+        stream("", b"q 16 0 0 16 0 0 cm /Im Do Q /C cs 0 sc 0 0 4 4 re f"),
+        stream("/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 /ColorSpace 6 0 R", &[0; 64]),
+        object(&palette),
+    ]))
+    .unwrap();
+    // Un error o una página sin la imagen, pero nunca una recursión sin fin.
+    let _ = doc.renderer().render(1, 16);
+}
+
+#[test]
+fn a_long_string_is_not_copied_for_every_reference() {
+    let object = |text: &str| text.as_bytes().to_vec();
+    let widths = "6 0 R ".repeat(50_000);
+    let start = std::time::Instant::now();
+    let doc = Document::from_bytes(pdf(&[
+        object("<< /Type /Catalog /Pages 2 0 R >>"),
+        object("<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 16] >>"),
+        object("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>"),
+        stream("", b"1 0 0 rg 0 0 16 16 re f BT /F 9 Tf 1 1 Td (A) Tj ET"),
+        object(&format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 0 /LastChar 255 /Widths [{widths}] >>")),
+        object(&format!("({})", "x".repeat(1 << 20))),
+    ]))
+    .unwrap();
+    let _ = doc.renderer().render(1, 16);
+    // Copiarla cada vez pediría 50 GB y tardaría mucho más.
+    assert!(start.elapsed().as_secs() < 20);
+}

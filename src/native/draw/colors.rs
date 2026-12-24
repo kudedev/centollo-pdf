@@ -573,7 +573,14 @@ pub(in crate::native) fn sampled(
 
 /// Indica si todas las tintas son `None`, que nunca dejan marca.
 pub(in crate::native) fn blank(doc: &Document, space: &Value) -> Result<bool> {
-    let space = doc.resolve(space)?;
+    let mut space = doc.resolve(space)?;
+    // La base de una paleta no puede ser otra paleta, y menos ella misma.
+    if let Value::Array(items) = &space
+        && let [kind, base, ..] = items.as_slice()
+        && kind.name()? == b"Indexed"
+    {
+        space = doc.resolve(base)?;
+    }
     let Value::Array(items) = &space else {
         return Ok(false);
     };
@@ -584,7 +591,6 @@ pub(in crate::native) fn blank(doc: &Document, space: &Value) -> Result<bool> {
     Ok(match kind.name()? {
         b"Separation" => none(&doc.resolve(names)?),
         b"DeviceN" => doc.resolve(names)?.array()?.iter().all(none),
-        b"Indexed" => blank(doc, names)?,
         _ => false,
     })
 }

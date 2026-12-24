@@ -77,16 +77,25 @@ fn segment(
 }
 fn connect(out: &mut Path, m: Matrix, points: [Point; 3], r: f64, s: &Stroke<'_>) -> Result<()> {
     let [a, b, c] = points;
-    if s.join == 1 {
-        return disk(out, m, b, r);
-    }
-    let (Some(([x, y], _)), Some(([u, v], _))) = (direction(a, b), direction(b, c)) else {
+    let (Some(([x, y], before)), Some(([u, v], after))) = (direction(a, b), direction(b, c)) else {
         return Ok(());
     };
     let side = (x * v - y * u).signum();
     let dot = x * u + y * v;
-    if dot <= -1. + 1e-10 {
+    if dot <= -1. + 1e-10 && s.join != 1 {
         return Ok(());
+    }
+    // En una unión redonda, ángulo y lados del sector entre los dos bordes
+    // exteriores (8.4.3.4).
+    let (mut turn, mut steps) = (0., 1.);
+    if s.join == 1 {
+        turn = (x * v - y * u).abs().atan2(dot);
+        steps = (turn / (std::f64::consts::TAU / 32.)).ceil().max(1.);
+        // El resto del círculo lo cubren los tramos, salvo si uno es muy corto.
+        // Los de una curva giran poco y los tapan sus vecinos.
+        if steps > 1. && before.min(after) < r {
+            return disk(out, m, b, r);
+        }
     }
     let start = shift(b, [y, -x], r * side);
     let end = shift(b, [v, -u], r * side);
@@ -99,6 +108,15 @@ fn connect(out: &mut Path, m: Matrix, points: [Point; 3], r: f64, s: &Stroke<'_>
     out.line(m.map(l))?;
     if s.join == 0 && 2. / (1. + dot) <= s.miter * s.miter {
         out.line(m.map(shift(b, [y + v, -x - u], r * side / (1. + dot))))?;
+    }
+    // Entre los tramos de una curva suele bastar con el triángulo.
+    if steps > 1. {
+        let (sin, cos) = (turn / steps).sin_cos();
+        let mut arm = [l[0] - b[0], l[1] - b[1]];
+        for _ in 1..steps as usize {
+            arm = [arm[0] * cos - arm[1] * sin, arm[0] * sin + arm[1] * cos];
+            out.line(m.map([b[0] + arm[0], b[1] + arm[1]]))?;
+        }
     }
     out.line(m.map(h))?;
     out.close()
@@ -262,6 +280,20 @@ fn brush(s: &Stroke<'_>, inv: Matrix) -> (Matrix, Matrix, f64) {
     }
 }
 
+/// Trazo de guiones tan finos que solo se ve la parte de tinta que dejan.
+pub struct Faint {
+    outline: Path,
+    ink: Ink,
+    alpha: f32,
+}
+
+impl Faint {
+    /// Si no deja marca en la superficie.
+    pub fn is_empty(&self) -> bool {
+        self.outline.is_empty()
+    }
+}
+
 impl Canvas {
     /// Contorno que se rellena para dibujar el trazo, `None` si no deja marca.
     /// Un guion mucho menor que un píxel se traza seguido y devuelve además
@@ -316,8 +348,9 @@ impl Canvas {
             expanded = path.expanded()?;
             &expanded
         };
-        if self.simple()
-            && (self.thin_stroke(path, color, s)? || self.stroke_boxes(path, color, s)?)
+        let thin = path.boxes.is_empty() || path.box_axis.is_some();
+        if thin && self.thin_stroke(std::slice::from_ref(path), color, s)?
+            || self.simple() && self.stroke_boxes(path, color, s)?
         {
             return Ok(());
         }
@@ -355,27 +388,90 @@ impl Canvas {
         if !dense {
             return self.fill_ink(&outline, color, false);
         }
+        self.paint_faint(&[Faint {
+            outline,
+            ink: color,
+            alpha: alpha as f32,
+        }])
+    }
+    /// Trazo con un período mucho menor que un píxel, para pintarlo con otros.
+    /// `None` si hay que dibujarlo con `stroke`.
+    pub fn faint(&self, path: &Path, ink: Ink, s: &Stroke<'_>) -> Result<Option<Faint>> {
+        let usual = s.width >= 0. && s.cap <= 2 && s.join <= 2 && s.dash.iter().all(|&v| v >= 0.);
+        let simple = path.deferred.is_empty() && path.boxes.is_empty() && path.starts.len() < 128;
+        let [a, b, c, d, ..] = s.matrix.0;
+        let period = s.dash.iter().sum::<f64>() * a.hypot(b).max(c.hypot(d));
+        if !usual || !simple || !self.simple() || !(period > 0. && period < 0.005) {
+            return Ok(None);
+        }
+        // Sin contorno queda fuera de la superficie.
+        let (outline, alpha) = self.outline(path, s)?.unwrap_or_default();
+        Ok(Some(Faint {
+            outline,
+            ink,
+            alpha: alpha.unwrap_or_default() as f32,
+        }))
+    }
+    /// Pinta una serie de trazos en su orden. Cada hilo mezcla todos en una
+    /// banda de filas, con el mismo resultado que uno tras otro.
+    pub fn paint_faint(&mut self, list: &[Faint]) -> Result<()> {
+        const BAND: usize = 32;
         if self.pending.is_some() {
             self.flush()
         }
         self.integrate()?;
-        self.crossings_at(&outline, 1)?;
-        for y in self.active.clone() {
-            let line = &mut self.rows[y];
-            let clip = &self.clip.0[y * self.samples + self.samples / 2];
-            let target = &mut self.integrated[y * self.width..(y + 1) * self.width];
-            for &[l, r] in line.intersect(clip, false).spans() {
-                let start = first_sample(l);
-                let end = first_sample(r);
-                if start < end {
-                    for p in &mut target[start..end] {
-                        for i in 0..3 {
-                            p[i] += (color[i] - p[i]) * alpha as f32
+        let (width, samples) = (self.width, self.samples);
+        let threads = 1 + list.len() * self.height / (1 << 14);
+        let threads = threads.min(self.threads).min(self.height.div_ceil(BAND));
+        let clip = &self.clip.0;
+        let failed = std::sync::Mutex::new(None);
+        let bands = self.integrated.chunks_mut(BAND * width).enumerate();
+        share(threads, bands, |next| {
+            let mut rows = Vec::from_iter((0..BAND).map(|_| Crossings::default()));
+            let mut spans = Vec::new();
+            while let Some((i, target)) = next() {
+                let band = i * BAND..i * BAND + target.len() / width;
+                for Faint {
+                    outline,
+                    ink,
+                    alpha,
+                } in list
+                {
+                    let height = band.end;
+                    let base = band.start;
+                    let limit = batch::CROSSINGS;
+                    let found = batch::scan(outline, 1, 1, height, &band, base, limit, &mut rows);
+                    let active = match found {
+                        Ok(active) => active,
+                        Err(e) => {
+                            if let Ok(mut failed) = failed.lock() {
+                                *failed = Some(e);
+                            }
+                            return;
+                        }
+                    };
+                    for y in active {
+                        let clip = &clip[y * samples + samples / 2];
+                        let target = &mut target[(y - base) * width..][..width];
+                        let row = rows[y - base].intersect_in(clip, false, &mut spans);
+                        for &[l, r] in row.spans() {
+                            let (start, end) = (first_sample(l), first_sample(r).min(width));
+                            if start < end {
+                                for p in &mut target[start..end] {
+                                    for i in 0..3 {
+                                        p[i] += (ink[i] - p[i]) * alpha
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+        });
+        match failed.into_inner() {
+            Ok(None) => Ok(()),
+            Ok(Some(e)) => Err(e),
+            Err(_) => Err(Geometry),
         }
-        Ok(())
     }
 }

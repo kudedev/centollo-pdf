@@ -1,10 +1,10 @@
 //! Sum vertical strip totals without rounding intermediate samples.
 
 /// Sum RGB columns of a single downsampling cell. A cell covers at most
-/// 128 × 128 eight-bit samples per channel, so each sum fits into a u32.
+/// 256 × 256 eight-bit samples per channel, so each sum fits into a u32.
 #[inline]
 pub fn rgb_totals(pixels: &[[u16; 3]]) -> [u32; 3] {
-    assert!(pixels.len() <= 128);
+    assert!(pixels.len() <= 256);
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     let (mut sums, pixels) = {
         use std::arch::aarch64::{vaddlvq_u16, vld3q_u16};
@@ -33,7 +33,7 @@ pub fn rgb_totals(pixels: &[[u16; 3]]) -> [u32; 3] {
 }
 
 /// Add a contiguous span starting at a column in a partial row.
-/// Each column accumulates at most 128 input rows per destination pixel.
+/// Each column accumulates at most 256 input rows per destination pixel.
 /// The caller clears the sums when that pixel row is complete.
 pub fn accumulate(sums: &mut [u16], cursor: usize, bytes: &[u8]) {
     assert!(cursor < sums.len());
@@ -47,6 +47,55 @@ pub fn accumulate(sums: &mut [u16], cursor: usize, bytes: &[u8]) {
         return unsafe { accel(sums, cursor, bytes) };
     }
     add_rows(sums, cursor, bytes);
+}
+
+/// Add several whole rows, `line` bytes apart. Each one keeps its last
+/// `sums.len()` bytes, so a leading filter selector is skipped. Works by
+/// strips of columns whose sums stay in the innermost cache. As in
+/// `accumulate`, a column holds at most 256 rows.
+pub fn accumulate_lines(sums: &mut [u16], rows: &[u8], line: usize) {
+    assert!(!sums.is_empty() && sums.len() <= line && rows.len().is_multiple_of(line));
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn accel(sums: &mut [u16], rows: &[u8], line: usize) {
+            add_lines(sums, rows, line)
+        }
+        // SAFETY: this call is guarded by the runtime AVX2 check above.
+        return unsafe { accel(sums, rows, line) };
+    }
+    add_lines(sums, rows, line);
+}
+
+#[inline(always)]
+fn add_lines(sums: &mut [u16], rows: &[u8], line: usize) {
+    const STRIP: usize = 2048;
+    let skip = line - sums.len();
+    for (i, sums) in sums.chunks_mut(STRIP).enumerate() {
+        let first = skip + i * STRIP;
+        let width = sums.len();
+        let strip = |row: usize| &rows[row * line + first..][..width];
+        let count = rows.len() / line;
+        let whole = count / 8 * 8;
+        // Eight bytes add up to less than 2^11. One update per eight rows.
+        for row in (0..whole).step_by(8) {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|k| strip(row + k));
+            let [e, f, g, h] = [4, 5, 6, 7].map(|k| strip(row + k));
+            let near = a.iter().zip(b).zip(c).zip(d);
+            let far = e.iter().zip(f).zip(g).zip(h);
+            let add = |(((a, b), c), d): (((&u8, &u8), &u8), &u8)| {
+                (u16::from(*a) + u16::from(*b)) + (u16::from(*c) + u16::from(*d))
+            };
+            for ((sum, near), far) in sums.iter_mut().zip(near).zip(far) {
+                *sum += add(near) + add(far);
+            }
+        }
+        for row in whole..count {
+            for (sum, &v) in sums.iter_mut().zip(&rows[row * line + first..]) {
+                *sum += u16::from(v);
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -84,17 +133,43 @@ mod tests {
 
     #[test]
     fn strip_totals_match_scalar_for_all_widths_and_tails() {
-        let data: Vec<_> = (0..136u16)
+        let data: Vec<_> = (0..264u16)
             .map(|i| [i * 211, u16::MAX, i ^ 0x7ffc])
             .collect();
         for start in 0..8 {
-            for width in 0..=128 {
+            for width in (0..=128).chain([255, 256]) {
                 let pixels = &data[start..start + width];
                 let expected =
                     std::array::from_fn(|c| pixels.iter().map(|p| u32::from(p[c])).sum());
                 assert_eq!(rgb_totals(pixels), expected);
             }
         }
+    }
+
+    #[test]
+    fn strips_of_whole_rows_match_scalar_with_and_without_selector() {
+        for width in [1, 3, 31, 96, 2047, 2048, 2049, 4099] {
+            for skip in [0, 1] {
+                for count in [0, 1, 7, 8, 9, 17] {
+                    let line = width + skip;
+                    let rows: Vec<_> = (0..line * count).map(|i| (i * 37 + 1) as u8).collect();
+                    let mut expected = vec![9; width];
+                    let mut portable = expected.clone();
+                    let mut selected = expected.clone();
+                    for row in rows.chunks_exact(line) {
+                        for (sum, &v) in expected.iter_mut().zip(&row[skip..]) {
+                            *sum += u16::from(v);
+                        }
+                    }
+                    add_lines(&mut portable, &rows, line);
+                    accumulate_lines(&mut selected, &rows, line);
+                    assert!(portable == expected && selected == expected);
+                }
+            }
+        }
+        let mut sums = [0; 5];
+        accumulate_lines(&mut sums, &[255; 6 * 256], 6);
+        assert_eq!(sums, [255 * 256; 5]);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 mod annotations;
+mod assembly;
 pub(super) mod colors;
 mod deferred;
 mod dots;
+mod flow;
 pub(super) mod forms;
 mod geometry;
 #[cfg(feature = "fonts")]
@@ -15,6 +17,8 @@ mod plate;
 #[cfg(feature = "fonts")]
 mod recovery;
 mod segments;
+mod specks;
+mod tiling;
 #[cfg(feature = "fonts")]
 mod type3;
 use super::{Document, Error, Result, Stats, filters, images, pages::Page, shade::Memory};
@@ -22,6 +26,9 @@ use crate::trace::{Stage, stage};
 use centollo_raster::{Canvas, Clip, Ink as Color, Matrix, Path};
 use centollo_syntax::{Cursor, Dict, Id, Keys, Value};
 use std::collections::BTreeSet;
+
+/// Memoria máxima de la lista de operaciones de una página.
+const LIST: usize = 1 << 20;
 
 #[derive(Clone, PartialEq)]
 struct State {
@@ -72,12 +79,23 @@ struct Draw<'a> {
     base: Matrix,
     stack: Vec<(State, Clip)>,
     path: Path,
+    /// Contornos anteriores a `path` del mismo trazado, leídos por fragmentos.
+    pieces: Vec<Path>,
     clip: Option<bool>,
     active: BTreeSet<Id>,
     first_form_op: Option<u64>,
     deferred: deferred::Deferred,
     /// Repartos seguidos de trazados en los que no ayudó ningún otro hilo.
     lost: u32,
+    /// Reparto de puestos con la descompresión del flujo que se lee.
+    share: Option<std::sync::Arc<filters::Share>>,
+    /// Bloques de rellenos que se analizan por adelantado.
+    flow: flow::Flow,
+    /// Memoria de los últimos recortes en lote por cada byte de su texto.
+    spread: f64,
+    series: Option<specks::Series>,
+    /// Máscara vacía de la última serie de marcas.
+    mask: Option<(std::sync::Arc<centollo_raster::Specks>, specks::Disk)>,
     #[cfg(feature = "fonts")]
     fonts: super::text::Fonts,
     #[cfg(feature = "fonts")]
@@ -109,8 +127,7 @@ pub(super) fn page(
         cached.replay(&mut draw, &page.resources, parsers)
     } else {
         *list = None;
-        draw.recording =
-            list::List::new(&page.contents, (doc.0.options.cache_bytes / 8).min(1 << 20));
+        draw.recording = list::List::new(&page.contents, (doc.0.options.cache_bytes / 8).min(LIST));
         let res = draw.execute_in(&page.contents, &page.resources, parsers);
         if res.is_ok() {
             *list = draw.recording.take();
@@ -162,6 +179,11 @@ fn setup<'a>(
         page_objects: None,
         bx_depth: 0,
         lost: 0,
+        share: None,
+        flow: Default::default(),
+        spread: 24.,
+        series: None,
+        mask: None,
         visibility: vec![],
         recorded: None,
         base: matrix,
@@ -190,6 +212,7 @@ fn setup<'a>(
             text: Default::default(),
         },
         path: Path::default(),
+        pieces: Vec::new(),
         clip: None,
         stack: vec![],
         active: BTreeSet::new(),
@@ -320,25 +343,42 @@ impl Draw<'_> {
             let dict = obj.value.dict()?;
             let workers = self.canvas.workers();
             let length = range.len();
+            // Un contenido así no cabe en la lista que se conserva, y grabar su
+            // principio retrasa el reparto.
+            if length > LIST {
+                self.recording = None;
+            }
             let initial = self.stats.operations;
             let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
-            pool.trim(workers.saturating_sub(producers + 1));
+            self.deferred.long = producers > 0;
+            let share = std::sync::Arc::new(filters::Share::new(producers, workers));
+            self.share = Some(share.clone());
+            let _release = filters::Release(share.clone());
+            let lanes = match share.shared() {
+                true => workers,
+                false => workers - producers,
+            };
+            pool.trim(lanes.saturating_sub(1));
+            pool.share = share.shared().then(|| share.clone());
             let maximum = self.stats.max_workers;
-            let result = self.with_spare_workers(producers, |draw| {
+            let result = self.with_spare_workers(share.most, |draw| {
                 filters::content(
                     dict,
                     draw.doc,
                     (*id, range),
                     usize::try_from(max).unwrap_or(usize::MAX),
-                    producers,
-                    |part, last| {
+                    &share,
+                    |part, busy| {
                         if (draw.cancelled)() {
                             failed = Some(Error::Cancelled);
                             return Err(centollo_syntax::Error::Incomplete);
                         }
-                        if last {
-                            draw.canvas.set_threads(workers);
-                            draw.stats.max_workers = maximum;
+                        if producers > 0 {
+                            draw.canvas.set_threads(workers - busy);
+                            draw.stats.max_workers = maximum.saturating_sub(busy).max(1);
+                            if !share.shared() {
+                                pool.park((workers - busy).saturating_sub(1));
+                            }
                         }
                         draw.receive(part, &mut tail, &mut args, resources, pool)
                             .map_err(|e| {
@@ -350,8 +390,11 @@ impl Draw<'_> {
                 .map_err(Error::from)
             });
             if let Some(e) = failed {
+                share.release();
+                self.flow.abandon();
                 return Err(e);
             }
+            self.catch_up(&mut tail, &mut 0, &mut args, resources, pool)?;
             // Una previsualización puede conservar los operadores completos
             // si el único flujo de la página se cortó entre los números de
             // una instrucción. Nunca consumir el operando incompleto ni
@@ -375,7 +418,11 @@ impl Draw<'_> {
             } else {
                 result?;
             }
+            self.deferred.long = false;
+            self.share = None;
+            pool.share = None;
             pool.trim(3);
+            pool.forget();
             // Los flujos de Contents se unen con un blanco en medio: «10» al
             // final de uno y «60» al principio del siguiente son dos números
             // (ISO 32000-2, 7.7.3.3). Sin resto pendiente no hace falta.
@@ -410,8 +457,11 @@ impl Draw<'_> {
         resources: &Dict,
         pool: &mut parallel::Pool,
     ) -> Result<()> {
-        let (start, added) = part.append(std::sync::Arc::make_mut(tail));
+        let (mut start, added) = part.append(std::sync::Arc::make_mut(tail));
         self.stats.bytes_decoded += added as u64;
+        if self.follow(tail, &mut start, args, resources, pool)? {
+            return Ok(());
+        }
         let consumed = self.feed(tail, start, args, resources, false, pool)?;
         std::sync::Arc::make_mut(tail).drain(..consumed);
         if tail.len() > 1 << 20 {
@@ -448,7 +498,26 @@ impl Draw<'_> {
         let mut attempt_dots = 0;
         let mut attempt_lines = 0;
         let mut attempt = 0;
+        let mut attempt_specks = 0;
+        let mut after_stroke = false;
         loop {
+            if self.series.is_some()
+                || (after_fill || after_stroke)
+                    && cur.rest().len() >= specks::LONG
+                    && cur.pos >= attempt_specks
+                    && args.is_empty()
+                    && self.path.is_empty()
+            {
+                let used = self.specks(pool, data, cur.pos, (after_stroke, end))?;
+                cur.pos += used;
+                if self.series.is_some() {
+                    return Ok(cur.pos);
+                }
+                if used > 0 {
+                    continue;
+                }
+                attempt_specks = cur.pos + (specks::LONG >> 2);
+            }
             if after_fill
                 && self.plate.is_none()
                 && cur.rest().len() >= geometry::SHORT
@@ -465,6 +534,12 @@ impl Draw<'_> {
                 cur.pos += batch.used;
                 attempt = cur.pos + batch.wait;
                 if batch.used > 0 {
+                    // El final de un bloque es corto para repartirlo. Si la
+                    // serie sigue, esperar al siguiente.
+                    if !end && batch.wait == 0 && cur.rest().len() < geometry::TAIL {
+                        self.flow.reached_the_end();
+                        return Ok(cur.pos);
+                    }
                     continue;
                 }
             }
@@ -617,6 +692,7 @@ impl Draw<'_> {
                     self.apply(pool, word, args, res)?;
                 }
                 after_fill = matches!(word, b"f" | b"F" | b"f*");
+                after_stroke = word == b"S";
                 args.clear();
                 if word == b"c" && !self.extracting() && self.plate.is_none() {
                     let matrix = self.state.matrix;
@@ -631,7 +707,8 @@ impl Draw<'_> {
                         self.cubic(matrix.map([a, b]), matrix.map([c, d]), matrix.map([e, f]))?;
                     }
                 }
-                if word == b"S" && cur.pos >= attempt_dots && cur.rest().len() >= 2048 {
+                let specks = cur.rest().len() >= specks::LONG && cur.pos >= attempt_specks;
+                if word == b"S" && !specks && cur.pos >= attempt_dots && cur.rest().len() >= 2048 {
                     let consumed = self.dots(pool, data, cur.pos)?;
                     cur.pos += consumed;
                     if consumed == 0 {
@@ -643,7 +720,10 @@ impl Draw<'_> {
                     && cur.rest().len() >= 192 << 10
                     && cur.pos >= attempt_lines
                 {
-                    let read = self.segments(pool, data, cur.pos)?;
+                    let read = match self.pieces(pool, data, cur.pos)? {
+                        0 => self.segments(pool, data, cur.pos)?,
+                        read => read,
+                    };
                     cur.pos += read;
                     if read == 0 {
                         attempt_lines = cur.pos + (128 << 10)
@@ -654,6 +734,14 @@ impl Draw<'_> {
                     cur.pos += self.labels(pool, data, cur.pos, res)?;
                 }
             }
+        }
+    }
+    /// Hilos entre los que se reparte un análisis. En un contenido que los
+    /// comparte pueden ser todos, porque cada uno espera su sitio.
+    fn lanes(&self) -> usize {
+        match &self.share {
+            Some(share) if share.shared() => share.all,
+            _ => self.canvas.workers(),
         }
     }
     // Incluso un operador de texto puede acabar pintando una forma de
@@ -1547,6 +1635,11 @@ impl Draw<'_> {
                 self.canvas.clip(&path, false)?;
             }
         }
+        if background.is_none() && inside.is_none() {
+            self.canvas.place(bounds, &px);
+            self.canvas.restore_clip(prior)?;
+            return Ok(());
+        }
         let [left, top, right, _] = bounds;
         self.canvas.shade_lines(
             bounds,
@@ -1672,6 +1765,16 @@ impl Draw<'_> {
         drop(charge);
         result
     }
+    fn stroke_composite(&mut self) -> Result<()> {
+        self.canvas.set_composite(centollo_raster::Composite {
+            opacity: self.state.stroke_opacity,
+            ..self
+                .state
+                .overprint
+                .composite(self.state.composite.clone(), true)
+        })?;
+        Ok(())
+    }
     fn stroke(&mut self) -> Result<()> {
         let _stage = stage(Stage::Stroke);
         if self.plate.as_ref().is_some_and(|p| p.omit(true)) {
@@ -1685,13 +1788,7 @@ impl Draw<'_> {
         {
             return Ok(());
         }
-        self.canvas.set_composite(centollo_raster::Composite {
-            opacity: self.state.stroke_opacity,
-            ..self
-                .state
-                .overprint
-                .composite(self.state.composite.clone(), true)
-        })?;
+        self.stroke_composite()?;
         let s = &self.state;
         let stroke = s.stroke_style();
         if let Some(pattern) = &s.stroke_pattern {

@@ -1,7 +1,7 @@
 //! Dividir solo secuencias de trazados autocontenidos. Una frontera
 //! candidata no tiene efecto hasta que se validan los fragmentos anteriores.
 use super::*;
-use centollo_raster::{GeometryBatch, Projection};
+use centollo_raster::{GeometryBatch, Projection, Scratch};
 use centollo_syntax::space;
 
 /// Avance de un fragmento hasta su último relleno completo.
@@ -33,9 +33,10 @@ fn parse(
     budget: usize,
     cancelled: &(dyn Fn() -> bool + Sync),
     (cut, index): (&Cut, usize),
+    scratch: Scratch,
 ) -> Chunk {
     let mut chunk = Chunk {
-        marks: view.chunk(budget),
+        marks: view.chunk_from(budget, scratch),
         count: 0,
         inherited: 0,
         intent: None,
@@ -62,6 +63,7 @@ fn read(
     let mut n = 0;
     let mut count = 0u64;
     let mut device = false;
+    let mut hole = Path::default();
     let mut clip = None;
     let mut rule = None;
     let mut ink = None;
@@ -125,7 +127,11 @@ fn read(
                 ink = Some([channel(coords[0]), channel(coords[1]), channel(coords[2])]);
             }
             (b"W" | b"W*", 0) if rule.is_none() && clip.is_none() => rule = Some(op == b"W*"),
-            (b"n", 0) if !path.is_empty() => clip = Some((std::mem::take(&mut path), rule.take()?)),
+            (b"n", 0) if !path.is_empty() => {
+                clip = Some(rule.take()?);
+                std::mem::swap(&mut path, &mut hole);
+                path.clear();
+            }
             (b"f" | b"F" | b"f*", 0) if rule.is_none() && !path.is_empty() => {
                 if *mode.get_or_insert(clip.is_some()) != clip.is_some() {
                     return None;
@@ -133,7 +139,12 @@ fn read(
                 let color = ink.unwrap_or_default();
                 chunk
                     .marks
-                    .push(&path, color, op == b"f*", clip.take())
+                    .push(
+                        &path,
+                        color,
+                        op == b"f*",
+                        clip.take().map(|odd| (&hole, odd)),
+                    )
                     .ok()?;
                 path.clear();
                 if ink.is_none() {
@@ -170,7 +181,13 @@ fn fill(word: &[u8]) -> Option<usize> {
 fn ends(bytes: &[u8], from: usize, length: usize) -> impl Iterator<Item = usize> + '_ {
     let before = &bytes[..from];
     let mark = |b: &&u8| matches!(b, b'%' | b'\n' | b'\r');
-    let mut comment = before.contains(&b'%') && before.iter().rev().find(mark) == Some(&b'%');
+    // Casi siempre la línea empieza cerca. Si no, buscar un signo suelto en todo
+    // el tramo es más rápido que recorrerlo hacia atrás.
+    let near = &before[from.saturating_sub(512)..];
+    let mut comment = match near.iter().rev().find(mark) {
+        Some(b) => *b == b'%',
+        None => before.contains(&b'%') && before.iter().rev().find(mark) == Some(&b'%'),
+    };
     (from..bytes.len().min(from + length)).filter_map(move |i| {
         match bytes[i] {
             b'\n' | b'\r' => comment = false,
@@ -195,7 +212,7 @@ fn split(
     const WINDOW: usize = 2048;
     let mut parts = Vec::with_capacity(lanes);
     let mut start = 0;
-    let most = bytes.len().min(2 << 20);
+    let most = bytes.len();
     let last = ends(bytes, most.saturating_sub(WINDOW), WINDOW).filter(|&end| end <= most);
     let right = last.last().filter(|&end| end >= minimum)?;
     for i in 1..lanes {
@@ -217,10 +234,38 @@ pub(super) struct Batch {
     pub used: usize,
     pub wait: usize,
 }
+/// Fragmentos de un bloque que analizan los hilos y aún no se han pintado.
+pub(super) struct Sheet {
+    pub data: std::sync::Arc<Vec<u8>>,
+    pub start: usize,
+    ranges: Vec<std::ops::Range<usize>>,
+    clips: bool,
+    share: usize,
+    cut: std::sync::Arc<Cut>,
+    work: Option<parallel::Work<Chunk>>,
+}
+impl Sheet {
+    /// Bloques que conviene tener adelantados mientras se pinta este.
+    pub fn depth(&self) -> usize {
+        flow::depth(self.clips)
+    }
+    /// Posición que sigue a su último relleno.
+    pub fn end(&self) -> usize {
+        self.ranges.last().map_or(self.start, |range| range.end)
+    }
+    /// Los hilos dejan de analizar lo que falte.
+    pub fn stop(&self) {
+        self.cut.at(0);
+    }
+}
 
 // Las curvas cuestan bastante más que su texto. Un contenido corto lleno de
 // ellas aprovecha los tres analizadores que se conservan entre páginas.
 const LONG: usize = 160 << 10;
+/// Texto por fragmento de un reparto corto.
+const SHARE: usize = 8 << 10;
+/// Texto mínimo de un reparto largo.
+pub(super) const TAIL: usize = 128 << 10;
 pub(super) const SHORT: usize = 24 << 10;
 fn curved(bytes: &[u8]) -> bool {
     let curves = bytes[..bytes.len().min(2048)]
@@ -281,30 +326,11 @@ impl Draw<'_> {
     ) -> Result<Batch> {
         let bytes = &data[start..];
         let long = bytes.len() >= LONG;
-        let share = if long { 48 << 10 } else { 8 << 10 };
         let none = Batch {
             used: 0,
-            wait: if long { 128 << 10 } else { share },
+            wait: if long { TAIL } else { SHARE },
         };
-        // Basta con un segundo puesto. Los equipos pequeños tienen dos o tres
-        // libres mientras otro hilo descomprime, y también cada tesela de un
-        // editor que dibuja varias a la vez.
-        if self.canvas.workers() < 2
-            || self.stack.len() >= 512
-            || self.visibility.len() >= 256
-            || self.extracting()
-            || !self.visible()
-            || !self.active.is_empty()
-            || self.recording.is_some()
-            || self.recorded.is_some()
-            || self.pattern_depth != 0
-            || self.clip.is_some()
-            || !self.path.is_empty()
-            || self.state.composite != Default::default()
-            || self.state.overprint != Default::default()
-            || self.state.pattern.is_some()
-            || self.state.fill_space.is_some()
-        {
+        if !self.plain_fills() {
             return Ok(none);
         }
         let matrix = self.state.matrix;
@@ -340,8 +366,46 @@ impl Draw<'_> {
                 return Ok(Batch { used, wait: 0 });
             }
         }
-        if !long && !curved(bytes) {
-            return Ok(none);
+        match self.sheet(pool, data, start, false) {
+            Some(mut sheet) => self.paint_sheet(pool, &mut sheet),
+            None => Ok(none),
+        }
+    }
+    /// Si el estado permite repartir una serie de rellenos.
+    fn plain_fills(&self) -> bool {
+        // Basta con un segundo puesto. Los equipos pequeños tienen dos o tres
+        // libres mientras otro hilo descomprime, y también cada tesela de un
+        // editor que dibuja varias a la vez.
+        !(self.canvas.workers() < 2
+            || self.stack.len() >= 512
+            || self.visibility.len() >= 256
+            || self.extracting()
+            || !self.visible()
+            || !self.active.is_empty()
+            || self.recording.is_some()
+            || self.recorded.is_some()
+            || self.pattern_depth != 0
+            || self.clip.is_some()
+            || !self.path.is_empty()
+            || self.state.composite != Default::default()
+            || self.state.overprint != Default::default()
+            || self.state.pattern.is_some()
+            || self.state.fill_space.is_some())
+    }
+    /// Reparte un bloque de rellenos entre los hilos, sin esperarlos. `ahead`
+    /// indica que se analiza por adelantado y que se quiere entero.
+    pub(super) fn sheet(
+        &mut self,
+        pool: &mut super::parallel::Pool,
+        data: &std::sync::Arc<Vec<u8>>,
+        start: usize,
+        ahead: bool,
+    ) -> Option<Sheet> {
+        let bytes = &data[start..];
+        let long = bytes.len() >= LONG;
+        let share = if long { 48 << 10 } else { SHARE };
+        if ahead && !(long && self.plain_fills()) || !long && !curved(bytes) {
+            return None;
         }
         // El indicio solo determina el reparto. parse valida todos los
         // operadores antes de permitir que el lote cambie el recorte.
@@ -349,8 +413,7 @@ impl Draw<'_> {
         // El intérprete analiza el primer fragmento. Los otros puestos
         // ya excluyen los reservados a la descompresión del flujo.
         let threads = self
-            .canvas
-            .workers()
+            .lanes()
             .min(match (long, clips) {
                 (false, _) => 4,
                 (true, true) => 12,
@@ -358,48 +421,106 @@ impl Draw<'_> {
             })
             .min(bytes.len() / share)
             .max(1);
-        let minimum = if long { 128 << 10 } else { SHORT - 2048 };
+        let minimum = if long { TAIL } else { SHORT - 2048 };
         // Los recortes conservan todos sus puntos hasta que se aplica el lote, y
-        // ocupan muchas veces su texto. Con menos hilos basta un lote menor.
-        let most = if clips {
-            threads * (96 << 10)
+        // ocupan muchas veces su texto. El lote anterior indica cuántas.
+        let options = &self.doc.0.options;
+        let budget = options
+            .surface_bytes
+            .min(if clips { 128 << 20 } else { 48 << 20 });
+        let budget = if ahead {
+            budget / (flow::depth(clips) + 1)
         } else {
-            usize::MAX
+            budget
         };
-        let bytes = &bytes[..bytes.len().min(most)];
+        // Pintar recortes ocupa a todos los hilos. Solo se adelantan otros si
+        // cada uno pide su puesto.
+        if clips && ahead && !self.share.as_ref().is_some_and(|share| share.shared()) {
+            return None;
+        }
+        let most = if clips {
+            (budget as f64 * 0.8 / self.spread) as usize
+        } else if ahead {
+            usize::MAX
+        } else {
+            2 << 20
+        };
         // Los planos pueden alternar series largas de rellenos con trazos.
         // Si un corte cae en una zona sin rellenos, intentar repartir solo
         // el prefijo. Cada intento reduce a la mitad los bytes candidatos.
-        let mut size = bytes.len().min(2 << 20);
+        let mut size = bytes.len().min(most.max(minimum)).min(5 << 20);
         let parts = loop {
-            let lanes = threads.min(size / share).max(1);
+            // Más fragmentos que hilos, para que uno lento no retrase al resto.
+            let lanes = (3 * threads).min(size * 2 / share).max(1);
             if let Some(parts) = split(&bytes[..size], lanes, start, minimum) {
                 break parts;
             }
-            if !long || size / 2 < minimum {
-                return Ok(none);
+            if !long || ahead || size / 2 < minimum {
+                return None;
             }
             size /= 2;
         };
-        let threads = parts.len();
-        let Some(view) = self.canvas.projection() else {
-            return Ok(none);
-        };
+        let count = parts.len();
+        let view = self.canvas.projection()?;
         let matrix = self.state.matrix;
-        let cancel = self.cancelled.as_ref();
-        let budget = self.doc.0.options.surface_bytes.min(48 << 20) / threads;
-        let ranges = parts.clone();
+        let budget = budget / count;
         let stop = self.cancelled.clone();
         let cut = std::sync::Arc::new(Cut(usize::MAX.into()));
-        let chunks = pool.parse(data, parts, move |i, p| {
-            Some(parse(p, matrix, &view, budget, stop.as_ref(), (&cut, i)))
+        let shared = pool.scratch();
+        let limit = cut.clone();
+        let turn = match &self.share {
+            Some(share) if ahead && self.flow.clipping() => share.hold(),
+            _ => 0,
+        };
+        let work = pool.start_at(data, parts.clone(), threads, turn, move |i, p| {
+            let scratch = shared.lock().ok().and_then(|mut list| list.pop());
+            let scratch = scratch.unwrap_or_default();
+            let place = (&*limit, i);
+            Some(parse(
+                p,
+                matrix,
+                &view,
+                budget,
+                stop.as_ref(),
+                place,
+                scratch,
+            ))
         });
-        if cancel() {
+        Some(Sheet {
+            data: data.clone(),
+            start,
+            ranges: parts,
+            clips,
+            share,
+            cut,
+            work,
+        })
+    }
+    /// Espera a los hilos y pinta sus fragmentos en orden.
+    pub(super) fn paint_sheet(
+        &mut self,
+        pool: &mut super::parallel::Pool,
+        sheet: &mut Sheet,
+    ) -> Result<Batch> {
+        let Sheet {
+            start,
+            clips,
+            share,
+            ref ranges,
+            ..
+        } = *sheet;
+        let count = ranges.len();
+        let chunks = sheet.work.take().and_then(parallel::Work::finish);
+        if (self.cancelled)() {
             return Err(Error::Cancelled);
         }
         // Un fragmento interrumpido no invalida los anteriores ni sus propios
         // rellenos completos. El intérprete sigue desde el último de ellos.
-        let mut batch = none;
+        let mut batch = Batch {
+            used: 0,
+            wait: if share == SHARE { SHARE } else { TAIL },
+        };
+        let mut widest = 1f64;
         let mut groups: Vec<GeometryBatch> = Vec::with_capacity(ranges.len());
         self.canvas.set_composite(self.state.composite.clone())?;
         for (mut chunk, range) in chunks.into_iter().flatten().zip(ranges) {
@@ -431,14 +552,24 @@ impl Draw<'_> {
             if let Some(intent) = chunk.intent {
                 self.state.change_intent(intent)?;
             }
+            let full = chunk.marks.full();
+            let spread = chunk.marks.clip_bytes() as f64 / chunk.used as f64;
+            widest = widest.max(spread);
             groups.push(chunk.marks);
             batch.used = range.start - start + chunk.used;
             if chunk.used < range.len() {
+                // Con la reserva agotada sigue el mismo contenido.
+                if full {
+                    batch.wait = 0;
+                }
                 break;
             }
-            if range.end == start + batch.used && groups.len() == threads {
+            if range.end == start + batch.used && groups.len() == count {
                 batch.wait = 0;
             }
+        }
+        if clips {
+            self.spread = widest;
         }
         // El primer fragmento lo analiza el propio intérprete. Si no se llega al
         // segundo, el reparto solo ha costado tiempo: espaciar los siguientes.
@@ -452,14 +583,32 @@ impl Draw<'_> {
         if groups.is_empty() {
             return Ok(batch);
         }
-        if groups[0].clipped() && self.canvas.workers() - pool.len() < 12 {
-            pool.clear();
-        }
-        self.with_spare_workers(pool.len(), |draw| {
+        // Los analizadores duermen mientras se pinta, así que sus puestos valen
+        // para el barrido.
+        {
             let _stage = stage(Stage::Fill);
-            draw.canvas.emit(groups)?;
-            Ok(())
-        })?;
+            let share = self.share.as_ref().filter(|share| share.shared());
+            let workers = self.canvas.workers();
+            // Los hilos de unos recortes toman puesto según queda libre.
+            let (seat, crew) = match share {
+                Some(share) if clips => {
+                    self.canvas.set_threads(share.all);
+                    (None, Some(&**share as &dyn centollo_raster::Crew))
+                }
+                share => (share.map(|share| share.claim()), None),
+            };
+            if let Some(seat) = &seat {
+                self.canvas.set_threads(1 + seat.1);
+            }
+            let free = self.canvas.emit_with(groups, crew);
+            self.canvas.set_threads(workers);
+            drop(seat);
+            let free = free?;
+            if let Ok(mut list) = pool.scratch().lock() {
+                list.extend(free);
+                list.truncate(count * (1 + usize::from(clips)));
+            }
+        }
         self.stats.geometry_batches += 1;
         Ok(batch)
     }
@@ -573,15 +722,15 @@ mod tests {
             assert!(image == expected);
             assert_eq!(batches, 4, "{threads}");
         }
-        // Con fragmentos enteros aprovechables bastan unos pocos.
+        // Cada gris corta un lote, y el siguiente vuelve a ser largo.
         let seldom = content(9000);
         let (expected, _) = draw_block(&seldom, 1);
         let (image, batches) = draw_block(&seldom, 9);
         assert!(image == expected);
-        assert_eq!(batches, 3);
+        assert_eq!(batches, 5);
     }
     #[test]
-    fn clip_batches_grow_with_the_threads() {
+    fn clips_that_fit_are_read_in_one_batch() {
         // Cada rombo cabe en el anterior y todos pintan la página entera.
         let mut content = String::from("1 1 1 rg 0 0 16 8 re f\n");
         for i in 0..14_000 {
@@ -595,11 +744,11 @@ mod tests {
         assert!((1_000_000..1_180_000).contains(&content.len()));
         let (expected, none) = draw_block(&content, 1);
         assert_eq!(none, 0);
-        // Un lote admite 96 KiB por hilo.
-        for (threads, count) in [(2, 5), (3, 4), (4, 3), (12, 1)] {
+        // Mientras quepan en memoria, un solo lote lee todos los recortes.
+        for threads in [2, 3, 4, 12] {
             let (image, batches) = draw_block(&content, threads);
             assert!(image == expected);
-            assert_eq!(batches, count, "{threads}");
+            assert_eq!(batches, 1, "{threads}");
         }
         // Los rellenos sueltos solo guardan sus intervalos y no tienen ese límite.
         let fills = "0 .5 1 rg 3 2 .1 .1 re f\n".repeat(40_000);
@@ -613,7 +762,16 @@ mod tests {
         let cut = Cut(usize::MAX.into());
         let read = |bytes: &[u8], index| {
             let matrix = Matrix([1., 0., 0., 1., 0., 0.]);
-            parse(bytes, matrix, &view, 48 << 20, &|| false, (&cut, index)).used
+            parse(
+                bytes,
+                matrix,
+                &view,
+                48 << 20,
+                &|| false,
+                (&cut, index),
+                Scratch::default(),
+            )
+            .used
         };
         let long = "0 0 1 rg 0 0 9 9 re f ".repeat(4000);
         let long = long.trim_end().as_bytes();

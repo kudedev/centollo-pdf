@@ -427,7 +427,8 @@ impl<'a> Split<'a> {
         for unit in flight.units.clone() {
             starts.push(states.len());
             let range = range(unit);
-            let points = self.field.points(range.start).take(range.len());
+            let Field { function, grid, .. } = self.field;
+            let points = function.points(grid, range.start).take(range.len());
             states.extend(points.flatten().map(|p| self.field.batch.pack(p)));
         }
         starts.push(states.len());

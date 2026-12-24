@@ -448,3 +448,76 @@ fn fill_and_line_share_subpixel_coverage_in_an_isolated_group() {
     assert!(red.abs_diff(170) <= 1 && green == 0 && blue.abs_diff(85) <= 1);
     assert!(alpha.abs_diff(191) <= 1);
 }
+#[test]
+fn round_joins_paint_the_same_as_whole_disks() {
+    let style = stroke(12., 0, 1);
+    let paint = |outline: &Path| {
+        let mut canvas = Canvas::new(80, 80, 4, 1 << 24).unwrap();
+        canvas.fill_ink(outline, [0.; 3], false).unwrap();
+        canvas.finish()
+    };
+    let b = [40., 40.];
+    let turns = [
+        0f64, 1., 10., 45., 90., 135., 179., 180., 181., 250., 300., 359.,
+    ];
+    // Un tramo más corto que el radio, como el resto de un guion, no tapa la
+    // parte del círculo que queda fuera del sector.
+    let short = [45., 135., 180., 250., 300.];
+    let cases = turns.map(|degrees| (degrees, 25., 25.)).into_iter();
+    let cases = cases
+        .chain(short.map(|degrees| (degrees, 25., 0.5)))
+        .chain(short.map(|degrees| (degrees, 3., 25.)));
+    for (degrees, before, after) in cases {
+        let reach = |angle: f64, length: f64| {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            shift(b, [cos, sin], length)
+        };
+        let (a, c) = (reach(20., -before), reach(20. + degrees, after));
+        let mut whole = Path::default();
+        let mut sector = Path::default();
+        for path in [&mut whole, &mut sector] {
+            for (p, q) in [(a, b), (b, c)] {
+                segment(path, style.matrix, p, q, 6., [0; 2]).unwrap();
+            }
+        }
+        disk(&mut whole, style.matrix, b, 6.).unwrap();
+        connect(&mut sector, style.matrix, [a, b, c], 6., &style).unwrap();
+        assert!(sector.points.len() <= whole.points.len());
+        for (x, y) in paint(&whole).iter().zip(paint(&sector)) {
+            // Los dos polígonos inscritos empiezan en vértices distintos.
+            assert!(x[0].abs_diff(y[0]) <= 12, "{degrees}, {before}, {after}");
+        }
+    }
+}
+#[test]
+fn thin_strokes_keep_the_surface_below_them() {
+    for (width, height) in [(64, 48), (320, 256)] {
+        let mut ring = Path::default();
+        for i in 0..=2000 {
+            let (y, x) = (f64::from(i) * 0.02).sin_cos();
+            let r = 20. + f64::from(i % 7) * 0.3;
+            let p = [32. + r * x, 24. + r * y];
+            if i == 0 {
+                ring.begin(p).unwrap()
+            } else {
+                ring.line(p).unwrap()
+            }
+        }
+        let style = stroke(0.2, 1, 1);
+        let draw = |flush: bool| {
+            let mut canvas = Canvas::new(width, height, 4, 16 << 20).unwrap();
+            let mut page = Path::default();
+            page.rect(Matrix::default(), [0., 0., width as f64, height as f64])
+                .unwrap();
+            canvas.fill(&page, [200, 30, 60], false).unwrap();
+            if flush {
+                canvas.flush();
+            }
+            canvas.stroke(&ring, [0.; 3], &style).unwrap();
+            canvas.finish()
+        };
+        let expected = draw(true);
+        assert!(expected.iter().any(|p| p[0] < 190));
+        assert!(draw(false) == expected);
+    }
+}

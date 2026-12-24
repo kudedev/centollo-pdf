@@ -2,8 +2,27 @@
 //! Un literal se representa con 0..=255. Cada muestra de la ventana
 //! anterior se identifica con 256 + su posición. Copiar una coincidencia
 //! propaga esos identificadores aunque aún no se conozca la ventana.
+//! Los identificadores se extinguen poco a poco. Cuando una ventana entera
+//! solo contiene literales, los bloques siguientes producen bytes finales.
 use super::WINDOW;
+
+/// Celda de salida: un símbolo, o un byte cuando la ventana ya se conoce.
+trait Cell: Copy {
+    fn literal(value: u16) -> Self;
+}
 type Symbol = [u8; 2];
+impl Cell for Symbol {
+    #[inline(always)]
+    fn literal(value: u16) -> Self {
+        value.to_le_bytes()
+    }
+}
+impl Cell for u8 {
+    #[inline(always)]
+    fn literal(value: u16) -> Self {
+        value as u8
+    }
+}
 
 struct Bits<'a> {
     src: &'a [u8],
@@ -41,6 +60,10 @@ impl Code {
         self.bits as usize + self.extra as usize
     }
 }
+
+/// Marca de los códigos que siguen en otra página: así, un valor menor que 256
+/// en la primera tabla siempre es un literal completo.
+const LONG: u16 = 1 << 15;
 
 // La primera tabla cubre los códigos cortos. Solo se crea una página
 // adicional para cada prefijo que realmente tenga códigos largos.
@@ -91,11 +114,11 @@ impl<const N: usize> Table<N> {
             } else {
                 let ptr = &mut self.first[rev & (N - 1)];
                 if ptr.extra == 0 {
-                    ptr.value = self.more.len() as u16;
+                    ptr.value = LONG | self.more.len() as u16;
                     ptr.extra = 1;
                     self.more.resize(self.more.len() + page, Code::default());
                 }
-                let base = ptr.value as usize;
+                let base = (ptr.value ^ LONG) as usize;
                 for j in (rev / N..page).step_by(step / N) {
                     self.more[base + j] = code;
                 }
@@ -110,7 +133,7 @@ impl<const N: usize> Table<N> {
         if code.bits != 0 {
             code
         } else {
-            self.more[code.value as usize + (word as usize & 32767) / N]
+            self.more[(code.value ^ LONG) as usize + (word as usize & 32767) / N]
         }
     }
 }
@@ -173,7 +196,7 @@ fn tables(bits: &mut Bits<'_>, lit: &mut Table<1024>, dist: &mut Table<512>) -> 
 }
 
 #[inline(always)]
-fn repeat(buf: &mut [Symbol], pos: usize, dist: usize, len: usize) {
+fn repeat<T: Cell>(buf: &mut [T], pos: usize, dist: usize, len: usize) {
     let from = pos - dist;
     // El decodificador reserva al menos 259 símbolos. Si toda la
     // coincidencia ya existe, se pueden copiar dieciséis de una vez incluso
@@ -206,6 +229,8 @@ struct Pair {
     mask: u16,
 }
 
+/// Literales que se leen de una sola palabra.
+const RUN: usize = 5;
 const PREFIX: usize = 10;
 const ENTRIES: usize = 1 << PREFIX;
 
@@ -239,12 +264,12 @@ impl Pair {
 }
 
 #[inline(always)]
-fn paired_block(
+fn paired_block<T: Cell>(
     bits: &mut Bits<'_>,
     end: usize,
     lit: &Table<ENTRIES>,
     dist: &Table<512>,
-    out: &mut [Symbol],
+    out: &mut [T],
     mut pos: usize,
 ) -> Option<usize> {
     let mut pairs = [Pair::default(); ENTRIES];
@@ -266,7 +291,7 @@ fn paired_block(
                 return Some(pos);
             }
             if code.value < 256 {
-                out[pos] = code.value.to_le_bytes();
+                out[pos] = T::literal(code.value);
                 pos += 1;
             } else {
                 let tail = word >> code.width();
@@ -284,7 +309,7 @@ fn paired_block(
         bits.at += a.width as usize;
         next = token(word >> a.width);
         if a.length == 0 {
-            out[pos] = a.base.to_le_bytes();
+            out[pos] = T::literal(a.base);
             pos += 1;
         } else {
             let len = a.length as usize;
@@ -295,11 +320,24 @@ fn paired_block(
     }
 }
 
-pub(super) fn expand(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<usize> {
+/// Resultado de una expansión, con las posiciones de sus celdas en el búfer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Output {
+    pub count: usize,
+    /// Símbolos anteriores a los bytes finales, si se llegó a ellos. La salida
+    /// empieza entonces en bytes_at(símbolos) y solo falta resolver estos.
+    pub symbols: Option<usize>,
+}
+/// Principio de la salida que sigue a un número dado de símbolos.
+pub(super) fn bytes_at(symbols: usize) -> usize {
+    2 * (WINDOW + symbols)
+}
+
+pub(super) fn expand(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<Output> {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2") {
         #[target_feature(enable = "avx2,bmi2")]
-        unsafe fn accel(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<usize> {
+        unsafe fn accel(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<Output> {
             inner(data, start, end, buf)
         }
         // SAFETY: the two required features were checked above.
@@ -308,8 +346,16 @@ pub(super) fn expand(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> O
     inner(data, start, end, buf)
 }
 
+/// Ningún identificador entre estos símbolos. Los que quedan suelen estar
+/// repartidos, así que casi siempre basta con mirar unos pocos.
 #[inline(always)]
-fn inner(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<usize> {
+fn known(symbols: &[Symbol]) -> bool {
+    let mut blocks = symbols.rchunks(64);
+    blocks.all(|block| block.iter().fold(0, |high, s| high | s[1]) == 0)
+}
+
+#[inline(always)]
+fn inner(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<Output> {
     // Solo bloques dinámicos interiores. La cola de lectura se debe poder
     // consultar aun cuando el último símbolo ocupe un único bit.
     if end / 8 + 8 > data.len() || end >= usize::MAX - 64 || start >= end {
@@ -319,93 +365,149 @@ fn inner(data: &[u8], start: usize, end: usize, buf: &mut [u8]) -> Option<usize>
     for (i, word) in out.get_mut(..WINDOW)?.iter_mut().enumerate() {
         *word = ((i + 256) as u16).to_le_bytes();
     }
+    // Dejar sitio detrás para la misma salida que cabría en símbolos.
+    let last = out.len() / 3;
     let mut pos = WINDOW;
     let mut bits = Bits {
         src: data,
         at: start,
     };
-    let mut lit = Table::new();
-    let mut dist = Table::new();
+    let mut trees = (Table::new(), Table::new());
     while bits.at < end {
-        if bits.take(3)? != 4 {
+        if (2 * WINDOW..=last).contains(&pos) && known(&out[pos - WINDOW..pos]) {
+            let symbols = pos - WINDOW;
+            // La salida final empieza en 2 * pos. Los últimos símbolos ya
+            // son literales y pasan a ser la ventana de los bytes.
+            let (head, bytes) = buf.split_at_mut(bytes_at(symbols));
+            let window = head[2 * symbols..].as_chunks::<2>().0;
+            for (byte, symbol) in bytes[symbols - WINDOW..symbols].iter_mut().zip(window) {
+                *byte = symbol[0];
+            }
+            let mut count = symbols;
+            while bits.at < end {
+                count = block(&mut bits, end, &mut trees, bytes, count)?;
+            }
+            return (bits.at == end).then_some(Output {
+                count,
+                symbols: Some(symbols),
+            });
+        }
+        pos = block(&mut bits, end, &mut trees, out, pos)?;
+    }
+    (bits.at == end).then_some(Output {
+        count: pos - WINDOW,
+        symbols: None,
+    })
+}
+
+/// Descomprime un bloque dinámico y devuelve la nueva posición de salida.
+#[inline(always)]
+fn block<T: Cell>(
+    bits: &mut Bits<'_>,
+    end: usize,
+    (lit, dist): &mut (Table<ENTRIES>, Table<512>),
+    out: &mut [T],
+    mut pos: usize,
+) -> Option<usize> {
+    if bits.take(3)? != 4 {
+        return None;
+    }
+    tables(bits, lit, dist)?;
+    // Reservar la tabla conjunta para árboles dominados por
+    // coincidencias. En bloques de literales se conserva el bucle doble.
+    if lit
+        .first
+        .iter()
+        .filter(|c| c.value > 256 && c.bits != 0)
+        .count()
+        >= ENTRIES / 2
+    {
+        return paired_block(bits, end, lit, dist, out, pos);
+    }
+    let short = |word: u64| lit.first[word as usize & (ENTRIES - 1)];
+    loop {
+        if out.len() - pos < 259 + RUN || bits.at >= end {
             return None;
         }
-        tables(&mut bits, &mut lit, &mut dist)?;
-        // Reservar la tabla conjunta para árboles dominados por
-        // coincidencias. En bloques de literales se conserva el bucle doble.
-        if lit
-            .first
-            .iter()
-            .filter(|c| c.value > 256 && c.bits != 0)
-            .count()
-            >= ENTRIES / 2
-        {
-            pos = paired_block(&mut bits, end, &lit, &dist, out, pos)?;
+        // Una palabra trae al menos 57 bits: cinco literales cortos.
+        let mut word = bits.word()?;
+        let from = bits.at;
+        let mut a = short(word);
+        let run: &mut [T; RUN] = out[pos..].first_chunk_mut().unwrap();
+        let mut count = 0;
+        while a.value < 256 {
+            run[count] = T::literal(a.value);
+            count += 1;
+            bits.at += a.bits as usize;
+            word >>= a.bits;
+            if count == RUN {
+                break;
+            }
+            a = short(word);
+        }
+        pos += count;
+        if count == RUN {
             continue;
         }
-        let mut next = lit.lookup(bits.word()?);
-        loop {
-            if out.len() - pos < 259 || bits.at >= end {
-                return None;
-            }
-            // Un par longitud/distancia requiere como máximo 48 bits.
-            let mut word = bits.word()?;
-            let mut a = next;
-            if a.value < 256 && a.bits <= 9 {
-                out[pos] = a.value.to_le_bytes();
-                pos += 1;
-                word >>= a.bits;
-                bits.at += a.width();
-                a = lit.lookup(word);
-            }
-            bits.at += a.width();
-            if a.value < 256 {
-                out[pos] = a.value.to_le_bytes();
-                pos += 1;
-                next = lit.lookup(word >> a.width());
-            } else if a.value == 256 {
-                break;
-            } else {
-                let len = a.read(word) - 256;
-                let tail = word >> a.width();
-                let b = dist.lookup(tail);
-                bits.at += b.width();
-                // Con desalineación quedan al menos 57 bits. Tras
-                // adelantar un literal de hasta 9, reservar otros 15 para
-                // el código siguiente deja 33 para longitud y distancia.
-                next = if a.width() + b.width() <= 33 {
-                    lit.lookup(tail >> b.width())
-                } else {
-                    lit.lookup(bits.word()?)
-                };
-                repeat(out, pos, b.read(tail), len);
-                pos += len;
-            }
+        // Un par longitud/distancia requiere como máximo 48 bits.
+        if bits.at - from > 9 {
+            word = bits.word()?;
+        }
+        let a = lit.lookup(word);
+        bits.at += a.width();
+        if a.value < 256 {
+            out[pos] = T::literal(a.value);
+            pos += 1;
+        } else if a.value == 256 {
+            return Some(pos);
+        } else {
+            let len = a.read(word) - 256;
+            let tail = word >> a.width();
+            let b = dist.lookup(tail);
+            bits.at += b.width();
+            repeat(out, pos, b.read(tail), len);
+            pos += len;
         }
     }
-    (bits.at == end).then_some(pos - WINDOW)
 }
 
 pub(super) fn resolve(src: &[u8], table: &[u8; 65536], dst: &mut [u8]) {
+    resolve_into(src, table, dst, |byte| byte);
+}
+/// As in `resolve`. `put` wraps each byte, in case `dst` is not initialized.
+pub(crate) fn resolve_into<T>(
+    src: &[u8],
+    table: &[u8; 65536],
+    dst: &mut [T],
+    put: impl Fn(u8) -> T,
+) {
     let ids = src.as_chunks::<2>().0;
     debug_assert_eq!(ids.len(), dst.len());
     // The first 256 entries map literals to themselves. A run of literals
     // only needs the low bytes, with no dependent reads from the history.
-    let unpack = |dst: &mut [u8], ids: &[[u8; 2]]| {
+    let unpack = |dst: &mut [T], ids: &[[u8; 2]]| {
         for (pixel, &id) in dst.iter_mut().zip(ids) {
-            *pixel = table[u16::from_le_bytes(id) as usize];
+            *pixel = put(table[u16::from_le_bytes(id) as usize]);
         }
     };
     let (blocks, tail) = dst.as_chunks_mut::<32>();
     let (codes, rest) = ids.as_chunks::<32>();
     for (block, codes) in blocks.iter_mut().zip(codes) {
         if codes.iter().fold(0u8, |high, s| high | s[1]) == 0 {
-            *block = codes.map(|s| s[0]);
+            *block = codes.map(|s| put(s[0]));
         } else {
             unpack(block, codes);
         }
     }
     unpack(tail, rest);
+}
+/// Resuelve los símbolos que preceden a una salida ya escrita en bytes.
+pub(super) fn complete(buf: &mut [u8], symbols: usize, table: &[u8; 65536]) {
+    // Los de la última ventana eran literales y ya están copiados.
+    let count = symbols - WINDOW;
+    let (head, bytes) = buf.split_at_mut(bytes_at(symbols));
+    let head = &head[bytes_at(0)..bytes_at(count)];
+    resolve(head, table, &mut bytes[..count]);
 }
 pub(super) fn pack(buf: &mut [u8], n: usize, table: &[u8; 65536]) {
     // Leer desde el doble del desplazamiento de salida permite comprimir
@@ -477,15 +579,24 @@ mod tests {
         for (i, b) in history.iter_mut().enumerate() {
             *b = if i < 256 { i as u8 } else { (i / 131) as u8 };
         }
+        let mut modes = [0; 2];
         let mut buf = vec![0; 1 << 20];
         let mut start = locate(data, 4096).unwrap();
-        for _ in 0..5 {
+        for i in 0..5 {
+            // Con un búfer justo no hay sitio para cambiar de modo.
+            buf.resize(if i % 2 == 0 { 1 << 20 } else { 390_000 }, 0);
             let end = locate(data, start / 8 + 32768).unwrap();
             let mut portable = buf.clone();
-            let count = expand(data, start, end, &mut buf).unwrap();
-            assert_eq!(inner(data, start, end, &mut portable), Some(count));
-            let used = 2 * (WINDOW + count);
-            assert_eq!(portable[..used], buf[..used]);
+            let output = expand(data, start, end, &mut buf).unwrap();
+            assert_eq!(inner(data, start, end, &mut portable), Some(output));
+            let count = output.count;
+            modes[usize::from(output.symbols.is_some())] += 1;
+            let used = match output.symbols {
+                Some(symbols) => bytes_at(symbols) + count,
+                None => bytes_at(count),
+            };
+            let written = bytes_at(0)..used;
+            assert_eq!(portable[written.clone()], buf[written]);
             let mut reference = Part {
                 bytes: vec![0; buf.len()],
                 maximum: buf.len(),
@@ -497,17 +608,28 @@ mod tests {
                 reference.decode(data, &history[256..256 + WINDOW]),
                 Some(count)
             );
-            let mut tail = vec![0; WINDOW];
-            resolve(&buf[2 * count..2 * (count + WINDOW)], &history, &mut tail);
-            pack(&mut buf, count, &history);
-            assert_eq!(buf[..count], reference.bytes[..count]);
-            assert_eq!(tail, buf[count - WINDOW..count]);
+            let expected = &reference.bytes[..count];
+            if let Some(symbols) = output.symbols {
+                let base = bytes_at(symbols);
+                // La última ventana ya es definitiva antes de resolver nada.
+                let tail = count - WINDOW..count;
+                assert_eq!(buf[base..][tail.clone()], expected[tail]);
+                complete(&mut buf, symbols, &history);
+                assert_eq!(&buf[base..][..count], expected);
+            } else {
+                let mut tail = vec![0; WINDOW];
+                resolve(&buf[2 * count..2 * (count + WINDOW)], &history, &mut tail);
+                pack(&mut buf, count, &history);
+                assert_eq!(&buf[..count], expected);
+                assert_eq!(tail, buf[count - WINDOW..count]);
+            }
             assert!(expand(data, start, end - 1, &mut buf).is_none());
             assert!(expand(data, start, end + 1, &mut buf).is_none());
             assert!(expand(data, start, end, &mut buf[..WINDOW * 2 + 32]).is_none());
             assert!(expand(&data[..end / 8], start, end, &mut buf).is_none());
             start = end;
         }
+        assert!(modes.iter().all(|&n| n > 0), "{modes:?}");
     }
 
     #[test]
@@ -622,10 +744,11 @@ mod tests {
                 >= ENTRIES / 2
         );
         let mut buf = vec![0; 2 * (WINDOW + 1024)];
-        let n = inner(&encoded, 16, end, &mut buf).unwrap();
-        assert_eq!(n, 24 * 27);
+        let output = inner(&encoded, 16, end, &mut buf).unwrap();
+        let n = output.count;
+        assert_eq!((n, output.symbols), (24 * 27, None));
         let mut simd = vec![0; buf.len()];
-        assert_eq!(expand(&encoded, 16, end, &mut simd), Some(n));
+        assert_eq!(expand(&encoded, 16, end, &mut simd), Some(output));
         assert_eq!(simd[..2 * (WINDOW + n)], buf[..2 * (WINDOW + n)]);
         let mut dict = vec![0; 65536];
         for (i, b) in dict.iter_mut().enumerate() {

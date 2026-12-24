@@ -1,6 +1,9 @@
 //! Etiquetas autónomas con una sola cadena de texto. Si una etiqueta
 //! está incompleta o necesita otro operador, se reanuda en su BT.
+use super::super::text::{Kit, Text};
 use super::*;
+use centollo_raster::{Dab, GeometryBatch, Projection};
+use std::sync::Arc;
 
 struct Label {
     name: std::ops::Range<usize>,
@@ -79,7 +82,138 @@ fn label(input: &[u8], terminated: bool) -> Option<Label> {
     })
 }
 
+impl Label {
+    /// Deja el texto al principio de la etiqueta.
+    fn place(&self, t: &mut Text) {
+        t.size = self.size;
+        t.line = self.line;
+        t.cursor = self.line;
+    }
+}
+
+/// Etiquetas de un fragmento.
+struct Group {
+    labels: Vec<Label>,
+    /// Si no se han compuesto aquí, lo hace el intérprete.
+    drawn: Option<Drawn>,
+    used: usize,
+    /// Si el fragmento no contiene nada más.
+    whole: bool,
+}
+/// Etiquetas ya compuestas, con el texto como queda tras la última.
+struct Drawn {
+    marks: Marks,
+    text: Text,
+    count: u64,
+}
+enum Marks {
+    Dabs(Vec<Dab>),
+    Shapes(Box<GeometryBatch>),
+}
+/// Lo que necesita un hilo para componer una serie del mismo recurso.
+struct Style {
+    name: Vec<u8>,
+    kit: Kit,
+    text: Text,
+    matrix: Matrix,
+    size: [usize; 2],
+    ink: Color,
+    view: Projection,
+    budget: usize,
+}
+impl Style {
+    /// `None` si alguna etiqueta usa otra fuente, un glifo sin cargar o un
+    /// tamaño que se pinta de otra forma.
+    fn draw(&self, input: &[u8], labels: &[Label]) -> Option<Drawn> {
+        let mut text = self.text.clone();
+        labels.first()?.place(&mut text);
+        let tiny = Kit::tiny(&text, self.matrix);
+        let mut dabs = Vec::new();
+        let mut shapes = self.view.chunk(self.budget);
+        let mut path = Path::default();
+        let mut used = 0;
+        for label in labels {
+            let input = &input[used..];
+            label.place(&mut text);
+            if input[label.name.clone()] != self.name || Kit::tiny(&text, self.matrix) != tiny {
+                return None;
+            }
+            let bytes = &input[label.text.clone()];
+            if tiny {
+                self.kit
+                    .dabs(&mut text, bytes, self.matrix, self.size, &mut dabs)?;
+            } else {
+                path.clear();
+                self.kit.shapes(&mut text, bytes, self.matrix, &mut path)?;
+                if !path.is_empty() {
+                    shapes.push(&path, self.ink, false, None).ok()?;
+                }
+            }
+            used += label.len;
+        }
+        Some(Drawn {
+            marks: if tiny {
+                Marks::Dabs(dabs)
+            } else {
+                Marks::Shapes(Box::new(shapes))
+            },
+            text,
+            count: labels.len() as u64,
+        })
+    }
+}
+
 impl Draw<'_> {
+    /// Estilo de una serie que empieza en `label`, si se puede componer aparte.
+    fn label_style(&mut self, res: &Dict, name: &[u8], parts: usize) -> Result<Option<Style>> {
+        let font = self.fonts.select(self.doc, res, name)?;
+        let mut text = self.state.text.clone();
+        text.font = Some(font);
+        let (Some(kit), Some(view)) = (self.fonts.kit(&text), self.canvas.projection()) else {
+            return Ok(None);
+        };
+        let (width, height) = self.canvas.dimensions();
+        Ok(Some(Style {
+            name: name.to_vec(),
+            kit,
+            text,
+            matrix: self.state.matrix,
+            size: [width, height],
+            ink: self.state.fill,
+            view,
+            budget: self.doc.0.options.surface_bytes.min(48 << 20) / parts,
+        }))
+    }
+    /// Pinta en orden las etiquetas compuestas por los hilos.
+    fn place_labels(&mut self, drawn: &mut Vec<Drawn>) -> Result<()> {
+        if drawn.is_empty() {
+            return Ok(());
+        }
+        let _stage = stage(Stage::Text);
+        self.canvas.set_composite(self.state.composite.clone())?;
+        let (mut dabs, mut shapes) = (Vec::new(), Vec::new());
+        for group in drawn.drain(..) {
+            self.stats.operations += 5 * group.count;
+            if self.stats.operations > self.doc.0.options.operations {
+                return Err(Error::Limit("operaciones"));
+            }
+            self.state.text = group.text;
+            match group.marks {
+                Marks::Dabs(list) => {
+                    self.canvas.emit(std::mem::take(&mut shapes))?;
+                    dabs.push(list);
+                }
+                Marks::Shapes(batch) => {
+                    self.canvas
+                        .dabs(&std::mem::take(&mut dabs), self.state.fill);
+                    shapes.push(*batch);
+                }
+            }
+        }
+        self.canvas.emit(shapes)?;
+        self.canvas.dabs(&dabs, self.state.fill);
+        Ok(())
+    }
     pub(super) fn labels(
         &mut self,
         pool: &mut super::parallel::Pool,
@@ -108,39 +242,66 @@ impl Draw<'_> {
         let mut blank = None;
         let mut cached = None;
         let mut text = Value::Bytes(Vec::new());
-        let workers = self.canvas.workers().min(10).min(bytes.len() / (64 << 10));
-        let parsed = if workers >= 3
-            && self.doc.0.options.surface_bytes >= 8 << 20
-            && label(bytes, false).is_some()
-        {
-            super::segments::partition(
-                pool,
-                data,
-                start,
-                workers,
-                |w| {
-                    if &w[1..3] == b"ET" && centollo_syntax::space(w[3]) {
-                        3
-                    } else {
-                        0
-                    }
-                },
-                |mut piece| {
+        let workers = self.lanes().min(10).min(bytes.len() / (64 << 10));
+        let first = (workers >= 3 && self.doc.0.options.surface_bytes >= 8 << 20)
+            .then(|| label(bytes, false))
+            .flatten();
+        let parsed = match first {
+            Some(first) => {
+                let style = self.label_style(res, &bytes[first.name], 3 * workers)?;
+                let parts = super::segments::prefix(bytes, start, workers, |w| {
+                    3 * usize::from(&w[1..3] == b"ET" && centollo_syntax::space(w[3]))
+                });
+                let style = style.map(Arc::new);
+                pool.parse(data, parts, workers, move |_, piece| {
                     let mut labels = Vec::with_capacity(piece.len() / 48);
-                    while !piece.is_empty() {
-                        let row = label(piece, true)?;
-                        piece = &piece[row.len..];
+                    let mut used = 0;
+                    while used < piece.len()
+                        && let Some(row) = label(&piece[used..], true)
+                    {
+                        used += row.len;
                         labels.push(row);
                     }
-                    Some(labels)
-                },
-            )
-        } else {
-            None
+                    let drawn = style.as_ref().and_then(|s| s.draw(piece, &labels));
+                    Some(Group {
+                        labels: if drawn.is_some() { Vec::new() } else { labels },
+                        drawn,
+                        used,
+                        whole: used == piece.len(),
+                    })
+                })
+            }
+            None => None,
         };
-        let mut rows = parsed.into_iter().flat_map(|(groups, _)| groups).flatten();
-        while let Some(row) = rows.next().or_else(|| label(&bytes[used..], false)) {
-            let name = &bytes[used..][row.name];
+        let mut groups = parsed.unwrap_or_default().into_iter();
+        let mut rows = Vec::new().into_iter();
+        let mut drawn = Vec::new();
+        loop {
+            let row = match rows.next() {
+                Some(row) => row,
+                None => match groups.next() {
+                    Some(group) => {
+                        // Lo que sigue a otro contenido se lee después.
+                        if !group.whole {
+                            groups = Vec::new().into_iter();
+                        }
+                        match group.drawn {
+                            Some(labels) => {
+                                used += group.used;
+                                drawn.push(labels);
+                            }
+                            None => rows = group.labels.into_iter(),
+                        }
+                        continue;
+                    }
+                    None => match label(&bytes[used..], false) {
+                        Some(row) => row,
+                        None => break,
+                    },
+                },
+            };
+            self.place_labels(&mut drawn)?;
+            let name = &bytes[used..][row.name.clone()];
             let font = match cached {
                 Some((prior, id)) if prior == name => id,
                 _ => {
@@ -163,10 +324,8 @@ impl Draw<'_> {
                 return Err(Error::Cancelled);
             }
             let t = &mut self.state.text;
-            t.size = row.size;
+            row.place(t);
             t.font = Some(font);
-            t.line = row.line;
-            t.cursor = t.line;
             let [a, b, c, d, ..] = t.line.0;
             let style = (font, row.size, [a, b, c, d]);
             // En esta serie no cambian el espaciado ni la escala horizontal.
@@ -205,6 +364,7 @@ impl Draw<'_> {
             )?;
             used += row.len;
         }
+        self.place_labels(&mut drawn)?;
         Ok(used)
     }
 }

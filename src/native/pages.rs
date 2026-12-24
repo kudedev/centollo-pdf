@@ -1,8 +1,11 @@
 use super::{Document, Error, Result};
 use centollo_raster::Matrix;
 use centollo_syntax::{Dict, Error::Invalid, Id, Keys, Value};
-use std::collections::HashSet;
-use std::sync::Arc;
+use leaves::{Leaves, Seen};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+mod leaves;
 
 #[derive(Clone, Default)]
 struct Inherited {
@@ -43,48 +46,12 @@ pub(crate) struct Page {
     pub contents: Vec<Id>,
     pub annotations: Vec<Value>,
 }
-// Un bit por objeto de generación cero. Para otras generaciones se
-// conserva la identidad completa, sin fiarse del número de página anunciado.
-#[derive(Default)]
-struct Seen {
-    bits: Vec<u64>,
-    other: HashSet<Id>,
-    count: usize,
-}
-impl Seen {
-    fn contains(&self, id: Id) -> bool {
-        let i = id.0 as usize;
-        (id.1 == 0
-            && self
-                .bits
-                .get(i / 64)
-                .is_some_and(|word| word & (1u64 << (i % 64)) != 0))
-            || self.other.contains(&id)
-    }
-    fn insert(&mut self, id: Id, capacity: usize) -> bool {
-        let i = id.0 as usize;
-        let fresh = if id.1 == 0 && i < capacity {
-            if self.bits.is_empty() {
-                self.bits.resize(capacity.div_ceil(64), 0);
-            }
-            let word = &mut self.bits[i / 64];
-            let flag = 1u64 << (i % 64);
-            let fresh = *word & flag == 0;
-            *word |= flag;
-            fresh
-        } else {
-            self.other.insert(id)
-        };
-        self.count += usize::from(fresh);
-        fresh
-    }
-}
 type Node = (Id, Arc<Inherited>);
 pub(super) struct Tree {
     pub count: usize,
     todo: Vec<Node>,
     seen: Seen,
-    leaves: Vec<Id>,
+    leaves: Leaves,
     // Los atributos de página se heredan por intervalos contiguos. El
     // índice guarda una referencia por cambio, no una por hoja.
     ranges: Vec<(usize, Arc<Inherited>)>,
@@ -98,7 +65,7 @@ impl Tree {
             count,
             todo: vec![(root, Arc::default())],
             seen: Seen::default(),
-            leaves: vec![],
+            leaves: Leaves::default(),
             ranges: vec![],
             failed: false,
             allow_repeated_tail: false,
@@ -128,20 +95,34 @@ impl Tree {
         if id.1 != 0 {
             return Ok(());
         }
-        let capacity = map.nodes.len();
+        let capacity = map.capacity;
         let mut new_range = self
             .ranges
             .last()
             .is_none_or(|(_, state)| !Arc::ptr_eq(state, inherited));
+        let mut start = true;
         while self.leaves.len() < n {
-            let Some(&[first, second]) = map.nodes.get(id.0 as usize) else {
+            // Un tramo ya recorrido se añade entero. Lo que no quepa en los
+            // límites sigue paso a paso, y falla donde siempre.
+            if (start || anchor(id.0))
+                && let Some(run) = map.runs.get(&id.0)
+                && self.leaves.len() + run.steps.len() <= n
+                && todo + self.seen.count + 2 * run.steps.len() <= doc.0.options.objects
+            {
+                if new_range {
+                    self.ranges.push((self.leaves.len(), inherited.clone()));
+                    new_range = false;
+                }
+                self.leaves.queue(id.0, run.steps.len());
+                self.seen.count += 2 * run.steps.len();
+                *id = Id(run.next, 0);
+                start = false;
+                continue;
+            }
+            start = false;
+            let Some([first, second]) = map.pair(id.0) else {
                 break;
             };
-            if second & (PAIR | ATTRS) != PAIR
-                || !matches!(map.nodes.get(first as usize), Some([_, u32::MAX]))
-            {
-                break;
-            }
             if todo + self.seen.count + 2 > doc.0.options.objects {
                 return Err(Invalid("hijos de páginas").into());
             }
@@ -149,7 +130,7 @@ impl Tree {
             if !self.seen.insert(*id, capacity) || !self.seen.insert(child, capacity) {
                 return Err(Invalid("árbol de páginas").into());
             }
-            *id = Id(second ^ PAIR, 0);
+            *id = Id(second, 0);
             if new_range {
                 self.ranges.push((self.leaves.len(), inherited.clone()));
                 new_range = false;
@@ -167,7 +148,7 @@ impl Tree {
         }
         if id.1 == 0
             && let Some(map) = &self.compact
-            && let Some(&[start, len]) = map.nodes.get(id.0 as usize)
+            && let [start, len] = map.node(id.0)
         {
             if len == u32::MAX {
                 if self.leaves.len() >= self.count {
@@ -237,7 +218,7 @@ impl Tree {
         if self.failed {
             return Err(Invalid("árbol de páginas").into());
         }
-        if let Some(i) = self.leaves.iter().position(|id| *id == key) {
+        if let Some(i) = self.leaves.position(key) {
             return Ok(i + 1);
         }
         while self.leaves.len() < self.count {
@@ -248,8 +229,9 @@ impl Tree {
                 self.failed = true;
                 return Err(e);
             }
-            if self.leaves.last().is_some_and(|id| *id == key) {
-                return Ok(self.leaves.len());
+            let count = self.leaves.len();
+            if count > 0 && self.leaves.get(count - 1) == key {
+                return Ok(count);
             }
         }
         Err(Invalid("destino ajeno al árbol de páginas").into())
@@ -283,9 +265,7 @@ impl Tree {
         // Un salto distante sobre objetos comprimidos dispersos provocaría
         // la relectura de los mismos bloques en cada paso del árbol.
         if self.compact.is_none() && n > self.leaves.len() + 4096 {
-            self.leaves
-                .try_reserve_exact(n - self.leaves.len())
-                .map_err(|_| Error::Limit("páginas"))?;
+            self.leaves.reserve(n);
             self.compact = Some(Compact::build(doc)?)
         }
         while self.leaves.len() < n {
@@ -298,6 +278,17 @@ impl Tree {
             }
             parsed = self.advance(doc).inspect_err(|_| self.failed = true)?;
         }
+        if let Some(map) = &self.compact {
+            let quota = self
+                .leaves
+                .many()
+                .then(|| crate::workers::Workers::reserve(doc.0.options.threads.clamp(1, 20)));
+            let shape = (map.capacity, quota.map_or(1, |quota| quota.0));
+            if !self.leaves.settle(&map.runs, &mut self.seen, shape) {
+                self.failed = true;
+                return Err(Invalid("árbol de páginas").into());
+            }
+        }
         if n == self.count && !self.todo.is_empty() {
             if !self.allow_repeated_tail || self.todo.iter().any(|(id, _)| !self.seen.contains(*id))
             {
@@ -309,7 +300,7 @@ impl Tree {
             self.compact = None;
             self.seen = Seen::default();
         }
-        let id = self.leaves[n - 1];
+        let id = self.leaves.get(n - 1);
         let index = self.ranges.partition_point(|(start, _)| *start < n);
         let mut state = self.ranges[index - 1].1.as_ref().clone();
         let value = match parsed {
@@ -499,89 +490,111 @@ fn boxes(doc: &Document, d: &Dict, state: &mut Inherited) -> Result<()> {
 // heredables, claves escapadas o valores complejos pasan al analizador.
 const PAIR: u32 = 1 << 30;
 const ATTRS: u32 = 1 << 31;
-fn links(mut c: centollo_syntax::Cursor<'_>) -> Option<[u32; 2]> {
-    // Consumir el entero y validar su terminador en una pasada. Dejar
-    // referencias y sintaxis no canónicas al lector general.
+fn links(object: &[u8]) -> Option<[u32; 2]> {
+    use centollo_syntax::delimiter;
+    fn skip(r: &mut &[u8]) {
+        while let [b' ' | b'\n' | b'\r' | b'\t', rest @ ..] = *r {
+            *r = rest;
+        }
+    }
+    // Dejar los enteros largos, los comentarios y la sintaxis no canónica al
+    // lector general.
     #[inline]
-    fn number(c: &mut centollo_syntax::Cursor<'_>) -> Option<u32> {
-        c.skip();
+    fn number(r: &mut &[u8]) -> Option<u32> {
+        skip(r);
         let mut value = 0;
-        for (i, &byte) in c.rest().iter().take(10).enumerate() {
+        for (i, &byte) in r.iter().take(10).enumerate() {
             let digit = byte.wrapping_sub(b'0');
             if digit > 9 {
-                if i == 0 || !centollo_syntax::delimiter(byte) {
-                    return None;
-                }
-                c.pos += i;
-                return Some(value);
+                *r = &r[i..];
+                return (i > 0 && delimiter(byte)).then_some(value);
             }
             if i == 9 {
-                return None;
+                break;
             }
             value = value * 10 + u32::from(digit);
         }
         None
     }
-    fn reference(c: &mut centollo_syntax::Cursor<'_>) -> Option<u32> {
-        let n = number(c)?;
-        if let [b' ', b'0', b' ', b'R', end, ..] = c.rest()
-            && centollo_syntax::delimiter(*end)
-        {
-            c.pos += 4;
-        } else if c.word().ok()? != b"0" || c.word().ok()? != b"R" {
-            return None;
-        }
+    #[inline]
+    fn reference(r: &mut &[u8]) -> Option<u32> {
+        let n = number(r)?;
+        *r = r.strip_prefix(b" 0 R").filter(|r| ends(r))?;
         Some(n)
     }
-    c.skip();
-    if !c.rest().starts_with(b"<<") {
-        return None;
+    fn ends(r: &[u8]) -> bool {
+        r.first().is_some_and(|&b| delimiter(b))
     }
-    c.pos += 2;
+    #[inline(always)]
+    fn key<'a>(r: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+        r.strip_prefix(name).filter(|r| ends(r))
+    }
+    fn open(r: &mut &[u8], byte: u8) -> Option<()> {
+        skip(r);
+        *r = r.strip_prefix(&[byte])?;
+        Some(())
+    }
+    let mut r = object;
+    skip(&mut r);
+    r = r.strip_prefix(b"<<")?;
     let mut leaf = None;
     let mut pair = None;
+    // La caja propia de una hoja se lee al llegar a ella. La de una rama se
+    // hereda, y pasa al analizador.
+    let mut boxed = false;
     for _ in 0..12 {
-        c.skip();
-        if c.rest().starts_with(b">>") {
-            return if leaf? { Some([0, u32::MAX]) } else { pair };
+        skip(&mut r);
+        if r.starts_with(b">>") {
+            return match (leaf?, boxed) {
+                (true, _) => Some([0, u32::MAX]),
+                (_, false) => pair,
+                _ => None,
+            };
         }
-        if c.byte().ok()? != b'/' || centollo_syntax::delimiter(*c.rest().first()?) {
-            return None;
-        }
-        match c.word().ok()? {
-            b"Type" => {
-                c.skip();
-                if c.byte().ok()? != b'/' || centollo_syntax::delimiter(*c.rest().first()?) {
-                    return None;
-                }
-                leaf = Some(match c.word().ok()? {
-                    b"Page" => true,
-                    b"Pages" => false,
-                    _ => return None,
-                });
+        r = r.strip_prefix(b"/")?;
+        // Pocas claves empiezan igual: el primer byte ahorra las demás.
+        let first = *r.first()?;
+        let named = |name: &[u8]| (first == name[0]).then(|| key(r, name)).flatten();
+        if let Some(rest) = named(b"Type") {
+            r = rest;
+            open(&mut r, b'/')?;
+            if let Some(rest) = key(r, b"Page") {
+                (leaf, r) = (Some(true), rest);
+            } else {
+                (leaf, r) = (Some(false), key(r, b"Pages")?);
             }
-            b"Contents" | b"Parent" => {
-                reference(&mut c)?;
-            }
-            b"Kids" => {
-                c.skip();
-                if c.byte().ok()? != b'[' {
-                    return None;
-                }
-                pair = Some([reference(&mut c)?, PAIR | reference(&mut c)?]);
-                c.skip();
-                if c.byte().ok()? != b']' {
-                    return None;
-                }
-            }
-            b"Count" => {
-                number(&mut c)?;
-            }
+        } else if let Some(rest) = named(b"Parent").or_else(|| named(b"Contents")) {
+            r = rest;
+            reference(&mut r)?;
+        } else if let Some(rest) = named(b"Kids") {
+            r = rest;
+            open(&mut r, b'[')?;
+            pair = Some([reference(&mut r)?, PAIR | reference(&mut r)?]);
+            open(&mut r, b']')?;
+        } else if let Some(rest) = named(b"Count") {
+            r = rest;
+            number(&mut r)?;
+        } else if let Some(rest) = named(b"MediaBox") {
+            r = rest;
+            open(&mut r, b'[')?;
+            let len = r
+                .iter()
+                .take(128)
+                .position(|b| !matches!(b, b'0'..=b'9' | b'.' | b'-' | b' '))?;
+            r = r[len..].strip_prefix(b"]")?;
+            boxed = true;
+        } else if named(b"Title")
+            .or_else(|| named(b"Prev"))
+            .or_else(|| named(b"Next"))
+            .or_else(|| named(b"Dest"))
+            .is_some()
+        {
             // No construir el diccionario de un posible marcador aquí.
             // Una referencia desde el árbol siempre pasa por doc.object
             // si no tiene una entrada en el índice compacto.
-            b"Title" | b"Prev" | b"Next" | b"Dest" => return Some([0, 0]),
-            _ => return None,
+            return Some([0, 0]);
+        } else {
+            return None;
         }
     }
     None
@@ -590,39 +603,164 @@ fn links(mut c: centollo_syntax::Cursor<'_>) -> Option<[u32; 2]> {
 // materializan en el camino real. Nunca se salta un hijo por su /Count.
 #[derive(Default)]
 struct Compact {
-    nodes: Vec<[u32; 2]>,
+    // Dos enteros por objeto. Cada franja se reserva al escribir en ella, y
+    // los hilos la comparten sin esperar.
+    nodes: Vec<OnceLock<Vec<AtomicU64>>>,
+    capacity: usize,
+    runs: HashMap<u32, Run>,
     kids: Vec<Id>,
     // Solo atributos simples en ramas dispersas. El bit alto de la
     // longitud evita otra búsqueda para las ramas sin atributos.
-    inherited: std::collections::HashMap<u32, Dict>,
+    inherited: HashMap<u32, Dict>,
+}
+/// Objetos de cada franja del índice compacto.
+const STRIPE: usize = 1 << 16;
+/// Ramas entre dos cortes de una cadena, de media.
+const STRIDE: usize = 1 << 10;
+/// Tramo de ramas binarias con una hoja delante.
+struct Run {
+    steps: Vec<[u32; 2]>,
+    next: u32,
+}
+// Los números de objeto pueden seguir cualquier orden. Mezclar sus bits
+// reparte los cortes por toda la cadena.
+fn anchor(id: u32) -> bool {
+    id.wrapping_mul(0x9e37_79b1) >> (32 - STRIDE.trailing_zeros()) == 0
 }
 impl Compact {
+    fn node(&self, id: u32) -> [u32; 2] {
+        let id = id as usize;
+        let value = self
+            .nodes
+            .get(id / STRIPE)
+            .and_then(OnceLock::get)
+            .map_or(0, |stripe| stripe[id % STRIPE].load(Ordering::Relaxed));
+        [value as u32, (value >> 32) as u32]
+    }
+    fn set(&self, id: u32, [a, b]: [u32; 2]) {
+        let id = id as usize;
+        if let Some(stripe) = self.nodes.get(id / STRIPE) {
+            let stripe = stripe.get_or_init(|| {
+                std::iter::repeat_with(AtomicU64::default)
+                    .take(STRIPE)
+                    .collect()
+            });
+            stripe[id % STRIPE].store(u64::from(b) << 32 | u64::from(a), Ordering::Relaxed);
+        }
+    }
+    /// Hoja y rama siguiente de una rama binaria sin atributos.
+    fn pair(&self, id: u32) -> Option<[u32; 2]> {
+        let [first, second] = self.node(id);
+        (second & (PAIR | ATTRS) == PAIR && self.node(first)[1] == u32::MAX)
+            .then_some([first, second ^ PAIR])
+    }
+    /// Ramas de la franja siguiente en las que empieza un tramo. Falso si no
+    /// quedan franjas.
+    fn starts(&self, next: &AtomicUsize, starts: &mut Vec<u32>) -> bool {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(stripe) = self.nodes.get(i) else {
+            return false;
+        };
+        for (j, value) in stripe.get().into_iter().flatten().enumerate() {
+            let value = value.load(Ordering::Relaxed);
+            let [start, len] = [value as u32, (value >> 32) as u32];
+            let id = (i * STRIPE + j) as u32;
+            if len == u32::MAX || len == 0 {
+                continue;
+            }
+            if len & PAIR != 0 {
+                if anchor(id) {
+                    starts.push(id);
+                }
+            } else if len == ATTRS | 2
+                && let Some(&Id(id, 0)) = self.kids.get(start as usize + 1)
+                && !anchor(id)
+            {
+                starts.push(id);
+            }
+        }
+        true
+    }
+    // Un árbol degenerado es una lista enlazada con un salto de memoria por
+    // página. Recorrerla a la vez desde cortes repartidos deja al recorrido
+    // ordenado la unión de los tramos y la comprobación de repetidos.
+    fn trace(&mut self, tasks: usize) {
+        /// Tramos que un hilo recorre a la vez. Cada paso espera a la
+        /// memoria, y las esperas de varios se solapan.
+        const WALKS: usize = 8;
+        let runs = Mutex::new(HashMap::new());
+        let next = AtomicUsize::new(0);
+        let map = &*self;
+        leaves::share(tasks, &|| {
+            let mut found = Vec::new();
+            let mut starts = Vec::new();
+            let mut walks: Vec<(u32, Run)> = Vec::with_capacity(WALKS);
+            loop {
+                while walks.len() < WALKS {
+                    let Some(start) = starts.pop() else {
+                        if map.starts(&next, &mut starts) {
+                            continue;
+                        }
+                        break;
+                    };
+                    let steps = Vec::with_capacity(STRIDE);
+                    walks.push((start, Run { steps, next: start }));
+                }
+                if walks.is_empty() {
+                    break;
+                }
+                let mut i = 0;
+                while let Some((_, run)) = walks.get_mut(i) {
+                    let pair = map.pair(run.next);
+                    if let Some([leaf, second]) = pair {
+                        run.steps.push([run.next, leaf]);
+                        run.next = second;
+                        if !anchor(second) && run.steps.len() < 16 * STRIDE {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    let walk = walks.swap_remove(i);
+                    if walk.1.steps.len() > 1 {
+                        found.push(walk);
+                    }
+                }
+            }
+            if let Ok(mut runs) = runs.lock() {
+                runs.extend(found);
+            }
+        });
+        self.runs = runs.into_inner().unwrap_or_default();
+    }
     fn build(doc: &Document) -> Result<Self> {
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicU64, Ordering};
         let index = &doc.0.index;
-        let blocks = index.packed_blocks();
+        let quota = crate::workers::Workers::reserve(doc.0.options.threads.clamp(1, 20));
+        let tasks = quota.0;
+        let blocks = index.packed_blocks(tasks);
         if blocks.is_empty() {
             return Ok(Self::default());
         }
+        let capacity = index.capacity();
         let mut map = Self {
-            nodes: vec![[0, 0]; index.capacity()],
+            nodes: std::iter::repeat_with(OnceLock::new)
+                .take(capacity.div_ceil(STRIPE))
+                .collect(),
+            capacity,
             ..Default::default()
         };
         let total = AtomicU64::new(0);
-        let lock = Mutex::new(&mut map);
-        let quota = crate::workers::Workers::reserve(doc.0.options.threads.clamp(1, 20));
-        let tasks = quota.0;
+        let pairs = AtomicUsize::new(0);
+        let lock = Mutex::new((Vec::new(), HashMap::new()));
         // Los flujos pueden contener cantidades de objetos muy distintas.
         // Cada trabajador pide otro bloque cuando acaba el suyo.
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
         std::thread::scope(|scope| -> Result<()> {
             let mut workers = vec![];
             let scan = || -> Result<()> {
                 let mut nodes = Vec::new();
                 let mut scratch = vec![0; 64 << 10];
                 let mut children = Vec::new();
-                let mut attrs = std::collections::HashMap::new();
+                let mut attrs = HashMap::new();
                 while let Some(&block) = blocks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     nodes.clear();
                     children.clear();
@@ -633,7 +771,7 @@ impl Compact {
                                 &mut scratch,
                                 |out, offset| doc.0.bytes.read_exact_at(out, offset),
                                 |id, mut cursor| {
-                                    if let Some([a,b])=links(cursor) {
+                                    if let Some([a,b])=links(cursor.rest()) {
                                         if b!=0 {
                                             nodes.push((id,a,b));
                                         }
@@ -687,28 +825,37 @@ impl Compact {
                     {
                         return Err(Error::Limit("índice"));
                     }
-                    let mut out = lock.lock().map_err(|_| Error::Render)?;
-                    let base = out.kids.len();
-                    if base + children.len() > doc.0.options.objects {
-                        return Err(Error::Limit("índice de páginas"));
-                    }
-                    out.kids.extend_from_slice(&children);
-                    for &(id, start, len) in &nodes {
-                        if len & PAIR != 0 {
-                            out.nodes[id.0 as usize] = [start, len];
-                            continue;
+                    let mut base = 0;
+                    if !children.is_empty() {
+                        let (kids, inherited) = &mut *lock.lock().map_err(|_| Error::Render)?;
+                        base = kids.len();
+                        if base + children.len() > doc.0.options.objects {
+                            return Err(Error::Limit("índice de páginas"));
                         }
-                        let flag = if let Some(d) = attrs.remove(&id.0) {
-                            if out.inherited.len() >= 2048 {
-                                continue;
+                        kids.extend_from_slice(&children);
+                        // Las ramas con atributos que no quepan se resuelven
+                        // al llegar a ellas.
+                        nodes.retain_mut(|(id, _, len)| {
+                            let Some(d) = attrs.remove(&id.0) else {
+                                return true;
+                            };
+                            *len |= ATTRS;
+                            let fits = inherited.len() < 2048;
+                            if fits {
+                                inherited.insert(id.0, d);
                             }
-                            out.inherited.insert(id.0, d);
-                            ATTRS
-                        } else {
-                            0
-                        };
-                        out.nodes[id.0 as usize] = [base as u32 + start, len | flag]
+                            fits
+                        });
                     }
+                    let mut found = 0;
+                    for &(id, start, len) in &nodes {
+                        // Una hoja no usa el comienzo.
+                        let binary = len != u32::MAX && len & PAIR != 0;
+                        found += usize::from(binary);
+                        let start = if binary { start } else { base as u32 + start };
+                        map.set(id.0, [start, len]);
+                    }
+                    pairs.fetch_add(found, Ordering::Relaxed);
                 }
                 Ok(())
             };
@@ -721,6 +868,10 @@ impl Compact {
             }
             Ok(())
         })?;
+        (map.kids, map.inherited) = lock.into_inner().map_err(|_| Error::Render)?;
+        if tasks > 1 && pairs.into_inner() >= 64 * STRIDE {
+            map.trace(tasks);
+        }
         Ok(map)
     }
 }
@@ -730,15 +881,22 @@ mod tests {
     use super::*;
     #[test]
     fn compact_pairs_require_direct_values_and_keep_generation() {
-        let read = |b: &[u8]| links(centollo_syntax::Cursor::new(b));
+        let read = links;
         assert_eq!(
             read(b"<</Count 2/Kids[17 0 R 11 0 R]/Type/Pages>>"),
             Some([17, PAIR | 11])
         );
         assert_eq!(read(b"<</Type/Page/Parent 7 0 R>>"), Some([0, u32::MAX]));
+        assert_eq!(
+            read(b" <<\n/MediaBox [0 -1.5 595 842]\r\n/Contents 3 0 R /Type\t/Page\n>>"),
+            Some([0, u32::MAX])
+        );
+        assert_eq!(read(b"<</Title(a)/Parent 1 0 R>>"), Some([0, 0]));
         for s in [
             &b"<</Type/Pages/Kids[1 1 R 2 0 R]>>"[..],
             b"<</Type/Pages/Kids[1 0 R 2 0 R]/Rotate 90>>",
+            b"<</Type/Pages/Kids[1 0 R 2 0 R]/MediaBox[0 0 9 9]>>",
+            b"<</Type/Page/MediaBox[0 0 9 0 0 R]>>",
             b"<</Type/Pages/Kids[2 0 R]>>",
             b"<</Type/Pages/Kids[2 0 Ref 3 0 R]>>",
             b"<</Type/Pages/Kids[20R 3 0 R]>>",

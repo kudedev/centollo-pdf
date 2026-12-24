@@ -122,6 +122,8 @@ impl Draw<'_> {
         } else {
             return Ok(0);
         };
+        self.fade()?;
+        let s = &self.state;
         let _stage = stage(Stage::Stroke);
         let style = centollo_raster::Stroke {
             matrix: m,

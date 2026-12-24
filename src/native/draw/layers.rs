@@ -1,7 +1,8 @@
 use super::super::shade::Pixels;
+use super::tiling::Tiling;
 use super::*;
 use centollo_raster::{Blend, Composite, Point, byte};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 // Las separaciones de proceso y el negro puro se simulan sobre el fondo en modo 1.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Overprint {
@@ -106,7 +107,13 @@ struct Group {
 }
 pub(super) struct Layer {
     pub(super) size: [usize; 2],
-    data: Pixels,
+    pub(super) data: Pixels,
+}
+/// Lado de una textura, con cuatro pasos por octava. Las copias de un grupo a
+/// escalas parecidas comparten así la suya.
+pub(super) fn ladder(n: f64, limit: f64) -> usize {
+    let n = (n - 1e-6).ceil().clamp(32., limit) as usize;
+    n.next_multiple_of(n.next_power_of_two() / 8)
 }
 impl Layer {
     pub(super) fn at(&self, [x, y]: Point) -> Option<[u8; 4]> {
@@ -120,11 +127,55 @@ impl Layer {
 #[derive(Default)]
 pub(super) struct Layers {
     cache: Vec<(Id, State, Arc<Layer>)>,
-    shading: Option<Shading>,
+    /// Mallas recientes, de la más antigua a la última.
+    shadings: Vec<Shading>,
     retained: Vec<super::super::budget::Reservation>,
     cost: usize,
-    live: usize,
+    pub(super) live: usize,
+    pub(super) placements: std::collections::HashMap<Id, super::assembly::Placements>,
+    /// Patrones que no son una rejilla de rectángulos. Solo depende de su contenido.
+    pub(super) irregular: std::collections::HashSet<Id>,
 }
+impl Layers {
+    pub(super) fn find(&self, id: Id, state: &State, size: [usize; 2]) -> Option<Arc<Layer>> {
+        let same = |(key, s, layer): &&(Id, State, Arc<Layer>)| {
+            *key == id && layer.size == size && s == state
+        };
+        self.cache.iter().find(same).map(|entry| entry.2.clone())
+    }
+    /// Conserva una capa mientras quepa en la caché.
+    pub(super) fn keep(
+        &mut self,
+        id: Id,
+        state: State,
+        layer: Arc<Layer>,
+        charge: Option<super::super::budget::Reservation>,
+        limit: usize,
+    ) {
+        let cost = layer.data.len() * 4;
+        if self.cost + cost <= limit && self.cache.len() < 512 {
+            self.cache.push((id, state, layer));
+            self.cost += cost;
+            if let Some(mut hold) = charge {
+                hold.reduce(cost);
+                self.retained.push(hold);
+            }
+        }
+    }
+}
+/// Si dos matrices solo se diferencian en el redondeo del camino por el que se
+/// compusieron.
+fn close(Matrix(a): Matrix, Matrix(b): Matrix) -> bool {
+    let near = |i: usize, j: usize| {
+        let size = a[i].abs().max(a[j].abs());
+        [i, j].iter().all(|&k| (a[k] - b[k]).abs() <= size * 1e-14)
+    };
+    // La traslación arrastra también el tamaño de la superficie.
+    near(0, 2) && near(1, 3) && [4, 5].iter().all(|&k| (a[k] - b[k]).abs() <= 1e-9)
+}
+/// Mallas que se conservan. Una misma puede hacer de fondo y de máscara, con
+/// otras en medio.
+const SHADINGS: usize = 4;
 // Superficie anterior al recorte y a la composición. Dos usos del mismo
 // sombreado pueden tener máscaras y modos de mezcla diferentes.
 struct Shading {
@@ -149,16 +200,10 @@ impl Draw<'_> {
     ) -> Result<Pixels> {
         let size = self.canvas.dimensions();
         let id = value.id().ok();
-        if let Some(last) = &self.layers.shading
-            && Some(last.id) == id
-            && last.matrix == matrix
-            && last.size == size
-        {
+        let same = |s: &&Shading| Some(s.id) == id && close(s.matrix, matrix) && s.size == size;
+        if let Some(last) = self.layers.shadings.iter().find(same) {
             self.stats.layer_hits += 1;
             return Ok(last.pixels.clone());
-        }
-        if let Some(last) = self.layers.shading.take() {
-            self.layers.cost -= last.pixels.len() * 4;
         }
         let surface = super::super::shade::raster(
             self.doc,
@@ -173,6 +218,10 @@ impl Draw<'_> {
         // Sólo las mallas amortizan la retención del búfer. Los degradados
         // y funciones se consumen directamente al pintar.
         let cost = pixels.len() * 4;
+        if surface.mesh && self.layers.shadings.len() == SHADINGS {
+            let old = self.layers.shadings.remove(0);
+            self.layers.cost -= old.pixels.len() * 4;
+        }
         if surface.mesh
             && let Some(id) = id
             && cost
@@ -186,7 +235,7 @@ impl Draw<'_> {
             // La caché es prescindible si otras vistas necesitan el espacio.
             if let Ok(charge) = self.doc.reserve(cost) {
                 self.layers.cost += cost;
-                self.layers.shading = Some(Shading {
+                self.layers.shadings.push(Shading {
                     id,
                     matrix,
                     size,
@@ -449,6 +498,18 @@ impl Draw<'_> {
         {
             return Ok(false);
         }
+        if isolated && !knockout {
+            let mut matrix = self.state.matrix;
+            if let Some(m) = d.opt("Matrix") {
+                matrix = matrix.concat(Matrix(m.numbers()?))
+            }
+            let bounds = self.reach(matrix, d.req("BBox")?.rectangle()?);
+            if let Some(pixels) = self.assembled(id, d, matrix, bounds)? {
+                let _stage = stage(Stage::Compose);
+                self.canvas.place(bounds, &pixels);
+                return Ok(true);
+            }
+        }
         let Group {
             layer,
             inverse: inv,
@@ -483,6 +544,31 @@ impl Draw<'_> {
                 .shade_nearest(bounds, inv, (&layer.data, w), index(w), index(h));
         }
         Ok(true)
+    }
+    /// Subfilas de una capa. Los patrones anidados se promedian enteros a partir
+    /// del tercer nivel, y una celda grande ya tiene resolución de sobra.
+    fn layer_samples(&self, [w, h]: [usize; 2]) -> usize {
+        const FINE: usize = 1 << 18;
+        match self.pattern_depth {
+            0 => self.doc.0.options.samples.clamp(1, 4),
+            1 | 2 if w * h <= FINE => self.doc.0.options.samples.clamp(1, 4),
+            _ => 1,
+        }
+    }
+    /// Píxeles que puede tocar una caja. Uno adicional por lado cubre el
+    /// redondeo del muestreo inverso en los bordes.
+    fn reach(&self, matrix: Matrix, bbox: [f64; 4]) -> [usize; 4] {
+        let (w, h) = self.canvas.dimensions();
+        let [l, t, r, b] = crate::native::interactive::bounds(matrix, bbox);
+        if ![l, t, r, b].iter().all(|v| v.is_finite()) {
+            return [0, 0, w, h];
+        }
+        [
+            ((l - 1.) as usize).min(w),
+            ((t - 1.) as usize).min(h),
+            ((r + 1.).ceil() as usize).min(w),
+            ((b + 1.).ceil() as usize).min(h),
+        ]
     }
     /// Capa de un grupo, o nada si queda fuera de la superficie.
     fn group(&mut self, id: Id, d: &Dict, res: &Dict, mask: bool) -> Result<Option<Group>> {
@@ -537,31 +623,15 @@ impl Draw<'_> {
         if !mask && ((u != 0. && v != 0.) || (i != 0. && j != 0.)) {
             let opts = &self.doc.0.options;
             let [w, h] = size.map(|n| n.next_multiple_of(64));
-            let samples = if self.pattern_depth > 0 {
-                1
-            } else {
-                opts.samples.clamp(1, 4)
-            };
+            let samples = self.layer_samples([w, h]);
             if w * h * 4 * (samples + 2) <= opts.surface_bytes.saturating_sub(self.layers.live) {
                 size = [w, h];
             }
         }
         let parent = (!mask).then_some(matrix);
         let (layer, local) = self.layer(id, d, ([x, y, a, b], size), Some(res), parent)?;
-        // Usar la matriz original, incluso en teselas rotadas. Un píxel
-        // adicional cubre el redondeo del muestreo inverso en los bordes.
-        let (w, h) = self.canvas.dimensions();
-        let [l, t, r, b] = crate::native::interactive::bounds(matrix, [x, y, a, b]);
-        let bounds = if [l, t, r, b].iter().all(|v| v.is_finite()) {
-            [
-                ((l - 1.) as usize).min(w),
-                ((t - 1.) as usize).min(h),
-                ((r + 1.).ceil() as usize).min(w),
-                ((b + 1.).ceil() as usize).min(h),
-            ]
-        } else {
-            [0, 0, w, h]
-        };
+        // Usar la matriz original, incluso en teselas rotadas.
+        let bounds = self.reach(matrix, [x, y, a, b]);
         Ok(Some(Group {
             layer,
             inverse: local.concat(inv),
@@ -626,22 +696,14 @@ impl Draw<'_> {
         }
         if self.plate.is_none()
             && parent.is_none()
-            && let Some((_, _, layer)) = self
-                .layers
-                .cache
-                .iter()
-                .find(|(key, s, layer)| *key == id && *s == state && layer.size == size)
+            && let Some(layer) = self.layers.find(id, &state, size)
         {
             self.stats.layer_hits += 1;
-            return Ok((layer.clone(), matrix));
+            return Ok((layer, matrix));
         }
         let opts = &self.doc.0.options;
         let cost = w * h * 4;
-        let samples = if self.pattern_depth > 0 {
-            1
-        } else {
-            opts.samples.clamp(1, 4)
-        };
+        let samples = self.layer_samples(size);
         let need = cost * (samples + 1 + usize::from(parent.is_some()));
         if self.layers.live + need > opts.surface_bytes {
             return Err(Error::Limit("capas"));
@@ -649,7 +711,7 @@ impl Draw<'_> {
         if self.active.len() >= 64 || !self.active.insert(id) {
             return Err(Error::Limit("recursión de capas"));
         }
-        let mut charge = self.doc.reserve(need)?;
+        let charge = self.doc.reserve(need)?;
         self.layers.live += need;
         if let Some(to_parent) = parent {
             let _stage = stage(Stage::Compose);
@@ -701,18 +763,9 @@ impl Draw<'_> {
         });
         compose.end();
         // Una misma forma puede heredar recursos distintos en cada invocación.
-        if self.plate.is_none()
-            && parent.is_none()
-            && local.is_some()
-            && self.layers.cost + cost <= opts.cache_bytes
-            && self.layers.cache.len() < 512
-        {
-            self.layers.cache.push((id, state, layer.clone()));
-            self.layers.cost += cost;
-            if let Some(mut hold) = charge.take() {
-                hold.reduce(cost);
-                self.layers.retained.push(hold);
-            }
+        if self.plate.is_none() && parent.is_none() && local.is_some() {
+            self.layers
+                .keep(id, state, layer.clone(), charge, opts.cache_bytes);
         }
         Ok((layer, matrix))
     }
@@ -908,7 +961,10 @@ impl Draw<'_> {
                 self.active.remove(&id);
             } else {
                 let nested = self.pattern_depth > 0;
-                let scale = if nested { 1. } else { 4. };
+                // Muestras por píxel a lo ancho. Los niveles interiores usan la
+                // misma densidad: su error se suma en todos los exteriores.
+                const TAPS: u32 = 4;
+                let scale = f64::from(TAPS);
                 let side = |n: f64| -> usize { ((n * scale).round() as usize).clamp(64, 1600) };
                 let size = [side(pw * (a - x) / dx), side(ph * (b - y) / dy)];
                 self.pattern_depth += 1;
@@ -929,10 +985,9 @@ impl Draw<'_> {
                     avg[3] = (avg[3] as f64 * cover).round().min(255.) as u8;
                     self.canvas.shade(|_| Some(avg))
                 } else {
-                    let taps = scale as u32;
                     if copies != [1, 1] {
                         self.canvas.shade(|[px, py]| {
-                            average(taps, px, |x0| {
+                            average(TAPS, px, |x0| {
                                 let [u, v] = inv.map([x0, py]);
                                 let p = [x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)];
                                 stacked(&layer, local, p, [dx, dy], copies)
@@ -943,24 +998,21 @@ impl Draw<'_> {
                             local.map([x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)])
                         };
                         if inv.0[1] == 0. && inv.0[2] == 0. {
-                            // Sin giro, la fila de la celda no depende de X.
-                            self.canvas.shade_lines(
-                                [0, 0, usize::MAX, usize::MAX],
-                                |py| {
-                                    let v = cell(inv.map([0., py]))[1];
-                                    (0.0..layer.size[1] as f64)
-                                        .contains(&v)
-                                        .then_some(v.floor())
-                                },
-                                |&row, px| {
-                                    average(taps, px, |px| {
-                                        layer.at([cell(inv.map([px, 0.]))[0], row?])
-                                    })
-                                },
-                            )
+                            self.repeat(&layer, TAPS, |[px, py]| cell(inv.map([px, py])));
+                        } else if let Some(tiling) = {
+                            // El giro cruza las muestras con los píxeles de la capa.
+                            let taps = if nested { TAPS } else { 2 * TAPS };
+                            let reach = 0.25 / self.canvas.samples() as f64;
+                            let period = [dx * local.0[0], dy * local.0[3].abs()];
+                            Tiling::new(&layer, local.concat(inv), period, (taps, reach))
+                        } {
+                            self.canvas.shade_rows(
+                                |y| tiling.row(y),
+                                |row, x| Some(tiling.color(row, x as usize)),
+                            );
                         } else {
                             self.canvas.shade(|[px, py]| {
-                                average(taps, px, |px| layer.at(cell(inv.map([px, py]))))
+                                average(TAPS, px, |px| layer.at(cell(inv.map([px, py]))))
                             })
                         }
                     }
@@ -969,6 +1021,54 @@ impl Draw<'_> {
         }
         self.canvas.restore_clip(prior)?;
         Ok(())
+    }
+}
+/// Fila de una celda ya promediada a lo ancho de cada píxel.
+struct Strip<'a>(usize, &'a [[u8; 4]]);
+impl PartialEq for Strip<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Draw<'_> {
+    /// Repite una celda sin girar. `cell` lleva cada punto de la superficie a la
+    /// capa. La fila elegida no depende de X, ni la columna de Y: cada fila de la
+    /// celda se promedia una vez, y sirve para todas sus copias.
+    fn repeat(&mut self, layer: &Layer, taps: u32, cell: impl Fn(Point) -> Point + Sync) {
+        let Some([left, top, right, bottom]) = self.canvas.clip_bounds() else {
+            return;
+        };
+        let [w, h] = layer.size;
+        let index = |v: f64, n: usize| (0.0..n as f64).contains(&v).then_some(v as usize);
+        let columns: Vec<_> = (left..right)
+            .flat_map(|x| (0..taps).map(move |i| x as f64 + (f64::from(i) + 0.5) / f64::from(taps)))
+            .map(|x| index(cell([x, 0.])[0], w))
+            .collect();
+        let rows: Vec<OnceLock<Vec<[u8; 4]>>> = (0..h).map(|_| OnceLock::new()).collect();
+        let strip = |row: usize| {
+            let source = &layer.data[row * w..][..w];
+            let mean = |places: &[Option<usize>]| {
+                let mut total = [taps / 2; 4];
+                for &place in places.iter().flatten() {
+                    for (total, c) in total.iter_mut().zip(source[place]) {
+                        *total += u32::from(c)
+                    }
+                }
+                total.map(|c| (c / taps) as u8)
+            };
+            columns.chunks_exact(taps as usize).map(mean).collect()
+        };
+        self.canvas.shade_lines(
+            [left, top, right, bottom],
+            |y| {
+                let row = index(cell([0., y])[1], h)?;
+                Some(Strip(row, rows[row].get_or_init(|| strip(row))))
+            },
+            |strip, x| match strip {
+                Some(Strip(_, row)) => Some(row[x as usize - left]),
+                None => Some([0; 4]),
+            },
+        );
     }
 }
 /// Color de un punto donde coinciden varias copias de la celda.

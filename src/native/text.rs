@@ -13,7 +13,7 @@ mod substitute;
 mod symbols;
 pub(super) mod type3;
 use super::{Document, Error, Result, filters};
-use centollo_raster::{Canvas, Ink, Matrix, Path, Point};
+use centollo_raster::{Canvas, Dab, Ink, Matrix, Path, Point};
 use centollo_syntax::{Dict, Id, Keys, Value};
 use skrifa::{DrawMemory, GlyphId, PathSink, ScalerFont};
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ enum Op {
     Cubic(Point, Point, Point),
     Close,
 }
+#[derive(Clone)]
 struct Outline {
     ops: Vec<Op>,
     unit: f64,
@@ -77,6 +78,7 @@ impl Outline {
         Ok(())
     }
 }
+#[derive(Clone)]
 struct Glyph {
     outline: Outline,
     advance: f64,
@@ -622,6 +624,59 @@ impl Text {
             * self.horizontal
     }
 }
+/// Glifos ya resueltos de una fuente simple. Permite componer etiquetas en
+/// otros hilos, que no pueden cargar los que falten.
+pub(super) struct Kit(Vec<Option<Glyph>>);
+impl Kit {
+    /// Si el texto es tan pequeño que cada glifo se reduce a su área.
+    pub fn tiny(t: &Text, m: Matrix) -> bool {
+        let [a, b, c, d, ..] = t.glyph_transform(m.concat(t.cursor)).0;
+        a.hypot(b).max(c.hypot(d)) < 0.7
+    }
+    /// Recorre los glifos de una cadena como `Fonts::show`, con su posición, y
+    /// avanza el cursor. `None` si falta alguno.
+    fn walk(
+        &self,
+        t: &mut Text,
+        bytes: &[u8],
+        m: Matrix,
+        mut run: impl FnMut(&Glyph, Matrix) -> Option<()>,
+    ) -> Option<()> {
+        let base = m.concat(t.cursor);
+        let [a, b, c, d, ..] = t.glyph_transform(base).0;
+        let mut x = 0.;
+        for &code in bytes {
+            let g = self.0.get(usize::from(code))?.as_ref()?;
+            if !g.outline.ops.is_empty() {
+                let [u, v] = base.map([x, t.rise]);
+                run(g, Matrix([a, b, c, d, u, v]))?;
+            }
+            x += t.advance(g, code);
+        }
+        t.cursor = t.cursor.concat(Matrix([1., 0., 0., 1., x, 0.]));
+        Some(())
+    }
+    /// Añade las marcas de una etiqueta diminuta.
+    pub fn dabs(
+        &self,
+        t: &mut Text,
+        bytes: &[u8],
+        m: Matrix,
+        size: [usize; 2],
+        out: &mut Vec<Dab>,
+    ) -> Option<()> {
+        let [a, b, c, d, ..] = t.glyph_transform(m.concat(t.cursor)).0;
+        let coverage = (a * d - b * c).abs();
+        self.walk(t, bytes, m, |g, m| {
+            out.extend(Dab::new(m.map(g.center), g.area * coverage, size));
+            Some(())
+        })
+    }
+    /// Añade los contornos de una etiqueta.
+    pub fn shapes(&self, t: &mut Text, bytes: &[u8], m: Matrix, path: &mut Path) -> Option<()> {
+        self.walk(t, bytes, m, |g, m| g.outline.append(path, m).ok())
+    }
+}
 impl Default for Text {
     fn default() -> Self {
         Self {
@@ -876,6 +931,15 @@ impl Fonts {
             }
         }
         Ok(id)
+    }
+    /// Glifos cargados de la fuente actual, si sus cadenas son simples.
+    pub fn kit(&self, t: &Text) -> Option<Kit> {
+        let font = self.fonts.get(&t.font?)?;
+        let simple = font.plain_text_path()
+            && !font.simple.is_empty()
+            && t.mode == 0
+            && self.extracted.is_none();
+        simple.then(|| Kit(font.simple.clone()))
     }
     // Para series de etiquetas con el mismo estilo. Solo se puede omitir
     // un glifo ya resuelto si ni el canal de mayor contraste cambiaría.

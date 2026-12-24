@@ -272,14 +272,14 @@ impl Tail<'_> {
         // añadido no puede ocultar ni destapar los que ya se firmaron.
         let old = self.old.entries.iter().take(size);
         let mut shown = old.skip(self.old.revision.size);
-        if shown.any(|slot| !matches!(slot.entry(), Entry::Missing | Entry::Free)) {
+        if shown.any(|&v| !matches!(Slot(v).entry(), Entry::Missing | Entry::Free)) {
             return Err(WRONG);
         }
         let mut listed = 0;
         for (number, entry) in rows {
             let same = || {
-                let slot = self.old.entries.get(number).copied().unwrap_or_default();
-                Slot::new(entry).is_ok_and(|new| new.0 == slot.0)
+                let slot = self.old.entries.get(number).copied().unwrap_or(0);
+                Slot::new(entry).is_ok_and(|new| new.0 == slot)
             };
             let known = match entry {
                 Entry::Plain(offset, g) => {
@@ -567,7 +567,7 @@ impl Index {
     /// Las cadenas de un documento cifrado quedan sin descifrar.
     pub fn examine(&self, bytes: &[u8], id: Id) -> Result<(Object, bool)> {
         let mut reader = Reader::default();
-        let object = match self.entries.get(id.0 as usize).copied().map(Slot::entry) {
+        let object = match self.entries.get(id.0 as usize).map(|&v| Slot(v).entry()) {
             Some(Entry::Plain(offset, g)) if g == id.1 => Self::plain_with(
                 bytes,
                 offset,
@@ -591,8 +591,8 @@ impl Index {
     /// descomprimirlo una sola vez.
     pub fn stored(&self) -> Vec<Id> {
         let (mut out, mut packed) = (Vec::new(), Vec::new());
-        for (n, slot) in self.entries.iter().enumerate() {
-            match slot.entry() {
+        for (n, &slot) in self.entries.iter().enumerate() {
+            match Slot(slot).entry() {
                 Entry::Plain(_, g) => out.push(Id(n as u32, g)),
                 Entry::Packed(block, _) => packed.push((block, n as u32)),
                 _ => {}

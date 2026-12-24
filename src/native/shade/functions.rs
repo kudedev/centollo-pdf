@@ -194,6 +194,19 @@ impl Table {
             dest[k] = lo + value * (hi - lo)
         }
     }
+    /// Entradas en las que cambia de tramo recto una tabla de una dimensión.
+    pub fn cuts(&self, domain: [f64; 2], out: &mut Vec<f64>, most: usize) -> Option<()> {
+        let last = self.size[0] - 1;
+        if self.cubic || self.encode.len() != 1 || last > most {
+            return None;
+        }
+        let [a, b] = self.encode[0];
+        // Con los dos extremos iguales toda la entrada da el mismo valor.
+        if a != b {
+            out.extend((0..=last).map(|i| map(i as f64, [a, b], domain)));
+        }
+        Some(())
+    }
     pub fn eval(&self, args: &[f64], domain: &[[f64; 2]], dest: &mut [f64]) {
         if domain.len() > 8 {
             return self.spline::<{ super::CHANNELS }>(args, domain, dest);
@@ -285,6 +298,22 @@ impl Segments {
             encode,
             functions,
         })
+    }
+    /// Límites de los tramos y cortes de sus funciones.
+    pub fn cuts(&self, out: &mut Vec<f64>, most: usize) -> Option<()> {
+        out.extend(&self.bounds);
+        let tracts = self.bounds.array_windows().zip(&self.encode);
+        for ((&[lo, hi], &[a, b]), function) in tracts.zip(&self.functions) {
+            if lo == hi || a == b {
+                continue;
+            }
+            let first = out.len();
+            function.cuts(out, most)?;
+            for cut in &mut out[first..] {
+                *cut = map(*cut, [a, b], [lo, hi]);
+            }
+        }
+        Some(())
     }
     pub fn eval(&self, x: f64, dest: &mut [f64]) -> Result<()> {
         let i = self

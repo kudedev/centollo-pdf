@@ -64,11 +64,16 @@ pub(super) fn scan(
             if total > limit {
                 return Err(Limit);
             }
-            let dx = (b[0] - a[0]) / (b[1] - a[1]);
-            let mut x = a[0] + ((start as f64 + 0.5) / s - a[1]) * dx;
-            for line in &mut rows[start - base..end - base] {
-                line.push(x, sign * copies);
-                x += dx / s;
+            // El cruce se calcula desde el primero del lado, aunque quede
+            // fuera de la banda, para que sea el mismo en cualquiera.
+            let first = if start == lo {
+                first_sample(a[1] * s)
+            } else {
+                start
+            };
+            let side = stripes::Side::new([a, b], [first, end], s);
+            for (line, row) in rows[start - base..end - base].iter_mut().zip(start..) {
+                line.push(side.at(row), sign * copies);
             }
             Ok(())
         };
@@ -97,12 +102,14 @@ pub struct Projection {
     samples: usize,
     clip: Clip,
     can_clip: bool,
+    cuts: stripes::Cuts,
 }
 pub struct GeometryBatch {
     view: Projection,
     rows: Vec<Crossings>,
     marks: Vec<(Span, u32, Color)>,
-    clips: Vec<stripes::Chains>,
+    clips: stripes::Layers,
+    full: bool,
     budget: usize,
     // Cruces por trazado, y también los que conservan todas las filas.
     crossings: usize,
@@ -126,9 +133,13 @@ impl Path {
         }
         sums.iter().sum::<f64>() * samples as f64
     }
+    /// Si se rellena siempre con el barrido exacto.
+    fn exact(&self) -> bool {
+        self.points.len() < density::DENSE && self.boxes.is_empty()
+    }
     /// Un solo contorno que se rellena siempre con el barrido exacto.
     pub fn single_contour(&self) -> bool {
-        self.points.len() < density::DENSE && self.starts.len() <= 1 && self.boxes.is_empty()
+        self.exact() && self.starts.len() <= 1
     }
     /// La ruta en paralelo solo especula con contornos de tamaño acotado.
     pub fn short_contour(&self) -> bool {
@@ -150,14 +161,23 @@ impl Path {
 }
 /// Filas de cruces vacías que conservan su reserva entre lotes.
 #[derive(Default)]
-pub struct Scratch(Vec<Crossings>);
+pub struct Scratch {
+    rows: Vec<Crossings>,
+    marks: Vec<(Span, u32, Color)>,
+    clips: stripes::Layers,
+}
 impl Projection {
     pub fn chunk(&self, budget: usize) -> GeometryBatch {
+        self.chunk_from(budget, Scratch::default())
+    }
+    /// Lote que reutiliza la memoria de otro ya emitido.
+    pub fn chunk_from(&self, budget: usize, scratch: Scratch) -> GeometryBatch {
         GeometryBatch {
             view: self.clone(),
-            rows: Vec::new(),
-            marks: Vec::new(),
-            clips: Vec::new(),
+            rows: scratch.rows,
+            marks: scratch.marks,
+            clips: scratch.clips,
+            full: false,
             budget,
             crossings: CROSSINGS,
         }
@@ -171,19 +191,38 @@ impl Projection {
     /// caben en el presupuesto, porque hay varios lotes a la vez.
     pub fn chunk_in(&self, budget: usize, scratch: Scratch) -> GeometryBatch {
         GeometryBatch {
-            rows: scratch.0,
             crossings: CROSSINGS.min(budget / size_of::<(f64, i32)>()),
-            ..self.chunk(budget)
+            ..self.chunk_from(budget, scratch)
         }
     }
 }
 impl GeometryBatch {
     /// Recupera las filas cuando ya no se van a añadir trazados.
     pub fn reclaim(&mut self) -> Scratch {
-        Scratch(std::mem::take(&mut self.rows))
+        Scratch {
+            rows: std::mem::take(&mut self.rows),
+            ..Scratch::default()
+        }
+    }
+    /// Si el último recorte rechazado cabe en un lote nuevo.
+    pub fn full(&self) -> bool {
+        self.full && self.clipped()
+    }
+    fn recycle(self) -> Scratch {
+        let mut clips = self.clips;
+        clips.clear(2 * self.budget);
+        Scratch {
+            rows: self.rows,
+            marks: self.marks,
+            clips,
+        }
+    }
+    /// Memoria que ocupan los recortes aceptados.
+    pub fn clip_bytes(&self) -> usize {
+        self.clips.bytes()
     }
     pub fn clipped(&self) -> bool {
-        !self.clips.is_empty()
+        self.clips.len() > 0
     }
     /// Rellenos o recortes con relleno ya aceptados. Cada relleno puede haber
     /// dejado varios intervalos.
@@ -196,9 +235,7 @@ impl GeometryBatch {
         for mark in self.marks.iter_mut().take(count) {
             mark.2 = rounded(ink);
         }
-        for clip in self.clips.iter_mut().take(count) {
-            clip.ink = ink;
-        }
+        self.clips.tint(count, ink);
     }
     /// Un error no deja marcas del trazado rechazado.
     pub fn push(
@@ -206,26 +243,24 @@ impl GeometryBatch {
         path: &Path,
         color: Ink,
         odd: bool,
-        clip: Option<(Path, bool)>,
+        clip: Option<(&Path, bool)>,
     ) -> Result<()> {
         let v = &self.view;
-        if let Some((p, _)) = clip {
+        if let Some((p, odd)) = clip {
             if !self.marks.is_empty() || !path.covers(v.width, v.height) || !p.boxes.is_empty() {
                 return Err(Limit);
             }
-            let chain = stripes::Chains::new(p, color).ok_or(Limit)?;
-            let cost = chain.bytes() + 2 * size_of::<stripes::Chains>();
-            self.budget = self.budget.checked_sub(cost).ok_or(Limit)?;
             if !v.can_clip {
                 return Err(Limit);
             }
-            self.clips.push(chain);
-            return Ok(());
+            let clip = self.clips.push((p, odd), color, &v.cuts, self.budget);
+            self.full |= clip.is_err();
+            return clip;
         }
         if self.clipped()
-            || path.starts.len() != 1
+            || path.starts.is_empty()
             || path.covers(v.width, v.height)
-            || !path.single_contour()
+            || !path.exact()
         {
             return Err(Limit);
         }
@@ -286,7 +321,8 @@ impl Canvas {
             height: self.height,
             samples: self.samples,
             clip: self.clip.clone(),
-            can_clip: self.pending.is_some() && self.clip.2,
+            can_clip: self.pending.is_some(),
+            cuts: stripes::Cuts::new(self.samples, self.clip.1.clone(), self.threads),
         })
     }
     pub(super) fn background(&mut self, color: Ink) {
@@ -295,34 +331,55 @@ impl Canvas {
         }
         self.pending = Some(color);
     }
-    pub fn emit(&mut self, groups: Vec<GeometryBatch>) -> Result<()> {
+    /// Pinta los lotes en orden. Devuelve su memoria para los siguientes.
+    pub fn emit(&mut self, groups: Vec<GeometryBatch>) -> Result<Vec<Scratch>> {
+        self.emit_with(groups, None)
+    }
+    /// Como `emit`, con los puestos compartidos con otros trabajos. Los
+    /// recortes pueden haberse preparado antes de aplicar los anteriores.
+    pub fn emit_with(
+        &mut self,
+        groups: Vec<GeometryBatch>,
+        crew: Option<&dyn Crew>,
+    ) -> Result<Vec<Scratch>> {
         if groups.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if groups.iter().any(|g| {
-            !Arc::ptr_eq(&g.view.clip.0, &self.clip.0)
+            let same = match g.clipped() {
+                true => g.view.cuts.covers(self.samples, &self.clip.1),
+                false => Arc::ptr_eq(&g.view.clip.0, &self.clip.0),
+            };
+            !same
                 || self.dimensions() != (g.view.width, g.view.height)
                 || self.samples != g.view.samples
+                || g.view.cuts != groups[0].view.cuts
                 || g.clipped() != groups[0].clipped()
         }) {
             return Err(Geometry);
         }
         if groups[0].clipped() {
-            let layers: Vec<_> = groups.iter().flat_map(|g| &g.clips).collect();
-            return self.intersect_layers(&layers);
+            let layers: Vec<_> = groups.iter().map(|g| &g.clips).collect();
+            self.intersect_layers(&layers, &groups[0].view.cuts, crew)?;
         }
-        for group in groups {
+        let mut free = Vec::with_capacity(groups.len());
+        for mut group in groups {
+            if group.clipped() {
+                free.push(group.recycle());
+                continue;
+            }
             if !self.simple() {
                 return Err(Geometry);
             }
             if self.pending.is_some() || self.runs.is_none() {
                 self.commit_background()
             }
-            for (span, i, ink) in group.marks {
+            for (span, i, ink) in group.marks.drain(..) {
                 self.paint_interval(i as usize, span, ink);
             }
+            free.push(group.recycle());
         }
-        Ok(())
+        Ok(free)
     }
 }
 
@@ -362,7 +419,7 @@ mod tests {
             }
             assert!(!batch.marks.is_empty() && batch.marks == fresh.marks);
             scratch = batch.reclaim();
-            let events: usize = scratch.0.iter().map(|row| row.extra.capacity()).sum();
+            let events: usize = scratch.rows.iter().map(|row| row.extra.capacity()).sum();
             assert!(
                 events * size_of::<(f64, i32)>() <= budget,
                 "{band} {events}"
@@ -413,10 +470,11 @@ mod tests {
                     let end = sample(v);
                     if start < end {
                         let dx = (v[0] - u[0]) / (v[1] - u[1]);
-                        let mut x = u[0] + ((start as f64 + 0.5) / s - u[1]) * dx;
-                        for row in &mut reference[start..end] {
-                            row.push((x, sign));
-                            x += dx / s;
+                        // El origen no depende del recorte.
+                        let first = first_sample(u[1] * s);
+                        let x = u[0] + ((first as f64 + 0.5) / s - u[1]) * dx;
+                        for (i, row) in reference[start..end].iter_mut().enumerate() {
+                            row.push((x + (start + i - first) as f64 * (dx / s), sign));
                         }
                     }
                     a = b;
@@ -502,7 +560,7 @@ mod tests {
                 clip.line([12., 125.]).unwrap();
                 let ink = [(k % 253) as f32, 35.5, 147.2];
                 if parallel {
-                    group.push(&bg, ink, false, Some((clip, false))).unwrap();
+                    group.push(&bg, ink, false, Some((&clip, false))).unwrap();
                 } else {
                     c.clip(&clip, false).unwrap();
                     c.fill_ink(&bg, ink, false).unwrap();
@@ -554,14 +612,14 @@ mod tests {
                     }
                     let ink = [i as f32, 13.2, 187.4];
                     if parallel {
-                        g.push(&bg, ink, false, Some((p, i % 2 == 0))).unwrap();
+                        g.push(&bg, ink, false, Some((&p, i % 2 == 0))).unwrap();
                     } else {
                         c.clip(&p, i % 2 == 0).unwrap();
                         c.fill_ink(&bg, ink, false).unwrap();
                     }
                 }
                 if parallel {
-                    c.emit(vec![g]).unwrap()
+                    c.emit(vec![g]).unwrap();
                 }
                 let mut cover = Path::default();
                 cover

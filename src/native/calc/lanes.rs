@@ -4,10 +4,14 @@
 use super::tail::{Operand, Tail};
 use super::{Error, Op::*, Program, Result, STACK};
 
-pub(in crate::native) const LANES: usize = 256;
+// Los programas largos dependen poco del tamaño del bloque, salvo por los
+// saltos que dan entre instrucciones. Dos registros de 16 bits caben en L1.
+pub(in crate::native) const LANES: usize = 2048;
 const REGISTERS: usize = 16;
 #[cfg(feature = "simd")]
 mod masked;
+#[cfg(feature = "simd")]
+mod modular;
 #[derive(Clone, Copy)]
 enum Source {
     Raw(usize, u32),
@@ -80,11 +84,16 @@ struct PolynomialPairs {
     regs: [usize; 2],
     pairs: Vec<[Term; 2]>,
     divisor: f32,
+    #[cfg(feature = "simd")]
+    modular: Option<modular::Modular>,
 }
 #[cfg(any(feature = "simd", feature = "offload"))]
 impl PolynomialPairs {
     fn bytes(&self) -> usize {
-        self.pairs.capacity() * size_of::<[Term; 2]>()
+        let bytes = self.pairs.capacity() * size_of::<[Term; 2]>();
+        #[cfg(feature = "simd")]
+        let bytes = bytes + self.modular.as_ref().map_or(0, modular::Modular::bytes);
+        bytes
     }
     fn compile(mut code: &[(usize, Instr)], domain: &[[f64; 2]]) -> Option<Self> {
         use Instr::*;
@@ -149,6 +158,8 @@ impl PolynomialPairs {
         }
         Some(Self {
             regs: [a, b],
+            #[cfg(feature = "simd")]
+            modular: modular::Modular::compile(&pairs, m),
             pairs,
             divisor: m as f32,
         })
@@ -156,6 +167,37 @@ impl PolynomialPairs {
 }
 #[cfg(feature = "simd")]
 impl PolynomialPairs {
+    fn run(&self, out: &mut [[u32; LANES]; REGISTERS], stop: &dyn Fn() -> bool) -> Result<()> {
+        if let Some(modular) = &self.modular {
+            let regs = out.get_disjoint_mut(self.regs);
+            let [x, y] = regs.map_err(|_| Error::Render)?;
+            return modular.run(x, y, stop);
+        }
+        fearless_simd::dispatch!(fearless_simd::Level::new(), level => self.floats(level, out, stop))
+    }
+    #[inline(always)]
+    fn floats<S: fearless_simd::Simd>(
+        &self,
+        level: S,
+        out: &mut [[u32; LANES]; REGISTERS],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        use fearless_simd::{f32x8, prelude::*};
+        let mut regs = [[f32x8::splat(level, 0.); LANES / 8]; 2];
+        // Los dos registros del programa son los dos primeros.
+        for (dst, samples) in regs.iter_mut().zip(&*out) {
+            for (dst, samples) in dst.iter_mut().zip(samples.as_chunks::<8>().0) {
+                *dst = f32x8::from_slice(level, &samples.map(|v| v as f32));
+            }
+        }
+        self.eval(level, &mut regs, stop)?;
+        for (dst, values) in out.iter_mut().zip(regs) {
+            for (dst, v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(values) {
+                *dst = v.to_array().map(|n| n as u32);
+            }
+        }
+        Ok(())
+    }
     #[inline(always)]
     fn eval<S: fearless_simd::Simd>(
         &self,
@@ -519,6 +561,11 @@ impl Batch {
             fearless_simd::dispatch!(fearless_simd::Level::new(), level => masked.eval(level,&mut regs,stop))?;
             return self.complete(p, dest, outputs, |r, i| regs[r][i]);
         }
+        #[cfg(feature = "simd")]
+        if let Some(polynomials) = &self.polynomials {
+            polynomials.run(&mut regs, stop)?;
+            return self.complete(p, dest, outputs, |r, i| regs[r][i]);
+        }
         if self.narrow && cfg!(feature = "simd") {
             #[cfg(feature = "simd")]
             fearless_simd::dispatch!(fearless_simd::Level::new(), level => self.small_int(level,&mut regs,stop))?;
@@ -581,13 +628,7 @@ impl Batch {
                 *dst = f32x8::from_slice(level, &samples.map(|v| v as f32));
             }
         }
-        let instructions = if let Some(polynomials) = &self.polynomials {
-            polynomials.eval(level, &mut regs, stop)?;
-            &[][..]
-        } else {
-            &self.code[..]
-        };
-        for (pc, &(dst, ref op)) in instructions.iter().enumerate() {
+        for (pc, &(dst, ref op)) in self.code.iter().enumerate() {
             if pc % 4096 == 0 && stop() {
                 return Err(Error::Cancelled);
             }
@@ -698,7 +739,7 @@ mod tests {
         assert!(b.end() > 600);
         assert!(Batch::compile(&p, &[[-1., 255.]; 2]).is_none());
         let points: Vec<_> = (0..LANES - 3)
-            .map(|i| [i as f64 + 0.9, (255 - i) as f64])
+            .map(|i| [(i % 256) as f64 + 0.9, (255 - i * 7 % 256) as f64])
             .collect();
         let mut pixels = [[0.; 4]; LANES - 3];
         assert!(matches!(
@@ -837,7 +878,7 @@ mod tests {
         let p = Program::parse(src.as_bytes()).unwrap();
         let b = Batch::compile(&p, &[[0., 1000.]; 2]).unwrap();
         let args: Vec<_> = (0..LANES)
-            .map(|i| [i as f64 + 0.1, 1000. - i as f64])
+            .map(|i| [(i % 1000) as f64 + 0.1, 1000. - (i * 7 % 1001) as f64])
             .collect();
         let mut out = [[0.; 4]; LANES];
         b.run(&p, &args, &mut out, 2, &|| false).unwrap();

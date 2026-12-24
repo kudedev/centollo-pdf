@@ -2,6 +2,7 @@
 //! conservan su orden de composición incluso en una malla plegada.
 use super::*;
 use centollo_raster::byte64;
+mod dense;
 mod patches;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -234,6 +235,65 @@ impl<'a> GridVertex<'a> {
     }
 }
 
+/// Muestras cuyo centro cae en la caja de un triángulo, dentro de la vista.
+#[inline]
+fn covered([[x, y], [u, v], [i, j]]: [Point; 3], [w, h]: [usize; 2]) -> Option<[usize; 4]> {
+    // El centro de la primera muestra está en k + 0,5. Al acotar
+    // antes del incremento evitamos desbordamientos incluso fuera de la vista.
+    let first = |v: f64, limit: usize| {
+        let at = v - 0.5;
+        let col = (at as usize).min(limit);
+        col + usize::from(col < limit && at > col as f64)
+    };
+    let l = first(x.min(u).min(i), w);
+    let r = ((x.max(u).max(i) + 0.5) as usize).min(w);
+    if l >= r {
+        return None;
+    }
+    let t = first(y.min(v).min(j), h);
+    let bottom = ((y.max(v).max(j) + 0.5) as usize).min(h);
+    (t < bottom).then_some([l, r, t, bottom])
+}
+/// Llama a `sample` con los pesos de cada muestra que cubre un triángulo.
+#[inline]
+fn inside(
+    [[x, y], [u, v], [i, j]]: [Point; 3],
+    [l, r, t, bottom]: [usize; 4],
+    mut sample: impl FnMut(usize, usize, [f64; 3]),
+) {
+    let (u, v, i, j) = (u - x, v - y, i - x, j - y);
+    let det = u * j - v * i;
+    if det.abs() < 1e-15 {
+        return;
+    }
+    // Con el determinante positivo, cada peso tiene el signo de su
+    // numerador, y casi todas las muestras exteriores se descartan sin
+    // dividir. Los márgenes superan la tolerancia y el error de redondeo,
+    // así que la comparación exacta también las rechazaría.
+    let sign = 1f64.copysign(det);
+    let [u, v, i, j, det] = [u, v, i, j, det].map(|n| n * sign);
+    let (low, high) = (-1e-9 * det, (1. + 1e-8) * det);
+    for yy in t..bottom {
+        let dy = yy as f64 + 0.5 - y;
+        for xx in l..r {
+            let dx = xx as f64 + 0.5 - x;
+            let (b, c) = (dx * j - dy * i, dy * u - dx * v);
+            if (b < low) | (c < low) | (b + c > high) {
+                continue;
+            }
+            let (wb, wc) = (b / det, c / det);
+            let wa = 1. - wb - wc;
+            if wa.min(wb).min(wc) >= -1e-10 {
+                sample(xx, yy, [wa, wb, wc]);
+            }
+        }
+    }
+}
+#[inline]
+fn blend([wa, wb, wc]: [f64; 3], [a, b, c]: [f64; 3]) -> f64 {
+    a * wa + b * wb + c * wc
+}
+
 struct Target<'a, P> {
     out: &'a mut [P],
     width: usize,
@@ -267,29 +327,11 @@ impl<'a, P> Target<'a, P> {
     where
         P: Sample<N>,
     {
-        let [x, y] = a.p;
-        let [u, v] = b.p;
-        let [i, j] = c.p;
-        let w = self.width;
-        let h = self.height;
-        // El centro de la primera muestra está en k + 0,5. Al acotar
-        // antes del incremento evitamos desbordamientos incluso fuera de la vista.
-        let first = |v: f64, limit: usize| {
-            let at = v - 0.5;
-            let col = (at as usize).min(limit);
-            col + usize::from(col < limit && at > col as f64)
-        };
-        let l = first(x.min(u).min(i), w);
-        let r = ((x.max(u).max(i) + 0.5) as usize).min(w);
-        if l >= r {
-            return Ok(());
+        let points = [a.p, b.p, c.p];
+        match covered(points, [self.width, self.height]) {
+            Some(area) => self.paint(points, area, || [a.c, b.c, c.c]),
+            None => Ok(()),
         }
-        let t = first(y.min(v).min(j), h);
-        let bottom = ((y.max(v).max(j) + 0.5) as usize).min(h);
-        if t >= bottom {
-            return Ok(());
-        }
-        self.paint([a.p, b.p, c.p], [l, r, t, bottom], || [a.c, b.c, c.c])
     }
     #[inline]
     fn cell<const N: usize>(
@@ -318,7 +360,7 @@ impl<'a, P> Target<'a, P> {
     #[inline]
     fn paint<const N: usize>(
         &mut self,
-        [[x, y], [u, v], [i, j]]: [Point; 3],
+        points: [Point; 3],
         [l, r, t, bottom]: [usize; 4],
         colors: impl Fn() -> [[f64; N]; 3],
     ) -> Result<()>
@@ -332,36 +374,12 @@ impl<'a, P> Target<'a, P> {
         if self.work >= 65536 {
             self.account()?
         }
-        let (u, v, i, j) = (u - x, v - y, i - x, j - y);
-        let det = u * j - v * i;
-        if det.abs() < 1e-15 {
-            return Ok(());
-        }
-        // Con el determinante positivo, cada peso tiene el signo de su
-        // numerador, y casi todas las muestras exteriores se descartan sin
-        // dividir. Los márgenes superan la tolerancia y el error de redondeo,
-        // así que la comparación exacta también las rechazaría.
-        let sign = 1f64.copysign(det);
-        let [u, v, i, j, det] = [u, v, i, j, det].map(|n| n * sign);
-        let (low, high) = (-1e-9 * det, (1. + 1e-8) * det);
         let mut known = None;
-        for yy in t..bottom {
-            let dy = yy as f64 + 0.5 - y;
-            for xx in l..r {
-                let dx = xx as f64 + 0.5 - x;
-                let (b, c) = (dx * j - dy * i, dy * u - dx * v);
-                if (b < low) | (c < low) | (b + c > high) {
-                    continue;
-                }
-                let (wb, wc) = (b / det, c / det);
-                let wa = 1. - wb - wc;
-                if wa.min(wb).min(wc) >= -1e-10 {
-                    let [a, b, c] = *known.get_or_insert_with(&colors);
-                    self.out[yy * w + xx] =
-                        P::new(std::array::from_fn(|k| a[k] * wa + b[k] * wb + c[k] * wc));
-                }
-            }
-        }
+        inside(points, [l, r, t, bottom], |x, y, weights| {
+            let [a, b, c] = *known.get_or_insert_with(&colors);
+            self.out[y * w + x] =
+                P::new(std::array::from_fn(|k| blend(weights, [a[k], b[k], c[k]])));
+        });
         Ok(())
     }
     fn grid<const N: usize>(
@@ -472,6 +490,17 @@ pub(super) fn draw(
         decode: d.req("Decode")?.numbers()?,
     };
     if kind == 5 {
+        let n = d.req("VerticesPerRow")?.uint()?;
+        let size = [w, out.len() / w];
+        if bytes.len() >= dense::DENSE
+            && bytes.len().is_multiple_of(7 * n.max(2))
+            && size_of_val(out) <= limits.1.saturating_sub(bytes.len())
+            && let Some(grid) = dense::Grid::new(&map, n, size)
+        {
+            grid.draw(bytes, limits.0, stop)?;
+            grid.finish(&[(0, bytes)], out, limits.0)?;
+            return Ok(());
+        }
         return lattice(out, w, d, &map, bytes, limits, stop);
     }
     let flag = d.req("BitsPerFlag")?.uint()?;
@@ -480,6 +509,50 @@ pub(super) fn draw(
     }
     let budget = AtomicU64::new(BUDGET);
     Target::new(out, w, &budget).free(&Flagged(map, flag), bytes, stop)
+}
+/// Dibuja una rejilla grande mientras se descomprime, sin guardarla entera.
+/// Devuelve los bytes descomprimidos, o nada si hay que usar el otro camino.
+#[cfg(feature = "flate")]
+pub(super) fn streamed(
+    (out, w): (&mut [[u8; 4]], usize),
+    d: &Dict,
+    matrix: Matrix,
+    (encoded, budget): (&[u8], usize),
+    (workers, limit): (usize, usize),
+    read: scan_inflate::ReadAt<'_>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<usize>> {
+    if d.req("BitsPerCoordinate")?.uint()? != 16
+        || d.req("BitsPerComponent")?.uint()? != 8
+        || size_of_val(out) > limit / 2
+    {
+        return Ok(None);
+    }
+    let map = Mapping {
+        matrix,
+        decode: d.req("Decode")?.numbers()?,
+    };
+    let n = d.req("VerticesPerRow")?.uint()?;
+    let Some(grid) = dense::Grid::new(&map, n, [w, out.len() / w]) else {
+        return Ok(None);
+    };
+    let mut tiled = dense::Tiled::new(grid);
+    let finish = |offset: usize, bytes: &mut [u8]| {
+        (offset + bytes.len() <= budget)
+            .then(|| tiled.part(offset, bytes, stop))
+            .flatten()
+    };
+    let done = scan_inflate::dense_fold_at(encoded, workers, read, &finish);
+    if let Some(e) = tiled.failure.get_mut().ok().and_then(Option::take) {
+        return Err(e);
+    }
+    if stop() {
+        return Err(Error::Cancelled);
+    }
+    if done.is_none() {
+        return Ok(None);
+    }
+    tiled.finish(out, workers, stop).map(Some)
 }
 /// Malla de hasta N componentes con cualquier precisión.
 pub(super) fn values<const N: usize, P: Sample<N>>(

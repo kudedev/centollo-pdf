@@ -168,13 +168,23 @@ impl Want {
     }
 }
 
+/// Memoria de un valor, en múltiplos aproximados de lo que ocupa un número.
+fn weight(value: &Value) -> usize {
+    1 + match value {
+        Value::Array(a) => a.iter().map(weight).sum(),
+        Value::Dict(d) => d.iter().map(|(key, v)| key.len() / 32 + weight(v)).sum(),
+        Value::Name(s) | Value::Bytes(s) => s.len() / 32,
+        _ => 0,
+    }
+}
+
 impl Index {
     /// Sustituye las referencias a valores sencillos por su valor.
     pub fn inline(&self, bytes: &[u8], value: &mut Value) {
         self.replace(bytes, value, Want::Nothing, 0, &mut (1 << 20));
     }
     fn replace(&self, bytes: &[u8], value: &mut Value, want: Want, depth: usize, left: &mut usize) {
-        if depth > 16 {
+        if depth > 16 || *left == 0 {
             return;
         }
         match value {
@@ -205,13 +215,10 @@ impl Index {
             }
             Value::Ref(id) if want != Want::Nothing => {
                 if let Some(v) = self.simple(bytes, *id, want) {
-                    let size = match &v {
-                        Value::Array(a) => a.len() + 1,
-                        _ => 1,
-                    };
-                    // Límite para arrays que se repiten unos dentro de otros.
-                    if let Some(rest) = left.checked_sub(size) {
-                        *left = rest;
+                    // Límite para valores que se repiten unos dentro de otros o
+                    // en muchos sitios. Al agotarlo ya no se lee ninguno más.
+                    *left = left.saturating_sub(weight(&v));
+                    if *left > 0 {
                         *value = v;
                         if matches!(value, Value::Array(_) | Value::Dict(_)) {
                             self.replace(bytes, value, want, depth + 1, left);
