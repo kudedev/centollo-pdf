@@ -371,6 +371,20 @@ impl Canvas {
             ..Self::bare(w, h, samples, limit)
         })
     }
+    /// Compone una superficie aislada sobre papel blanco.
+    pub(super) fn lay_on_paper(&mut self) {
+        if self.alpha.is_none() {
+            return;
+        }
+        self.flush();
+        let alpha = self.alpha.take().unwrap_or_default();
+        super::bands(self.threads, self.width, &mut self.pixels, |first, band| {
+            for (pixel, &a) in band.iter_mut().zip(&alpha[first * self.width..]) {
+                let (a, rest) = (u32::from(a), 255 * (255 - u32::from(a)));
+                *pixel = pixel.map(|v| ((u32::from(v) * a + rest + 127) / 255) as u8);
+            }
+        });
+    }
     /// Prepara una capa plana con `count` filas por píxel: una, o todas sus
     /// subfilas, que dejan de ser iguales.
     pub(super) fn start_layer(&mut self, count: usize) {

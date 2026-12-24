@@ -8,13 +8,12 @@ pub(super) mod forms;
 mod geometry;
 #[cfg(feature = "fonts")]
 mod labels;
-mod layers;
+pub(super) mod layers;
 pub(super) mod list;
 mod markup;
 pub(super) mod parallel;
 mod patterns;
 mod plate;
-#[cfg(feature = "fonts")]
 mod recovery;
 mod segments;
 mod specks;
@@ -76,14 +75,17 @@ struct Draw<'a> {
     bx_depth: usize,
     visibility: Vec<bool>,
     recorded: Option<Vec<patterns::Command>>,
+    /// El papel blanco hace de fondo, como si estuviera pintado.
+    paper: bool,
     base: Matrix,
     stack: Vec<(State, Clip)>,
     path: Path,
+    /// Bytes del contenido que se han vuelto a leer por operandos ilegibles.
+    reread: usize,
     /// Contornos anteriores a `path` del mismo trazado, leídos por fragmentos.
     pieces: Vec<Path>,
     clip: Option<bool>,
     active: BTreeSet<Id>,
-    first_form_op: Option<u64>,
     deferred: deferred::Deferred,
     /// Repartos seguidos de trazados en los que no ayudó ningún otro hilo.
     lost: u32,
@@ -101,11 +103,13 @@ struct Draw<'a> {
     #[cfg(feature = "fonts")]
     charproc: Option<bool>,
 }
+/// Dibuja una página. Devuelve `false` si sobre `paper` no puede quedar bien y
+/// hay que repetirla en una superficie aislada.
 pub(super) fn page(
     doc: &Document,
     page: &Page,
     matrix: Matrix,
-    canvas: &mut Canvas,
+    (canvas, paper): (&mut Canvas, bool),
     cancelled: &super::Cancel,
     (stats, memory): (&mut Stats, &Memory),
     (images, list, forms, parsers): (
@@ -114,9 +118,10 @@ pub(super) fn page(
         &mut forms::Forms,
         &mut parallel::Pool,
     ),
-) -> Result<()> {
+) -> Result<bool> {
     let prior = canvas.save_clip();
     let mut draw = setup(doc, matrix, canvas, cancelled, stats, memory);
+    draw.paper = paper;
     if doc.0.preview {
         draw.page_objects = page.resources.opt("XObject");
     }
@@ -139,6 +144,10 @@ pub(super) fn page(
     };
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
+    #[cfg(feature = "fonts")]
+    {
+        draw.stats.recovered += draw.fonts.replaced;
+    }
     // Una cancelación puede interrumpir el flujo antes de reducir el grupo.
     // Las anotaciones pueden necesitar todos los puestos de la superficie.
     if result.is_err() || !page.annotations.is_empty() {
@@ -146,13 +155,21 @@ pub(super) fn page(
     } else {
         parsers.trim(3);
     }
-    result?;
+    let isolated = |result: Result<()>| match result {
+        Err(_) if memory.take_isolation() => Ok(false),
+        result => result.map(|()| true),
+    };
+    if !isolated(result)? {
+        return Ok(false);
+    }
     if !page.annotations.is_empty() {
         canvas.restore_clip(prior)?;
         canvas.set_composite(Default::default())?;
-        setup(doc, matrix, canvas, cancelled, stats, memory).annotations(page)?
+        let mut draw = setup(doc, matrix, canvas, cancelled, stats, memory);
+        draw.paper = paper;
+        return isolated(draw.annotations(page));
     }
-    Ok(())
+    Ok(true)
 }
 fn setup<'a>(
     doc: &'a Document,
@@ -186,6 +203,7 @@ fn setup<'a>(
         mask: None,
         visibility: vec![],
         recorded: None,
+        paper: false,
         base: matrix,
         state: State {
             intent: Default::default(),
@@ -212,11 +230,11 @@ fn setup<'a>(
             text: Default::default(),
         },
         path: Path::default(),
+        reread: 0,
         pieces: Vec::new(),
         clip: None,
         stack: vec![],
         active: BTreeSet::new(),
-        first_form_op: None,
         deferred: Default::default(),
         #[cfg(feature = "fonts")]
         fonts: Default::default(),
@@ -327,12 +345,25 @@ impl Draw<'_> {
     }
     fn read(&mut self, streams: &[Id], resources: &Dict, pool: &mut parallel::Pool) -> Result<()> {
         let level = self.visibility.len();
+        let tolerant = self.tolerant();
+        // Un EMC de más no puede quitar las marcas de quien llamó.
+        let outer = tolerant.then(|| self.visibility.clone());
         let prior = std::mem::take(&mut self.bx_depth);
         let mut tail = std::sync::Arc::new(Vec::new());
         let mut args = Vec::new();
         for id in streams {
-            let obj = self.doc.object(*id)?;
-            let range = obj.stream.ok_or(Error::Pdf("contenido"))?;
+            let found = self.doc.object(*id).and_then(|obj| {
+                let range = obj.stream.clone().ok_or(Error::Pdf("contenido"))?;
+                Ok((obj, range))
+            });
+            let (obj, range) = match found {
+                Ok(found) => found,
+                Err(e) => {
+                    self.forgive(Err(e))?;
+                    continue;
+                }
+            };
+            let mut received = 0;
             let max = self
                 .doc
                 .0
@@ -348,7 +379,6 @@ impl Draw<'_> {
             if length > LIST {
                 self.recording = None;
             }
-            let initial = self.stats.operations;
             let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
             self.deferred.long = producers > 0;
             let share = std::sync::Arc::new(filters::Share::new(producers, workers));
@@ -365,7 +395,7 @@ impl Draw<'_> {
                 filters::content(
                     dict,
                     draw.doc,
-                    (*id, range),
+                    (*id, range.clone()),
                     usize::try_from(max).unwrap_or(usize::MAX),
                     &share,
                     |part, busy| {
@@ -381,6 +411,7 @@ impl Draw<'_> {
                             }
                         }
                         draw.receive(part, &mut tail, &mut args, resources, pool)
+                            .map(|added| received += added)
                             .map_err(|e| {
                                 failed = Some(e);
                                 centollo_syntax::Error::Incomplete
@@ -395,28 +426,21 @@ impl Draw<'_> {
                 return Err(e);
             }
             self.catch_up(&mut tail, &mut 0, &mut args, resources, pool)?;
-            // Una previsualización puede conservar los operadores completos
-            // si el único flujo de la página se cortó entre los números de
-            // una instrucción. Nunca consumir el operando incompleto ni
-            // continuar en otro flujo con el estado a medias.
-            if matches!(result, Err(Error::Pdf("datos incompletos")))
-                && self.doc.0.preview
-                && !self.extracting()
-                && self.active.is_empty()
-                && streams.len() == 1
-                && self.doc.access().is_none()
-                && length < 4 << 20
-                && filters::flate_only(dict)
-                && self.stats.operations > initial
-                && !args.is_empty()
-                && args.iter().all(|arg| matches!(arg, Value::Num(_)))
-                && (tail.trim_ascii().is_empty()
-                    || centollo_syntax::number(tail.trim_ascii()).is_ok())
-            {
-                args.clear();
-                std::sync::Arc::make_mut(&mut tail).clear();
-            } else {
-                result?;
+            if result.is_err() {
+                self.forgive(result)?;
+                // Un flujo dañado se lee otra vez para añadir lo que quede por
+                // delante del error, que el descompresor no llega a entregar.
+                let doc = &self.doc.0;
+                let max = usize::try_from(max).map_or(doc.options.surface_bytes, |max| {
+                    max.min(doc.options.surface_bytes)
+                });
+                let source = doc.index.stream_data(&doc.bytes, *id, dict, range, max)?;
+                let whole = self.doc.decode(dict, &source, max)?;
+                for part in whole.get(received..).unwrap_or(&[]).chunks(64 << 10) {
+                    let part = filters::Piece::Slice(part);
+                    self.receive(part, &mut tail, &mut args, resources, pool)?;
+                }
+                self.catch_up(&mut tail, &mut 0, &mut args, resources, pool)?;
             }
             self.deferred.long = false;
             self.share = None;
@@ -432,9 +456,14 @@ impl Draw<'_> {
         }
         self.feed(&tail, 0, &mut args, resources, true, pool)?;
         self.end_row(pool)?;
-        // Un grupo marcado sin EMC termina con su flujo. Nunca quitar los
-        // niveles heredados ni continuar una extracción con texto incompleto.
-        if self.doc.0.preview && !self.extracting() {
+        // Lo que quede a medias termina con su flujo. Nunca quitar los niveles
+        // heredados ni continuar una extracción con texto incompleto.
+        if let Some(outer) = outer {
+            self.visibility = outer;
+            self.clip = None;
+            self.bx_depth = 0;
+            args.clear();
+        } else if self.doc.0.preview && !self.extracting() {
             self.visibility.truncate(level);
         }
         if !args.is_empty()
@@ -456,18 +485,28 @@ impl Draw<'_> {
         args: &mut Vec<Value>,
         resources: &Dict,
         pool: &mut parallel::Pool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let (mut start, added) = part.append(std::sync::Arc::make_mut(tail));
         self.stats.bytes_decoded += added as u64;
         if self.follow(tail, &mut start, args, resources, pool)? {
-            return Ok(());
+            return Ok(added);
         }
         let consumed = self.feed(tail, start, args, resources, false, pool)?;
         std::sync::Arc::make_mut(tail).drain(..consumed);
-        if tail.len() > 1 << 20 {
-            return Err(Error::Limit("operando"));
+        while tail.len() > 1 << 20 {
+            if !self.tolerant() {
+                return Err(Error::Limit("operando"));
+            }
+            // Lo que sigue pendiente empieza por algo sin cerrar. Todo el resto
+            // se vuelve a leer, y eso cuenta en el límite de relectura.
+            let mut cur = Cursor::new(tail);
+            cur.pos = tail.len();
+            self.repair_operand(&mut cur, 0, args, Error::Pdf("operando"))?;
+            let mut read = cur.pos;
+            read = self.feed(tail, read, args, resources, false, pool)?;
+            std::sync::Arc::make_mut(tail).drain(..read);
         }
-        Ok(())
+        Ok(added)
     }
     #[inline]
     fn step(&mut self) -> Result<()> {
@@ -492,6 +531,10 @@ impl Draw<'_> {
     ) -> Result<usize> {
         let _stage = stage(Stage::Interpret);
         let bytes = data.as_slice();
+        let tolerant = self.tolerant();
+        // Con datos de sobra detrás, un error de sintaxis no depende de lo que
+        // falte por llegar.
+        let settled = |cur: &Cursor| tolerant && cur.rest().len() > 64;
         let mut cur = Cursor::new(bytes);
         cur.pos = offset;
         let mut after_fill = false;
@@ -582,7 +625,10 @@ impl Draw<'_> {
                             Err(Error::Pdf(_)) if !end && input.len() < recovery::MAX_TJ => {
                                 return Ok(pos);
                             }
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                self.repair_operand(&mut cur, pos, args, e)?;
+                                continue;
+                            }
                         }
                     }
                     Err(centollo_syntax::Error::Invalid("número"))
@@ -626,19 +672,38 @@ impl Draw<'_> {
                             }
                             Some(n) => Value::Num(n),
                             None if raw == b"." => Value::Num(0.),
-                            None if !end => return Ok(pos),
-                            None => return Err(Error::Pdf("número")),
+                            None if !end && !settled(&cur) => return Ok(pos),
+                            None => {
+                                self.repair_operand(&mut cur, pos, args, Error::Pdf("número"))?;
+                                continue;
+                            }
                         }
                     }
+                    Err(centollo_syntax::Error::Invalid(e)) if settled(&cur) => {
+                        self.repair_operand(&mut cur, pos, args, Error::Pdf(e))?;
+                        continue;
+                    }
                     Err(_) if !end => return Ok(pos),
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        self.repair_operand(&mut cur, pos, args, e.into())?;
+                        continue;
+                    }
                 };
                 if !end && cur.rest().is_empty() {
                     return Ok(pos);
                 }
                 args.push(val);
             } else {
-                let word = cur.word()?;
+                let word = match cur.word() {
+                    Ok(word) => word,
+                    // Un delimitador suelto no abre ningún operando.
+                    Err(e) => {
+                        self.forgive(Err(e.into()))?;
+                        self.step()?;
+                        cur.pos = pos + 1;
+                        continue;
+                    }
+                };
                 if !end && cur.rest().is_empty() {
                     return Ok(pos);
                 }
@@ -655,15 +720,23 @@ impl Draw<'_> {
                     if !end && bytes.len() - pos < 256 {
                         return Ok(pos);
                     }
-                    recovery::empty_glyph(&mut cur, args, end)?;
-                    b"d1".as_slice()
+                    match recovery::empty_glyph(&mut cur, args, end) {
+                        Ok(()) => b"d1".as_slice(),
+                        Err(e) => {
+                            self.forgive(Err(e))?;
+                            word
+                        }
+                    }
                 } else {
                     word
                 };
                 self.step()?;
                 if self.active.is_empty()
                     && let Some(l) = &mut self.recording
-                    && !l.record(word, args)?
+                    && !match l.record(word, args) {
+                        Err(Error::Pdf(_)) if tolerant => false,
+                        kept => kept?,
+                    }
                 {
                     self.recording = None;
                 }
@@ -679,14 +752,21 @@ impl Draw<'_> {
                     let (dict, data) = match images::inline(&mut cur, self.doc, res, end) {
                         Ok(x) => x,
                         Err(_) if !end => return Ok(pos),
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.forgive(Err(e))?;
+                            cur.pos = recovery::after_image(bytes, pos);
+                            self.reread += cur.pos - pos;
+                            args.clear();
+                            continue;
+                        }
                     };
                     if !end && cur.rest().is_empty() {
                         return Ok(pos);
                     }
                     if !self.extracting() && self.visible() {
                         self.canvas.set_composite(self.state.composite.clone())?;
-                        self.image(&dict, images::Input::Inline(data), res)?;
+                        let image = self.image(&dict, images::Input::Inline(data), res);
+                        self.forgive(image)?;
                     }
                 } else {
                     self.apply(pool, word, args, res)?;
@@ -704,7 +784,9 @@ impl Draw<'_> {
                         {
                             self.recording = None;
                         }
-                        self.cubic(matrix.map([a, b]), matrix.map([c, d]), matrix.map([e, f]))?;
+                        let curve =
+                            self.cubic(matrix.map([a, b]), matrix.map([c, d]), matrix.map([e, f]));
+                        self.forgive(curve)?;
                     }
                 }
                 let specks = cur.rest().len() >= specks::LONG && cur.pos >= attempt_specks;
@@ -894,6 +976,11 @@ impl Draw<'_> {
                     nums::<6>(a)?;
                     self.state.colorless = true;
                 }
+                // Sin sus métricas el glifo se dibuja con sus propios colores.
+                _ if self.tolerant() => {
+                    self.charproc = Some(true);
+                    return self.operator(op, a, res);
+                }
                 _ => return Err(Error::Pdf("operador inicial Type 3")),
             }
             self.charproc = Some(true);
@@ -926,17 +1013,22 @@ impl Draw<'_> {
                     .dict()?
                     .get(name.name()?)
                     .ok_or(Error::Pdf("patrón"))?;
-                let pattern = patterns::Pattern::new(pattern, self.base);
+                let mut pattern = patterns::Pattern::new(pattern, self.base);
                 let space = if stroke {
                     self.state.stroke_space.clone()
                 } else {
                     self.state.fill_space.clone()
                 };
                 let channels = space.as_ref().and_then(colors::Space::pattern_channels);
-                if args.len() != channels.unwrap_or(0) {
+                // Un patrón con color propio no usa el espacio que lo acompaña.
+                let colored = channels.is_some()
+                    && (args.is_empty() || self.tolerant())
+                    && pattern.colored(self.doc)?;
+                if !colored && args.len() != channels.unwrap_or(0) {
                     return Err(Error::Pdf("componentes del patrón"));
                 }
-                if channels.is_some() {
+                if channels.is_some() && !colored {
+                    pattern.stencil = true;
                     if self.recorded.is_some() {
                         return Err(patterns::FALLBACK);
                     }
@@ -1223,8 +1315,10 @@ impl Draw<'_> {
                         {
                             return Ok(());
                         }
-                        let stream = object.stream.ok_or(Error::Pdf("imagen"))?;
-                        self.image(d, images::Input::Object(id, stream), res)?
+                        self.once(Some(id), |draw| {
+                            let stream = object.stream.clone().ok_or(Error::Pdf("imagen"))?;
+                            draw.image(d, images::Input::Object(id, stream), res)
+                        })?
                     }
                     b"Form"
                         if self.doc.0.preview
@@ -1235,15 +1329,10 @@ impl Draw<'_> {
                     }
                     b"Form" => {
                         if self.doc.0.preview && !self.extracting() {
-                            // Conservar lo ya interpretado en un formulario
-                            // que vuelve a llamar a un antecesor. Si la propia
-                            // primera instrucción entra en ciclo, sigue siendo
-                            // un error de referencias sin contenido recuperable.
-                            if self
-                                .first_form_op
-                                .is_some_and(|first| self.stats.operations > first)
-                                && self.active.contains(&id)
-                            {
+                            // Un formulario que vuelve a llamar a un antecesor
+                            // conserva lo demás que dibuja.
+                            if self.active.contains(&id) && self.tolerant() {
+                                self.stats.recovered += 1;
                                 return Ok(());
                             }
                             if let Some(bounds) = d.opt("BBox") {
@@ -1253,11 +1342,19 @@ impl Draw<'_> {
                                 }
                             }
                         }
-                        if d.opt("Group").is_some()
-                            && !self.extracting()
-                            && self.draw_group(id, d, res)?
-                        {
+                        if self.memory.is_broken(id) && self.tolerant() {
+                            self.stats.recovered += 1;
                             return Ok(());
+                        }
+                        if d.opt("Group").is_some() && !self.extracting() {
+                            let mut done = false;
+                            self.once(Some(id), |draw| {
+                                done = draw.draw_group(id, d, res)?;
+                                Ok(())
+                            })?;
+                            if done {
+                                return Ok(());
+                            }
                         }
                         if self.active.len() >= 32 || !self.active.insert(id) {
                             return Err(Error::Limit("formularios"));
@@ -1277,30 +1374,8 @@ impl Draw<'_> {
                         let path = std::mem::take(&mut self.path);
                         let clip = self.clip.take();
                         let prev = self.canvas.save_clip();
-                        if let Some(v) = d.opt("Matrix") {
-                            self.state.matrix = m.concat(Matrix(v.numbers()?))
-                        }
-                        // En una vista sin BBox se conserva el recorte padre.
-                        if d.opt("BBox").is_some() || !self.doc.0.preview {
-                            let [x, y, a, b] = d.req("BBox")?.rectangle()?;
-                            self.path.rect(self.state.matrix, [x, y, a - x, b - y])?;
-                            self.canvas.clip(&self.path, false)?;
-                            self.path.clear();
-                        }
                         let parent = self.base;
-                        self.base = self.state.matrix;
-                        let first = self
-                            .first_form_op
-                            .replace(self.stats.operations.saturating_add(1));
-                        if let Some(mut parent_plate) = self.plate.take() {
-                            self.plate = Some(parent_plate.child());
-                            self.execute(&[id], res)?;
-                            parent_plate.include(self.plate.as_ref().unwrap());
-                            self.plate = Some(parent_plate);
-                        } else {
-                            self.form(id, res)?;
-                        }
-                        self.first_form_op = first;
+                        let drawn = self.form_content(id, d, res);
                         self.base = parent;
                         self.canvas.restore_clip(prev)?;
                         self.path = path;
@@ -1308,6 +1383,7 @@ impl Draw<'_> {
                         self.stack = stack;
                         self.state = saved;
                         self.active.remove(&id);
+                        drawn?
                     }
                     _ => return Err(Error::Unsupported("XObject")),
                 }
@@ -1493,7 +1569,7 @@ impl Draw<'_> {
                             t.mode = (t.mode & 4) | 1;
                         }
                         let show = stage(Stage::Text);
-                        self.fonts.show(
+                        let shown = self.fonts.show(
                             t,
                             value,
                             m,
@@ -1504,9 +1580,10 @@ impl Draw<'_> {
                             ),
                             self.canvas,
                             visible,
-                        )?;
+                        );
                         show.end();
                         t.mode = saved_mode;
+                        shown?;
                         if fill_pattern.is_some() || stroke {
                             let glyphs = self.fonts.take_path();
                             if glyphs.current().is_ok() {
@@ -1537,6 +1614,8 @@ impl Draw<'_> {
                 let name = only(a)?.name()?;
                 if res.opt("ExtGState").is_some() || !self.doc.0.preview {
                     self.external(res, name)?;
+                } else {
+                    self.stats.recovered += 1;
                 }
             }
             b"BX" => self.bx_depth += 1,
@@ -1553,10 +1632,37 @@ impl Draw<'_> {
                 && !self.extracting()
                 && a.is_empty()
                 && op.len() <= 32
-                && op.iter().all(u8::is_ascii_alphabetic) => {}
+                && op.iter().all(u8::is_ascii_alphabetic) =>
+            {
+                self.stats.recovered += 1;
+            }
+            // Otra basura entre operadores se salta, pero se cuenta.
+            _ if self.tolerant() => self.stats.recovered += 1,
             _ => return Err(Error::Unsupported("operador de contenido")),
         }
         Ok(())
+    }
+    /// Contenido de un formulario, dentro del estado que guarda quien lo pinta.
+    fn form_content(&mut self, id: Id, d: &Dict, res: &Dict) -> Result<()> {
+        if let Some(v) = d.opt("Matrix") {
+            self.state.matrix = self.state.matrix.concat(Matrix(v.numbers()?))
+        }
+        // En una vista sin BBox se conserva el recorte padre.
+        if d.opt("BBox").is_some() || !self.doc.0.preview {
+            let [x, y, a, b] = d.req("BBox")?.rectangle()?;
+            self.path.rect(self.state.matrix, [x, y, a - x, b - y])?;
+            self.canvas.clip(&self.path, false)?;
+            self.path.clear();
+        }
+        self.base = self.state.matrix;
+        if let Some(mut parent_plate) = self.plate.take() {
+            self.plate = Some(parent_plate.child());
+            self.execute(&[id], res)?;
+            parent_plate.include(self.plate.as_ref().unwrap());
+            self.plate = Some(parent_plate);
+            return Ok(());
+        }
+        self.form(id, res)
     }
     fn line_width(&mut self, width: f64) {
         self.state.width = if self.doc.0.preview {

@@ -19,6 +19,8 @@ type Box2 = [f64; 4];
 pub(super) struct Pattern {
     source: Source,
     pub base: Matrix,
+    /// Sin color propio: pinta con el que lo acompaña.
+    pub stencil: bool,
 }
 #[derive(Clone, PartialEq)]
 enum Source {
@@ -32,7 +34,17 @@ impl Pattern {
             Value::Ref(id) => Source::Object(*id),
             _ => Source::Direct(Arc::new(value.clone())),
         };
-        Self { source, base }
+        Self {
+            source,
+            base,
+            stencil: false,
+        }
+    }
+    /// Si el patrón trae su propio color, como los sombreados.
+    pub fn colored(&self, doc: &Document) -> Result<bool> {
+        let value = self.value(doc)?;
+        let d = value.dict()?;
+        Ok(d.req("PatternType")?.uint()? != 1 || d.opt("PaintType") == Some(&Value::Num(1.)))
     }
     pub fn id(&self) -> Option<Id> {
         match self.source {

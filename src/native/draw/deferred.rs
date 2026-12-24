@@ -120,7 +120,8 @@ impl Draw<'_> {
         if demanding {
             self.release(pool);
         }
-        self.with_spare_workers(pool.len(), |draw| draw.operator(op, args, res))
+        let done = self.with_spare_workers(pool.len(), |draw| draw.operator(op, args, res));
+        self.forgive_operator(op, done)
     }
     /// Aplica los rellenos pendientes y da por terminada la serie.
     pub(super) fn end_row(&mut self, pool: &mut parallel::Pool) -> Result<()> {
@@ -292,7 +293,10 @@ impl Draw<'_> {
             Some(batch) => {
                 self.canvas.emit(vec![batch])?;
             }
-            None => self.canvas.fill_ink(&path, ink, odd)?,
+            None => {
+                let painted = self.canvas.fill_ink(&path, ink, odd);
+                self.forgive(painted.map_err(Error::from))?
+            }
         }
         path.clear();
         self.deferred.spare.push(path);

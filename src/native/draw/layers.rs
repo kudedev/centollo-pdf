@@ -269,6 +269,38 @@ pub(super) fn blend(name: &[u8]) -> Result<Blend> {
         _ => return Err(Error::Unsupported("modo de fusión")),
     })
 }
+/// Modo de `BM`. De una lista vale el primero que se conoce.
+fn blending(v: &Value) -> Result<Blend> {
+    let Value::Array(a) = v else {
+        return blend(v.name()?);
+    };
+    let known = a.iter().find_map(|n| blend(n.name().ok()?).ok());
+    Ok(known.unwrap_or(Blend::Normal))
+}
+/// El grupo de la página está aislado (ISO 32000-2, 11.4.7). Solo estos modos
+/// dan lo mismo sobre papel blanco que sin fondo.
+fn over_paper(blend: Blend) -> bool {
+    matches!(blend, Blend::Normal | Blend::Multiply | Blend::Darken)
+}
+/// Si los recursos de la página anuncian otro modo. Así no se empieza a dibujar
+/// sobre papel para repetirla después.
+pub(in crate::native) fn announces_blending(doc: &Document, resources: &Dict) -> bool {
+    let own = |v: &Value| -> Result<bool> {
+        let state = doc.resolve(v)?;
+        let Some(mode) = state.dict()?.opt("BM") else {
+            return Ok(false);
+        };
+        Ok(!over_paper(blending(&doc.resolve(mode)?)?))
+    };
+    let states = resources.opt("ExtGState").and_then(|v| doc.resolve(v).ok());
+    states.is_some_and(|v| match v.dict() {
+        Ok(states) => states
+            .iter()
+            .take(256)
+            .any(|(_, v)| own(v).unwrap_or(false)),
+        Err(_) => false,
+    })
+}
 impl Draw<'_> {
     /// Si el estado gráfico instala una máscara, que dibuja un grupo entero.
     /// Los demás solo cambian parámetros.
@@ -291,137 +323,147 @@ impl Draw<'_> {
     }
     /// Aplica un diccionario de parámetros al estado gráfico.
     fn parameters(&mut self, g: &Dict, resources: &Dict) -> Result<()> {
-        for (k, source) in g {
-            let v = self.doc.resolve(source)?;
-            match k.as_slice() {
-                b"RI" => self.state.set_intent(v.name()?)?,
-                k if inert(k) => {}
-                b"TR" | b"TR2" if self.state.colorless => {}
-                #[cfg(feature = "fonts")]
-                b"Font" => self.external_font(&v)?,
-                // El valor inicial es true. Dentro de BT y ET no se modifica.
-                #[cfg(feature = "fonts")]
-                b"TK" if !self.state.text.open => {
-                    self.state.text.separate = v == Value::Bool(false)
+        for (key, source) in g {
+            let done = self.parameter(g, key, source, resources);
+            if done.is_err() {
+                self.forgive(done)?;
+            }
+        }
+        Ok(())
+    }
+    fn parameter(&mut self, g: &Dict, k: &[u8], source: &Value, resources: &Dict) -> Result<()> {
+        let v = self.doc.resolve(source)?;
+        match k {
+            b"RI" => self.state.set_intent(v.name()?)?,
+            k if inert(k) => {}
+            b"TR" | b"TR2" if self.state.colorless => {}
+            #[cfg(feature = "fonts")]
+            b"Font" => self.external_font(&v)?,
+            // El valor inicial es true. Dentro de BT y ET no se modifica.
+            #[cfg(feature = "fonts")]
+            b"TK" if !self.state.text.open => self.state.text.separate = v == Value::Bool(false),
+            // TR2 prevalece cuando aparecen las dos.
+            b"TR" if g.opt("TR2").is_some() => {}
+            b"TR" | b"TR2" => self.state.composite.transfer = self.transfer(source)?,
+            b"AIS" => self.state.composite.alpha_is_shape = v == Value::Bool(true),
+            b"CA" => self.state.stroke_opacity = v.number()?.clamp(0., 1.) as f32,
+            b"ca" => self.state.composite.opacity = v.number()?.clamp(0., 1.) as f32,
+            b"LW" => self.line_width(v.number()?),
+            b"ML" => self.state.miter = v.number()?,
+            b"LC" => self.state.cap = v.uint()?.try_into().map_err(|_| Error::Pdf("LC"))?,
+            b"LJ" => self.state.join = v.uint()?.try_into().map_err(|_| Error::Pdf("LJ"))?,
+            b"D" => self.operator(b"d", v.array()?, resources)?,
+            b"BM" => {
+                self.state.composite.blend = blending(&v)?;
+                if self.paper && !over_paper(self.state.composite.blend) {
+                    self.memory.ask_isolation();
+                    return Err(Error::Cancelled);
                 }
-                // TR2 prevalece cuando aparecen las dos.
-                b"TR" if g.opt("TR2").is_some() => {}
-                b"TR" | b"TR2" => self.state.composite.transfer = self.transfer(source)?,
-                b"AIS" => self.state.composite.alpha_is_shape = v == Value::Bool(true),
-                b"CA" => self.state.stroke_opacity = v.number()?.clamp(0., 1.) as f32,
-                b"ca" => self.state.composite.opacity = v.number()?.clamp(0., 1.) as f32,
-                b"LW" => self.line_width(v.number()?),
-                b"ML" => self.state.miter = v.number()?,
-                b"LC" => self.state.cap = v.uint()?.try_into().map_err(|_| Error::Pdf("LC"))?,
-                b"LJ" => self.state.join = v.uint()?.try_into().map_err(|_| Error::Pdf("LJ"))?,
-                b"D" => self.operator(b"d", v.array()?, resources)?,
-                b"BM" => {
-                    self.state.composite.blend = if let Value::Array(a) = v {
-                        a.iter()
-                            .find_map(|n| blend(n.name().ok()?).ok())
-                            .unwrap_or(Blend::Normal)
-                    } else {
-                        blend(v.name()?)?
-                    }
+            }
+            b"SMask" if v.name().ok() == Some(b"None") => self.state.composite.mask = None,
+            b"SMask" => {
+                let mask = v.dict()?;
+                let lum = match mask.req("S")?.name()? {
+                    b"Luminosity" => true,
+                    b"Alpha" => false,
+                    _ => return Err(Error::Unsupported("tipo de máscara")),
+                };
+                let id = mask.req("G")?.id()?;
+                let obj = self.doc.object(id)?;
+                let dict = obj.value.dict()?;
+                let group = self.doc.resolve(dict.req("Group")?)?;
+                let group = group.dict()?;
+                if group.req("S")?.name()? != b"Transparency" {
+                    return Err(Error::Unsupported("tipo de grupo de máscara"));
                 }
-                b"SMask" if v.name().ok() == Some(b"None") => self.state.composite.mask = None,
-                b"SMask" => {
-                    let mask = v.dict()?;
-                    let lum = match mask.req("S")?.name()? {
-                        b"Luminosity" => true,
-                        b"Alpha" => false,
-                        _ => return Err(Error::Unsupported("tipo de máscara")),
+                let luminance = |[r, g, b]: [f32; 3]| 0.3 * r + 0.59 * g + 0.11 * b;
+                // El fondo va en el espacio del grupo (tabla 142). Si este
+                // no lo indica, lo dice el número de componentes.
+                let backdrop = if lum && let Some(bc) = mask.opt("BC") {
+                    let bc = self.doc.resolve(bc)?;
+                    let values = bc.array()?;
+                    let space = match group.opt("CS") {
+                        // Un gris único sobre RGB equivale a repetirlo
+                        // en los tres componentes de la luminosidad.
+                        Some(v)
+                            if values.len() == 1
+                                && self.doc.0.preview
+                                && self.doc.resolve(v)?.name().ok() == Some(b"DeviceRGB") =>
+                        {
+                            None
+                        }
+                        Some(v) if colors::count(self.doc, v)? != values.len() => {
+                            return Err(Error::Pdf("fondo de máscara"));
+                        }
+                        Some(v) => colors::load(self.doc, v, self.stats, &mut self.last_profile)?.0,
+                        None => None,
                     };
-                    let id = mask.req("G")?.id()?;
-                    let obj = self.doc.object(id)?;
-                    let dict = obj.value.dict()?;
-                    let group = self.doc.resolve(dict.req("Group")?)?;
-                    let group = group.dict()?;
-                    if group.req("S")?.name()? != b"Transparency" {
-                        return Err(Error::Unsupported("tipo de grupo de máscara"));
-                    }
-                    let luminance = |[r, g, b]: [f32; 3]| 0.3 * r + 0.59 * g + 0.11 * b;
-                    // El fondo va en el espacio del grupo (tabla 142). Si este
-                    // no lo indica, lo dice el número de componentes.
-                    let backdrop = if lum && let Some(bc) = mask.opt("BC") {
-                        let bc = self.doc.resolve(bc)?;
-                        let values = bc.array()?;
-                        let space = match group.opt("CS") {
-                            // Un gris único sobre RGB equivale a repetirlo
-                            // en los tres componentes de la luminosidad.
-                            Some(v)
-                                if values.len() == 1
-                                    && self.doc.0.preview
-                                    && self.doc.resolve(v)?.name().ok() == Some(b"DeviceRGB") =>
-                            {
-                                None
-                            }
-                            Some(v) if colors::count(self.doc, v)? != values.len() => {
-                                return Err(Error::Pdf("fondo de máscara"));
-                            }
-                            Some(v) => {
-                                colors::load(self.doc, v, self.stats, &mut self.last_profile)?.0
-                            }
-                            None => None,
-                        };
-                        let limit = self.doc.0.options.calculations;
-                        luminance(colors::paint(&space, values, self.stats, limit)?)
-                    } else {
-                        0.
-                    };
-                    let transfer = match mask.opt("TR") {
-                        Some(tr) => self.curve(tr)?,
-                        None => std::array::from_fn(|i| i as u8),
-                    };
-                    // La máscara contiene valores, no colores de salida.
-                    let output = self.state.composite.transfer.take();
-                    let group = self.group(id, dict, resources, true);
+                    let limit = self.doc.0.options.calculations;
+                    luminance(colors::paint(&space, values, self.stats, limit)?)
+                } else {
+                    0.
+                };
+                let transfer = match mask.opt("TR") {
+                    Some(tr) => self.curve(tr)?,
+                    None => std::array::from_fn(|i| i as u8),
+                };
+                // La máscara contiene valores, no colores de salida.
+                let output = self.state.composite.transfer.take();
+                if self.memory.is_broken(id) && self.tolerant() {
                     self.state.composite.transfer = output;
-                    let group = group?;
-                    // Fuera del grupo la máscara vale lo que su fondo.
-                    let [left, top, right, bottom] = group.as_ref().map_or([0; 4], |g| g.bounds);
-                    let (w, h) = self.canvas.dimensions();
-                    let mut buffer = vec![transfer[usize::from(byte(backdrop))]; w * h];
-                    let threads = self.canvas.workers();
-                    centollo_raster::bands(threads, w, &mut buffer, |first, band| {
-                        for (i, row) in band.chunks_exact_mut(w).enumerate() {
-                            let y = first + i;
-                            if !(top..bottom).contains(&y) {
-                                continue;
-                            }
-                            for (x, dst) in row.iter_mut().enumerate().take(right).skip(left) {
-                                if let Some([r, g, b, a]) = group.as_ref().and_then(|g| {
-                                    g.layer.at(g.inverse.map([x as f64 + 0.5, y as f64 + 0.5]))
-                                }) {
-                                    let level = if lum {
-                                        let color = luminance([r, g, b].map(f32::from));
-                                        byte(backdrop + (color - backdrop) * f32::from(a) / 255.)
-                                    } else {
-                                        a
-                                    };
-                                    *dst = transfer[usize::from(level)]
-                                }
+                    return Err(Error::Pdf("máscara"));
+                }
+                let mut group = Ok(None);
+                self.once(Some(id), |draw| {
+                    group = Ok(draw.group(id, dict, resources, true)?);
+                    Ok(())
+                })
+                .unwrap_or_else(|e| group = Err(e));
+                self.state.composite.transfer = output;
+                let group = group?;
+                // Fuera del grupo la máscara vale lo que su fondo.
+                let [left, top, right, bottom] = group.as_ref().map_or([0; 4], |g| g.bounds);
+                let (w, h) = self.canvas.dimensions();
+                let mut buffer = vec![transfer[usize::from(byte(backdrop))]; w * h];
+                let threads = self.canvas.workers();
+                centollo_raster::bands(threads, w, &mut buffer, |first, band| {
+                    for (i, row) in band.chunks_exact_mut(w).enumerate() {
+                        let y = first + i;
+                        if !(top..bottom).contains(&y) {
+                            continue;
+                        }
+                        for (x, dst) in row.iter_mut().enumerate().take(right).skip(left) {
+                            if let Some([r, g, b, a]) = group.as_ref().and_then(|g| {
+                                g.layer.at(g.inverse.map([x as f64 + 0.5, y as f64 + 0.5]))
+                            }) {
+                                let level = if lum {
+                                    let color = luminance([r, g, b].map(f32::from));
+                                    byte(backdrop + (color - backdrop) * f32::from(a) / 255.)
+                                } else {
+                                    a
+                                };
+                                *dst = transfer[usize::from(level)]
                             }
                         }
-                    });
-                    self.state.composite.mask = Some(Arc::new(buffer))
-                }
-                b"OP" | b"op" => {
-                    let Value::Bool(enabled) = v else {
-                        return Err(Error::Pdf("sobreimpresión"));
-                    };
-                    if k == b"OP" {
-                        self.state.overprint.stroke = enabled;
                     }
-                    if k == b"op" || g.opt("op").is_none() {
-                        self.state.overprint.fill = enabled;
-                    }
-                }
-                b"OPM" => self.state.overprint.mode_one = v.number()? == 1.,
-                // Una clave de una versión posterior o privada no impide dibujar
-                // el resto de la página (ISO 32000-2, anexo I).
-                _ => {}
+                });
+                self.state.composite.mask = Some(Arc::new(buffer))
             }
+            b"OP" | b"op" => {
+                let Value::Bool(enabled) = v else {
+                    return Err(Error::Pdf("sobreimpresión"));
+                };
+                if k == b"OP" {
+                    self.state.overprint.stroke = enabled;
+                }
+                if k == b"op" || g.opt("op").is_none() {
+                    self.state.overprint.fill = enabled;
+                }
+            }
+            b"OPM" => self.state.overprint.mode_one = v.number()? == 1.,
+            // Una clave de una versión posterior o privada no impide dibujar
+            // el resto de la página (ISO 32000-2, anexo I).
+            _ => {}
         }
         Ok(())
     }
@@ -738,6 +780,7 @@ impl Draw<'_> {
             self.memory,
         );
         child.state = state.clone();
+        child.paper = self.paper && parent.is_some();
         child.plate = self.plate.as_ref().map(|p| p.child());
         child.pattern_depth = self.pattern_depth;
         child.page_objects = self.page_objects;
@@ -745,7 +788,7 @@ impl Draw<'_> {
         std::mem::swap(&mut self.layers, &mut child.layers);
         #[cfg(feature = "fonts")]
         std::mem::swap(&mut self.fonts, &mut child.fonts);
-        child.execute(&[id], resources)?;
+        let drawn = child.execute(&[id], resources);
         if let (Some(parent), Some(layer)) = (&mut self.plate, &child.plate) {
             parent.include(layer);
         }
@@ -756,6 +799,7 @@ impl Draw<'_> {
         drop(child);
         self.active.remove(&id);
         self.layers.live -= need;
+        drawn?;
         let compose = stage(Stage::Compose);
         let layer = Arc::new(Layer {
             size,
@@ -772,12 +816,7 @@ impl Draw<'_> {
 }
 impl State {
     fn enter_cell(&mut self) {
-        self.colorless = self.pattern.is_some()
-            && self
-                .fill_space
-                .as_ref()
-                .and_then(colors::Space::pattern_channels)
-                .is_some();
+        self.colorless = self.pattern.as_ref().is_some_and(|p| p.stencil);
         if self.colorless {
             // Una celda sin color hereda la misma tinta para trazo y relleno.
             self.stroke = self.fill;
@@ -809,7 +848,13 @@ type Mask = Option<Arc<Vec<u8>>>;
 impl Draw<'_> {
     pub(super) fn pattern(&mut self, pattern: &patterns::Pattern, odd: bool) -> Result<()> {
         let base = std::mem::replace(&mut self.base, pattern.base);
-        let result = self.tiles(pattern, odd);
+        let clip = self.canvas.snapshot_clip();
+        let depth = self.pattern_depth;
+        let result = self.once(pattern.id(), |draw| draw.tiles(pattern, odd));
+        if result.is_err() {
+            self.canvas.restore_clip(clip)?;
+            self.pattern_depth = depth;
+        }
         self.base = base;
         result
     }
@@ -817,12 +862,7 @@ impl Draw<'_> {
         let _stage = stage(Stage::Pattern);
         let prior = self.canvas.save_clip();
         self.canvas.clip(&self.path, odd)?;
-        let stencil = self
-            .state
-            .fill_space
-            .as_ref()
-            .and_then(colors::Space::pattern_channels)
-            .is_some();
+        let stencil = pattern.stencil;
         if !self.canvas.clip_is_empty()
             && (self.plate.is_some()
                 || stencil
@@ -925,40 +965,52 @@ impl Draw<'_> {
                 && y1.abs_diff(y0) <= 3 * copies[1] as u64
                 && self.state.composite == Composite::default()
             {
+                let res = self.doc.resolve(d.req("Resources")?)?;
+                let res = res.dict()?;
                 if self.active.len() >= 64 || !self.active.insert(id) {
                     return Err(Error::Limit("patrones"));
                 }
-                let res = self.doc.resolve(d.req("Resources")?)?;
                 let saved = self.state.clone();
                 let base = self.base;
                 let stack = std::mem::take(&mut self.stack);
                 let path = std::mem::take(&mut self.path);
                 let clip = self.clip.take();
-                for ix in x0..=x1 {
-                    for iy in y0..=y1 {
-                        let prev = self.canvas.save_clip();
-                        self.state = saved.clone();
-                        self.base =
-                            mat.concat(Matrix([1., 0., 0., 1., ix as f64 * dx, iy as f64 * dy]));
-                        self.state.matrix = self.base;
-                        self.state.enter_cell();
-                        self.path.rect(self.base, [x, y, a - x, b - y])?;
-                        self.canvas.clip(&self.path, false)?;
-                        self.path.clear();
-                        if !self.canvas.clip_is_empty() {
-                            self.execute(&[id], res.dict()?)?
+                let paint = |draw: &mut Self| -> Result<()> {
+                    for ix in x0..=x1 {
+                        for iy in y0..=y1 {
+                            let prev = draw.canvas.save_clip();
+                            draw.state = saved.clone();
+                            draw.base = mat.concat(Matrix([
+                                1.,
+                                0.,
+                                0.,
+                                1.,
+                                ix as f64 * dx,
+                                iy as f64 * dy,
+                            ]));
+                            draw.state.matrix = draw.base;
+                            draw.state.enter_cell();
+                            draw.path.rect(draw.base, [x, y, a - x, b - y])?;
+                            draw.canvas.clip(&draw.path, false)?;
+                            draw.path.clear();
+                            if !draw.canvas.clip_is_empty() {
+                                draw.execute(&[id], res)?
+                            }
+                            draw.stack.clear();
+                            draw.path.clear();
+                            draw.canvas.restore_clip(prev)?
                         }
-                        self.stack.clear();
-                        self.path.clear();
-                        self.canvas.restore_clip(prev)?
                     }
-                }
+                    Ok(())
+                };
+                let painted = paint(self);
                 self.state = saved;
                 self.base = base;
                 self.stack = stack;
                 self.path = path;
                 self.clip = clip;
                 self.active.remove(&id);
+                painted?;
             } else {
                 let nested = self.pattern_depth > 0;
                 // Muestras por píxel a lo ancho. Los niveles interiores usan la

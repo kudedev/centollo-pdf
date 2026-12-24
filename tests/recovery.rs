@@ -17,6 +17,19 @@ fn view(bytes: Vec<u8>) -> Result<Document, Error> {
     Document::from_bytes_for_rendering(bytes, Options::default())
 }
 
+/// Página de una vista que ha tenido que omitir algo para poder dibujarse.
+fn partial(bytes: Vec<u8>, side: u32) -> centollo_pdf::native::RgbImage {
+    let mut renderer = view(bytes).unwrap().renderer();
+    let image = renderer.render(1, side).unwrap();
+    assert!(renderer.stats().recovered > 0);
+    image
+}
+/// La apertura estricta no admite lo mismo que la vista.
+fn strict(bytes: &[u8]) -> bool {
+    let doc = Document::from_bytes(bytes.to_vec());
+    doc.and_then(|doc| doc.renderer().render(1, 16)).is_ok()
+}
+
 const RED: &[u8] = b"1 0 0 rg 0 0 16 8 re f";
 
 #[test]
@@ -53,34 +66,39 @@ fn damaged_offsets_and_lengths_are_recovered_only_for_display() {
 }
 
 #[test]
-fn recovery_cannot_merge_revisions_or_skip_limits() {
+fn rebuilding_takes_the_last_object_and_respects_limits() {
     let mut broken = scene(&[RED], false);
     replace(&mut broken, b"startxref\n", b"startxref\n99999");
     assert!(view(broken.clone()).is_ok());
-    for key in ["Prev 11", "XRefStm 42", "Encrypt 3 0 R"] {
+    let with = |key: &str| {
         let mut bytes = broken.clone();
         replace(&mut bytes, b"/Root", format!("/{key} /Root").as_bytes());
-        assert!(view(bytes).is_err(), "{key}");
+        bytes
+    };
+    // Sin las claves de un cifrado no se sabe si lo demás es legible.
+    assert!(view(with("Encrypt 3 0 R")).is_err());
+    for key in ["Prev 11", "XRefStm 42"] {
+        let bytes = with(key);
+        assert!(!strict(&bytes), "{key}");
+        let image = view(bytes).unwrap().renderer().render(1, 16).unwrap();
+        assert_eq!(image[(7, 4)].0, [255, 0, 0]);
     }
     let mut duplicate = broken.clone();
     replace(
         &mut duplicate,
         b"\nxref\n",
-        b"\n3 0 obj null endobj\nxref\n",
+        b"\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] >> endobj\nxref\n",
     );
-    assert!(view(duplicate).is_err());
+    let duplicate = view(duplicate).unwrap();
+    assert_eq!(duplicate.page_size(1).unwrap(), [8., 8.]);
     let small = Options {
         objects: 4,
         ..Default::default()
     };
     assert!(Document::from_bytes_for_rendering(broken, small).is_err());
-    assert!(matches!(
-        view(scene(&[b"/Unknown NewOperator"], false))
-            .unwrap()
-            .renderer()
-            .render(1, 16),
-        Err(Error::Unsupported(_))
-    ));
+    // Un operador que no existe se omite, con sus operandos.
+    let image = partial(scene(&[b"/Unknown NewOperator", RED], true), 16);
+    assert_eq!(image[(7, 4)].0, [255, 0, 0]);
 }
 
 #[test]
@@ -112,7 +130,7 @@ fn view_keeps_the_graphics_state_after_an_extra_restore() {
 }
 
 #[test]
-fn recover_a_joined_indirect_length_only_when_it_matches_the_stream() {
+fn a_joined_indirect_length_does_not_hide_the_stream() {
     let original = pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
@@ -148,7 +166,9 @@ fn recover_a_joined_indirect_length_only_when_it_matches_the_stream() {
         format!("{}endobj ", RED.len()).as_bytes(),
         b"99endobj ",
     );
-    assert!(view(broken).unwrap().renderer().render(1, 16).is_err());
+    assert!(!strict(&broken));
+    let image = view(broken).unwrap().renderer().render(1, 16).unwrap();
+    assert_eq!(image[(7, 4)].0, [255, 0, 0]);
 }
 
 #[test]
@@ -159,13 +179,12 @@ fn display_accepts_finite_exponents_but_never_infinite_coordinates() {
         .render(1, 16)
         .unwrap();
     assert_eq!(image[(15, 7)].0, [255, 0, 0]);
-    assert!(
-        view(scene(&[b"0 0 1e9999 8 re f"], false))
-            .unwrap()
-            .renderer()
-            .render(1, 16)
-            .is_err()
+    let image = partial(
+        scene(&[b"0 0 1e9999 8 re f 1 0 0 rg 0 0 8 8 re f"], false),
+        16,
     );
+    assert_eq!(image[(4, 4)].0, [255, 0, 0]);
+    assert_eq!(image[(12, 4)].0, [255; 3]);
 }
 
 #[test]
@@ -186,7 +205,9 @@ fn recovery_does_not_revive_a_free_object_or_guess_past_a_false_marker() {
     let mut broken = scene(&[RED], false);
     replace(&mut broken, b"startxref\n", b"startxref\n99999");
     replace(&mut broken, b"00000 n ", b"00000 f ");
-    assert!(view(broken).is_err());
+    assert!(!strict(&broken));
+    let image = view(broken).unwrap().renderer().render(1, 16).unwrap();
+    assert_eq!(image[(7, 4)].0, [255; 3]);
 
     let contents = b"1 0 0 rg % endstream\n0 0 16 8 re f";
     let mut broken = scene(&[contents], false);
@@ -195,7 +216,8 @@ fn recovery_does_not_revive_a_free_object_or_guess_past_a_false_marker() {
         format!("/Length {}", contents.len()).as_bytes(),
         b"/Length 99",
     );
-    assert!(view(broken).unwrap().renderer().render(1, 16).is_err());
+    assert!(!strict(&broken));
+    assert!(view(broken).unwrap().renderer().render(1, 16).is_ok());
 }
 
 #[test]
@@ -265,7 +287,8 @@ fn malformed_spacing_is_recovered_only_between_strings_in_tj() {
         b"[(A) q (B)] TJ",
         b"[(A)-] TJ",
     ] {
-        assert!(view(page(arr)).unwrap().renderer().render(1, 128).is_err());
+        assert!(!strict(&page(arr)));
+        partial(page(arr), 128);
     }
 }
 
@@ -315,17 +338,11 @@ fn a_ccitt_mask_can_end_at_an_attached_ei_only_at_the_end_of_content() {
             .unwrap(),
         valid
     );
-    assert!(
-        view(make(b"EI q Q"))
-            .unwrap()
-            .renderer()
-            .render(1, 16)
-            .is_err()
-    );
+    partial(make(b"EI q Q"), 16);
 }
 
 #[test]
-fn classic_table_repairs_require_consistent_headers_and_free_entries() {
+fn inconsistent_classic_tables_are_only_accepted_for_display() {
     let source = scene(&[RED], false);
     let expected = Document::from_bytes(source.clone())
         .unwrap()
@@ -349,12 +366,14 @@ fn classic_table_repairs_require_consistent_headers_and_free_entries() {
         } else {
             replace(&mut bytes, b"65535 f", b"00000 n");
         }
-        assert!(view(bytes).is_err());
+        assert!(!strict(&bytes));
+        let doc = view(bytes).unwrap();
+        assert_eq!(doc.renderer().render(1, 16).unwrap(), expected);
     }
 }
 
 #[test]
-fn the_last_dictionary_can_end_at_the_xref_but_not_at_another_object() {
+fn a_dictionary_can_end_at_the_xref_or_at_another_object() {
     let mut bytes = pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
@@ -380,7 +399,8 @@ fn the_last_dictionary_can_end_at_the_xref_but_not_at_another_object() {
         [255, 0, 0]
     );
     replace(&mut bytes, b"      \nxref", b"6 0 obj null endobj\nxref");
-    assert!(view(bytes).is_err());
+    let image = view(bytes).unwrap().renderer().render(1, 16).unwrap();
+    assert_eq!(image[(7, 4)].0, [255, 0, 0]);
 }
 
 #[test]
@@ -406,18 +426,19 @@ fn zero_page_box_uses_a_valid_crop_or_letter_only_for_display() {
         );
         assert_eq!(view(page(boxes)).unwrap().page_size(1).unwrap(), size);
     }
-    for boxes in [
-        "",
-        "/MediaBox [0 0 16 8] /UserUnit 0",
-        "/MediaBox [0 0 16 8] /Rotate 45",
+    for (boxes, size) in [
+        ("", [612., 792.]),
+        ("/MediaBox [0 0 16 8] /UserUnit 0", [16., 8.]),
+        ("/MediaBox [0 0 16 8] /Rotate 45", [16., 8.]),
     ] {
-        assert!(view(page(boxes)).unwrap().page_size(1).is_err());
+        assert!(!strict(&page(boxes)));
+        assert_eq!(view(page(boxes)).unwrap().page_size(1).unwrap(), size);
     }
 }
 
 #[cfg(feature = "flate")]
 #[test]
-fn sync_flush_needs_a_complete_empty_block_and_respects_the_budget() {
+fn an_unfinished_flate_stream_keeps_what_it_gave_and_respects_the_budget() {
     let page = |compressed: &[u8]| {
         pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -466,7 +487,8 @@ fn sync_flush_needs_a_complete_empty_block_and_respects_the_budget() {
         &valid[..valid.len() - 1],
         &valid[..valid.len() - 5],
     ] {
-        assert!(view(page(bytes)).unwrap().renderer().render(1, 16).is_err());
+        assert!(!strict(&page(bytes)));
+        assert_eq!(partial(page(bytes), 16)[(8, 4)].0, [255, 0, 0]);
     }
 }
 
@@ -507,7 +529,7 @@ fn unusable_image_and_zero_bit_mesh_do_not_hide_other_content() {
 
 #[cfg(feature = "fonts")]
 #[test]
-fn empty_type3_glyph_keeps_its_advance_but_nonfinite_paths_are_rejected() {
+fn empty_type3_glyph_keeps_its_advance() {
     let page = |glyph: &[u8]| {
         pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -531,7 +553,7 @@ fn empty_type3_glyph_keeps_its_advance_but_nonfinite_paths_are_rejected() {
     assert_eq!(img[(3, 4)].0, [255; 3]);
     assert_eq!(img[(12, 4)].0, [0; 3]);
     let invalid = page(b"1000 0 inf inf -inf -inf d1 0 0 200 200 re f");
-    assert!(view(invalid).unwrap().renderer().render(1, 16).is_err());
+    assert_eq!(partial(invalid, 16)[(12, 4)].0, [0; 3]);
     // El origen del glifo queda a 0,8 píxeles. Redondearlo al borde
     // exterior de la primera columna engrosaría el trazo una columna.
     let mask = page(
@@ -544,7 +566,7 @@ fn empty_type3_glyph_keeps_its_advance_but_nonfinite_paths_are_rejected() {
 
 #[cfg(feature = "fonts")]
 #[test]
-fn identity_h_substitution_requires_a_unicode_mapping() {
+fn identity_h_substitution_uses_the_unicode_mapping() {
     let page = |map: &str| {
         pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -567,7 +589,8 @@ fn identity_h_substitution_requires_a_unicode_mapping() {
     for x in [0, 80] {
         assert!((x..x + 80).any(|i| (0..80).any(|j| img[(i, j)].0 == [0; 3])));
     }
-    assert!(view(page("")).unwrap().renderer().render(1, 16).is_err());
+    // Sin ella no se sabe qué letras son.
+    partial(page(""), 16);
 }
 
 #[test]
@@ -593,20 +616,9 @@ fn nested_form_can_reuse_a_missing_xobject_table_but_not_override_its_own() {
         view(page("")).unwrap().renderer().render(1, 16).unwrap()[(8, 4)].0,
         [255, 0, 0]
     );
-    assert!(
-        view(page("/XObject << >>"))
-            .unwrap()
-            .renderer()
-            .render(1, 16)
-            .is_err()
-    );
-    assert!(
-        view(page("/XObject << /Paint 5 0 R >>"))
-            .unwrap()
-            .renderer()
-            .render(1, 16)
-            .is_err()
-    );
+    for own in ["/XObject << >>", "/XObject << /Paint 5 0 R >>"] {
+        assert_eq!(partial(page(own), 16)[(8, 4)].0, [255; 3]);
+    }
 }
 
 #[test]
@@ -661,13 +673,8 @@ fn preview_can_skip_a_stray_word_without_consuming_arguments() {
         view(bytes).unwrap().renderer().render(1, 16).unwrap()[(4, 4)].0,
         [255, 0, 0]
     );
-    assert!(
-        view(scene(&[b"1 0 0 stray"], false))
-            .unwrap()
-            .renderer()
-            .render(1, 16)
-            .is_err()
-    );
+    let image = partial(scene(&[b"1 0 0 stray 0 1 0 rg 0 0 16 8 re f"], false), 16);
+    assert_eq!(image[(4, 4)].0, [0, 255, 0]);
 }
 
 #[cfg(feature = "fonts")]
@@ -725,7 +732,9 @@ fn long_decimal_in_resources_keeps_content_and_strict_limits() {
         format!("1.{digits}.1"),
         format!("3.{digits}e7"),
     ] {
-        assert!(view(page(&bad)).unwrap().renderer().render(1, 16).is_err());
+        assert!(!strict(&page(&bad)));
+        let image = view(page(&bad)).unwrap().renderer().render(1, 16).unwrap();
+        assert_eq!(image[(7, 4)].0, [255, 0, 0]);
     }
 }
 
@@ -757,7 +766,7 @@ fn recursive_form_stops_only_the_active_call_and_restores_state() {
 
 #[cfg(feature = "flate")]
 #[test]
-fn truncated_content_requires_a_numeric_tail_and_never_ignores_checksums() {
+fn truncated_or_corrupt_content_draws_what_was_read() {
     let page = |src: &[u8]| {
         pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -798,11 +807,155 @@ fn truncated_content_requires_a_numeric_tail_and_never_ignores_checksums() {
     ));
     let mut broken = support::stored(&[RED, b" 1 2 3"].concat());
     *broken.last_mut().unwrap() ^= 1;
-    assert!(
-        view(page(&broken))
-            .unwrap()
-            .renderer()
-            .render(1, 16)
-            .is_err()
-    );
+    assert!(!strict(&page(&broken)));
+    assert_eq!(partial(page(&broken), 16)[(6, 4)].0, [255, 0, 0]);
+}
+
+#[test]
+fn a_file_without_any_table_is_read_from_its_objects() {
+    let mut bytes = scene(&[RED], false);
+    let table = bytes.windows(5).rposition(|w| w == b"xref\n").unwrap();
+    let table = bytes[..table]
+        .windows(6)
+        .rposition(|w| w == b"\nxref\n")
+        .unwrap_or(table);
+    bytes.truncate(table);
+    assert!(!strict(&bytes));
+    let doc = view(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(doc.renderer().render(1, 16).unwrap()[(7, 4)].0, [255, 0, 0]);
+    #[cfg(feature = "write")]
+    assert!(doc.edit().is_err());
+}
+
+#[test]
+fn an_unreadable_part_does_not_hide_what_surrounds_it() {
+    // Un texto sin cerrar, un recurso ausente y una imagen que no se entiende.
+    for bad in [
+        "1 0 0 rg >> 0 0 16 8 re f",
+        "1 0 0 rg /Nada Do 0 0 16 8 re f",
+        "1 0 0 rg /Nada gs 0 0 16 8 re f",
+        "1 0 0 rg BI /W x ID \u{1} EI 0 0 16 8 re f",
+        "1 0 0 rg 0 0 (16) 8 re 0 0 16 8 re f",
+    ] {
+        let bytes = scene(&[bad.as_bytes()], false);
+        assert!(!strict(&bytes), "{bad}");
+        assert_eq!(partial(bytes, 16)[(7, 4)].0, [255, 0, 0], "{bad}");
+    }
+    let page = |filter: &str, data: &[u8]| {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            stream(&format!("/Filter /{filter}"), data),
+        ])
+    };
+    let hex: String = RED.iter().map(|b| format!("{b:02x}")).collect();
+    let bytes = page("ASCIIHexDecode", format!("{hex} 20 !! zz").as_bytes());
+    assert!(!strict(&bytes));
+    assert_eq!(partial(bytes, 16)[(7, 4)].0, [255, 0, 0]);
+}
+
+#[test]
+fn a_normal_file_recovers_nothing() {
+    let mut renderer = view(scene(&[RED], false)).unwrap().renderer();
+    renderer.render(1, 16).unwrap();
+    assert_eq!(renderer.stats().recovered, 0);
+}
+
+#[test]
+fn an_image_keeps_the_rows_it_brings() {
+    let page = |data: &[u8]| {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /I 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", b"16 0 0 16 0 0 cm /I Do"),
+            stream(
+                "/Subtype /Image /Width 1 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceRGB",
+                data,
+            ),
+        ])
+    };
+    let whole = [255, 0, 0, 0, 0, 255];
+    for data in [&whole[..3], &whole[..], &[whole, [9; 6]].concat()[..]] {
+        let image = view(page(data)).unwrap().renderer().render(1, 16).unwrap();
+        assert_eq!(image[(8, 3)].0, [255, 0, 0], "{}", data.len());
+        // Lo que falta queda en blanco.
+        let below = if data.len() < 6 {
+            [255; 3]
+        } else {
+            [0, 0, 255]
+        };
+        assert_eq!(image[(8, 12)].0, below, "{}", data.len());
+    }
+}
+
+// Un cifrado que solo protege los adjuntos deja ver las páginas sin contraseña.
+#[cfg(feature = "passwords")]
+#[test]
+fn encryption_limited_to_attachments_does_not_ask_for_a_password() {
+    let make = |streams: &str| {
+        let mut bytes = pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            stream("", RED),
+            format!(
+                "<< /Filter /Standard /V 4 /R 4 /Length 128 /P -4 /O <{0}> /U <{0}> /CF << /StdCF << /AuthEvent /EFOpen /CFM /AESV2 /Length 16 >> >> /StmF /{streams} /StrF /{streams} /EFF /StdCF >>",
+                "5a".repeat(32)
+            )
+            .into_bytes(),
+        ]);
+        replace(
+            &mut bytes,
+            b"/Root",
+            b"/Encrypt 5 0 R /ID [<00> <00>] /Root",
+        );
+        bytes
+    };
+    assert!(matches!(
+        Document::from_bytes(make("Identity")),
+        Err(Error::Password)
+    ));
+    let doc = view(make("Identity")).unwrap();
+    assert_eq!(doc.renderer().render(1, 16).unwrap()[(7, 4)].0, [255, 0, 0]);
+    assert!(matches!(view(make("StdCF")), Err(Error::Password)));
+}
+
+// Cada resto sin cerrar llega al final del archivo. Leerlos todos enteros
+// costaría el cuadrado de su tamaño: esta prueba no terminaría.
+#[test]
+fn unclosed_parts_are_not_read_again_without_limit() {
+    let good = scene(&[RED], false);
+    let table = good.windows(6).rposition(|w| w == b"\nxref\n").unwrap();
+    for word in [
+        "trailer(", "xref", "xref %", "xref 0 1", "9 0 obj(", "stream (",
+    ] {
+        let mut bytes = good[..=table].to_vec();
+        bytes.extend(word.repeat(2_000_000 / word.len()).as_bytes());
+        // Puede no quedar nada legible, pero hay que decirlo pronto.
+        if let Ok(doc) = view(bytes) {
+            let _ = doc.renderer().render(1, 16);
+        }
+    }
+    let mut bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [".to_vec();
+    let count = 30_000;
+    for i in 0..count {
+        bytes.extend(format!("{} 0 R ", i + 3).as_bytes());
+    }
+    bytes.extend(b"] >>\nendobj\n");
+    for i in 0..count {
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 8] /X (";
+        bytes.extend(format!("{} 0 obj\n{page}\nendobj\n", i + 3).as_bytes());
+    }
+    assert_eq!(view(bytes).unwrap().page_count(), count);
+    for word in ["(\nEMC\n", "BI 0 0 9 9 re f ", "[(\n", "<</A(\n"] {
+        let content = word.repeat(1_500_000 / word.len());
+        let doc = view(scene(&[content.as_bytes()], false)).unwrap();
+        assert!(!matches!(
+            doc.renderer().render(1, 16),
+            Err(Error::Unsupported(_))
+        ));
+    }
 }

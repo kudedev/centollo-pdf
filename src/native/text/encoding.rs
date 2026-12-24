@@ -47,6 +47,7 @@ pub(super) fn simple(
     doc: &Document,
     d: &Dict,
     face: &skrifa::Font,
+    embedded: bool,
     unicode_map: &mut HashMap<u32, String>,
 ) -> Result<HashMap<u16, GlyphId>> {
     let mut ids = HashMap::new();
@@ -65,7 +66,8 @@ pub(super) fn simple(
                     .iter()
                     .any(|prefix| name.starts_with(prefix))
             })
-        && d.opt("FontDescriptor").is_none();
+        && d.opt("FontDescriptor").is_none()
+        || base.is_none() && !embedded && !symbolic(doc, d)?;
     let cmap = face.charmap();
     let mut builtin_text = HashMap::new();
     let mut names = HashMap::<u16, String>::new();
@@ -154,7 +156,10 @@ pub(super) fn simple(
             }
         }
     }
-    let sfnt = embedded_truetype(doc, d)?;
+    let sfnt = match embedded {
+        true => embedded_truetype(doc, d)?,
+        false => None,
+    };
     for (&code, name) in &names {
         let chars: String = agl::name_to_chars(name).collect();
         if !chars.is_empty() {
@@ -178,6 +183,21 @@ pub(super) fn simple(
     Ok(ids)
 }
 
+/// Si una fuente usa sus propios códigos en vez de los del alfabeto latino. Lo
+/// tiene que negar su descriptor.
+fn symbolic(doc: &Document, d: &Dict) -> Result<bool> {
+    let Some(descriptor) = d.opt("FontDescriptor") else {
+        return Ok(true);
+    };
+    let known = d.opt("BaseFont").and_then(|v| v.name().ok());
+    if known.is_some_and(|name| symbols::family(name).is_some()) {
+        return Ok(true);
+    }
+    let descriptor = doc.resolve(descriptor)?;
+    let flags = descriptor.dict()?.opt("Flags").and_then(|v| v.uint().ok());
+    Ok(flags.is_none_or(|flags| flags & 0b10_0100 != 0b10_0000))
+}
+
 /// Flags de una fuente simple TrueType que trae su archivo.
 fn embedded_truetype(doc: &Document, d: &Dict) -> Result<Option<usize>> {
     let Some(descriptor) = d.opt("FontDescriptor") else {
@@ -192,6 +212,16 @@ fn embedded_truetype(doc: &Document, d: &Dict) -> Result<Option<usize>> {
     }
     let flags = descriptor.opt("Flags").and_then(|v| v.uint().ok());
     Ok(Some(flags.unwrap_or(0)))
+}
+
+/// Glifo de un nombre que solo dice su número, como `g5167`. Lo escriben
+/// algunos generadores cuando la fuente no trae los nombres.
+fn numbered(name: &str, face: &skrifa::Font) -> Option<GlyphId> {
+    let digits = ["glyph", "gid", "g"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))?;
+    let id: u32 = digits.parse().ok()?;
+    (id != 0 && id < face.num_glyphs()).then(|| GlyphId::new(id))
 }
 
 /// Selección de glifos de una fuente TrueType incrustada (ISO 32000-2, 9.6.5.4).
@@ -216,6 +246,11 @@ fn truetype(
             ranges.find_map(|high| cmap.map_code(e, high | u32::from(code)).and_then(known))
         });
         symbol.or_else(|| cmap.map_code(roman?, u32::from(code)).and_then(known))
+    };
+    // Si no hay ninguna de las dos, el código vale como carácter.
+    let alone = |code: u16| match (symbol, roman) {
+        (None, None) => cmap.map_code(wide?, u32::from(code)).and_then(known),
+        _ => None,
     };
     let by_char = |ch: char| {
         if let Some(e) = wide {
@@ -266,13 +301,18 @@ fn truetype(
             Some(name) => agl::name_to_chars(name)
                 .next()
                 .and_then(by_char)
-                .or_else(|| face.glyph_by_name(name)),
+                .or_else(|| face.glyph_by_name(name))
+                .or_else(|| numbered(name, face))
+                // Un espacio que la fuente no trae no es otro carácter.
+                .or_else(|| (name == "space").then_some(GlyphId::NOTDEF)),
             None => by_char(fill).or_else(|| post().get(&fill).copied()),
         };
         let id = if by_name {
             through_name().or_else(|| raw(key))
         } else {
-            raw(key).or_else(|| names.get(&key).and_then(|_| through_name()))
+            raw(key)
+                .or_else(|| names.get(&key).and_then(|_| through_name()))
+                .or_else(|| alone(key).or_else(|| by_char(fill)))
         };
         // WinAnsi repite el espacio y el guion en otros dos códigos (D.2).
         let twin = || match fill {

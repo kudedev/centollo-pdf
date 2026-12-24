@@ -41,11 +41,12 @@ impl Draw<'_> {
                     } else if let Some(id) = ch.id
                         && !matches!(t.mode, 3 | 7)
                     {
-                        self.character(
-                            id,
-                            transform.concat(font.matrix),
-                            font.resources.as_ref().unwrap_or(res),
-                        )?;
+                        let matrix = transform.concat(font.matrix);
+                        let res = font.resources.as_ref().unwrap_or(res);
+                        let drawn = self.once(Some(id), |draw| draw.character(id, matrix, res));
+                        if drawn.is_err() {
+                            self.forgive(drawn)?;
+                        }
                     }
                 }
                 x += (ch.width * t.size + t.spacing + if *code == 32 { t.word } else { 0. })
@@ -78,12 +79,12 @@ impl Draw<'_> {
         child.state = self.state.clone();
         child.state.matrix = transform;
         child.charproc = Some(false);
-        child.execute(&[id], res)?;
-        if child.charproc != Some(true) {
-            return Err(Error::Pdf("métricas Type 3 ausentes"));
+        let mut drawn = child.execute(&[id], res);
+        if drawn.is_ok() && child.charproc != Some(true) && !child.tolerant() {
+            drawn = Err(Error::Pdf("métricas Type 3 ausentes"));
         }
         self.canvas.restore_clip(clip)?;
         self.canvas.set_composite(self.state.composite.clone())?;
-        Ok(())
+        drawn
     }
 }

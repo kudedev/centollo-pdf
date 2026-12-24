@@ -213,14 +213,17 @@ impl List {
                 return Err(Error::Limit("operaciones"));
             }
             let m = draw.state.matrix;
-            match cmd {
-                Command::Move(p) => draw.path.begin(m.map(*p))?,
-                Command::Line(p) => draw.path.line(m.map(*p))?,
+            let added = match cmd {
+                Command::Move(p) => draw.path.begin(m.map(*p)).map_err(Error::from),
+                Command::Line(p) => draw.path.line(m.map(*p)).map_err(Error::from),
                 Command::Cubic([a, b, c, d, e, f]) => {
-                    draw.cubic(m.map([*a, *b]), m.map([*c, *d]), m.map([*e, *f]))?
+                    draw.cubic(m.map([*a, *b]), m.map([*c, *d]), m.map([*e, *f]))
                 }
-                Command::Rect(box_) => draw.path.rect(m, *box_)?,
-                Command::Op(word, args) => draw.apply(pool, word, args, res)?,
+                Command::Rect(box_) => draw.path.rect(m, *box_).map_err(Error::from),
+                Command::Op(word, args) => draw.apply(pool, word, args, res),
+            };
+            if added.is_err() {
+                draw.forgive(added)?;
             }
         }
         draw.end_row(pool)

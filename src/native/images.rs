@@ -267,7 +267,11 @@ pub(super) fn draw(
         if let Some(key) = &key
             && key.size[0].saturating_mul(key.size[1]) > doc.0.options.surface_bytes / 4
             && (size == key.size || d.opt("Interpolate") != Some(&Value::Bool(true)))
-            && viewport::draw(doc, target, d, &raw, (inverse, key.size), cancelled, stats)?
+            && match viewport::draw(doc, target, d, &raw, (inverse, key.size), cancelled, stats) {
+                // La lectura completa sí admite datos de más o de menos.
+                Err(Error::Pdf(_) | Error::Limit("bytes decodificados")) if doc.0.preview => false,
+                drawn => drawn?,
+            }
         {
             return Ok(());
         }
@@ -564,6 +568,10 @@ fn read(
         .filter(|n| *n <= opts.decoded_bytes)
         .ok_or(Error::Limit("imagen decodificada"))?;
     if d.opt("Filter").is_none() && raw.data(doc).len() != packed {
+        if doc.0.preview {
+            let view = (size, _frame, _intent);
+            return trimmed(doc, d, &raw, packed, view, cancelled, stats, _cache);
+        }
         return Err(Error::Pdf("longitud de imagen"));
     }
 
@@ -849,10 +857,16 @@ fn read(
     if cancelled() {
         return Err(Error::Cancelled);
     }
-    result?;
-    if data.len() != count || !row.is_empty() || rows != h {
-        return Err(Error::Pdf("datos de imagen incompletos"));
+    let result = result.and(match data.len() == count && row.is_empty() && rows == h {
+        true => Ok(()),
+        false => Err(Error::Pdf("datos de imagen incompletos")),
+    });
+    if result.is_err() && doc.0.preview && filters::is_plain(d) {
+        drop(data);
+        let view = (size, _frame, _intent);
+        return trimmed(doc, d, &raw, packed, view, cancelled, stats, _cache);
     }
+    result?;
     #[cfg(feature = "jpeg2000")]
     if let Some(alpha) = jpx.as_ref().and_then(|j| j.alpha.as_deref())
         && let Some(mode @ 1..) = d.opt("SMaskInData").map(Value::uint).transpose()?
@@ -860,6 +874,43 @@ fn read(
         opacity(&mut data, alpha, [w, h, tw, th], mode == 2);
     }
     Ok(Image::new(tw, th, data))
+}
+
+/// Dibuja una imagen a la que le sobran o le faltan datos, solo para mostrarla.
+/// Las filas que faltan quedan con todos sus bits a uno.
+#[allow(clippy::too_many_arguments)]
+fn trimmed(
+    doc: &Document,
+    d: &Dict,
+    raw: &Input,
+    packed: usize,
+    view: ([usize; 2], Option<&Frame>, colors::Intent),
+    cancelled: &super::Cancel,
+    stats: &mut Stats,
+    cache: &mut Cache,
+) -> Result<Image> {
+    if packed > doc.0.options.surface_bytes {
+        return Err(Error::Limit("imagen decodificada"));
+    }
+    let mut data = filters::decode_prefix(d, raw.data(doc), packed)?;
+    if data.is_empty() {
+        return Err(Error::Pdf("datos de imagen"));
+    }
+    data.resize(packed, 255);
+    let mut plain = d.clone();
+    for key in ["Filter", "DecodeParms", "DP"] {
+        plain.remove(key.as_bytes());
+    }
+    stats.recovered += 1;
+    read(
+        doc,
+        &plain,
+        Input::Inline(&data),
+        view,
+        cancelled,
+        stats,
+        cache,
+    )
 }
 
 /// Aplica la opacidad que viene con las muestras. Con `multiplied`, el color
@@ -939,6 +990,7 @@ pub(super) fn inline<'a>(
 ) -> Result<(Dict, &'a [u8])> {
     use centollo_syntax::space;
     let mut d = Dict::new();
+    let mut short = std::collections::BTreeSet::new();
     loop {
         cur.skip();
         if !cur.rest().starts_with(b"/") {
@@ -948,8 +1000,8 @@ pub(super) fn inline<'a>(
         if d.len() >= 64 {
             return Err(Error::Limit("imagen en línea"));
         }
-        let key = cur.name()?;
-        let key: &[u8] = match key.as_slice() {
+        let name = cur.name()?;
+        let key: &[u8] = match name.as_slice() {
             b"W" => b"Width",
             b"H" => b"Height",
             b"BPC" => b"BitsPerComponent",
@@ -965,6 +1017,12 @@ pub(super) fn inline<'a>(
         let mut value = cur.operand()?;
         if key == b"ColorSpace" {
             value = inline_space(doc, resources, value)?;
+        }
+        // Si están las dos formas de una clave, cuenta la abreviada (8.9.7).
+        if key != name.as_slice() {
+            short.insert(key.to_vec());
+        } else if short.contains(key) {
+            continue;
         }
         d.insert(key.to_vec(), value);
     }

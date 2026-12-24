@@ -2899,10 +2899,11 @@ fn jpeg2000_preview_uses_a_bounded_level_and_checks_original_dimensions() {
     let rgb = image.as_raw();
     assert!(rgb.iter().any(|&c| c < 64));
     assert!(rgb.iter().any(|&c| c > 192));
-    assert!(matches!(
-        make(576, 1 << 20).renderer().render(1, 64),
-        Err(Error::Pdf("dimensiones JPEG 2000"))
-    ));
+    // Con otras dimensiones la imagen se omite y queda anotado.
+    let mut renderer = make(576, 1 << 20).renderer();
+    let image = renderer.render(1, 64).unwrap();
+    assert!(image.as_raw().iter().all(|&c| c == 255));
+    assert_eq!(renderer.stats().recovered, 1);
     assert!(matches!(
         make(575, 4096).renderer().render(1, 64),
         Err(Error::Limit(_))
@@ -4152,4 +4153,32 @@ fn base_times_roman_keeps_the_metrics_of_the_embedded_equivalent() {
     let expected = embedded.renderer().render(1, 256).unwrap();
     assert!(expected.enumerate_pixels().any(|(_, _, p)| p.0 == [0; 3]));
     assert_eq!(fallback.renderer().render(1, 256).unwrap(), expected);
+}
+
+#[cfg(feature = "brotli")]
+#[test]
+fn brotli_streams_are_read_and_limited() {
+    // «1 0 0 rg 0 0 16 8 re f» comprimido con Brotli.
+    let mut data = vec![139, 10, 128];
+    data.extend(b"1 0 0 rg 0 0 16 8 re f");
+    data.push(3);
+    let page = |data: &[u8]| {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            stream("/Filter /BrotliDecode", data),
+        ])
+    };
+    let doc = Document::from_bytes(page(&data)).unwrap();
+    let image = doc.renderer().render(1, 16).unwrap();
+    assert_eq!(image[(7, 4)].0, [255, 0, 0]);
+    let small = Options {
+        decoded_bytes: 10,
+        ..Default::default()
+    };
+    let doc = Document::from_bytes_with(page(&data), small).unwrap();
+    assert!(matches!(doc.renderer().render(1, 16), Err(Error::Limit(_))));
+    let doc = Document::from_bytes(page(&data[..12])).unwrap();
+    assert!(doc.renderer().render(1, 16).is_err());
 }

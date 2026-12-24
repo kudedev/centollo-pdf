@@ -120,8 +120,8 @@ impl Encoding {
             .map(|v| parent(doc, v, depth))
             .transpose()?;
         let mode = d.opt("WMode").map(Value::uint).transpose()?;
-        let data = filters::decode(d, &doc.stream(id, &o, "CMap")?, 8 << 20)?;
-        Self::parse(&data, mode, base)
+        let data = doc.decode(d, &doc.stream(id, &o, "CMap")?, 8 << 20)?;
+        Self::parse(&data, mode, base, doc.0.preview)
     }
 
     /// Mapa predefinido (tabla 116).
@@ -183,7 +183,13 @@ impl Encoding {
         })
     }
 
-    fn parse(data: &[u8], mut mode: Option<usize>, mut base: Option<Self>) -> Result<Self> {
+    /// Con `loose` se admite un mapa mal escrito, solo para mostrar el texto.
+    fn parse(
+        data: &[u8],
+        mut mode: Option<usize>,
+        mut base: Option<Self>,
+        loose: bool,
+    ) -> Result<Self> {
         let mut c = Cursor::new(data);
         let mut ranges = Vec::new();
         let mut blanks = Vec::new();
@@ -230,18 +236,32 @@ impl Encoding {
                     }
                     continue;
                 }
+                // Algún productor escribe aquí los CID con los operadores de
+                // ToUnicode.
+                b"beginbfchar" if loose => b"endbfchar",
+                b"beginbfrange" if loose => b"endbfrange",
                 b"beginbfchar" | b"beginbfrange" => {
                     return Err(Error::Pdf("operador de CMap CID"));
                 }
                 _ => continue,
             };
-            let n = n.ok_or(Error::Pdf("recuento CMap"))?;
+            let n = match n {
+                None if !loose => return Err(Error::Pdf("recuento CMap")),
+                n => n.unwrap_or(0),
+            };
+            // El recuento también puede estar mal. Manda el final de la lista.
+            let used = (ranges.len() + blanks.len() + spaces.len()).min(65536);
+            let n = if loose { 65536 - used } else { n };
             let space = word == b"begincodespacerange";
             let notdef = word.starts_with(b"beginnotdef");
             if n > 65536 - (ranges.len() + blanks.len() + spaces.len()).min(65536) {
                 return Err(Error::Limit("intervalos CMap"));
             }
             for _ in 0..n {
+                c.skip();
+                if loose && c.rest().first() != Some(&b'<') {
+                    break;
+                }
                 let (width, first) = read_code(&mut c)?;
                 let last = if word.ends_with(b"char") {
                     first
@@ -267,7 +287,12 @@ impl Encoding {
                     });
                     continue;
                 }
-                let cid = u16::try_from(c.uint()?).map_err(|_| Error::Pdf("CID"))?;
+                let cid = if end.starts_with(b"endbf") {
+                    read_code(&mut c)?.1 as usize
+                } else {
+                    c.uint()?
+                };
+                let cid = u16::try_from(cid).map_err(|_| Error::Pdf("CID"))?;
                 if !notdef && u32::from(u16::MAX - cid) < last - first {
                     return Err(Error::Pdf("intervalo CID"));
                 }
@@ -278,6 +303,7 @@ impl Encoding {
         }
         let limits: Vec<_> = ranges
             .iter()
+            .filter(|_| !loose)
             .flat_map(|&(width, ends, _)| ends.map(|code| (width, code)))
             .collect();
         let vertical = match mode.unwrap_or(0) {
@@ -352,7 +378,7 @@ impl Encoding {
 mod tests {
     use super::*;
     fn parse(data: &str) -> Result<Encoding> {
-        Encoding::parse(data.as_bytes(), None, None)
+        Encoding::parse(data.as_bytes(), None, None, false)
     }
     /// CID y longitud de cada código de una cadena.
     fn codes(map: &Encoding, mut bytes: &[u8]) -> Vec<(u16, usize)> {
@@ -391,7 +417,7 @@ mod tests {
     fn inherited_maps_keep_what_they_do_not_replace() {
         let base = parse("1 begincodespacerange <00> <7F> endcodespacerange 1 beginnotdefchar <01> 7 endnotdefchar 1 begincidrange <20> <7E> 1 endcidrange").unwrap();
         let data = b"/CMapVersion 10.001 def /Base usecmap 1 begincodespacerange <8000> <80FF> endcodespacerange 2 begincidchar <41> 500 <8001> 600 endcidchar";
-        let m = Encoding::parse(data, Some(1), Some(base)).unwrap();
+        let m = Encoding::parse(data, Some(1), Some(base), false).unwrap();
         assert!(m.vertical);
         assert_eq!(
             codes(&m, b"AB\x80\x01\x01\x02"),
@@ -401,7 +427,8 @@ mod tests {
     #[test]
     fn bounded_intervals_and_modes() {
         let header = "1 begincodespacerange <10> <40> endcodespacerange ";
-        let read = |s: &str| Encoding::parse(format!("{header}{s}").as_bytes(), Some(1), None);
+        let read =
+            |s: &str| Encoding::parse(format!("{header}{s}").as_bytes(), Some(1), None, false);
         let m = read("1 begincidchar <35> 8 endcidchar 1 begincidrange <10> <33> 42 endcidrange")
             .unwrap();
         // Un código sin CID usa el 0 (9.7.6.3).

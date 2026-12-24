@@ -58,6 +58,9 @@ pub(super) struct Tree {
     failed: bool,
     pub(super) allow_repeated_tail: bool,
     compact: Option<Compact>,
+    root: Id,
+    /// Hojas de un árbol dañado, solo para mostrarlo.
+    survey: Option<Vec<Node>>,
 }
 impl Tree {
     pub fn new(root: Id, count: usize) -> Self {
@@ -70,7 +73,51 @@ impl Tree {
             failed: false,
             allow_repeated_tail: false,
             compact: None,
+            root,
+            survey: None,
         }
+    }
+    /// Recorre todo el árbol sin contar con sus recuentos y saltando las ramas
+    /// que no se entienden. Devuelve el número de hojas.
+    pub fn survey(&mut self, doc: &Document) -> Result<usize> {
+        let options = &doc.0.options;
+        let mut leaves = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = vec![(self.root, Arc::<Inherited>::default())];
+        while let Some((id, mut inherited)) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if seen.len() + todo.len() > options.objects {
+                return Err(Error::Limit("hijos de páginas"));
+            }
+            let value = match doc.object(id) {
+                Ok(object) => object.value,
+                Err(Error::Pdf(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let Value::Dict(d) = &value else { continue };
+            let kids = match d.opt("Kids").map(|v| doc.resolve(v)) {
+                Some(Ok(Value::Array(kids))) => kids,
+                _ if d.opt("Type").and_then(|v| v.name().ok()) == Some(b"Pages") => continue,
+                _ => {
+                    if leaves.len() >= options.pages.min(super::MAX_PAGES) {
+                        return Err(Error::Limit("páginas"));
+                    }
+                    leaves.push((id, inherited));
+                    continue;
+                }
+            };
+            inherit(doc, d, &mut inherited)?;
+            let kids = kids.iter().rev().filter_map(|kid| kid.id().ok());
+            todo.extend(kids.map(|kid| (kid, inherited.clone())));
+        }
+        if leaves.is_empty() {
+            return Err(Invalid("árbol de páginas").into());
+        }
+        let count = leaves.len();
+        self.survey = Some(leaves);
+        Ok(count)
     }
     fn leaf(&mut self, id: Id, inherited: Arc<Inherited>) {
         if self
@@ -215,6 +262,11 @@ impl Tree {
         Ok(None)
     }
     pub fn locate(&mut self, doc: &Document, key: Id) -> Result<usize> {
+        if let Some(leaves) = &self.survey {
+            let found = leaves.iter().position(|(id, _)| *id == key);
+            let missing = Invalid("destino ajeno al árbol de páginas");
+            return Ok(found.ok_or(missing)? + 1);
+        }
         if self.failed {
             return Err(Invalid("árbol de páginas").into());
         }
@@ -240,6 +292,19 @@ impl Tree {
         Ok(self.layout(doc, n)?.id)
     }
     fn layout(&mut self, doc: &Document, n: usize) -> Result<Layout> {
+        if self.survey.is_none() {
+            match self.walk(doc, n) {
+                Err(Error::Pdf(_)) if doc.0.preview => self.survey(doc)?,
+                result => return result,
+            };
+        }
+        let leaves = self.survey.as_deref().unwrap_or(&[]);
+        let index = n.checked_sub(1).ok_or(Error::Page(n))?;
+        let (id, state) = leaves.get(index).ok_or(Error::Page(n))?;
+        Self::leaf_layout(doc, *id, state.as_ref().clone(), None)
+    }
+    /// Avanza por el árbol, que debe ser correcto, hasta la página `n`.
+    fn walk(&mut self, doc: &Document, n: usize) -> Result<Layout> {
         if self.failed {
             return Err(Invalid("árbol de páginas").into());
         }
@@ -302,7 +367,15 @@ impl Tree {
         }
         let id = self.leaves.get(n - 1);
         let index = self.ranges.partition_point(|(start, _)| *start < n);
-        let mut state = self.ranges[index - 1].1.as_ref().clone();
+        let state = self.ranges[index - 1].1.as_ref().clone();
+        Self::leaf_layout(doc, id, state, parsed)
+    }
+    fn leaf_layout(
+        doc: &Document,
+        id: Id,
+        mut state: Inherited,
+        parsed: Option<(Id, Value)>,
+    ) -> Result<Layout> {
         let value = match parsed {
             // Un salto puede haber terminado a través del índice compacto.
             Some((leaf, value)) if leaf == id => value,
@@ -311,12 +384,7 @@ impl Tree {
         let d = value.dict()?;
         boxes(doc, d, &mut state)?;
         let usable = |&[x, y, a, b]: &[f64; 4]| x < a && y < b;
-        if doc.0.preview
-            && (state.media.is_some()
-                || d.opt("Contents").is_some()
-                || state.crop.as_ref().is_some_and(usable))
-            && state.media.as_ref().is_none_or(|m| !usable(m))
-        {
+        if doc.0.preview && state.media.as_ref().is_none_or(|m| !usable(m)) {
             // Si falta el papel o es nulo, conservar el recorte
             // utilizable. Sin otra pista usar Carta (en puntos PDF).
             state.media = Some(state.crop.filter(usable).unwrap_or([0., 0., 612., 792.]));
@@ -333,8 +401,13 @@ impl Tree {
         let scale = d
             .opt("UserUnit")
             .map(|v| doc.resolve(v)?.number().map_err(Error::from))
-            .transpose()?
-            .unwrap_or(1.);
+            .transpose();
+        let scale = match scale {
+            Err(Error::Pdf(_)) if doc.0.preview => None,
+            Ok(Some(scale)) if doc.0.preview && scale <= 0. => None,
+            scale => scale?,
+        }
+        .unwrap_or(1.);
         let (matrix, size) = geometry(bounds, state.rotate, scale)?;
         Ok(Layout {
             id,
@@ -366,35 +439,47 @@ impl Tree {
     }
 
     pub fn page(&mut self, doc: &Document, n: usize) -> Result<Page> {
+        // Al mostrar, lo que no se entiende de una página se deja vacío.
+        let tolerant = doc.0.preview;
         let layout = self.layout(doc, n)?;
         let d = layout.value.dict()?;
         let mut state = layout.state;
         if let Some(v) = d.opt("Resources") {
             state.resources = Some(Arc::new(v.clone()));
         }
-        let resources = if let Some(v) = state.resources.as_ref() {
-            doc.resolve(v)?.dict()?.clone()
-        } else {
-            Dict::new()
+        let resources = match state.resources.as_ref().map(|v| doc.resolve(v)) {
+            None => Dict::new(),
+            Some(Ok(Value::Dict(d))) => d,
+            Some(Ok(_) | Err(Error::Pdf(_))) if tolerant => Dict::new(),
+            Some(value) => value?.dict()?.clone(),
         };
         let mut contents = Vec::new();
         if let Some(value) = d.opt("Contents") {
-            let resolved = doc.resolve(value)?;
+            let resolved = match doc.resolve(value) {
+                Err(Error::Pdf(_)) if tolerant => Value::Null,
+                resolved => resolved?,
+            };
             match resolved {
                 Value::Array(a) => {
                     for item in a {
-                        contents.push(item.id()?)
+                        match item.id() {
+                            Ok(id) => contents.push(id),
+                            Err(_) if tolerant => {}
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                 }
                 Value::Dict(_) => contents.push(value.id()?),
                 Value::Null => {}
+                _ if tolerant => {}
                 _ => return Err(Invalid("Contents").into()),
             }
         }
-        let annotations = if let Some(a) = d.opt("Annots") {
-            doc.resolve(a)?.array()?.to_vec()
-        } else {
-            vec![]
+        let annotations = match d.opt("Annots").map(|a| doc.resolve(a)) {
+            None => vec![],
+            Some(Ok(Value::Array(list))) => list,
+            Some(Ok(_) | Err(Error::Pdf(_))) if tolerant => vec![],
+            Some(value) => value?.array()?.to_vec(),
         };
         Ok(Page {
             #[cfg(feature = "write")]
@@ -456,29 +541,37 @@ fn inherit(doc: &Document, d: &Dict, base: &mut Arc<Inherited>) -> Result<()> {
 fn boxes(doc: &Document, d: &Dict, state: &mut Inherited) -> Result<()> {
     for key in ["MediaBox", "CropBox", "Rotate"] {
         let Some(value) = d.opt(key) else { continue };
-        match key {
-            "Rotate" => {
-                let v = doc.resolve(value)?;
-                if v == Value::Null {
-                    continue;
-                }
-                let v = v.number()?;
-                if v.fract() != 0. || v.abs() > i32::MAX as f64 {
-                    return Err(Invalid("rotación").into());
-                }
-                state.rotate = v as i32
+        match attribute(doc, key, value, state) {
+            // Al mostrar vale lo heredado, o lo habitual si no hay nada.
+            Err(Error::Pdf(_)) if doc.0.preview => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+fn attribute(doc: &Document, key: &str, value: &Value, state: &mut Inherited) -> Result<()> {
+    match key {
+        "Rotate" => {
+            let v = doc.resolve(value)?;
+            if v == Value::Null {
+                return Ok(());
             }
-            _ => {
-                let [x, y, a, b] = match value {
-                    Value::Array(_) => value.numbers()?,
-                    _ => doc.resolve(value)?.numbers()?,
-                };
-                let bounds = Some([x.min(a), y.min(b), x.max(a), y.max(b)]);
-                if key == "MediaBox" {
-                    state.media = bounds
-                } else {
-                    state.crop = bounds
-                }
+            let v = v.number()?;
+            if v.fract() != 0. || v.abs() > i32::MAX as f64 || doc.0.preview && v % 90. != 0. {
+                return Err(Invalid("rotación").into());
+            }
+            state.rotate = v as i32
+        }
+        _ => {
+            let [x, y, a, b] = match value {
+                Value::Array(_) => value.numbers()?,
+                _ => doc.resolve(value)?.numbers()?,
+            };
+            let bounds = Some([x.min(a), y.min(b), x.max(a), y.max(b)]);
+            if key == "MediaBox" {
+                state.media = bounds
+            } else {
+                state.crop = bounds
             }
         }
     }

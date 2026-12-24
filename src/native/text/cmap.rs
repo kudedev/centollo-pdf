@@ -168,7 +168,7 @@ impl Cid {
             && v.name().ok() != Some(b"Identity")
         {
             let obj = doc.object(v.id()?)?;
-            Some(filters::decode(
+            Some(doc.decode(
                 obj.value.dict()?,
                 &doc.stream(v.id()?, &obj, "CIDToGIDMap")?,
                 131072,

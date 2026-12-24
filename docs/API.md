@@ -23,11 +23,12 @@ centollo-pdf = { path = "../centollo-pdf", default-features = false, features = 
 | `passwords` | Apertura con contraseña y consulta de permisos. Los flujos comprimidos necesitan su códec habitual |
 | `font-styles` | Activa `fonts` y añade negrita, cursiva y negrita cursiva a las tres familias de sustitución |
 | `icc` | Convierte perfiles ICC de gris, RGB y CMYK a sRGB en imágenes y pintura vectorial. Emplea CGATS001 para DeviceCMYK |
+| `brotli` | Lee flujos con el filtro `BrotliDecode`, una extensión de PDF 2.0 |
 | `write` | [Crear y guardar PDF](escritura.md), anotar, insertar imágenes, [organizar páginas](paginas.md), editar [formularios y adjuntos](formularios.md) y escribir [propiedades, gráficos, enlaces y capas OCR](escritura-avanzada.md). Añade `fonts` para escribir texto visible y modificar listas |
 | `signatures` | Activa `write` y añade la [firma digital con certificado](firmas.md) |
 | `verification` | Activa `signatures` y añade la [comprobación de firmas](firmas.md#comprobar-firmas), los sellos de tiempo y la conservación a largo plazo. Ningún perfil la incluye |
 | `habitual` | Reúne `flate`, `fonts`, `jpeg`, `icc` y `mapped` |
-| `codecs` | Añade `write`, `signatures`, `arabic`, `cjk`, `passwords`, `font-styles`, `ccitt`, `jbig2`, `jpeg2000` y `simd` a `habitual` |
+| `codecs` | Añade `write`, `signatures`, `arabic`, `cjk`, `passwords`, `font-styles`, `ccitt`, `jbig2`, `jpeg2000`, `brotli` y `simd` a `habitual` |
 | `arena` | Adaptador de línea de órdenes con salida JSON y PPM |
 | `gpu` | Reparte con la GPU los sombreados con miles de restos enteros por píxel. Ningún perfil la incluye. Consulta la [guía](gpu.md) |
 | `offload` | El mismo reparto con un ejecutor que aporta el programa, sin enlazar bibliotecas gráficas |
@@ -247,15 +248,35 @@ Los identificadores corresponden a la revisión que los emitió. La vista interp
 
 ## Visualizar un PDF dañado
 
-Usa `Document::open_for_rendering(ruta, opciones)` o `Document::from_bytes_for_rendering(bytes, opciones)` si quieres mostrar la página aunque el PDF contenga errores. La vista es de solo lectura incluso cuando el archivo es válido. Para editarlo, abre el original con `Document::open_with`.
+Usa `Document::open_for_rendering(ruta, opciones)` o `Document::from_bytes_for_rendering(bytes, opciones)` si quieres mostrar la página aunque el PDF contenga errores. La vista es de solo lectura incluso cuando el archivo es válido. Para editarlo, abre el original con `Document::open_with`, que rechaza los archivos dañados.
 
-Para archivos de hasta 16 MiB, el lector puede corregir la numeración de una tabla de origen si cada fila coincide con la cabecera y la generación de su objeto. En un índice híbrido, el tamaño del tráiler principal puede delimitar un suplemento que solo declara su número de filas. Las entradas de las revisiones posteriores conservan la prioridad.
+```rust
+use centollo_pdf::native::{Document, Error, Options};
 
-Si el índice sigue sin poder leerse, la reconstrucción en memoria se limita a una sola revisión con tabla clásica, sin cifrado, de hasta 16 MiB y con números de objeto inferiores a 100 000. El recorrido para recuperar longitudes de flujos o el cierre del último diccionario se hace bajo demanda y se reutiliza. Se conservan los límites de recursos y los bytes del archivo.
+fn main() -> Result<(), Error> {
+    let doc = Document::open_for_rendering("dañado.pdf", Options::default())?;
+    let mut vista = doc.renderer();
+    let imagen = vista.render(1, 1000)?;
+    if vista.stats().recovered > 0 {
+        println!("Vista parcial de {:?} px", imagen.dimensions());
+    }
+    Ok(())
+}
+```
 
-Esta vista puede sustituir una fuente dañada, usar la apariencia existente de un formulario u omitir una anotación sin posición, una imagen sin dimensiones o una malla sin bits para sus vértices. Si `MediaBox` tiene área cero, se usa un `CropBox` válido o, en su defecto, papel Carta de 612 × 792 puntos. Un recorte vacío o completamente fuera del papel se ignora al mostrar la página. La ausencia de `MediaBox` sigue siendo un error.
+`Stats::recovered` cuenta las partes omitidas o sustituidas en los dibujos de ese renderizador. Un valor mayor que cero indica que la imagen puede estar incompleta. Las reparaciones del índice no se cuentan.
 
-En contenido Flate de menos de 4 MiB y en tablas de referencias pequeñas, la vista admite la falta del cierre de zlib cuando el decodificador confirma un bloque vacío de sincronización al final del flujo. Una secuencia parecida dentro de datos truncados no basta. Estas recuperaciones pueden producir una vista parcial. Para decidir si un documento se puede editar, utiliza la apertura normal.
+**Índice.** Primero se corrigen los errores que conservan la estructura, como una numeración desplazada o la longitud de un flujo. Si no basta, se recorre el archivo entero, de hasta 256 MiB, y vale la última definición de cada objeto. También se buscan los objetos comprimidos. Un objeto que una tabla posterior da por libre sigue borrado. Si el catálogo no lleva a ninguna página, el documento no se puede abrir.
+
+**Flujos.** De un flujo dañado se usa lo que se descomprime antes del error. Una imagen con menos datos de los que declara deja en blanco la parte que falta, y los datos sobrantes se ignoran.
+
+**Contenido.** Se omite el operador, la imagen, la fuente, el patrón o la anotación que no se entiende y se sigue con el siguiente. Un trazado que falla no se une al que viene detrás. Lo que un formulario deja abierto se cierra al salir de él.
+
+**Página.** Sin un `MediaBox` válido se usa `CropBox` o, en su defecto, papel Carta de 612 × 792 puntos. Un recorte vacío o fuera del papel y un `UserUnit` que no sea positivo se ignoran.
+
+**Cifrado.** Si los filtros de cadenas y flujos son `Identity`, las páginas se muestran sin contraseña aunque los adjuntos la necesiten. En los demás casos se devuelve `Error::Password`.
+
+Los límites de `Options`, la cancelación y las funciones sin implementar siguen siendo errores. La extracción de texto y las planchas de tintas directas tampoco omiten nada. El trabajo de recuperación está acotado. Una página con más de 100 000 partes ilegibles, o que obligue a releer más de 64 MiB de contenido, devuelve `Error::Limit`.
 
 Al mostrar campos sin apariencia propia, la vista de lectura solo pinta el borde si el control declara un color de borde en `MK/BC`. El valor o la marca de la casilla siguen visibles. La vista editable conserva el marco que genera el escritor para mantener la misma apariencia al modificar, deshacer y guardar.
 

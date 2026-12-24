@@ -42,6 +42,26 @@ impl Default for Outline {
 fn p(x: f32, y: f32) -> Point {
     [x.into(), y.into()]
 }
+impl Outline {
+    /// Estrecha los contornos sin tocar su altura.
+    fn condense(&mut self, ratio: f64) {
+        for op in &mut self.ops {
+            match op {
+                Op::Move(a) | Op::Line(a) => a[0] *= ratio,
+                Op::Quad(a, b) => {
+                    a[0] *= ratio;
+                    b[0] *= ratio;
+                }
+                Op::Cubic(a, b, c) => {
+                    a[0] *= ratio;
+                    b[0] *= ratio;
+                    c[0] *= ratio;
+                }
+                Op::Close => {}
+            }
+        }
+    }
+}
 impl PathSink for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         self.ops.push(Op::Move(p(x, y)))
@@ -87,7 +107,13 @@ struct Glyph {
 }
 struct Font {
     scaler: ScalerFont,
+    /// Sustituto de los glifos que faltan en un archivo de fuente dañado.
+    spare: Option<ScalerFont>,
     embedded: bool,
+    /// Una de las catorce fuentes estándar, o uno de sus alias.
+    standard: bool,
+    /// Fuente compuesta sin incrustar cuyos CID son glifos de Windows.
+    windows: bool,
     /// Fuente simple con un archivo TrueType.
     sfnt: bool,
     symbolic_subset: bool,
@@ -120,11 +146,7 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<HashMap<u32, String>> {
         if chain.len() == 8 {
             return Err(Error::Limit("CMap heredados"));
         }
-        chain.push(filters::decode(
-            d,
-            &doc.stream(id, &o, "ToUnicode")?,
-            8 << 20,
-        )?);
+        chain.push(doc.decode(d, &doc.stream(id, &o, "ToUnicode")?, 8 << 20)?);
         next = d.opt("UseCMap").cloned();
     }
     chain
@@ -191,6 +213,7 @@ impl Font {
             _ => return Err(Error::Unsupported("tipo de fuente")),
         };
         let mut data = None;
+        let mut damaged = false;
         let mut sfnt = false;
         let mut missing = d.opt("Widths").map(|_| 0.);
         let descriptor = d
@@ -210,15 +233,21 @@ impl Font {
             {
                 let obj = doc.object(file.id()?)?;
                 let src = &doc.stream(file.id()?, &obj, "archivo de fuente")?;
-                data = match filters::decode(obj.value.dict()?, src, 32 << 20) {
-                    // Conservar la codificación y las anchuras de la fuente
-                    // si el flujo de sus contornos está dañado.
-                    Err(centollo_syntax::Error::Invalid("Flate")) if doc.0.preview => {
-                        sfnt = false;
-                        None
+                let dict = obj.value.dict()?;
+                data = Some(match filters::decode(dict, src, 32 << 20) {
+                    // Aprovechar los contornos que se puedan leer.
+                    Err(
+                        centollo_syntax::Error::Invalid(_) | centollo_syntax::Error::Incomplete,
+                    ) if doc.0.preview => {
+                        damaged = true;
+                        let mut bytes = doc.decode(dict, src, 32 << 20)?;
+                        let whole = dict.opt("Length1").and_then(|v| v.uint().ok());
+                        let whole = whole.unwrap_or(0).min(32 << 20);
+                        bytes.resize(whole.max(bytes.len()), 0);
+                        bytes
                     }
-                    result => Some(result?),
-                };
+                    result => result?,
+                });
             }
         }
         if doc.0.preview
@@ -263,7 +292,13 @@ impl Font {
                 widths.push(n.number()? / 1000.)
             }
         }
-        let embedded = data.is_some();
+        let mut face = data.map(|bytes| skrifa::Font::new(bytes, 0));
+        // Sin un programa legible quedan la codificación y las anchuras.
+        if doc.0.preview && matches!(face, Some(None)) {
+            face = None;
+            sfnt = false;
+        }
+        let embedded = face.is_some();
         #[cfg(feature = "arabic")]
         let arabic = if !embedded
             && cid.as_ref().is_none_or(|c| c.vertical.is_none())
@@ -273,27 +308,36 @@ impl Font {
         } else {
             None
         };
-        let face = match data {
-            Some(bytes) => skrifa::Font::new(bytes, 0),
-            None => {
-                let name = d.req("BaseFont")?.name()?;
-                let serif = custom.as_ref().is_some_and(|m| m.predefined);
-                #[cfg(feature = "cjk")]
-                let serif = serif || collection.is_some();
-                let bytes = if cid.is_none()
-                    && d.req("Subtype")?.name()? == b"Type1"
-                    && let Some(bytes) = substitute::standard_roman(name)
-                {
-                    bytes
-                } else {
-                    substitute::lookup(name, descriptor, serif)?
-                };
-                skrifa::Font::new(bytes, 0)
-            }
+        let substitute = || {
+            let name = match d.opt("BaseFont").map(Value::name) {
+                Some(Ok(name)) => name,
+                _ if doc.0.preview => b"Helvetica",
+                _ => d.req("BaseFont")?.name()?,
+            };
+            let serif = custom.as_ref().is_some_and(|m| m.predefined);
+            #[cfg(feature = "cjk")]
+            let serif = serif || collection.is_some();
+            let bytes = if cid.is_none()
+                && d.req("Subtype")?.name()? == b"Type1"
+                && let Some(bytes) = substitute::standard_roman(name)
+            {
+                bytes
+            } else {
+                substitute::lookup(name, descriptor, serif)?
+            };
+            Result::Ok(skrifa::Font::new(bytes, 0))
+        };
+        let spare = match damaged && embedded && cid.is_none() {
+            true => substitute()?.map(|face| ScalerFont::force_unhinted(face, None)),
+            false => None,
+        };
+        let face = match face {
+            Some(face) => face,
+            None => substitute()?,
         }
         .ok_or(Error::Unsupported("formato de fuente"))?;
         let ids = if cid.is_none() {
-            let mut ids = encoding::simple(doc, d, &face, &mut mapping)?;
+            let mut ids = encoding::simple(doc, d, &face, embedded, &mut mapping)?;
             if !embedded
                 && d.opt("Encoding").is_none_or(
                     |v| matches!(v,Value::Dict(data) if data.opt("BaseEncoding").is_none()),
@@ -308,12 +352,19 @@ impl Font {
         } else {
             HashMap::new()
         };
+        let name = d.opt("BaseFont").and_then(|v| v.name().ok());
         Ok(Self {
             // Conservar los contornos en unidades de fuente hasta aplicar
             // la matriz de texto. A un píxel por em, el redondeo de 26.6
             // llega a desplazar varios píxeles un trazo al ampliar la página.
             scaler: ScalerFont::force_unhinted(face, None),
+            spare,
             embedded,
+            standard: name.is_some_and(substitute::is_standard),
+            windows: !embedded
+                && custom.is_none()
+                && cid.is_some()
+                && name.is_some_and(substitute::is_windows),
             sfnt,
             symbolic_subset: doc.0.preview
                 && sfnt
@@ -416,6 +467,17 @@ impl Font {
         let ch = char::decode_utf16(units.iter().copied()).next()?.ok()?;
         (!ch.is_control()).then_some(ch)
     }
+    /// Carácter de un glifo que el PDF solo da por su número. La anchura
+    /// declarada debe ser la suya.
+    fn windows_character(&self, cid: u16) -> Option<char> {
+        let glyph = self.cid.as_ref().filter(|_| self.windows)?.glyph(cid);
+        let ch = substitute::windows_glyph(glyph.to_u32())?;
+        let font = self.scaler.font();
+        let id = font.charmap().map_unicode(ch)?;
+        let width = self.scaler.linear_glyph_metrics().h_advance(id);
+        let width = f64::from(width) / f64::from(font.units_per_em().max(1));
+        ((self.width(cid)? - width).abs() < 0.01).then_some(ch)
+    }
     /// Carácter con el que se busca el glifo en una fuente de sustitución.
     fn scalar(&self, code: &cmap::Code) -> Option<char> {
         if self.embedded || self.cid.is_none() {
@@ -426,7 +488,10 @@ impl Font {
             return Some(ch);
         }
         let mut buf = [0; 4];
-        let mut chars = self.text(code, &mut buf)?.chars();
+        let Some(text) = self.text(code, &mut buf) else {
+            return self.windows_character(code.cid);
+        };
+        let mut chars = text.chars();
         let first = chars.next()?;
         // Un glifo con varios caracteres, como 1/9, puede tener uno propio.
         match chars.next() {
@@ -533,7 +598,7 @@ impl Font {
         // deja libre y, como un espacio ausente, solo ocupa su anchura.
         let hidden = id == GlyphId::NOTDEF
             && self.cid.is_none()
-            && (self.sfnt || ch.is_whitespace() || ch == '\u{ad}')
+            && (self.sfnt || !self.embedded || ch.is_whitespace() || ch == '\u{ad}')
             // Algunas fuentes simbólicas empiezan el subconjunto en GID 0.
             // Exigir carácter explícito y coincidencia de la anchura.
             && !(self.symbolic_subset && !self.widths.is_empty() && usize::from(code) == self.first
@@ -541,9 +606,31 @@ impl Font {
                 && (advance - metric()).abs() <= 0.0005);
         if hidden {
         } else if let Some(shape) = scaler.outline(id) {
+            let drawn = shape.draw(DrawMemory::Scratch, &mut outline);
+            if self.spare.is_none() {
+                drawn.map_err(|_| Error::Pdf("contorno"))?;
+            }
+        }
+        let text = self.mapping.get(&u32::from(code));
+        let ch = text.and_then(|s| s.chars().next()).unwrap_or(ch);
+        if let Some(spare) = &self.spare
+            && outline.ops.is_empty()
+            && !ch.is_whitespace()
+            && let Some(id) = spare.font().charmap().map_unicode(ch)
+            && let Some(shape) = spare.outline(id)
+        {
+            outline.unit = 1. / f64::from(spare.font().units_per_em().max(1));
             shape
                 .draw(DrawMemory::Scratch, &mut outline)
                 .map_err(|_| Error::Pdf("contorno"))?;
+        }
+        // Un sustituto más ancho que la fuente original montaría sus letras. Las
+        // caras estándar ya tienen su propio ancho.
+        if !self.embedded && !self.standard && self.cid.is_none() && width.is_some_and(|w| w > 0.) {
+            let ratio = advance / metric();
+            if ratio < 0.995 {
+                outline.condense(ratio);
+            }
         }
         let mut shape = Path::default();
         outline.append(&mut shape, Matrix([16., 0., 0., 16., 0., 0.]))?;
@@ -742,6 +829,8 @@ pub(super) struct Fonts {
     pub vertical_positions: Vec<usize>,
     pub marked: Vec<Option<Replacement>>,
     pub reverse_depth: Option<usize>,
+    /// Fuentes ilegibles cambiadas por otra.
+    pub replaced: u64,
 }
 /// ActualText describe el conjunto completo de glifos de una marca.
 /// Todos sus cuadriláteros remiten al mismo intervalo UTF-8.
@@ -770,6 +859,15 @@ impl Replacement {
             .ok()?;
         (!text.chars().any(char::is_control)).then(|| Self::new(text))
     }
+}
+/// Descripción de una fuente simple con lo imprescindible de otra ilegible.
+fn plain(desc: &Dict) -> Dict {
+    let mut dict = Dict::new();
+    dict.insert(b"Subtype".to_vec(), Value::Name(b"Type1".to_vec()));
+    let name = desc.opt("BaseFont").and_then(|v| v.name().ok());
+    let name = name.unwrap_or(b"Helvetica").to_vec();
+    dict.insert(b"BaseFont".to_vec(), Value::Name(name));
+    dict
 }
 impl Fonts {
     pub fn retain_simple(&mut self, out: &mut Reuse) {
@@ -924,7 +1022,15 @@ impl Fonts {
                 self.programs
                     .insert(id, std::sync::Arc::new(type3::Programs::load(doc, desc)?));
             } else {
-                slot.insert(Font::load(doc, desc)?);
+                let font = match Font::load(doc, desc) {
+                    // Una fuente ilegible se cambia por otra con su nombre.
+                    Err(Error::Pdf(_)) if self.extracted.is_none() && doc.0.preview => {
+                        self.replaced += 1;
+                        Font::load(doc, &plain(desc))?
+                    }
+                    font => font?,
+                };
+                slot.insert(font);
             }
             if matches!(id, FontKey::Direct(_)) {
                 self.direct.push(desc.clone());

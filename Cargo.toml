@@ -1,6 +1,6 @@
 [package]
 name = "centollo-pdf"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Motor de lectura, escritura y rasterización de PDF"
@@ -33,9 +33,10 @@ jpeg2000 = ["dep:hayro-jpeg2000"]
 ccitt = ["dep:hayro-ccitt"]
 jbig2 = ["dep:hayro-jbig2"]
 icc = ["dep:moxcms"]
+brotli = ["dep:brotli-decompressor"]
 habitual = ["icc", "mapped", "fonts", "flate", "jpeg"]
 simd = ["dep:fearless_simd", "hayro-jpeg2000?/simd", "hayro-jbig2?/simd", "zune-jpeg?/x86", "zune-jpeg?/neon"]
-codecs = ["habitual", "write", "signatures", "cjk", "arabic", "passwords", "font-styles", "simd", "jpeg2000", "ccitt", "jbig2"]
+codecs = ["habitual", "write", "signatures", "cjk", "arabic", "passwords", "font-styles", "simd", "jpeg2000", "ccitt", "jbig2", "brotli"]
 
 [[bin]]
 name = "centollo-arena"
@@ -109,6 +110,7 @@ centollo-syntax = { path = "crates/syntax" }
 centollo-raster = { path = "crates/raster" }
 centollo-gpu = { path = "crates/gpu", optional = true }
 scan-inflate = { path = "vendor/scan-inflate", optional = true }
+brotli-decompressor = { version = "5.0.3", default-features = false, features = ["std"], optional = true }
 serde_json = { version = "1", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

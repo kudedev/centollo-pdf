@@ -158,7 +158,7 @@ fn word(w: &[u8]) -> Result<Op> {
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|n| n.is_finite())
-                .ok_or(Error::Unsupported("operador de función"))?,
+                .ok_or(Error::Pdf("operador de función"))?,
         ),
     })
 }
