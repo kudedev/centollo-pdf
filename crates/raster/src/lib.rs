@@ -17,6 +17,7 @@ pub use mosaic::{Piece, Texture, Veil, Window, mosaic};
 pub use runs::{Fills, RunStart};
 use runs::{Runs, mean};
 mod stroke;
+mod winding;
 use std::sync::Arc;
 pub use stroke::{Faint, Stroke};
 pub type Point = [f64; 2];
@@ -68,6 +69,32 @@ pub(crate) fn share<I: Iterator + Send>(
     run: impl Fn(&mut dyn FnMut() -> Option<I::Item>) + Sync,
 ) {
     share_with(threads, None, items, run);
+}
+
+/// Recordar la primera cancelación, aunque la señal no sea permanente.
+fn share_cancellable<I: Iterator + Send>(
+    threads: usize,
+    items: I,
+    stop: &(dyn Fn() -> bool + Sync),
+    run: impl Fn(&mut dyn FnMut() -> Option<I::Item>) + Sync,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let cancelled = AtomicBool::new(false);
+    share(threads, items, |next| {
+        run(&mut || {
+            if cancelled.load(Relaxed) || stop() {
+                cancelled.store(true, Relaxed);
+                None
+            } else {
+                next()
+            }
+        });
+    });
+    if cancelled.into_inner() {
+        Err(Cancelled)
+    } else {
+        Ok(())
+    }
 }
 /// Puestos que un reparto comparte con otros trabajos.
 pub trait Crew: Sync {
@@ -176,6 +203,8 @@ pub struct Path {
     points: Vec<Point>,
     starts: Vec<usize>,
     boxes: Vec<[f64; 4]>,
+    // Los límites de una caja no conservan el sentido de su contorno.
+    box_turns: Vec<i8>,
     // Dirección del eje local de rectángulos girados compactados.
     box_axis: Option<Point>,
     // Índice del extremo y controles de las curvas externas a la vista.
@@ -188,6 +217,7 @@ impl Path {
     }
     pub fn clear(&mut self) {
         self.boxes.clear();
+        self.box_turns.clear();
         self.box_axis = None;
         self.deferred.clear();
         self.mixed = false;
@@ -475,13 +505,17 @@ impl Crossings {
         }
         self.intersect_many(row, odd, spans, len)
     }
-    fn intersect_many(&mut self, row: &Row, odd: bool, spans: &mut Vec<Span>, len: usize) -> Row {
+    fn sorted(&mut self, len: usize) -> &[(f64, i32)] {
         let edges = if len <= 2 {
             &mut self.first[..len]
         } else {
             &mut self.extra[..]
         };
         edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        edges
+    }
+    fn intersect_many(&mut self, row: &Row, odd: bool, spans: &mut Vec<Span>, len: usize) -> Row {
+        let edges = self.sorted(len);
         let (mut winding, mut start, mut index) = (0i32, 0f64, 0usize);
         spans.clear();
         let clip = row.spans();
@@ -825,12 +859,26 @@ impl Canvas {
         self.fill_ink(path, color.map(f32::from), odd)
     }
     pub fn fill_ink(&mut self, path: &Path, color: Ink, odd: bool) -> Result<()> {
+        self.fill_ink_with_cancel(path, color, odd, &|| false)
+    }
+    /// Relleno con comprobación de cancelación entre franjas de trazados densos.
+    pub fn fill_ink_with_cancel(
+        &mut self,
+        path: &Path,
+        color: Ink,
+        odd: bool,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
         if !self.simple() {
             let clip = self.save_clip();
             self.clip(path, odd)?;
             let [r, g, b] = rounded(color);
             self.shade(|_| Some([r, g, b, 255]));
             return self.restore_clip(clip);
+        }
+        if !path.boxes.is_empty() {
+            self.commit_background();
+            return self.fill_winding(path, color, odd, stop);
         }
         if path.covers(self.width, self.height) {
             self.background(color);
@@ -839,19 +887,26 @@ impl Canvas {
         if self.runs.is_none() || self.pending.is_some() {
             self.commit_background();
         }
-        if !odd && self.density(path, color)? {
+        if !odd && self.density(path, color, stop)? {
             return Ok(());
         }
+        if self.runs.is_some() && self.initial_strip(path, rounded(color)) {
+            return Ok(());
+        }
+        let bands = match batch::fill_bands(path, self.samples, self.clip.1.clone()) {
+            Ok(bands) => bands,
+            Err(Limit) => return self.fill_winding(path, color, odd, stop),
+            Err(e) => return Err(e),
+        };
         let color = rounded(color);
-        if self.runs.is_some() && self.initial_strip(path, color) {
-            return Ok(());
-        }
-        let bands = batch::fill_bands(path, self.samples, self.clip.1.clone())?;
         if bands.is_empty() {
             self.crossings(path)?;
             self.paint_crossings(color, odd);
         } else {
             for band in bands {
+                if stop() {
+                    return Err(Cancelled);
+                }
                 self.crossings_in(path, band)?;
                 self.paint_crossings(color, odd);
                 // Las reservas de una franja no se acumulan en las siguientes.

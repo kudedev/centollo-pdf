@@ -42,7 +42,11 @@ La primera reducción de una imagen RGB de 8 bits con Flate puede conservar un �
 
 ## Cobertura y composición
 
-En los rellenos simples de trazados densos, incluidos los contornos de trazos gruesos, el rasterizador cuenta primero los cruces de las aristas con las subfilas visibles. Si superan los cuatro millones, divide el trabajo en franjas y libera los cruces de cada una antes de pasar a la siguiente. Mantiene juntos los de una misma subfila para conservar la regla de relleno. El límite es de cuatro millones de cruces simultáneos y dieciséis millones en total por trazado en esta vía.
+En los rellenos opacos de trazados densos, el rasterizador puede combinar piezas finas con curvas, polígonos y huecos. Primero calcula las vueltas de los contornos que quedan al extraer las piezas. Solo une sus máscaras si ha comprobado que esas vueltas no pueden anular las de las piezas. Los rectángulos compactados conservan su sentido de giro.
+
+El barrido ordinario admite hasta cuatro millones de cruces simultáneos y dieciséis millones en total. Elige las franjas según los cruces con las subfilas visibles, incluso cuando hay pocos segmentos muy largos. Libera los cruces de cada franja antes de pasar a la siguiente.
+
+Si se supera el presupuesto de ordenación, una vía alternativa suma el signo de las aristas en una rejilla por franjas. La suma acumulada permite aplicar las reglas de relleno no nula y par-impar. La cobertura horizontal es aproximada, con entre 32 y 256 muestras por píxel según la superficie visible. El espacio auxiliar para los contadores se limita a 64 MiB compartidos entre los hilos y se descuenta del espacio disponible tras reservar los píxeles y las aristas. Antes de pintar se comprueba que las visitas a aristas, cruces y muestras no superen en conjunto los 4.000 millones. El intérprete puede cancelar el relleno entre franjas.
 
 El rasterizador de trazos finos densos recorre las fronteras de píxel e integra el ancho sobre cada tramo. La acumulación de solapes continúa siendo aproximada. Cada hilo acumula una parte de los trazos en su propia superficie. Después las superficies se suman en un orden fijo y se mezclan por franjas, así que el número de hilos no cambia el resultado. Los trazos simples fuera de la vista se descartan con margen para el ancho transformado, las uniones y los extremos. Cuando los límites son inciertos se conserva el dibujo.
 

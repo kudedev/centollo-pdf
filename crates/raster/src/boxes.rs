@@ -1,6 +1,18 @@
 //! Contornos rectangulares compactos para planos con muchos subtrazados.
 use super::*;
 
+// Con los límites ya validados basta la dirección del primer lado no vacío.
+fn turn(points: &[Point], [l, t, _, _]: [f64; 4]) -> i8 {
+    let [x, y] = points[0];
+    let &[u, v] = points.iter().find(|&&p| p != points[0]).unwrap();
+    let positive = if x == u {
+        (x == l) == (v < y)
+    } else {
+        (y == t) == (u > x)
+    };
+    if positive { 1 } else { -1 }
+}
+
 pub(super) fn bounds(path: &[Point]) -> Option<[f64; 4]> {
     if path.len() < 5 || path.first() != path.last() {
         return None;
@@ -70,6 +82,10 @@ impl Path {
         }
         let [a, b] = [dx / len, dy / len];
         let mut boxes = Vec::new();
+        let mut turns = Vec::new();
+        turns
+            .try_reserve_exact(self.starts.len())
+            .map_err(|_| Limit)?;
         boxes
             .try_reserve_exact(self.starts.len())
             .map_err(|_| Limit)?;
@@ -99,9 +115,12 @@ impl Path {
                     }
                 }
             }
-            boxes.push(bounds(points).ok_or(Limit)?);
+            let rect = bounds(points).ok_or(Limit)?;
+            turns.push(turn(points, rect));
+            boxes.push(rect);
         }
         self.boxes = boxes;
+        self.box_turns = turns;
         self.box_axis = Some([a, b]);
         self.mixed = true;
         let start = self.starts[self.starts.len() - 1];
@@ -128,6 +147,7 @@ impl Path {
             return Err(Limit);
         }
         self.boxes.extend_from_slice(&other.boxes);
+        self.box_turns.extend_from_slice(&other.box_turns);
         // Una curva externa se refiere a su punto por el índice.
         self.mixed |= other.mixed || !other.deferred.is_empty();
         let mut curves = other.deferred.iter().peekable();
@@ -149,7 +169,7 @@ impl Path {
     }
     /// Memoria aproximada, para no guardar fragmentos sin límite.
     pub fn bytes(&self) -> usize {
-        size_of_val(&self.points[..]) + size_of_val(&self.boxes[..])
+        size_of_val(&self.points[..]) + size_of_val(&self.boxes[..]) + self.box_turns.len()
     }
 
     pub fn many_boxes(&self) -> bool {
@@ -165,6 +185,9 @@ impl Path {
             return Err(Limit);
         }
         let saved = self.boxes.len();
+        self.box_turns
+            .try_reserve(self.starts.len())
+            .map_err(|_| Limit)?;
         self.boxes
             .try_reserve(self.starts.len())
             .map_err(|_| Limit)?;
@@ -172,9 +195,11 @@ impl Path {
             let end = self.starts.get(i + 1).copied().unwrap_or(self.points.len());
             let Some(rect) = bounds(&self.points[start..end]) else {
                 self.boxes.truncate(saved);
+                self.box_turns.truncate(saved);
                 self.mixed = true;
                 return Ok(());
             };
+            self.box_turns.push(turn(&self.points[start..end], rect));
             self.boxes.push(rect);
         }
         self.points.clear();

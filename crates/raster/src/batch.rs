@@ -6,7 +6,7 @@ pub(super) const CROSSINGS: usize = 4_000_000;
 
 /// Cada contorno repetido ocupa un solo juego de cruces. El cálculo de
 /// las franjas y el barrido deben contar exactamente las mismas aristas.
-fn grouped_contours(path: &Path) -> impl Iterator<Item = (&[Point], i32)> {
+pub(super) fn grouped_contours(path: &Path) -> impl Iterator<Item = (&[Point], i32)> {
     let mut contours = path.contours().peekable();
     std::iter::from_fn(move || {
         let points = contours.find(|p| p.len() >= 3)?;
@@ -27,7 +27,10 @@ pub(super) fn fill_bands(
 ) -> Result<Vec<std::ops::Range<usize>>> {
     const MAX_WORK: usize = 4 * CROSSINGS;
     const TARGET: usize = CROSSINGS / 4;
-    if path.points.len() < density::DENSE || !path.boxes.is_empty() || clip.is_empty() {
+    if path.points.len().saturating_mul(clip.len()) <= CROSSINGS
+        || !path.boxes.is_empty()
+        || clip.is_empty()
+    {
         return Ok(Vec::new());
     }
     // Marcar el inicio y el fin de cada lado. La suma acumulada da el

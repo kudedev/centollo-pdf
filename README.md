@@ -14,6 +14,7 @@ El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se 
 
 ## Cambios de la rama experimental 1.6.0
 
+- Los rellenos densos admiten trazados que combinan piezas finas, curvas y huecos. Si los cruces exceden el presupuesto de ordenación, el motor puede [contar las vueltas por franjas](docs/rendimiento.md#cobertura-y-composición) con memoria acotada.
 - La [vista de lectura](docs/API.md#visualizar-un-pdf-dañado) muestra lo que se puede leer de un PDF dañado. Reconstruye el archivo cuando su índice no sirve, conserva la parte sana de cada flujo y omite solo lo ilegible. `Stats::recovered` indica cuántas partes se han omitido o sustituido. La apertura normal, que permite editar, sigue siendo estricta.
 - Abre sin contraseña los documentos cuyo cifrado solo protege los adjuntos.
 - La página se compone como un grupo aislado, según ISO 32000-2 (11.4.7). La primera marca conserva su color con cualquier modo de fusión.

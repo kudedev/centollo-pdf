@@ -294,7 +294,9 @@ impl Draw<'_> {
                 self.canvas.emit(vec![batch])?;
             }
             None => {
-                let painted = self.canvas.fill_ink(&path, ink, odd);
+                let painted =
+                    self.canvas
+                        .fill_ink_with_cancel(&path, ink, odd, self.cancelled.as_ref());
                 self.forgive(painted.map_err(Error::from))?
             }
         }

@@ -1,6 +1,6 @@
-//! Unión de triángulos finos y rectángulos con el mismo sentido de giro.
+//! Unión de piezas finas y contornos con el mismo sentido de giro neto.
 //! Cada bit representa una muestra. Superponer una pieza, incluso muchas
-//! veces, no aumenta su opacidad. Con huecos se usa el barrido normal.
+//! veces, no aumenta su opacidad. Los huecos se resuelven antes de la unión.
 use super::*;
 
 pub(super) const DENSE: usize = 50_000;
@@ -8,7 +8,7 @@ pub(super) const BITS: usize = u64::BITS as usize;
 // Una trama puede tener piezas de milésimas de píxel. Con cuatro palabras
 // por píxel y fila se pierden menos entre dos columnas.
 const WORDS: usize = 4;
-const COLUMNS: usize = BITS * WORDS;
+pub(super) const COLUMNS: usize = BITS * WORDS;
 // Filas de la rejilla en cada píxel. Se reparten entre sus subfilas.
 const ROWS: usize = 4;
 // Los bordes avanzan en coma fija. Las sumas de enteros son exactas, así que
@@ -182,6 +182,7 @@ impl Piece {
 #[derive(Default)]
 struct Shapes {
     pieces: Vec<Piece>,
+    other: Path,
     size: (usize, usize),
     scale: usize,
     direction: f64,
@@ -191,10 +192,10 @@ struct Shapes {
 }
 impl Shapes {
     fn accept(&mut self, area: f64, cost: f64) -> Option<()> {
-        self.work += cost;
-        if self.work > WORK || area * self.direction < 0. {
+        if self.work + cost > WORK || area * self.direction < 0. {
             return None;
         }
+        self.work += cost;
         self.direction = area;
         Some(())
     }
@@ -228,7 +229,9 @@ impl Shapes {
     }
     fn triangle(&mut self, [a, b, c]: [Point; 3]) -> Option<()> {
         let distance = |p: Point, q: Point| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
-        if distance(a, b).min(distance(b, c)).min(distance(c, a)) > 0.04 {
+        // Al ampliar la vista un extremo fino puede acercarse al píxel.
+        // El área del triángulo sigue acotada por su lado más largo.
+        if distance(a, b).min(distance(b, c)).min(distance(c, a)) > 1. {
             return None;
         }
         let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
@@ -309,18 +312,30 @@ impl Shapes {
                 }
                 if n >= 2 && chain[n - 2] == p {
                     chain.pop();
-                } else if n >= 3 && chain[n - 3] == p {
-                    self.triangle([p, chain[n - 2], chain[n - 1]])?;
+                } else if n >= 3
+                    && chain[n - 3] == p
+                    && self.triangle([p, chain[n - 2], chain[n - 1]]).is_some()
+                {
                     chain.truncate(n - 2);
-                } else if n >= 4 && chain[n - 4] == p {
-                    self.rectangle([p, chain[n - 3], chain[n - 2], chain[n - 1]])?;
+                } else if n >= 4
+                    && chain[n - 4] == p
+                    && self
+                        .rectangle([p, chain[n - 3], chain[n - 2], chain[n - 1]])
+                        .is_some()
+                {
                     chain.truncate(n - 3);
                 } else {
-                    chain.push(p)
+                    chain.push(p);
                 }
             }
             if chain.len() > 1 {
-                return None;
+                // Solo se han extraído vueltas cerradas. Conservar también
+                // los puentes que van y vuelven por el resto del contorno.
+                if self.other.points.len() + chain.len() > DENSE {
+                    return None;
+                }
+                self.other.starts.push(self.other.points.len());
+                self.other.points.extend_from_slice(&chain);
             }
         }
         Some(())
@@ -338,6 +353,67 @@ impl Shapes {
         }
         Some(())
     }
+}
+/// Barrer juntos los contornos restantes. Un agujero puede anular una vuelta
+/// exterior. Si también podría anular piezas de la trama, la unión por bits
+/// perdería información y hay que conservar todas las vueltas.
+fn add_contours(parts: &[Shapes], all: &mut Shapes, budget: usize) -> Option<()> {
+    let n: usize = parts.iter().map(|p| p.other.points.len()).sum();
+    if n == 0 {
+        return Some(());
+    }
+    if n > DENSE {
+        return None;
+    }
+    let (width, height) = all.size;
+    let scale = all.scale;
+    let band = 0..height * scale;
+    // Durante el barrido conviven los vértices, las filas y sus cruces.
+    // Reservar margen para el crecimiento de cada vector de cruces.
+    let fixed = band.len() * size_of::<Crossings>() + n * (size_of::<Point>() + size_of::<usize>());
+    let limit = budget.checked_sub(fixed)? / (2 * size_of::<(f64, i32)>());
+    let mut path = Path::default();
+    path.points.try_reserve_exact(n).ok()?;
+    for part in parts {
+        let base = path.points.len();
+        path.starts
+            .extend(part.other.starts.iter().map(|&i| i + base));
+        path.points.extend_from_slice(&part.other.points);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(band.len()).ok()?;
+    rows.resize_with(band.len(), Crossings::default);
+    let active = batch::scan(
+        &path,
+        scale,
+        scale,
+        height,
+        &band,
+        0,
+        limit.min(batch::CROSSINGS),
+        &mut rows,
+    )
+    .ok()?;
+    for y in active {
+        let row = &mut rows[y];
+        let edges = row.sorted(row.len);
+        let mut winding = 0;
+        let mut left = 0.;
+        for &(x, step) in edges {
+            let right = x.clamp(0., width as f64);
+            if left < right && winding != 0 {
+                // En el borde izquierdo el signo del cruce es el opuesto
+                // al del área orientada del contorno.
+                if f64::from(winding) * all.direction > 0. || all.pieces.len() >= BOXES {
+                    return None;
+                }
+                all.add(y..y + 1, [left, right].map(|x| ([x, 0.], 0.)));
+            }
+            winding += step;
+            left = right;
+        }
+    }
+    Some(())
 }
 /// Une las piezas de todas las partes sin las repetidas. Un plano puede escribir muchas veces la misma
 /// línea y volver a pintarla no cambia el resultado. Se compara cada una con la
@@ -362,7 +438,13 @@ fn unique(parts: &[Shapes]) -> Vec<Piece> {
     }
     kept
 }
-fn contours(path: &Path, size: (usize, usize), scale: usize, jobs: usize) -> Option<Vec<Piece>> {
+fn contours(
+    path: &Path,
+    size: (usize, usize),
+    scale: usize,
+    jobs: usize,
+    budget: usize,
+) -> Option<Vec<Piece>> {
     if !path.boxes.is_empty() {
         return None;
     }
@@ -388,26 +470,41 @@ fn contours(path: &Path, size: (usize, usize), scale: usize, jobs: usize) -> Opt
         std::iter::once(first).chain(rest).collect()
     });
     let parts = parts.into_iter().collect::<Option<Vec<_>>>()?;
-    let mut all = Shapes::default();
+    let mut all = Shapes {
+        size,
+        scale,
+        ..Shapes::default()
+    };
     for part in &parts {
         all.join(part)?;
     }
-    (all.thin > 1024).then(|| unique(&parts))
+    if all.thin <= 1024 {
+        return None;
+    }
+    add_contours(&parts, &mut all, budget)?;
+    let mut pieces = unique(&parts);
+    pieces.append(&mut all.pieces);
+    Some(pieces)
 }
 impl Canvas {
-    pub(super) fn density(&mut self, path: &Path, ink: Ink) -> Result<bool> {
+    pub(super) fn density(
+        &mut self,
+        path: &Path,
+        ink: Ink,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool> {
         if path.points.len() < DENSE {
             return Ok(false);
         }
         let samples = self.samples;
         let sub = ROWS.div_ceil(samples);
         let scale = sub * samples;
-        let Some(pieces) = contours(path, self.dimensions(), scale, self.threads) else {
+        let w = self.width;
+        let budget = self.limit.saturating_sub(w * self.height * samples * 3);
+        let Some(pieces) = contours(path, self.dimensions(), scale, self.threads, budget) else {
             return Ok(false);
         };
         self.materialize();
-        let w = self.width;
-        let budget = self.limit.saturating_sub(self.pixels.len() * 3);
         // Cada trabajador mantiene solo una banda de máscaras.
         let line = w * scale * WORDS * size_of::<u64>();
         let jobs = self
@@ -429,7 +526,7 @@ impl Canvas {
         // ser distintos. Cada hilo toma la banda siguiente al acabar la suya.
         let stride = height * samples * w;
         let bands = self.pixels.chunks_mut(stride).enumerate();
-        share(jobs, bands, |next| {
+        share_cancellable(jobs, bands, stop, |next| {
             let mut mask = Mask::new(w, height, scale);
             let mut counts = vec![0; w];
             while let Some((i, rows)) = next() {
@@ -456,7 +553,7 @@ impl Canvas {
                     }
                 }
             }
-        });
+        })?;
         Ok(true)
     }
 }
@@ -626,7 +723,7 @@ mod tests {
                 clip.rect(Matrix::default(), [x, 0., 0.25, 2.]).unwrap();
             }
             c.clip(&clip, false).unwrap();
-            assert!(c.density(&path, [0.; 3]).unwrap());
+            assert!(c.density(&path, [0.; 3], &|| false).unwrap());
             c.finish()
         };
         let a = render(800, 1 << 20);
@@ -670,7 +767,7 @@ mod tests {
                 let mut canvas = Canvas::new(width, height, 4, 64 << 20).unwrap();
                 canvas.set_threads(threads);
                 canvas.clip(&rhombus, false).unwrap();
-                assert!(canvas.density(&path, [90., 20., 0.]).unwrap());
+                assert!(canvas.density(&path, [90., 20., 0.], &|| false).unwrap());
                 canvas.finish()
             };
             for solid in [false, true] {
@@ -694,7 +791,7 @@ mod tests {
         }
         let mut reverse = path.clone();
         reverse.rect(Matrix::default(), [5., 0., -3., 6.]).unwrap();
-        assert!(contours(&reverse, (12, 6), 4, 1).is_none());
+        assert!(contours(&reverse, (12, 6), 4, 1, 1 << 20).is_none());
         path.begin([1.5, 0.]).unwrap();
         for p in [
             [3., 0.],
@@ -711,7 +808,7 @@ mod tests {
             path.line(p).unwrap();
         }
         let mut c = Canvas::new(12, 6, 4, 1 << 20).unwrap();
-        assert!(c.density(&path, [0.; 3]).unwrap());
+        assert!(c.density(&path, [0.; 3], &|| false).unwrap());
         let img = c.finish();
         assert_eq!(
             &img[13..18],

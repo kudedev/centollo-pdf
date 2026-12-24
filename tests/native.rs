@@ -2417,12 +2417,20 @@ fn invisible_ink_leaves_no_marks_after_a_fragment_outside_the_page() {
 
 #[test]
 fn the_first_error_is_the_same_with_any_number_of_threads() {
-    // El relleno agota el presupuesto de cruces y el operador siguiente tiene
-    // un operando de menos. Sin hilos, el relleno falla antes.
+    // Con el presupuesto normal este zigzag ya se resuelve por franjas.
     let mut zigzag = String::from("0 0 m ");
     for i in 0..3000 {
         zigzag += &format!("{} {} l ", i % 16, if i % 2 == 0 { 8 } else { 0 });
     }
+    let standard = format!("1 0 0 rg {zigzag} f");
+    let image = page_with("", &standard, Options::default())
+        .renderer()
+        .render(1, 1200)
+        .unwrap();
+    assert!(image.as_raw().chunks_exact(3).any(|p| p[1] < 128));
+    // Con 16 muestras se superan los 16 millones de cruces. Dejamos
+    // espacio para los píxeles pero no para los contadores de vueltas.
+    // Debe fallar el relleno antes que el operador siguiente.
     for (tail, cache_bytes) in [
         ("1 m", 0),
         ("1 m", 64 << 20),
@@ -2435,6 +2443,8 @@ fn the_first_error_is_the_same_with_any_number_of_threads() {
             let options = Options {
                 threads,
                 cache_bytes,
+                samples: 16,
+                surface_bytes: 1200 * 600 * 16 * 3,
                 ..Default::default()
             };
             let result = page_with("", &content, options).renderer().render(1, 1200);

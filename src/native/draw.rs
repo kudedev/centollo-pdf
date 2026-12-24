@@ -1254,7 +1254,7 @@ impl Draw<'_> {
                         self.pattern(&pattern, op.ends_with(b"*"))?
                     } else {
                         let _stage = stage(Stage::Fill);
-                        self.canvas.fill_ink(
+                        self.canvas.fill_ink_with_cancel(
                             &self.path,
                             self.state.overprint.ink(
                                 self.state.fill,
@@ -1262,6 +1262,7 @@ impl Draw<'_> {
                                 false,
                             ),
                             op.ends_with(b"*"),
+                            self.cancelled.as_ref(),
                         )?
                     }
                 }
