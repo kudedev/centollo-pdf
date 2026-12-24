@@ -12,23 +12,32 @@ pub(super) fn check_form(doc: &Document, synchronized_xfa: bool) -> Result<usize
     check_structure(doc, synchronized_xfa)
 }
 
-pub(super) fn check_structure(doc: &Document, synchronized_xfa: bool) -> Result<usize> {
+/// Formulario del documento si se le puede añadir una revisión.
+pub(super) fn check_catalog(doc: &Document, synchronized_xfa: bool) -> Result<Option<Dict>> {
     if doc.0.repaired || doc.0.index.revision().repaired {
         return Err(Error::Unsupported("escritura tras reparación"));
     }
     let root = doc.object(doc.0.index.root)?;
     let catalog = root.value.dict()?;
-    if catalog.opt("Perms").is_some() {
-        return Err(Error::Unsupported("permisos o firma de documento"));
-    }
     let Some(value) = catalog.opt("AcroForm") else {
-        return Ok(0);
+        return Ok(None);
     };
-    let form = doc.resolve(value)?;
-    let form = form.dict()?;
+    let form = doc.resolve(value)?.dict()?.clone();
     if !synchronized_xfa && form.opt("XFA").is_some() {
         return Err(Error::Unsupported("escritura de XFA"));
     }
+    Ok(Some(form))
+}
+
+pub(super) fn check_structure(doc: &Document, synchronized_xfa: bool) -> Result<usize> {
+    let form = check_catalog(doc, synchronized_xfa)?;
+    let root = doc.object(doc.0.index.root)?;
+    if root.value.dict()?.opt("Perms").is_some() {
+        return Err(Error::Unsupported("permisos o firma de documento"));
+    }
+    let Some(form) = form else {
+        return Ok(0);
+    };
     if let Some(flags) = form.opt("SigFlags")
         && doc.resolve(flags)?.uint()? & 3 != 0
     {

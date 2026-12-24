@@ -3,6 +3,7 @@
 import argparse
 import collections
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -13,6 +14,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent))
+import validation  # noqa: E402  la autoridad de prueba
+
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 SUITES = ("dibujo", "comprobado", "tolerancia", "cmaps", "referencias", "equivalencias")
 PENDING = "9.7.4.2#b146c9\tmotor\t"
@@ -30,7 +34,7 @@ def prepare(src, work):
         "target", "salida", "__pycache__", "motores", ".git"))
     motor = suite / "motores" / "centollo"
     motor.mkdir(parents=True)
-    # La sonda se recompila contra este árbol, con el perfil codecs del evaluador.
+    # La sonda se recompila contra este árbol.
     build = ROOT / "target" / "iso-sonda"
     build.mkdir(parents=True, exist_ok=True)
     manifest = (src / "motores/centollo/Cargo.toml").read_text()
@@ -38,7 +42,11 @@ def prepare(src, work):
                                 lambda m: m[1] + json.dumps(str(ROOT)), manifest)
     if changes != 1:
         raise RuntimeError("No se reconoce la dependencia de Centollo de la sonda")
-    (build / "Cargo.toml").write_text(manifest)
+    # Las pruebas de firma necesitan además el verificador.
+    if manifest.count('features = ["codecs"]') != 1:
+        raise RuntimeError("No se reconoce el perfil de la sonda")
+    (build / "Cargo.toml").write_text(
+        manifest.replace('features = ["codecs"]', 'features = ["codecs", "verification"]'))
     shutil.copyfile(ROOT / "Cargo.lock", build / "Cargo.lock")
     (build / "src").mkdir(exist_ok=True)
     for file in HERE.glob("*.rs"):
@@ -53,7 +61,8 @@ def prepare(src, work):
 
 def extend(suite):
     # Solo se añaden casos a la copia. Los comparadores y los veredictos no se tocan.
-    shutil.copyfile(HERE / "adicionales.py", suite / "adicionales.py")
+    for name in ("adicionales.py", "firmas.py"):
+        shutil.copyfile(HERE / name, suite / name)
     with (suite / "pruebas_2.py").open("a") as f:
         f.write("\nimport adicionales\n")
     path = suite / "obligaciones.tsv"
@@ -120,6 +129,10 @@ def main():
         original = run(suite, args.salida / "original")
         (suite / "salida").rename(suite / "salida-original")
         extend(suite)
+        authority = Path(tmp) / "autoridad"
+        authority.mkdir()
+        validation.Authority(authority).server.shutdown()
+        os.environ.update(FIRMAS=str(authority), RAIZ=str(authority / "raiz.der"))
         print("Banco ampliado", flush=True)
         extended = run(suite, args.salida / "ampliada")
         verify(original, extended)

@@ -210,6 +210,21 @@ impl<'a> Cursor<'a> {
         }
     }
     pub fn uint(&mut self) -> Result<usize> {
+        self.skip();
+        // Los índices tienen millones de enteros cortos. El resto de casos,
+        // y los errores, quedan para la conversión general.
+        let mut value = 0;
+        for (i, &byte) in self.rest().iter().take(10).enumerate() {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 || i == 9 {
+                if i > 0 && delimiter(byte) {
+                    self.pos += i;
+                    return Ok(value);
+                }
+                break;
+            }
+            value = value * 10 + usize::from(digit);
+        }
         let w = self.word()?;
         std::str::from_utf8(w)
             .ok()

@@ -67,8 +67,8 @@ jobs:
         if: matrix.os == 'ubuntu-24.04' && matrix.rust == 'stable'
         run: |
           rustup target add aarch64-linux-android aarch64-apple-ios
-          cargo check --release --target aarch64-linux-android --locked --no-default-features --features codecs
-          cargo check --release --target aarch64-apple-ios --locked --no-default-features --features codecs
+          cargo check --release --target aarch64-linux-android --locked --no-default-features --features codecs,verification
+          cargo check --release --target aarch64-apple-ios --locked --no-default-features --features codecs,verification
 
   # Adaptadores por software, sin GPU física. Comprueban el resultado, los
   # fallos y la recuperación. Sus tiempos no dicen nada de una GPU real.
@@ -110,6 +110,39 @@ jobs:
           CENTOLLO_GPU=only CENTOLLO_GPU_ADAPTER="$CENTOLLO_GPU_TEST" \
             "$python_cmd" -B checks/platform_check.py run "$exe" frames/gpu
           "$python_cmd" -B checks/platform_check.py compare frames/cpu frames/gpu --out frames/compare.json
+
+  # Los controles necesitan OpenSSL 3.4 y los equipos de GitHub llevan 3.0. La
+  # imagen y las dependencias de Python quedan fijadas por su huella.
+  signatures:
+    name: Firmas con OpenSSL, Poppler y pyHanko
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    timeout-minutes: 20
+    steps:
+      - name: Instalar las herramientas
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends \
+            build-essential ca-certificates curl git openssl poppler-utils python3-venv rustup
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          python3 -m venv /opt/firmas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Instalar pyHanko
+        run: /opt/firmas/bin/pip install --require-hashes --only-binary :all: -r checks/signatures.txt
+      - name: Comprobar las firmas que escribe el motor
+        run: /opt/firmas/bin/python -B checks/signatures.py vendor/tests/pdfs/*/*.pdf
+      - name: Contrastar la verificación, la revocación y los niveles PAdES
+        run: /opt/firmas/bin/python -B checks/validation.py --informe firmas.json vendor/tests/pdfs/*/*.pdf
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: firmas
+          path: firmas.json
+          if-no-files-found: error
+          retention-days: 7
 
   ios-simulator:
     name: Pruebas en el simulador iOS ARM64

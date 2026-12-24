@@ -10,6 +10,7 @@ from escenas import ICC, descriptor, forma
 from modelo import N, S
 from pruebas import D, adjunto, anota, datos, distinto, igual
 from pruebas_2 import T, estructura
+import firmas  # noqa: F401  añade los casos de 12.7.5.5 y 12.8
 
 
 def relacionados():

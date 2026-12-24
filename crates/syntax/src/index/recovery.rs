@@ -21,7 +21,7 @@ pub(super) struct Recovery {
 
 struct Layout {
     root: Id,
-    entries: Vec<Slot>,
+    entries: Vec<u64>,
     repairs: Repairs,
 }
 
@@ -60,7 +60,7 @@ impl Index {
     // llamador comprueba que la longitud desemboca en endstream y endobj.
     pub(super) fn joined_length(&self, bytes: &[u8], id: Id) -> Result<usize> {
         let Some(Entry::Plain(offset, generation)) =
-            self.entries.get(id.0 as usize).map(|s| s.entry())
+            self.entries.get(id.0 as usize).map(|&v| Slot(v).entry())
         else {
             return Err(INVALID);
         };
@@ -123,7 +123,7 @@ impl Index {
     pub(super) fn retry_object(&self, bytes: &[u8], id: Id, error: Error) -> Result<Object> {
         let repair = self.recovery.as_ref().ok_or(error)?;
         let Some(Entry::Plain(offset, generation)) =
-            self.entries.get(id.0 as usize).map(|s| s.entry())
+            self.entries.get(id.0 as usize).map(|&v| Slot(v).entry())
         else {
             return Err(error);
         };
@@ -223,7 +223,7 @@ fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
         return Err(INVALID);
     }
     let limit = limit.min(MAX_ENTRIES);
-    let mut entries = Vec::<Slot>::new();
+    let mut entries = Vec::<u64>::new();
     let mut repairs = Repairs::new();
     let mut cur = Cursor::new(bytes);
     cur.pos = bytes[..bytes.len().min(1024)]
@@ -243,14 +243,14 @@ fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
             || i >= limit
             || entries
                 .get(i)
-                .is_some_and(|s| !matches!(s.entry(), Entry::Missing))
+                .is_some_and(|&v| !matches!(Slot(v).entry(), Entry::Missing))
         {
             return Err(INVALID);
         }
         if i >= entries.len() {
-            entries.resize(i + 1, Slot::default());
+            entries.resize(i + 1, 0);
         }
-        entries[i] = Slot::new(Entry::Plain(offset, generation))?;
+        entries[i] = Slot::new(Entry::Plain(offset, generation))?.0;
         let value = cur.value()?;
         cur.skip();
         // El último diccionario puede terminar justo en la tabla. No se
@@ -311,7 +311,7 @@ fn scan(bytes: &[u8], limit: usize) -> Result<Layout> {
                     b"n" => {}
                     b"f" if entries
                         .get(i)
-                        .is_none_or(|s| matches!(s.entry(), Entry::Missing)) => {}
+                        .is_none_or(|&v| matches!(Slot(v).entry(), Entry::Missing)) => {}
                     _ => return Err(INVALID),
                 }
             }

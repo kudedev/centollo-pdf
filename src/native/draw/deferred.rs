@@ -2,12 +2,14 @@
 //! renderizador calculan sus intervalos mientras el intérprete sigue leyendo.
 //! Se aplican en su orden antes de cualquier operador que toque la superficie.
 use super::*;
-use centollo_raster::GeometryBatch;
+use centollo_raster::{Faint, GeometryBatch};
 use std::collections::VecDeque;
 
 // Por debajo de estos puntos cuesta más despertar un hilo que rellenar.
 const HEAVY: usize = 256;
 const QUEUE: usize = 12;
+/// Trazos muy tenues que esperan para pintarse juntos.
+const FAINT: usize = 4096;
 
 struct Fill {
     work: parallel::Ticket<(Path, Option<GeometryBatch>)>,
@@ -44,6 +46,13 @@ pub(super) struct Deferred {
     run: usize,
     /// Veces que la página ha creado el grupo para aplazar.
     starts: usize,
+    /// Trazos de guiones mucho menores que un píxel. Cada uno toca muchas filas
+    /// con poco trabajo, y juntos se reparten por bandas.
+    faint: Vec<Faint>,
+    /// Niveles de `q` abiertos desde el último operador que pudo recortar.
+    levels: usize,
+    /// Si se lee un flujo largo, que vuelve a necesitar el grupo enseguida.
+    pub long: bool,
 }
 
 /// Operadores que solo cambian el trazado o el estado gráfico. `n` puede
@@ -57,6 +66,13 @@ fn independent(op: &[u8], args: &[Value]) -> bool {
         _ => false,
     }
 }
+/// Marcas de contenido. Pueden ocultar lo que sigue, no lo ya leído.
+fn marking(op: &[u8]) -> bool {
+    matches!(op, b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP")
+}
+fn construction(op: &[u8]) -> bool {
+    matches!(op, b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re")
+}
 impl Draw<'_> {
     /// Ejecuta un operador del contenido de la página o aplaza su relleno.
     pub(super) fn apply(
@@ -66,6 +82,20 @@ impl Draw<'_> {
         args: &[Value],
         res: &Dict,
     ) -> Result<()> {
+        if !self.pieces.is_empty() && !construction(op) {
+            self.end_row(pool)?;
+            self.release(pool);
+            if op == b"S" && args.is_empty() && self.stroke_pieces()? {
+                return Ok(());
+            }
+            self.join_pieces()?;
+        }
+        if op == b"S" && args.is_empty() && self.defer_faint()? {
+            return Ok(());
+        }
+        if !self.keeps_faint(op, args, res) {
+            self.fade()?;
+        }
         let heavy = matches!(op, b"f" | b"F" | b"f*") && args.is_empty() && self.heavy();
         if heavy {
             if self.defer(pool, op == b"f*")? {
@@ -81,7 +111,7 @@ impl Draw<'_> {
             _ if heavy => false,
             b"Do" | b"sh" => true,
             b"gs" => (pool.len() > 0 || self.deferred.run > 0) && self.masks(res, args),
-            b"S" | b"s" => self.path.many_boxes(),
+            b"S" | b"s" => self.path.many_segments(),
             b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
                 !self.path.short_contour() || self.state.pattern.is_some()
             }
@@ -100,7 +130,11 @@ impl Draw<'_> {
     }
     /// Suelta el grupo antes de un operador que necesita todos los puestos.
     pub(super) fn release(&mut self, pool: &mut parallel::Pool) {
-        pool.clear();
+        if self.deferred.long {
+            pool.park(0);
+        } else {
+            pool.clear();
+        }
         self.deferred.run = 0;
     }
     // Crear los hilos cuesta más que varios rellenos. Una página que los suelta a
@@ -115,30 +149,100 @@ impl Draw<'_> {
         self.deferred.starts += usize::from(pool.len() == 0 && ready);
         ready
     }
-    /// Si el trazado actual se puede rellenar aparte y merece otro hilo.
-    fn heavy(&self) -> bool {
+    /// Si se pinta sin mezclas sobre la página, y nada más depende de cuándo.
+    fn direct(&self) -> bool {
         #[cfg(feature = "fonts")]
         if self.charproc.is_some() {
             return false;
         }
-        self.path.weight() >= HEAVY
-            && self.path.single_contour()
-            && self.canvas.workers() >= 4
-            && self.plate.is_none()
+        self.plate.is_none()
             && self.recorded.is_none()
             && self.pattern_depth == 0
             && self.active.is_empty()
             && self.visible()
             && !self.extracting()
             && self.clip.is_none()
-            && self.state.pattern.is_none()
-            && !self
-                .state
-                .fill_space
-                .as_ref()
-                .is_some_and(colors::Space::non_marking)
             && self.state.composite == Default::default()
             && self.state.overprint == Default::default()
+    }
+    /// Si el trazado actual se puede rellenar aparte y merece otro hilo.
+    fn heavy(&self) -> bool {
+        let blank = |s: &colors::Space| s.non_marking();
+        self.path.weight() >= HEAVY
+            && self.path.single_contour()
+            && self.canvas.workers() >= 4
+            && self.state.pattern.is_none()
+            && !self.state.fill_space.as_ref().is_some_and(blank)
+            && self.direct()
+    }
+    /// Aplaza el trazo actual si sus guiones son mucho menores que un píxel.
+    fn defer_faint(&mut self) -> Result<bool> {
+        let state = &self.state;
+        let blank = |s: &colors::Space| s.non_marking();
+        if state.dash.is_empty()
+            || state.stroke_opacity != 1.
+            || state.stroke_pattern.is_some()
+            || state.stroke_space.as_ref().is_some_and(blank)
+            || !self.direct()
+        {
+            return Ok(false);
+        }
+        if !self.deferred.queue.is_empty() {
+            self.settle()?;
+        }
+        if self.deferred.faint.is_empty() {
+            self.canvas.set_composite(Default::default())?;
+        }
+        let state = &self.state;
+        let stroke = self
+            .canvas
+            .faint(&self.path, state.stroke, &state.stroke_style())?;
+        let Some(stroke) = stroke else {
+            return Ok(false);
+        };
+        if !stroke.is_empty() {
+            self.deferred.faint.push(stroke);
+        }
+        self.path.clear();
+        if self.deferred.faint.len() >= FAINT {
+            self.fade()?;
+        }
+        Ok(true)
+    }
+    /// Si el operador no toca la superficie ni el recorte con el que se van a
+    /// pintar los trazos pendientes.
+    fn keeps_faint(&mut self, op: &[u8], args: &[Value], res: &Dict) -> bool {
+        match op {
+            b"q" => {
+                self.deferred.levels += 1;
+                true
+            }
+            b"Q" => {
+                // Desde su `q` no ha habido recortes que deshacer.
+                let known = self.deferred.levels > 0;
+                self.deferred.levels -= usize::from(known);
+                known
+            }
+            b"gs" => !self.masks(res, args),
+            _ if independent(op, args) || marking(op) => true,
+            _ => {
+                self.deferred.levels = 0;
+                false
+            }
+        }
+    }
+    /// Pinta los trazos tenues pendientes.
+    pub(super) fn fade(&mut self) -> Result<()> {
+        if !self.deferred.faint.is_empty() {
+            let _stage = stage(Stage::Stroke);
+            self.canvas.set_composite(Default::default())?;
+            let mut list = std::mem::take(&mut self.deferred.faint);
+            self.canvas.paint_faint(&list)?;
+            self.canvas.set_composite(self.state.composite.clone())?;
+            list.clear();
+            self.deferred.faint = list;
+        }
+        Ok(())
     }
     fn defer(&mut self, pool: &mut parallel::Pool, odd: bool) -> Result<bool> {
         if !self.worth(pool) {
@@ -185,7 +289,9 @@ impl Draw<'_> {
         wait.end();
         let _stage = stage(Stage::Fill);
         match batch {
-            Some(batch) => self.canvas.emit(vec![batch])?,
+            Some(batch) => {
+                self.canvas.emit(vec![batch])?;
+            }
             None => self.canvas.fill_ink(&path, ink, odd)?,
         }
         path.clear();
@@ -205,6 +311,7 @@ impl Draw<'_> {
     }
     /// Aplica los rellenos pendientes en orden.
     pub(super) fn settle(&mut self) -> Result<()> {
+        self.fade()?;
         while !self.deferred.queue.is_empty() {
             if (self.cancelled)() {
                 return Err(Error::Cancelled);

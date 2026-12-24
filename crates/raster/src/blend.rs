@@ -39,67 +39,108 @@ fn with_sat(c: Ink, s: f32) -> Ink {
         [0.; 3]
     }
 }
-fn with_lum(c: Ink, l: f32) -> Ink {
+/// `top` es el valor de un canal lleno.
+fn with_lum(c: Ink, l: f32, top: f32) -> Ink {
     let d = l - lum(c);
     let c = c.map(|x| x + d);
     let (n, x) = bounds(c);
-    let mut k = 1.;
-    if n < 0. {
-        k = l / (l - n)
-    }
-    if x > 255. {
-        k = k.min((255. - l) / (x - l))
-    }
+    // Sin saltos, para poder calcular varios colores a la vez.
+    let low = if n < 0. { l / (l - n) } else { 1. };
+    let high = if x > top {
+        (top - l).max(0.) / (x - l).max(1e-6)
+    } else {
+        1.
+    };
+    let k = low.min(high);
     c.map(|v| l + (v - l) * k)
 }
 impl Blend {
-    fn apply(self, d: Ink, s: Ink) -> Ink {
+    #[inline(always)]
+    pub(super) fn apply(self, d: Ink, s: Ink) -> Ink {
         use Blend::*;
         match self {
             Normal => s,
-            Luminosity => with_lum(d, lum(s)),
-            Color => with_lum(s, lum(d)),
-            Hue => with_lum(with_sat(s, sat(d)), lum(d)),
-            Saturation => with_lum(with_sat(d, sat(s)), lum(d)),
-            _ => std::array::from_fn(|i| {
-                let (a, b) = (d[i], s[i]);
-                match self {
-                    Multiply => a * b / 255.,
-                    Screen => a + b - a * b / 255.,
-                    Darken => a.min(b),
-                    Lighten => a.max(b),
-                    Difference => (a - b).abs(),
-                    Exclusion => a + b - 2. * a * b / 255.,
-                    ColorDodge if a == 0. => 0.,
-                    ColorDodge if b >= 255. => 255.,
-                    ColorDodge => (a * 255. / (255. - b)).min(255.),
-                    ColorBurn if a == 255. => 255.,
-                    ColorBurn if b <= 0. => 0.,
-                    ColorBurn => 255. - ((255. - a) * 255. / b).min(255.),
-                    SoftLight => {
-                        let x = a / 255.;
-                        let t = 2. * b - 255.;
-                        if t <= 0. {
-                            a + t * x * (1. - x)
-                        } else {
-                            let f = if x <= 0.25 {
-                                ((16. * x - 12.) * x + 4.) * x
-                            } else {
-                                x.sqrt()
-                            };
-                            a + t * (f - x)
-                        }
-                    }
-                    Overlay | HardLight => {
-                        if (if self == Overlay { a } else { b }) <= 127.5 {
-                            2. * a * b / 255.
-                        } else {
-                            255. - 2. * (255. - a) * (255. - b) / 255.
-                        }
-                    }
-                    _ => b,
+            Luminosity => with_lum(d, lum(s), 255.),
+            Color => with_lum(s, lum(d), 255.),
+            Hue => with_lum(with_sat(s, sat(d)), lum(d), 255.),
+            Saturation => with_lum(with_sat(d, sat(s)), lum(d), 255.),
+            _ => [
+                self.channel(d[0], s[0]),
+                self.channel(d[1], s[1]),
+                self.channel(d[2], s[2]),
+            ],
+        }
+    }
+    /// Resultado del modo multiplicado por las dos opacidades, a partir de
+    /// colores de 0 a 1 multiplicados cada uno por la suya.
+    #[inline(always)]
+    pub(super) fn weighted(self, d: Ink, da: f32, s: Ink, sa: f32) -> Ink {
+        use Blend::*;
+        let (below, above) = (d.map(|v| v * sa), s.map(|v| v * da));
+        let each = |f: fn(f32, f32) -> f32| {
+            [
+                f(below[0], above[0]),
+                f(below[1], above[1]),
+                f(below[2], above[2]),
+            ]
+        };
+        let less = |n: f32| std::array::from_fn(|i| below[i] + above[i] - n * d[i] * s[i]);
+        match self {
+            Normal => above,
+            Multiply => [d[0] * s[0], d[1] * s[1], d[2] * s[2]],
+            Screen => less(1.),
+            Exclusion => less(2.),
+            Darken => each(f32::min),
+            Lighten => each(f32::max),
+            Difference => each(|d, s| (d - s).abs()),
+            Luminosity => with_lum(below, lum(above), sa * da),
+            Color => with_lum(above, lum(below), sa * da),
+            _ => {
+                let plain = |c: Ink, a: f32| c.map(|v| (v * 255. / a.max(1e-6)).min(255.));
+                let full = sa * da / 255.;
+                self.apply(plain(d, da), plain(s, sa)).map(|v| v * full)
+            }
+        }
+    }
+    /// Modos separables: cada canal, por su cuenta.
+    #[inline(always)]
+    fn channel(self, a: f32, b: f32) -> f32 {
+        use Blend::*;
+        match self {
+            Multiply => a * b / 255.,
+            Screen => a + b - a * b / 255.,
+            Darken => a.min(b),
+            Lighten => a.max(b),
+            Difference => (a - b).abs(),
+            Exclusion => a + b - 2. * a * b / 255.,
+            ColorDodge if a == 0. => 0.,
+            ColorDodge if b >= 255. => 255.,
+            ColorDodge => (a * 255. / (255. - b)).min(255.),
+            ColorBurn if a == 255. => 255.,
+            ColorBurn if b <= 0. => 0.,
+            ColorBurn => 255. - ((255. - a) * 255. / b).min(255.),
+            SoftLight => {
+                let x = a / 255.;
+                let t = 2. * b - 255.;
+                if t <= 0. {
+                    a + t * x * (1. - x)
+                } else {
+                    let f = if x <= 0.25 {
+                        ((16. * x - 12.) * x + 4.) * x
+                    } else {
+                        x.sqrt()
+                    };
+                    a + t * (f - x)
                 }
-            }),
+            }
+            Overlay | HardLight => {
+                if (if self == Overlay { a } else { b }) <= 127.5 {
+                    2. * a * b / 255.
+                } else {
+                    255. - 2. * (255. - a) * (255. - b) / 255.
+                }
+            }
+            _ => b,
         }
     }
 }
@@ -138,8 +179,11 @@ impl Default for Composite {
 }
 impl Composite {
     pub(super) fn simple(&self) -> bool {
-        !self.gray
-            && !self.knockout
+        !self.gray && self.direct()
+    }
+    /// Lo opaco sustituye a lo que hubiera, salvo por el paso a grises.
+    pub(super) fn direct(&self) -> bool {
+        !self.knockout
             && self.opacity == 1.
             && self.blend == Blend::Normal
             && self.mask.is_none()
@@ -243,7 +287,7 @@ impl Composite {
         }
     }
 }
-fn luminance(rgb: Color) -> u8 {
+pub(super) fn luminance(rgb: Color) -> u8 {
     let [r, g, b] = rgb.map(u16::from);
     ((30 * r + 59 * g + 11 * b + 50) / 100) as u8
 }
@@ -320,13 +364,39 @@ impl Canvas {
         Ok(())
     }
     pub fn isolated(w: usize, h: usize, samples: usize, limit: usize) -> Result<Self> {
-        let mut c = Self::new(w, h, samples, limit)?;
-        c.materialize();
-        if c.pixels.len() > limit / 4 {
-            return Err(Limit);
+        Self::area(w, h, samples, limit / 4)?;
+        Ok(Self {
+            alpha: Some(Vec::new()),
+            flat: true,
+            ..Self::bare(w, h, samples, limit)
+        })
+    }
+    /// Prepara una capa plana con `count` filas por píxel: una, o todas sus
+    /// subfilas, que dejan de ser iguales.
+    pub(super) fn start_layer(&mut self, count: usize) {
+        let (width, n) = (self.width, self.width * self.height * count);
+        self.flat = count < self.samples;
+        let Some(alpha) = self.alpha.as_mut().filter(|a| a.len() < n) else {
+            return;
+        };
+        let colors = std::mem::replace(&mut self.pixels, vec![[0; 3]; n]);
+        let covers = std::mem::replace(alpha, vec![0; n]);
+        if colors.is_empty() {
+            return;
         }
-        c.alpha = Some(vec![0; c.pixels.len()]);
-        Ok(c)
+        let stride = width * count;
+        let rows = self.pixels.chunks_exact_mut(stride);
+        let rows = rows.zip(alpha.chunks_exact_mut(stride));
+        let old = colors.chunks_exact(width).zip(covers.chunks_exact(width));
+        for ((pixels, alpha), (color, cover)) in rows.zip(old) {
+            for (pixels, alpha) in pixels
+                .chunks_exact_mut(width)
+                .zip(alpha.chunks_exact_mut(width))
+            {
+                pixels.copy_from_slice(color);
+                alpha.copy_from_slice(cover);
+            }
+        }
     }
     /// Pintar dos veces el mismo punto puede cambiar el resultado.
     pub fn blends(&self) -> bool {
@@ -346,8 +416,23 @@ impl Canvas {
             && alpha.is_none_or(|a| repeated(&a[rows], self.width))
     }
     pub fn rgba(mut self) -> Vec<[u8; 4]> {
-        self.flush();
         let mut out = vec![[0; 4]; self.width * self.height];
+        if self.flat
+            && let Some(alpha) = &self.alpha
+        {
+            if alpha.is_empty() {
+                return out;
+            }
+            super::bands(self.threads, self.width, &mut out, |first, block| {
+                let from = first * self.width;
+                let marks = self.pixels[from..].iter().zip(&alpha[from..]);
+                for (pixel, (&[r, g, b], &a)) in block.iter_mut().zip(marks) {
+                    *pixel = if a == 0 { [0; 4] } else { [r, g, b, a] };
+                }
+            });
+            return out;
+        }
+        self.flush();
         let resolve = |base: usize, block: &mut [[u8; 4]]| {
             for (row, line) in block.chunks_exact_mut(self.width).enumerate() {
                 let y = base + row;

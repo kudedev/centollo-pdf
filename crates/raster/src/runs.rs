@@ -215,11 +215,15 @@ pub(super) fn mean(a: u8, b: u8, c: u8, d: u8) -> u8 {
 impl Canvas {
     pub(super) fn materialize(&mut self) {
         if let Some(runs) = self.runs.take() {
-            self.pixels
-                .resize(self.width * self.height * self.samples, [255; 3]);
-            for (i, row) in self.pixels.chunks_exact_mut(self.width * 4).enumerate() {
-                runs.paint_row(i, row, self.width);
-            }
+            let (width, n) = (self.width, self.width * self.height * self.samples);
+            // Cada hilo estrena la memoria de su banda.
+            self.pixels = vec![[0; 3]; n];
+            bands(self.threads, width * 4, &mut self.pixels, |first, band| {
+                for (i, row) in band.chunks_exact_mut(width * 4).enumerate() {
+                    row.fill([255; 3]);
+                    runs.paint_row(first + i, row, width);
+                }
+            });
         }
     }
 }

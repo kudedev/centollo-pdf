@@ -350,17 +350,12 @@ impl Document {
                             options.threads.min(options.surface_bytes / (6 << 20)),
                         );
                         let start = _range.start;
-                        return scan_inflate::pipeline_at(
+                        return scan_inflate::fold_at(
                             &bytes[_range],
                             _size,
                             quota.0,
                             &|offset, buf| bytes.read_exact_at(buf, (start + offset) as u64).ok(),
-                            |_, parts| {
-                                for part in parts {
-                                    _emit(part.bytes()).ok()?;
-                                }
-                                Some(())
-                            },
+                            &|at, part| _emit(at, part).ok(),
                         )
                         .is_some();
                     }

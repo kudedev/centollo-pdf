@@ -1,6 +1,9 @@
+mod paeth;
+
 use crate::trace::{Stage, stage};
 use centollo_syntax::{Dict, Error::*, Keys, Result, Value, space};
 use std::borrow::Cow;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "flate")]
 use scan_inflate::Part;
@@ -28,6 +31,10 @@ pub(super) fn run(parts: &mut [Part], op: &(dyn Fn(usize, &mut Part) + Sync)) {
 }
 
 pub fn decode(d: &Dict, source: &[u8], limit: usize) -> Result<Vec<u8>> {
+    #[cfg(feature = "flate")]
+    if flate_only(d) && d.opt("F").is_none() {
+        return inflate_whole(source, limit);
+    }
     let mut out = Vec::new();
     visit(d, source, limit, |part| {
         out.try_reserve(part.len()).map_err(|_| Limit("flujo"))?;
@@ -238,6 +245,42 @@ pub(super) fn inflate(
     inflate_stream(src, limit, false, emit)
 }
 
+/// Descomprime sobre el propio resultado, sin pasar por un bloque intermedio.
+#[cfg(feature = "flate")]
+fn inflate_whole(src: &[u8], limit: usize) -> Result<Vec<u8>> {
+    const FIRST: usize = 64 << 10;
+    let _stage = stage(Stage::Inflate);
+    let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
+    let mut out = Vec::new();
+    let mut filled = 0;
+    // El texto de un documento suele ocupar menos de cuatro veces más.
+    let mut size = src.len().saturating_mul(4).clamp(FIRST, 1 << 20);
+    loop {
+        // Un byte de más distingue un flujo que llega justo al límite.
+        size = size.min(limit.saturating_add(1));
+        out.try_reserve_exact(size - filled)
+            .map_err(|_| Limit("flujo"))?;
+        out.resize(size, 0);
+        let room = &mut out[filled..];
+        let (n, end) = decoder.read(src, room).ok_or(Invalid("Flate"))?;
+        // La misma condición que en `inflate_stream`.
+        let cut = n == 0 || (n < room.len() && decoder.input_offset() == src.len());
+        filled += n;
+        if filled > limit {
+            return Err(Limit("bytes decodificados"));
+        }
+        if end {
+            out.truncate(filled);
+            return Ok(out);
+        }
+        if cut {
+            return Err(Incomplete);
+        }
+        if filled == size {
+            size = size.saturating_mul(2);
+        }
+    }
+}
 #[cfg(feature = "flate")]
 fn inflate_stream(
     src: &[u8],
@@ -246,7 +289,9 @@ fn inflate_stream(
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
-    let mut block = vec![0; 65536];
+    // Muchos contenidos ocupan unos cientos de bytes. Se llega a los 64 KiB
+    // solo si el flujo puede llenarlos.
+    let mut block = vec![0; src.len().saturating_mul(16).clamp(4096, 65536)];
     loop {
         let (n, end) = if sync {
             decoder.read_to_sync(src, &mut block)
@@ -328,7 +373,7 @@ pub(super) struct Predictor {
     png: bool,
 }
 #[inline]
-fn paeth(left: u8, up: u8, diag: u8) -> u8 {
+fn nearest(left: u8, up: u8, diag: u8) -> u8 {
     // Paeth elige el vecino más cercano a left + up - diag.
     // El diagonal gana solo en el tercio central abierto entre los
     // otros dos. Los extremos de ese intervalo favorecen al vecino.
@@ -344,32 +389,29 @@ fn paeth(left: u8, up: u8, diag: u8) -> u8 {
     }
 }
 
-// Cada canal depende solo de su propio valor anterior. Con tres
-// acumuladores el bucle no vuelve a leer los bytes recién escritos.
-fn png_rgb(row: &mut [u8], previous: &[u8], filter: u8) {
-    let (pixels, _) = row.as_chunks_mut::<3>();
-    let mut left = [0u8; 3];
-    let mut diag = [0u8; 3];
+// Cada canal depende solo de su propio valor anterior. Con un acumulador por
+// canal el bucle no vuelve a leer los bytes recién escritos.
+fn png_pixels<const N: usize>(row: &mut [u8], previous: &[u8], filter: u8) {
+    if filter == 4 && !previous.is_empty() {
+        return paeth::restore::<N>(row, previous);
+    }
+    let (pixels, _) = row.as_chunks_mut::<N>();
+    let mut left = [0u8; N];
     if filter == 1 || previous.is_empty() {
         for p in pixels {
-            for c in 0..3 {
+            for c in 0..N {
                 let v = if filter == 3 { left[c] / 2 } else { left[c] };
                 left[c] = p[c].wrapping_add(v);
             }
             *p = left;
         }
     } else {
-        for (p, &up) in pixels.iter_mut().zip(previous.as_chunks::<3>().0) {
-            for c in 0..3 {
-                let v = if filter == 3 {
-                    ((u16::from(left[c]) + u16::from(up[c])) / 2) as u8
-                } else {
-                    paeth(left[c], up[c], diag[c])
-                };
-                left[c] = p[c].wrapping_add(v);
+        for (p, up) in pixels.iter_mut().zip(previous.as_chunks::<N>().0) {
+            for c in 0..N {
+                let v = (u16::from(left[c]) + u16::from(up[c])) / 2;
+                left[c] = p[c].wrapping_add(v as u8);
             }
             *p = left;
-            diag = up;
         }
     }
 }
@@ -487,7 +529,9 @@ impl Predictor {
         }
         let (&mut filter, row) = row.split_first_mut().ok_or(Incomplete)?;
         match filter {
-            1 | 3 | 4 if stride == 3 && line.is_multiple_of(3) => png_rgb(row, previous, filter),
+            1 | 3 | 4 if bits == 8 && colors == 1 => png_pixels::<1>(row, previous, filter),
+            1 | 3 | 4 if bits == 8 && colors == 3 => png_pixels::<3>(row, previous, filter),
+            1 | 3 | 4 if bits == 8 && colors == 4 => png_pixels::<4>(row, previous, filter),
             0 => (),
             1 => {
                 for i in stride..line {
@@ -511,7 +555,7 @@ impl Predictor {
                         } else {
                             0
                         };
-                        paeth(left, up, diag)
+                        nearest(left, up, diag)
                     };
                     row[i] = row[i].wrapping_add(value);
                 }
@@ -587,6 +631,16 @@ pub(super) fn window(
     doc: &super::Document,
     range: std::ops::Range<usize>,
     limit: usize,
+    consume: impl FnMut(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    blocks(doc, range, limit, BLOCK, consume)
+}
+#[cfg(feature = "flate")]
+fn blocks(
+    doc: &super::Document,
+    range: std::ops::Range<usize>,
+    limit: usize,
+    size: usize,
     mut consume: impl FnMut(&mut Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     let _stage = stage(Stage::Inflate);
@@ -594,7 +648,7 @@ pub(super) fn window(
     let mut input = vec![0; BLOCK];
     let mut remaining = limit;
     let (mut offset, mut cursor, mut available) = (range.start, 0, 0);
-    let mut chunk = vec![0; BLOCK];
+    let mut chunk = vec![0; size];
     let mut filled = 0;
     loop {
         if cursor == available && offset < range.end {
@@ -606,15 +660,19 @@ pub(super) fn window(
             offset += available;
             cursor = 0;
         }
-        let (used, n, end) = decoder
-            .read_window(&input[cursor..available], &mut chunk[filled..])
-            .ok_or(Invalid("Flate"))?;
+        let Some((used, n, end)) =
+            decoder.read_window(&input[cursor..available], &mut chunk[filled..])
+        else {
+            chunk.truncate(filled);
+            consume(&mut chunk)?;
+            return Err(Invalid("Flate"));
+        };
         remaining = remaining
             .checked_sub(n)
             .ok_or(Limit("bytes decodificados"))?;
         cursor += used;
         filled += n;
-        if filled == BLOCK || end {
+        if filled == size || end {
             chunk.truncate(filled);
             if filled > 0 {
                 consume(&mut chunk)?;
@@ -622,16 +680,22 @@ pub(super) fn window(
             if end {
                 return Ok(());
             }
-            chunk.resize(BLOCK, 0);
+            chunk.resize(size, 0);
             filled = 0;
         } else if used == 0 && n == 0 {
+            // Quien tolera un flujo cortado aprovecha lo que hay antes.
+            chunk.truncate(filled);
+            consume(&mut chunk)?;
             return Err(Incomplete);
         }
     }
 }
+/// Bytes comprimidos desde los que compensa descomprimir por zonas.
+const LONG: usize = 2 << 20;
 // La expansión se descuenta del cupo de la vista, incluido el productor.
 // La reserva opcional cubre los dos búferes de hasta 4 MiB por puesto, las
-// ventanas de entrada y el historial de los bloques especulativos.
+// ventanas de entrada, el historial de los bloques especulativos y la cola.
+const SPACE: usize = 100 << 20;
 pub(super) fn producers(
     d: &Dict,
     doc: &super::Document,
@@ -640,15 +704,14 @@ pub(super) fn producers(
 ) -> (usize, Option<super::budget::Reservation>) {
     if !cfg!(feature = "flate")
         || doc.access().is_some()
-        || len < 4 << 20
+        || len < 512 << 10
         || workers < 4
         || !flate_only(d)
         || d.opt("F").is_some()
     {
         return (0, None);
     }
-    const SPACE: usize = 80 << 20;
-    if (32 << 20..=128 << 20).contains(&len)
+    if (LONG..=1 << 30).contains(&len)
         && workers >= 8
         && doc.0.options.surface_bytes >= SPACE
         && let Ok(space) = doc.reserve(SPACE)
@@ -658,26 +721,229 @@ pub(super) fn producers(
         return (
             workers
                 .saturating_sub(10)
-                .clamp(if workers >= 12 { 5 } else { 4 }, 7),
+                .clamp(if workers >= 10 { 5 } else { 4 }, 7),
             space,
         );
     }
     (1, None)
 }
 
+/// Puestos de una página mientras se lee un contenido. Con varios productores
+/// los comparten quienes descomprimen y quienes dibujan: cada uno ocupa el suyo
+/// solo mientras trabaja, y nunca hay más ocupados que los de la página.
+pub(super) struct Share {
+    /// Como mucho descomprimen tantos a la vez.
+    pub most: usize,
+    /// Tantos no ceden el paso a los que dibujan.
+    least: usize,
+    /// Puestos de la página.
+    pub all: usize,
+    places: Mutex<Places>,
+    decoders: Condvar,
+    painters: Condvar,
+    turns: Condvar,
+}
+struct Places {
+    decoding: usize,
+    /// Incluye al intérprete, salvo mientras espera.
+    drawing: usize,
+    /// Hilos de dibujo que esperan sitio.
+    waiting: usize,
+    /// Trabajos adelantados que se retuvieron, y los que ya pueden pedirlo.
+    held: usize,
+    released: usize,
+}
+impl Share {
+    pub fn new(producers: usize, workers: usize) -> Self {
+        // Con un solo productor no hay reparto que cambiar.
+        let most = match producers {
+            0 | 1 => producers,
+            n => (workers - 2).clamp(n, 8),
+        };
+        Self {
+            most,
+            least: 2,
+            all: workers,
+            places: Mutex::new(Places {
+                decoding: 0,
+                drawing: 1,
+                waiting: 0,
+                held: 0,
+                released: 0,
+            }),
+            decoders: Condvar::new(),
+            painters: Condvar::new(),
+            turns: Condvar::new(),
+        }
+    }
+    /// Indica si los hilos piden sitio antes de trabajar.
+    pub fn shared(&self) -> bool {
+        self.most > 1
+    }
+    fn places(&self) -> MutexGuard<'_, Places> {
+        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Avisa a quien pueda ocupar un sitio libre.
+    fn wake(&self, places: &Places) {
+        if places.decoding + places.drawing < self.all {
+            if places.waiting > 0 {
+                self.painters.notify_one();
+            }
+            if places.waiting == 0 || places.decoding < self.least {
+                self.decoders.notify_one();
+            }
+        }
+    }
+    /// Espera sitio para dibujar mientras `pending` indique que hace falta.
+    pub fn join(&self, pending: impl Fn() -> bool) -> Option<Seat<'_>> {
+        let mut places = self.places();
+        places.waiting += 1;
+        while pending() && places.decoding + places.drawing >= self.all {
+            places = self
+                .painters
+                .wait(places)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        places.waiting -= 1;
+        let seat = pending().then(|| {
+            places.drawing += 1;
+            Seat(self, 1)
+        });
+        self.wake(&places);
+        seat
+    }
+    /// Retiene un trabajo adelantado hasta el próximo `release`. Devuelve su
+    /// número para `wait_turn`.
+    pub fn hold(&self) -> usize {
+        let mut places = self.places();
+        places.held += 1;
+        places.held
+    }
+    /// Suelta los trabajos retenidos.
+    pub fn release(&self) {
+        let mut places = self.places();
+        if places.released < places.held {
+            places.released = places.held;
+            self.turns.notify_all();
+        }
+    }
+    /// Espera a que se suelte un trabajo retenido.
+    pub fn wait_turn(&self, turn: usize) {
+        let mut places = self.places();
+        while places.released < turn {
+            places = self
+                .turns
+                .wait(places)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    /// Los que esperan vuelven a comprobar si hacen falta.
+    pub fn recheck(&self) {
+        if self.places().waiting > 0 {
+            self.painters.notify_all();
+        }
+    }
+    /// Ocupa los sitios libres, sin esperar.
+    pub fn claim(&self) -> Seat<'_> {
+        let mut places = self.places();
+        let free = self.all.saturating_sub(places.decoding + places.drawing);
+        places.drawing += free;
+        Seat(self, free)
+    }
+    /// Reserva todos los puestos menos uno. Los que ya descomprimen terminan
+    /// antes su parte, que es corta.
+    pub fn pause(&self) -> Seat<'_> {
+        let extra = self.all.saturating_sub(2);
+        self.places().drawing += extra;
+        Seat(self, extra)
+    }
+    /// Cede el puesto del intérprete mientras espera a otros.
+    pub fn idle<T>(&self, wait: impl FnOnce() -> T) -> T {
+        {
+            let mut places = self.places();
+            places.drawing -= 1;
+            self.wake(&places);
+        }
+        let result = wait();
+        self.places().drawing += 1;
+        result
+    }
+}
+/// Suelta al terminar los trabajos retenidos, también si algo falla. Sus hilos
+/// no deben quedarse esperando.
+pub(super) struct Release(pub std::sync::Arc<Share>);
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+/// Puestos ocupados, además del que ya tenga el intérprete.
+pub(super) struct Seat<'a>(&'a Share, pub usize);
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        let mut places = self.0.places();
+        places.drawing -= self.1;
+        for _ in 0..self.1 {
+            self.0.wake(&places);
+        }
+    }
+}
+impl centollo_raster::Crew for Share {
+    fn join(&self, left: &dyn Fn() -> bool, work: &mut dyn FnMut()) {
+        if let Some(_seat) = Share::join(self, left) {
+            work();
+        }
+    }
+    fn ready(&self) {
+        self.release();
+    }
+    fn done(&self) {
+        self.recheck();
+    }
+}
 #[cfg(feature = "flate")]
+impl scan_inflate::Gate for Share {
+    fn enter(&self) {
+        let mut places = self.places();
+        while places.decoding + places.drawing >= self.all
+            || places.waiting > 0 && places.decoding >= self.least
+        {
+            places = self
+                .decoders
+                .wait(places)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        places.decoding += 1;
+        self.wake(&places);
+    }
+    fn leave(&self) {
+        let mut places = self.places();
+        places.decoding -= 1;
+        self.wake(&places);
+    }
+}
+
 const BLOCK: usize = 1 << 20;
+/// Tamaño de los bloques que recibe el intérprete. Con más texto a la vista
+/// cada reparto entre hilos dura más y se crean menos veces.
+fn block(len: usize) -> usize {
+    match len {
+        LONG.. => 4 * BLOCK,
+        _ => BLOCK,
+    }
+}
 
 #[cfg(feature = "flate")]
 fn produce(
     doc: &super::Document,
     range: std::ops::Range<usize>,
     limit: usize,
-    threads: usize,
+    share: &Share,
     mut send: impl FnMut(&mut Vec<u8>, usize) -> Result<()>,
 ) -> Result<()> {
     let mut sent = 0;
-    if threads > 1 {
+    let size = block(range.len());
+    if share.most > 1 {
         let read = |offset: usize, buf: &mut [u8]| {
             doc.0
                 .bytes
@@ -685,58 +951,36 @@ fn produce(
                 .ok()
         };
         let data = &doc.0.bytes[range.clone()];
-        // Reservar el prefijo para el último token incompleto. El lector
+        // Reservar el prefijo para lo que el intérprete deje por leer. El lector
         // puede quedarse con este bloque sin desplazar su contenido.
-        const PREFIX: usize = 64;
-        let mut block = Vec::with_capacity(BLOCK + PREFIX);
-        block.resize(PREFIX, 0);
-        let mut filled = 0;
+        let prefix = 64 + (size >> 5);
+        let shape = scan_inflate::Blocks {
+            size,
+            prefix,
+            limit,
+        };
         let mut failure = None;
-        let complete = scan_inflate::content_at(data, threads, &read, |_, parts| {
-            for part in parts {
-                let mut bytes = part.bytes();
-                if bytes.len() > limit - sent - filled {
-                    failure = Some(Limit("bytes decodificados"));
-                    return None;
-                }
-                while !bytes.is_empty() {
-                    let n = (BLOCK - filled).min(bytes.len());
-                    block.extend_from_slice(&bytes[..n]);
-                    filled += n;
-                    bytes = &bytes[n..];
-                    if filled == BLOCK {
-                        if let Err(e) = send(&mut block, PREFIX) {
-                            failure = Some(e);
-                            return None;
-                        }
-                        sent += BLOCK;
-                        block.clear();
-                        block.resize(PREFIX, 0);
-                        filled = 0;
-                    }
-                }
-            }
-            Some(())
-        });
+        let complete =
+            scan_inflate::content_at(data, share.most, Some(share), &read, shape, |block| {
+                sent += block.len() - prefix;
+                send(block, prefix).map_err(|e| failure = Some(e)).ok()
+            });
         if let Some(e) = failure {
             return Err(e);
         }
         if complete.is_some() {
-            if filled > 0 {
-                send(&mut block, PREFIX)?;
-            }
             return Ok(());
         }
     }
     // Una frontera no localizable permite volver a la lectura normal.
     // Verificar el flujo entero, saltando solo los bloques completos ya
     // enlazados en orden. El último bloque parcial aún no se ha entregado.
-    window(doc, range, limit, |part| {
+    blocks(doc, range, limit, size, |part| {
         if sent > 0 {
-            if part.len() != BLOCK {
-                return Err(Invalid("Flate"));
+            if part.len() != size {
+                return Err(Incomplete);
             }
-            sent -= BLOCK;
+            sent -= size;
             return Ok(());
         }
         send(part, 0)
@@ -772,39 +1016,55 @@ impl Piece<'_> {
         (0, data.len())
     }
 }
+/// Bytes comprimidos desde los que el contenido llega en bloques que se pueden
+/// repartir entre hilos.
+#[cfg(feature = "flate")]
+const SPLIT: usize = 64 << 10;
 /// Desacoplar la expansión de flujos largos del barrido de geometría.
 /// La cola tiene capacidad fija y el productor se detiene al cancelar.
-/// El segundo argumento de `emit` indica que los productores han terminado y
-/// que sus puestos vuelven a estar libres.
+/// El segundo argumento de `emit` son los puestos que siguen ocupados. Ninguno
+/// si los productores han terminado, o van por delante y esperan sitio en la
+/// cola.
 pub(super) fn content(
     d: &Dict,
     doc: &super::Document,
     (id, range): (centollo_syntax::Id, std::ops::Range<usize>),
     limit: usize,
-    workers: usize,
-    mut emit: impl FnMut(Piece<'_>, bool) -> Result<()>,
+    share: &Share,
+    mut emit: impl FnMut(Piece<'_>, usize) -> Result<()>,
 ) -> Result<()> {
+    let busy = share.most;
     if doc.access().is_some() {
         let clear =
             doc.0
                 .index
                 .stream_data(&doc.0.bytes, id, d, range, doc.0.options.surface_bytes)?;
-        return visit(d, &clear, limit, |p| emit(Piece::Slice(p), false));
+        return visit(d, &clear, limit, |p| emit(Piece::Slice(p), busy));
     }
     let source = &doc.0.bytes[range.clone()];
     #[cfg(feature = "flate")]
     if doc.0.preview && source.len() < 4 << 20 && sync_end(d, source) {
-        return inflate_stream(source, limit, true, |p| emit(Piece::Slice(p), false));
+        return inflate_stream(source, limit, true, |p| emit(Piece::Slice(p), busy));
     }
-    if workers == 0 {
+    if share.most == 0 {
         #[cfg(feature = "flate")]
-        if source.len() >= 4 << 20 && flate_only(d) && d.opt("F").is_none() {
-            return window(doc, range, limit, |part| emit(Piece::Slice(part), false));
+        if source.len() >= SPLIT && flate_only(d) && d.opt("F").is_none() {
+            // Con cualquier número de hilos, los mismos bloques.
+            let size = block(range.len());
+            return blocks(doc, range, limit, size, |part| {
+                emit(Piece::Slice(part), busy)
+            });
         }
-        return visit(d, source, limit, |part| emit(Piece::Slice(part), false));
+        // Sin comprimir ya está entero. Los bloques son los mismos que con Flate.
+        if d.opt("Filter").is_none() && d.opt("F").is_none() && source.len() <= limit {
+            return source
+                .chunks(block(source.len()))
+                .try_for_each(|part| emit(Piece::Slice(part), busy));
+        }
+        return visit(d, source, limit, |part| emit(Piece::Slice(part), busy));
     }
     #[cfg(not(feature = "flate"))]
-    return visit(d, source, limit, |part| emit(Piece::Slice(part), false));
+    return visit(d, source, limit, |part| emit(Piece::Slice(part), busy));
     #[cfg(feature = "flate")]
     std::thread::scope(|scope| {
         // El productor entrega el propio bloque de salida del decodificador.
@@ -814,7 +1074,7 @@ pub(super) fn content(
         let (recycle, free) = std::sync::mpsc::sync_channel(3);
         let producer = scope.spawn(move || {
             let _stage = stage(Stage::Inflate);
-            produce(doc, range, limit, workers, |chunk, head| {
+            produce(doc, range, limit, share, |chunk, head| {
                 let _stage = stage(Stage::Wait);
                 tx.send((std::mem::take(chunk), head))
                     .map_err(|_| Incomplete)?;
@@ -824,7 +1084,7 @@ pub(super) fn content(
         });
         let receive = || {
             let _stage = stage(Stage::Wait);
-            rx.recv().ok()
+            share.idle(|| rx.recv().ok())
         };
         let mut next = receive();
         while let Some((mut part, head)) = next {
@@ -833,10 +1093,15 @@ pub(super) fn content(
             let ahead = rx.try_recv();
             if matches!(ahead, Err(TryRecvError::Disconnected)) {
                 let end = producer.join().map_err(|_| Incomplete)?;
-                emit(Piece::Block(&mut part, head), true)?;
+                emit(Piece::Block(&mut part, head), 0)?;
                 return end;
             }
-            emit(Piece::Block(&mut part, head), false)?;
+            // Con varios productores `Share` limita a los que trabajan.
+            let busy = match ahead {
+                Ok(_) if !share.shared() => 0,
+                _ => busy,
+            };
+            emit(Piece::Block(&mut part, head), busy)?;
             let _ = recycle.try_send(part);
             next = ahead.ok().or_else(receive);
         }
@@ -863,7 +1128,7 @@ mod tests {
                     } else {
                         c
                     };
-                    assert_eq!(paeth(a, b, c), expected);
+                    assert_eq!(nearest(a, b, c), expected);
                 }
             }
         }
@@ -901,7 +1166,7 @@ mod tests {
             )
             .unwrap()
         };
-        let normal = doc(80 << 20);
+        let normal = doc(SPACE);
         for (workers, expected) in [
             (1, 0),
             (3, 0),
@@ -909,22 +1174,19 @@ mod tests {
             (7, 1),
             (8, 4),
             (9, 4),
-            (10, 4),
-            (11, 4),
-            (12, 5),
-            (13, 5),
-            (14, 5),
+            (10, 5),
             (15, 5),
             (16, 6),
+            (17, 7),
             (32, 7),
         ] {
-            let count = producers(dict, &normal, 32 << 20, workers).0;
+            let count = producers(dict, &normal, LONG, workers).0;
             assert_eq!(count, expected);
             assert!(count < workers);
         }
-        assert_eq!(producers(dict, &normal, (32 << 20) - 1, 12).0, 1);
-        assert_eq!(producers(dict, &normal, (128 << 20) + 1, 12).0, 1);
-        assert_eq!(producers(dict, &doc((80 << 20) - 1), 32 << 20, 12).0, 1);
+        assert_eq!(producers(dict, &normal, LONG - 1, 12).0, 1);
+        assert_eq!(producers(dict, &normal, (1 << 30) + 1, 12).0, 1);
+        assert_eq!(producers(dict, &doc(SPACE - 1), LONG, 12).0, 1);
     }
     #[test]
     fn tiff_components_packing_and_padding() {

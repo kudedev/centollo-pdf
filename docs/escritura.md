@@ -52,7 +52,7 @@ Las páginas se numeran desde 1. Los índices de anotación empiezan en 0. Cada 
 | `rotate_page` | Giro adicional en múltiplos de 90 grados |
 | `set_button`, `set_text`, `set_choice` | Casillas, opciones, una línea de texto y selección única. La lista recibe el valor de exportación. Se guardan los valores, los estados y las apariencias de los controles admitidos |
 
-Los modos incremental y completo ordinario incorporan las imágenes nuevas sin comprimir. El [modo optimizado](escritura-avanzada.md#reducir-el-tamaño) puede comprimirlas sin pérdida. Si hay píxeles parcialmente transparentes o invisibles, el motor genera una máscara de grises. La sesión comparte los datos entre usos de la misma imagen, incluidos los recortes. Una imagen de una firma es una marca gráfica y carece de firma digital.
+Los modos incremental y completo ordinario incorporan las imágenes nuevas sin comprimir. El [modo optimizado](escritura-avanzada.md#reducir-el-tamaño) puede comprimirlas sin pérdida. Si hay píxeles parcialmente transparentes o invisibles, el motor genera una máscara de grises. La sesión comparte los datos entre usos de la misma imagen, incluidos los recortes. Una imagen de una firma es una marca gráfica y carece de firma digital. Para firmar con un certificado consulta [Firmar documentos](firmas.md).
 
 Para añadir nuevos controles, actualizar sus propiedades o incluir archivos en el PDF, consulta [diseño de formularios y adjuntos](formularios.md).
 
@@ -76,7 +76,7 @@ Los tres modos conservan el contenido de página como PDF. Si el tráiler contie
 - `save_copy_with_cancel(ruta, modo, || cancelar)` consulta la función durante la preparación, la copia, la validación y antes de publicar. La cancelación es cooperativa. Al devolver un error se descarta el temporal.
 - El máximo de operaciones por sesión es 4096. Las opciones de apertura acotan el tamaño de salida y la tabla de objetos. La suma de los flujos nuevos queda limitada por `surface_bytes` y el límite de archivo. El historial, las imágenes de entrada y los vectores devueltos también consumen memoria.
 - Para un PDF protegido compatible usa [`edit_protected()`](API.md#documentos-protegidos) y conserva el cifrado de origen.
-- `edit()` rechaza el cifrado aunque se haya abierto con contraseña, las reparaciones detectadas, XFA, `Perms`, los indicadores de firma y los campos de firma, incluidos los vacíos. Este filtro es conservador y carece de validación criptográfica de firmas.
+- `edit()` rechaza el cifrado aunque se haya abierto con contraseña, las reparaciones detectadas, XFA, `Perms`, los indicadores de firma y los campos de firma, incluidos los vacíos. Este filtro es conservador y no valida las firmas. Para añadir otra firma o rellenar y firmar un documento ya firmado usa [`prepare_signature_with`](firmas.md#firmar).
 - La [edición de objetos existentes](edicion.md) permite modificar imágenes, texto sencillo y anotaciones compatibles. La [organización de páginas](paginas.md) permite extraer, ordenar y combinar documentos mediante una copia completa. Quedan pendientes la edición arbitraria de contenido y la escritura de documentos protegidos.
 
 ## Comprobaciones reproducibles

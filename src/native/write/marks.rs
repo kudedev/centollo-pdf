@@ -58,6 +58,12 @@ impl Image {
             crop: [0., 0., 1., 1.],
         })
     }
+    /// Tamaño visible en píxeles y recorte, en fracciones de la fuente.
+    #[cfg(feature = "signatures")]
+    pub(super) fn visible(&self) -> ([f64; 2], Rect) {
+        let [_, _, w, h] = self.crop;
+        ([self.width as f64 * w, self.height as f64 * h], self.crop)
+    }
     /// Recorte visual en píxeles de la fuente, sin eliminar los datos sobrantes.
     pub fn cropped(&self, [x, y, w, h]: [usize; 4]) -> Result<Self> {
         if w == 0 || h == 0 || x.saturating_add(w) > self.width || y.saturating_add(h) > self.height

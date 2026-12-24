@@ -90,22 +90,13 @@ impl Masked {
         out: &mut [[u32; LANES]; REGISTERS],
         stop: &dyn Fn() -> bool,
     ) -> Result<()> {
-        use fearless_simd::{f32x8, prelude::*, u16x16};
+        use fearless_simd::{prelude::*, u16x16};
         if let Some(prefix) = &self.prefix {
-            let mut regs = [[f32x8::splat(level, 0.); LANES / 8]; 2];
-            for i in 0..2 {
-                for (dst, samples) in regs[i].iter_mut().zip(out[i].as_chunks::<8>().0) {
-                    *dst = f32x8::from_slice(level, &samples.map(|v| v as f32));
-                }
-            }
-            prefix.eval(level, &mut regs, stop)?;
-            for i in 0..2 {
-                for (dst, v) in out[i].as_chunks_mut::<8>().0.iter_mut().zip(regs[i]) {
-                    *dst = v.to_array().map(|n| n as u32);
-                }
-            }
+            prefix.run(out, stop)?;
         }
-        const N: usize = 4;
+        const N: usize = LANES / 16;
+        // El tipo de cada paso no se puede predecir. Con muchas muestras por
+        // vuelta, elegir su bucle apenas cuesta.
         #[inline(always)]
         fn apply<S: fearless_simd::Simd>(
             level: S,
@@ -115,43 +106,43 @@ impl Masked {
         ) {
             let offset = u16x16::splat(level, s.add);
             let mask = u16x16::splat(level, s.mask);
-            for i in 0..N {
-                let k = match s.factor {
-                    Some(f) => u16x16::splat(level, f),
-                    None => y[i],
+            macro_rules! each {
+                (|$x:ident, $y:ident| $v:expr) => {
+                    for (x, &$y) in x.iter_mut().zip(y) {
+                        let $x = *x;
+                        *x = $v & mask;
+                    }
                 };
-                let v = y[i] * k + offset;
-                let combined = if s.xor { x[i] ^ v } else { x[i] + v };
-                x[i] = combined & mask;
+            }
+            match (s.factor.map(|f| u16x16::splat(level, f)), s.xor) {
+                (Some(k), false) => each!(|x, y| x + (y * k + offset)),
+                (Some(k), true) => each!(|x, y| x ^ (y * k + offset)),
+                (None, false) => each!(|x, y| x + (y * y + offset)),
+                (None, true) => each!(|x, y| x ^ (y * y + offset)),
             }
         }
-        const { assert!(LANES.is_multiple_of(N * 16)) };
-        for start in (0..LANES).step_by(N * 16) {
-            let read = |reg: usize| -> [_; N] {
-                std::array::from_fn(|i| {
-                    let v: [u32; 16] = out[reg][start + i * 16..][..16].try_into().unwrap();
-                    u16x16::from_slice(level, &v.map(|n| n as u16))
-                })
-            };
-            let mut x = read(self.first);
-            let mut y = read(1 - self.first);
-            for batch in self.steps.chunks(2048) {
-                if stop() {
-                    return Err(Error::Cancelled);
-                }
-                let (pairs, remaining) = batch.as_chunks::<2>();
-                for &[u, v] in pairs {
-                    apply(level, &mut x, &y, u);
-                    apply(level, &mut y, &x, v);
-                }
-                if let [s] = remaining {
-                    apply(level, &mut x, &y, *s);
-                }
+        let read = |reg: usize| -> [_; N] {
+            let lanes = out[reg].as_chunks::<16>().0;
+            std::array::from_fn(|i| u16x16::from_slice(level, &lanes[i].map(|n| n as u16)))
+        };
+        let mut x = read(self.first);
+        let mut y = read(1 - self.first);
+        for batch in self.steps.chunks(2048) {
+            if stop() {
+                return Err(Error::Cancelled);
             }
-            for (reg, values) in [(self.first, x), (1 - self.first, y)] {
-                for (dst, v) in out[reg][start..].chunks_exact_mut(16).zip(values) {
-                    dst.copy_from_slice(&v.to_array().map(u32::from));
-                }
+            let (pairs, remaining) = batch.as_chunks::<2>();
+            for &[u, v] in pairs {
+                apply(level, &mut x, &y, u);
+                apply(level, &mut y, &x, v);
+            }
+            if let [s] = remaining {
+                apply(level, &mut x, &y, *s);
+            }
+        }
+        for (reg, values) in [(self.first, x), (1 - self.first, y)] {
+            for (dst, v) in out[reg].as_chunks_mut::<16>().0.iter_mut().zip(values) {
+                *dst = v.to_array().map(u32::from);
             }
         }
         Ok(())
@@ -198,7 +189,7 @@ mod tests {
             assert!(batch.code.is_empty());
             let mut out = [[0.; 4]; LANES];
             let points: Vec<_> = (0..LANES - 1)
-                .map(|i| [i as f64 + 0.125, 700. - i as f64])
+                .map(|i| [(i % 700) as f64 + 0.125, 700. - (i * 7 % 701) as f64])
                 .collect();
             batch
                 .run(&p, &points, &mut out[..points.len()], 2, &|| false)

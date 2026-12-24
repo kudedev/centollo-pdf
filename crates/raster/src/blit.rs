@@ -74,6 +74,9 @@ impl Canvas {
     }
 
     pub(super) fn expand(&mut self) {
+        if self.flat && self.alpha.is_some() {
+            return self.start_layer(self.samples);
+        }
         if self.flat {
             let width = self.width;
             for y in (0..self.height).rev() {

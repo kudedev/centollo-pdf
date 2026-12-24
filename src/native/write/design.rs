@@ -70,7 +70,7 @@ pub(super) enum Design {
     },
 }
 
-fn rect_pdf(page: &Page, [x, y, w, h]: Rect) -> Result<Rect> {
+pub(super) fn rect_pdf(page: &Page, [x, y, w, h]: Rect) -> Result<Rect> {
     if !(x >= 0. && y >= 0. && w > 0. && h > 0. && x + w <= page.size[0] && y + h <= page.size[1]) {
         return Err(Error::Size);
     }

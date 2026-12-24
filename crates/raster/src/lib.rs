@@ -2,19 +2,23 @@
 #![forbid(unsafe_code)]
 mod batch;
 mod blend;
+mod specks;
 mod stripes;
 pub use batch::{GeometryBatch, Projection, Scratch};
+pub use specks::{Speck, Specks};
 mod blit;
 pub use blend::{Blend, Composite};
 mod boxes;
 mod density;
 mod monotone;
+mod mosaic;
 mod runs;
+pub use mosaic::{Piece, Texture, Veil, Window, mosaic};
 pub use runs::{Fills, RunStart};
 use runs::{Runs, mean};
 mod stroke;
 use std::sync::Arc;
-pub use stroke::Stroke;
+pub use stroke::{Faint, Stroke};
 pub type Point = [f64; 2];
 pub type Color = [u8; 3];
 pub type Ink = [f32; 3];
@@ -53,6 +57,60 @@ pub fn bands<T: Send>(
         }
         if let Some((_, band)) = first {
             run(0, band)
+        }
+    });
+}
+/// Reparte elementos entre hilos, incluido el actual. Cada uno pide el
+/// siguiente cuando termina, así que admite núcleos y trabajos desiguales.
+pub(crate) fn share<I: Iterator + Send>(
+    threads: usize,
+    items: I,
+    run: impl Fn(&mut dyn FnMut() -> Option<I::Item>) + Sync,
+) {
+    share_with(threads, None, items, run);
+}
+/// Puestos que un reparto comparte con otros trabajos.
+pub trait Crew: Sync {
+    /// Ejecuta `work` en cuanto haya un puesto libre. Deja de esperar si
+    /// `left` indica que ya no queda nada.
+    fn join(&self, left: &dyn Fn() -> bool, work: &mut dyn FnMut());
+    /// Ya han pedido puesto todos los hilos del reparto.
+    fn ready(&self);
+    /// Quienes esperan deben volver a consultar `left`.
+    fn done(&self);
+}
+/// Como `share`, pero los demás hilos piden puesto. El actual ya tiene el suyo.
+pub(crate) fn share_with<I: Iterator + Send>(
+    threads: usize,
+    crew: Option<&dyn Crew>,
+    items: I,
+    run: impl Fn(&mut dyn FnMut() -> Option<I::Item>) + Sync,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let items = std::sync::Mutex::new(items);
+    let left = AtomicBool::new(true);
+    let work = || {
+        run(&mut || {
+            let item = items.lock().ok()?.next();
+            if item.is_none() {
+                left.store(false, Relaxed);
+            }
+            item
+        })
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(|| match crew {
+                Some(crew) => crew.join(&|| left.load(Relaxed), &mut || work()),
+                None => work(),
+            });
+        }
+        if let Some(crew) = crew {
+            crew.ready();
+        }
+        work();
+        if let Some(crew) = crew {
+            crew.done();
         }
     });
 }
@@ -140,8 +198,12 @@ impl Path {
         self.points.last().copied().ok_or(Geometry)
     }
     pub fn contours(&self) -> impl Iterator<Item = &[Point]> {
-        self.starts.iter().enumerate().map(|(i, &s)| {
-            &self.points[s..self.starts.get(i + 1).copied().unwrap_or(self.points.len())]
+        self.contours_in(0..self.starts.len())
+    }
+    fn contours_in(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = &[Point]> {
+        range.map(|i| {
+            let end = self.starts.get(i + 1).copied();
+            &self.points[self.starts[i]..end.unwrap_or(self.points.len())]
         })
     }
     pub fn begin(&mut self, p: Point) -> Result<()> {
@@ -249,8 +311,20 @@ impl Path {
         let left = error(a, b, c);
         let right = error(b, c, d);
         let bound = left.max(right);
-        if bound <= 0.009 {
+        if bound <= FLAT {
             return self.push(d);
+        }
+        // Partir por la mitad redondea el número de lados a una potencia de dos.
+        // Una curva larga que se dobla por igual en los dos extremos necesita
+        // menos si se divide en partes iguales.
+        if depth == 0
+            && bound > EVEN
+            && bound < 1e4
+            && left.min(right) * 2. >= bound
+            && (0..2).any(|i| (a[i] - b[i] - c[i] + d[i]).abs() >= bound)
+            && [a, b, c, d].iter().flatten().all(|v| v.abs() < 1e8)
+        {
+            return self.divide([a, b, c, d], (bound / FLAT).sqrt().ceil() as usize);
         }
         if depth >= 24 {
             return Err(Limit);
@@ -285,6 +359,24 @@ impl Path {
         self.flatten(a, ab, abc, p, depth + 1)?;
         self.flatten(p, bcd, cd, d, depth + 1)
     }
+    /// Divide la curva en `n` partes iguales. Las segundas diferencias de cada
+    /// una son las de la curva entre `n²`.
+    fn divide(&mut self, [a, b, c, d]: [Point; 4], n: usize) -> Result<()> {
+        if self.points.len() + n > 4_000_000 {
+            return Err(Limit);
+        }
+        let step = 1. / n as f64;
+        let k = [0, 1].map(|i| {
+            let (u, v) = (3. * (b[i] - a[i]), 3. * (c[i] - b[i]));
+            [d[i] - a[i] - v, v - u, u]
+        });
+        self.points.extend((1..n as u32).map(|i| {
+            let t = f64::from(i) * step;
+            [0, 1].map(|i| ((k[i][0] * t + k[i][1]) * t + k[i][2]) * t + a[i])
+        }));
+        self.points.push(d);
+        Ok(())
+    }
     fn rectangle(&self) -> Option<([f64; 2], [f64; 2])> {
         let p = &self.points;
         if self.starts.len() != 1 || !(p.len() == 4 || (p.len() == 5 && p[4] == p[0])) {
@@ -299,6 +391,11 @@ impl Path {
     }
 }
 type Span = [f64; 2];
+/// Segunda diferencia que admite una cuerda. La separa de la curva menos de
+/// siete milésimas de píxel en cada eje.
+const FLAT: f64 = 0.009;
+/// Segunda diferencia de una curva con doce lados. Las letras quedan por debajo.
+const EVEN: f64 = 144. * FLAT;
 #[derive(Clone, PartialEq)]
 enum Row {
     One(Span),
@@ -420,12 +517,36 @@ impl Crossings {
 }
 
 /// Cobertura horizontal continua, con varias muestras verticales por píxel.
+/// Forma cuya caja es menor que un píxel, reducida a su centro y su área.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dab {
+    x: f64,
+    row: u32,
+    area: f32,
+}
+impl Dab {
+    /// `None` si queda fuera de la superficie o no puede cambiar ningún canal.
+    pub fn new([x, y]: Point, area: f64, [width, height]: [usize; 2]) -> Option<Self> {
+        let inside = x >= 0. && y >= 0. && x < width as f64 && y < height as f64;
+        (inside && area >= FAINT).then(|| Self {
+            x,
+            row: y as u32,
+            area: area.min(1.) as f32,
+        })
+    }
+}
+/// Área por debajo de la cual una marca opaca no varía media unidad en ningún
+/// canal.
+const FAINT: f64 = 0.00195;
+
 pub struct Canvas {
     threads: usize,
     width: usize,
     height: usize,
     samples: usize,
     pixels: Vec<Color>,
+    /// Una fila por píxel: todas sus subfilas son iguales. Una capa sin pintar
+    /// todavía no tiene ninguna.
     flat: bool,
     runs: Option<Runs>,
     alpha: Option<Vec<u8>>,
@@ -439,21 +560,17 @@ pub struct Canvas {
     limit: usize,
 }
 impl Canvas {
-    pub fn new(width: usize, height: usize, samples: usize, limit: usize) -> Result<Self> {
-        let n = width
-            .checked_mul(height)
-            .and_then(|v| v.checked_mul(samples))
-            .ok_or(Limit)?;
-        if width == 0
-            || height == 0
-            || samples == 0
-            || samples > 64
-            || n > limit / 3
-            || height > 16384
-            || width > 16384
-        {
+    /// Muestras de una superficie de tamaño admitido.
+    fn area(width: usize, height: usize, samples: usize, limit: usize) -> Result<usize> {
+        let sides = 1..=16384;
+        if !sides.contains(&width) || !sides.contains(&height) || !(1..=64).contains(&samples) {
             return Err(Limit);
         }
+        let n = (width * height).checked_mul(samples);
+        n.filter(|&n| n <= limit).ok_or(Limit)
+    }
+    pub fn new(width: usize, height: usize, samples: usize, limit: usize) -> Result<Self> {
+        let n = Self::area(width, height, samples, limit / 3)?;
         let runs = Runs::new(width, height, samples, limit - n * 3);
         // En modo diferido se resuelven todas las subfilas de una línea
         // en el mismo espacio temporal. La salida solo necesita una copia.
@@ -465,13 +582,21 @@ impl Canvas {
             pixels.resize(n, [255; 3]);
         }
         Ok(Self {
+            pixels,
+            runs,
+            ..Self::bare(width, height, samples, limit)
+        })
+    }
+    /// Superficie sin memoria para sus píxeles.
+    fn bare(width: usize, height: usize, samples: usize, limit: usize) -> Self {
+        Self {
             threads: 1,
             width,
             height,
             samples,
-            pixels,
+            pixels: Vec::new(),
             flat: false,
-            runs,
+            runs: None,
             alpha: None,
             composite: Default::default(),
             clip: Clip(
@@ -487,13 +612,17 @@ impl Canvas {
             active: 0..0,
             integrated: Vec::new(),
             limit,
-        })
+        }
     }
     pub fn set_threads(&mut self, n: usize) {
         self.threads = n.clamp(1, 32)
     }
     pub fn dimensions(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+    /// Subfilas de cada píxel.
+    pub fn samples(&self) -> usize {
+        self.samples
     }
     /// Descarte conservador con margen de un píxel para los bordes.
     pub fn outside(&self, m: Matrix, bounds: [f64; 4]) -> bool {
@@ -622,7 +751,7 @@ impl Canvas {
         self.crossings(path)?;
         if self.pending.is_some() {
             self.integrate()?
-        } else if self.runs.is_none() {
+        } else if self.runs.is_none() && self.alpha.is_none() {
             self.flush()
         }
         let rows = Arc::make_mut(&mut self.clip.0);
@@ -654,36 +783,7 @@ impl Canvas {
                 let pixels = &self.pixels[i * self.width..(i + 1) * self.width];
                 let start = i / self.samples * self.width;
                 let sums = &mut self.integrated[start..start + self.width];
-                if let (Row::One([a, b]), Row::One([l, r])) = (&*old, &new) {
-                    if a < b {
-                        if l >= r {
-                            expose(sums, pixels, *a, *b, col, self.samples)
-                        } else {
-                            if l > a {
-                                expose(sums, pixels, *a, *l, col, self.samples)
-                            }
-                            if r < b {
-                                expose(sums, pixels, *r, *b, col, self.samples)
-                            }
-                        }
-                    }
-                    *old = new;
-                    continue;
-                }
-                for &[a, b] in old.spans() {
-                    let mut x = a;
-                    for &[lo, hi] in new.spans() {
-                        if hi <= x || lo >= hi {
-                            continue;
-                        }
-                        if lo >= b {
-                            break;
-                        }
-                        expose(sums, pixels, x, lo.min(b), col, self.samples);
-                        x = x.max(hi);
-                    }
-                    expose(sums, pixels, x, b, col, self.samples);
-                }
+                stripes::uncover(sums, pixels, old, &new, col, self.samples);
             }
             *old = new;
         }
@@ -774,7 +874,7 @@ impl Canvas {
     /// cambiar el estado de una superficie ya materializada.
     pub fn speck_threshold(&self) -> f64 {
         if self.pending.is_none() && self.runs.is_none() && !self.flat && self.simple() {
-            0.00195
+            FAINT
         } else {
             0.
         }
@@ -787,7 +887,7 @@ impl Canvas {
         // En una superficie opaca ningún canal puede variar media unidad.
         // Mantener flush para conservar las transiciones de recorte diferido.
         self.flush();
-        if self.simple() && area < 0.00195 {
+        if self.simple() && area < FAINT {
             return;
         }
         let col = rounded(ink);
@@ -803,6 +903,45 @@ impl Canvas {
                 );
             }
         }
+    }
+    /// Deposita en orden muchas formas menores que un píxel del mismo color.
+    /// Devuelve `false` si la superficie no es opaca.
+    pub fn dabs(&mut self, lists: &[Vec<Dab>], ink: Ink) -> bool {
+        // Con menos marcas cuesta más despertar a los hilos.
+        const FEW: usize = 1 << 14;
+        if !self.simple() {
+            return false;
+        }
+        let count: usize = lists.iter().map(Vec::len).sum();
+        if count == 0 {
+            return true;
+        }
+        self.flush();
+        let color = rounded(ink);
+        let (width, samples) = (self.width, self.samples);
+        let threads = self.threads.min(count.div_ceil(FEW));
+        let rows = self.height.div_ceil(threads);
+        let bands = self.pixels.chunks_mut(rows * samples * width).enumerate();
+        let (clip, composite) = (&self.clip.0, &self.composite);
+        share(threads, bands, |next| {
+            while let Some((band, pixels)) = next() {
+                let lines = band * rows..(band + 1) * rows;
+                for dab in lists.iter().flatten() {
+                    let y = dab.row as usize;
+                    if !lines.contains(&y) {
+                        continue;
+                    }
+                    for i in y * samples..(y + 1) * samples {
+                        let mut spans = clip[i].spans().iter();
+                        if spans.any(|&[a, b]| dab.x >= a && dab.x < b) {
+                            let at = (i - lines.start * samples) * width + dab.x as usize;
+                            composite.write(&mut pixels[at], None, 0, color, dab.area);
+                        }
+                    }
+                }
+            }
+        });
+        true
     }
     pub fn shade(&mut self, color: impl Fn(Point) -> Option<[u8; 4]> + Sync) {
         self.shade_rows(|y| y, |&y, x| color([x, y]));
@@ -826,7 +965,7 @@ impl Canvas {
         prepare: impl Fn(f64) -> T + Sync,
         color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
     ) {
-        self.sample(region, prepare, color, |_, _| false);
+        self.sample(region, prepare, color, |_, _| false, |_| None);
     }
 
     /// Como `shade_region`, para un color que solo depende de X y de lo que
@@ -838,7 +977,21 @@ impl Canvas {
         prepare: impl Fn(f64) -> T + Sync,
         color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
     ) {
-        self.sample(region, prepare, color, T::eq);
+        self.sample(region, prepare, color, T::eq, |_| None);
+    }
+
+    /// Pinta píxeles ya calculados para los de `region`, fila a fila.
+    pub fn place(&mut self, region: [usize; 4], data: &[[u8; 4]]) {
+        let [left, top, right, _] = region;
+        let width = right.saturating_sub(left);
+        let row = |start: usize| &data[start..start + width];
+        self.sample(
+            region,
+            |y| (y as usize - top) * width,
+            |&start, x| Some(row(start)[x as usize - left]).filter(|p| p[3] > 0),
+            usize::eq,
+            |&start| Some(row(start)),
+        );
     }
 
     /// Pinta sin interpolar una textura con filas de `stride` píxeles.
@@ -875,14 +1028,15 @@ impl Canvas {
         );
     }
 
-    fn sample<T>(
+    /// `ready` da la fila entera de `region` si ya está calculada.
+    fn sample<'a, T>(
         &mut self,
         [left, top, right, bottom]: [usize; 4],
         prepare: impl Fn(f64) -> T + Sync,
         color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
         same: impl Fn(&T, &T) -> bool + Sync,
+        ready: impl Fn(&T) -> Option<&'a [[u8; 4]]> + Sync,
     ) {
-        self.flush();
         // Las filas que el recorte deja fuera no se visitan. Una página puede
         // tener miles de imágenes pequeñas, cada una con el suyo.
         let top = top.max(self.clip.1.start / self.samples);
@@ -893,16 +1047,34 @@ impl Canvas {
         if left >= right || top >= bottom {
             return;
         }
+        // Una capa sigue plana si nada distingue las subfilas de un píxel.
+        let fine = self.samples;
+        let height = |j: usize| (j as f64 + 0.5) / fine as f64;
+        let flat = self.flat
+            && self.alpha.is_some()
+            && (top..bottom).all(|y| {
+                let first = y * fine;
+                let state = prepare(height(first));
+                (first + 1..first + fine).all(|j| {
+                    self.clip.0[j] == self.clip.0[first] && same(&prepare(height(j)), &state)
+                })
+            });
+        if flat {
+            self.start_layer(1);
+        } else {
+            self.flush();
+        }
         let Self {
             pixels,
             alpha,
             clip,
             width,
-            samples,
             composite,
             ..
         } = self;
-        let (width, samples) = (*width, *samples);
+        // Subfilas guardadas de cada píxel, y las que separan dos de ellas.
+        let (samples, sub) = if flat { (1, fine) } else { (fine, 1) };
+        let width = *width;
         let start = top * samples;
         let region = start * width..bottom * samples * width;
         let pixels = &mut pixels[region.clone()];
@@ -911,8 +1083,9 @@ impl Canvas {
             .threads
             .min((((bottom - top) * samples * (right - left)) / 131072).max(1));
         let stride = (bottom - top).div_ceil(bands) * samples * width;
+        let (simple, direct) = (composite.simple(), composite.direct());
         let line = |j: usize, state: &T, row: &mut [Color], mut opacity: Option<&mut [u8]>| {
-            for [l, r] in clip.0[j].covered() {
+            for [l, r] in clip.0[j * sub].covered() {
                 if l >= r {
                     continue;
                 }
@@ -921,20 +1094,53 @@ impl Canvas {
                 if a >= b {
                     continue;
                 }
-                for (i, d) in row[a..b].iter_mut().enumerate() {
-                    let x = (a + i) as f64;
-                    if let Some([red, g, b, alpha]) = color(state, x + 0.5) {
-                        let weight = ((x + 1.).min(r) - x.max(l)) * alpha as f64 / 255.;
-                        if opacity.is_none() && composite.simple() {
-                            mix(d, [red, g, b], weight)
-                        } else {
-                            composite.write(
-                                d,
-                                opacity.as_deref_mut().map(|v| &mut v[a + i]),
-                                j / samples * width + a + i,
-                                [red, g, b],
-                                weight as f32,
-                            )
+                let dab = |i: usize, d: &mut Color, opacity: Option<&mut u8>| {
+                    let x = i as f64;
+                    let Some([red, g, b, alpha]) = color(state, x + 0.5) else {
+                        return;
+                    };
+                    let weight = ((x + 1.).min(r) - x.max(l)) * alpha as f64 / 255.;
+                    if opacity.is_none() && simple {
+                        mix(d, [red, g, b], weight)
+                    } else {
+                        let place = j / samples * width + i;
+                        composite.write(d, opacity, place, [red, g, b], weight as f32)
+                    }
+                };
+                // Lo opaco sustituye a lo que hubiera, también en una capa.
+                let inner = (l.ceil() as usize).max(a)..(r as usize).min(b);
+                let solid = ready(state)
+                    .filter(|_| direct && inner.start < inner.end)
+                    .map(|row| &row[inner.start - left..inner.end - left])
+                    .filter(|row| row.iter().all(|p| p[3] == 255));
+                if let Some(source) = solid {
+                    let marks = row[inner.clone()].iter_mut().zip(source);
+                    if composite.gray {
+                        marks.for_each(|(d, &[r, g, b, _])| *d = [blend::luminance([r, g, b]); 3]);
+                    } else {
+                        marks.for_each(|(d, &[r, g, b, _])| *d = [r, g, b]);
+                    }
+                    if let Some(opacity) = opacity.as_deref_mut() {
+                        opacity[inner.clone()].fill(255);
+                    }
+                }
+                let rest = match solid {
+                    Some(_) => [a..inner.start, inner.end..b],
+                    None => [a..b, b..b],
+                };
+                for part in rest {
+                    match opacity.as_deref_mut() {
+                        Some(opacity) => {
+                            let marks =
+                                row[part.clone()].iter_mut().zip(&mut opacity[part.clone()]);
+                            for (i, (d, a)) in part.zip(marks) {
+                                dab(i, d, Some(a));
+                            }
+                        }
+                        None => {
+                            for (i, d) in part.clone().zip(&mut row[part]) {
+                                dab(i, d, None);
+                            }
                         }
                     }
                 }
@@ -946,7 +1152,7 @@ impl Canvas {
                 let first = start + base + at / width;
                 // Solo se comparan y copian las columnas que cubre el recorte.
                 let (mut from, mut to) = (right, left);
-                for row in &clip.0[first..first + samples] {
+                for row in clip.0[first * sub..].iter().take(samples) {
                     for [l, r] in row.covered() {
                         from = from.min(l as usize);
                         to = to.max(r.ceil() as usize);
@@ -957,9 +1163,7 @@ impl Canvas {
                     continue;
                 }
                 states.clear();
-                states.extend(
-                    (first..first + samples).map(|j| prepare((j as f64 + 0.5) / samples as f64)),
-                );
+                states.extend((first..first + samples).map(|j| prepare(height(j * sub))));
                 let span = at + from..at + to;
                 let mut copies = 0u64;
                 for k in 1..samples {
@@ -1025,21 +1229,23 @@ impl Canvas {
         if n * 12 + self.pixels.len() * 3 > self.limit {
             return Err(Limit);
         }
-        self.integrated.try_reserve_exact(n).map_err(|_| Limit)?;
-        if blank {
-            self.integrated.resize(n, [255.; 3]);
-            return Ok(());
-        }
-        self.integrated.resize(n, [0.; 3]);
-        for (i, p) in self.pixels.chunks_exact(self.width).enumerate() {
-            let y = i / self.samples;
-            let target = &mut self.integrated[y * self.width..(y + 1) * self.width];
-            for (dest, src) in target.iter_mut().zip(p) {
-                for k in 0..3 {
-                    dest[k] += src[k] as f32 / self.samples as f32
+        self.integrated = vec![[0.; 3]; n];
+        let (width, samples, pixels) = (self.width, self.samples, &self.pixels);
+        bands(self.threads, width, &mut self.integrated, |first, band| {
+            if blank {
+                return band.fill([255.; 3]);
+            }
+            let rows = pixels[first * samples * width..].chunks_exact(samples * width);
+            for (target, rows) in band.chunks_exact_mut(width).zip(rows) {
+                for row in rows.chunks_exact(width) {
+                    for (dest, src) in target.iter_mut().zip(row) {
+                        for k in 0..3 {
+                            dest[k] += src[k] as f32 / samples as f32
+                        }
+                    }
                 }
             }
-        }
+        });
         Ok(())
     }
     fn flush_pending(&mut self) {
@@ -1075,17 +1281,20 @@ impl Canvas {
     fn flush(&mut self) {
         self.flush_pending();
         if !self.integrated.is_empty() {
-            for (y, colors) in self.integrated.chunks_exact(self.width).enumerate() {
-                for j in 0..self.samples {
-                    let start = (y * self.samples + j) * self.width;
-                    for (dst, src) in self.pixels[start..start + self.width]
-                        .iter_mut()
-                        .zip(colors)
-                    {
+            let (width, stride) = (self.width, self.width * self.samples);
+            let integrated = &self.integrated;
+            bands(self.threads, stride, &mut self.pixels, |first, band| {
+                let rows = integrated[first * width..].chunks_exact(width);
+                for (target, colors) in band.chunks_exact_mut(stride).zip(rows) {
+                    let (row, rest) = target.split_at_mut(width);
+                    for (dst, src) in row.iter_mut().zip(colors) {
                         *dst = rounded(*src)
                     }
+                    for copy in rest.chunks_exact_mut(width) {
+                        copy.copy_from_slice(row)
+                    }
                 }
-            }
+            });
             self.integrated.clear()
         }
     }
@@ -1109,12 +1318,28 @@ impl Canvas {
         self.flush_pending();
         // Cada entrada ya contiene el promedio de todas las subfilas.
         // Al finalizar basta redondear una vez en la salida definitiva.
+        let width = self.width;
         if !self.integrated.is_empty() {
-            self.pixels.truncate(self.width * self.height);
-            for (dst, &ink) in self.pixels.iter_mut().zip(&self.integrated) {
-                *dst = rounded(ink);
-            }
+            self.pixels.truncate(width * self.height);
+            let integrated = &self.integrated;
+            bands(self.threads, width, &mut self.pixels, |first, band| {
+                for (dst, &ink) in band.iter_mut().zip(&integrated[first * width..]) {
+                    *dst = rounded(ink);
+                }
+            });
             return self.pixels;
+        }
+        if self.samples == 4 && self.threads > 1 && self.pixels.len() >= 1 << 20 {
+            let mut out = vec![[0; 3]; width * self.height];
+            let pixels = &self.pixels;
+            bands(self.threads, width, &mut out, |first, band| {
+                let rows = pixels[4 * first * width..].chunks_exact(4 * width);
+                for (target, rows) in band.chunks_exact_mut(width).zip(rows) {
+                    let row = |i: usize| rows[i * width..][..width].as_flattened();
+                    runs::reduce(target.as_flattened_mut(), row(0), row(1), row(2), row(3));
+                }
+            });
+            return out;
         }
         if self.samples == 4 {
             // Trabajar por canales contiguos permite vectorizar la reducción.
@@ -1171,9 +1396,22 @@ fn first_sample(x: f64) -> usize {
 fn expose(acc: &mut [Ink], base: &[Color], l: f64, r: f64, ink: Ink, samples: usize) {
     let a = first_sample(l * samples as f64);
     let b = first_sample(r * samples as f64).min(samples * base.len());
+    reveal(acc, base, [a, b], ink, samples);
+}
+#[inline(always)]
+fn reveal(acc: &mut [Ink], base: &[Color], [a, b]: [usize; 2], ink: Ink, samples: usize) {
     if a >= b {
         return;
     }
+    // Con cuatro muestras el compilador evita las divisiones.
+    if samples == 4 {
+        add(acc, base, [a, b], ink, 4);
+    } else {
+        add(acc, base, [a, b], ink, samples);
+    }
+}
+#[inline(always)]
+fn add(acc: &mut [Ink], base: &[Color], [a, b]: [usize; 2], ink: Ink, samples: usize) {
     for x in a / samples..b.div_ceil(samples) {
         let n = b.min((x + 1) * samples) - a.max(x * samples);
         let f = n as f32 / (samples * samples) as f32;
@@ -1391,7 +1629,7 @@ mod tests {
             split([a, u, l, center], out);
             split([center, r, w, d], out);
         }
-        for radius in [0.009, 0.036, 0.144, 0.7, 3.8, 46., 800.] {
+        for radius in [0.009, 0.036, 0.144, 0.3] {
             for origin in [0., 1.5, -4.75, 9.95e7] {
                 let pts = [
                     [origin, 0.],
@@ -1406,6 +1644,48 @@ mod tests {
                 path.begin(a).unwrap();
                 path.cubic(b, c, d).unwrap();
                 assert_eq!(path.points, reference);
+            }
+        }
+    }
+    #[test]
+    fn long_curves_need_fewer_sides_with_the_same_error() {
+        let circle = |r: f64| [[r, 0.], [r, r * 0.55228], [r * 0.55228, r], [0., r]];
+        let bent = |r: f64| [[0., 0.], [r, 0.03], [-r, 0.7 * r], [21., 17.]];
+        for (n, points) in [30., 46., 470., 800., 9000.]
+            .into_iter()
+            .flat_map(|r| [circle(r), bent(r)])
+            .enumerate()
+        {
+            let [a, b, c, d] = points.map(|p| [p[0] + 9e3, p[1] - 4.75]);
+            let mut path = Path::default();
+            path.begin(a).unwrap();
+            path.cubic(b, c, d).unwrap();
+            let sides = path.points.len() - 1;
+            assert_eq!(path.points[sides], d);
+            let mut halves = Path::default();
+            halves.begin(a).unwrap();
+            // Desde el primer nivel vuelve a la división por mitades.
+            halves.flatten(a, b, c, d, 1).unwrap();
+            if n % 2 == 1 {
+                // Se dobla en los dos sentidos y su centro es casi recto.
+                assert_eq!(path.points, halves.points);
+                continue;
+            }
+            assert!(sides < halves.points.len());
+            // Cada cuerda se separa lo previsto de su parte de la curva.
+            let at = |t: f64, i: usize| {
+                let u = 1. - t;
+                a[i] * u * u * u + 3. * (b[i] * u * u * t + c[i] * u * t * t) + d[i] * t * t * t
+            };
+            for (k, ends) in path.points.windows(2).enumerate() {
+                for step in 0..=8 {
+                    let f = f64::from(step) / 8.;
+                    let t = (k as f64 + f) / sides as f64;
+                    for i in [0, 1] {
+                        let chord = ends[0][i] + (ends[1][i] - ends[0][i]) * f;
+                        assert!((chord - at(t, i)).abs() < 0.75 * FLAT + 1e-9);
+                    }
+                }
             }
         }
     }

@@ -2,6 +2,12 @@
 //! externos. Los operandos de pila se resuelven una vez, al leer el flujo.
 //! Si el bloque cambia de forma o de aridad se conserva el evaluador general.
 use super::{Error, Op, Op::*, Program, Result};
+#[cfg(feature = "simd")]
+mod orbits;
+#[cfg(feature = "simd")]
+mod traps;
+mod watch;
+use watch::Watch;
 const WIDTH: usize = 12;
 const MAX: usize = 64;
 type Row = [f64; MAX];
@@ -11,7 +17,7 @@ struct Eval {
     a: usize,
     b: usize,
 }
-#[derive(PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 struct Step {
     code: Vec<Eval>,
     start: usize,
@@ -259,7 +265,7 @@ impl Product {
 // Iteración de un mapa cuadrático en funciones de tipo 4. Reconocer las
 // dependencias sin fijar coeficientes, umbral, posiciones ni iteraciones.
 // Solo fusionar si se justifican TODAS las operaciones del paso.
-#[derive(PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 struct Quadratic {
     x: usize,
     y: usize,
@@ -307,19 +313,41 @@ impl Quadratic {
             })
     }
 
-    // Mantener las dos coordenadas en registros y comparar los bits, incluido
-    // el signo del cero. Solo se saltan periodos completos del mismo estado.
     fn repeat(&self, r: &mut Row, times: usize) -> Result<()> {
-        let (mut x, mut y) = (r[self.x], r[self.y]);
-        let (tx, ty) = (r[self.tx], r[self.ty]);
-        let mut i = 0;
-        // Desplazar el extremo abierto una sola vez. Los cuadrados son
-        // no negativos y el umbral compilado siempre es finito.
-        let limit = if self.inclusive {
+        let from = [r[self.x], r[self.y]];
+        let (at, steps) = self.orbit(from, [r[self.tx], r[self.ty]], times)?;
+        self.store(r, at, steps);
+        Ok(())
+    }
+    fn store(&self, r: &mut Row, [x, y]: [f64; 2], steps: usize) {
+        if steps != 0
+            && let Some((index, delta)) = self.counter
+        {
+            r[index] += steps as f64 * delta;
+        }
+        r[self.x] = x;
+        r[self.y] = y;
+    }
+    // Desplazar el extremo abierto una sola vez. Los cuadrados son
+    // no negativos y el umbral compilado siempre es finito.
+    fn limit(&self) -> f64 {
+        if self.inclusive {
             self.bound
         } else {
             self.bound.next_down()
-        };
+        }
+    }
+    // Mantener las dos coordenadas en registros y comparar los bits, incluido
+    // el signo del cero. Solo se saltan periodos completos del mismo estado.
+    // Devuelve también los pasos que se han dado.
+    fn orbit(
+        &self,
+        [mut x, mut y]: [f64; 2],
+        [tx, ty]: [f64; 2],
+        times: usize,
+    ) -> Result<([f64; 2], usize)> {
+        let mut i = 0;
+        let limit = self.limit();
         'blocks: while i < times {
             let start = i;
             let end = (i * 2).max(1).min(times);
@@ -344,17 +372,14 @@ impl Quadratic {
                 }
             }
         }
-        if !x.is_finite() || !y.is_finite() {
-            return Err(Error::Pdf("número de función"));
+        self.check([x, y])?;
+        Ok(([x, y], i))
+    }
+    fn check(&self, values: [f64; 2]) -> Result<()> {
+        match values.iter().all(|v| v.is_finite()) {
+            true => Ok(()),
+            false => Err(Error::Pdf("número de función")),
         }
-        if i != 0
-            && let Some((index, delta)) = self.counter
-        {
-            r[index] += i as f64 * delta;
-        }
-        r[self.x] = x;
-        r[self.y] = y;
-        Ok(())
     }
 
     fn compile(step: &Step, n: usize) -> Option<Self> {
@@ -639,25 +664,35 @@ struct Block {
     constants: Vec<f64>,
 }
 impl Block {
-    fn run(&self, s: &mut Row, n: usize) -> Result<()> {
+    /// Ejecuta el bloque. Con `watch` se detiene, y devuelve `true`, si la
+    /// órbita ya no puede escapar en lo que queda de programa.
+    fn run(&self, s: &mut Row, n: usize, watch: Option<(&Watch, usize)>) -> Result<bool> {
         if let [step] = self.steps.as_slice()
             && let Some(q) = &step.quadratic
             && q.invariant(s, self)
         {
-            return q.repeat(s, self.times);
+            return q.repeat(s, self.times).map(|()| false);
         }
         // Los pasos cuadráticos no usan registros temporales. Si hay
         // un único programa general, sus literales siguen vivos durante
         // todas las iteraciones. No se comparten entre pasos distintos.
         let prefix = self.constants.len();
         s[n..n + prefix].copy_from_slice(&self.constants);
+        let watch = watch.map(|(watch, own)| (watch, watch.with(s, n), own));
         let mut anchor = [0.; WIDTH];
         let mut start = 0;
         let mut i = 0;
         while i < self.times {
             if i == 0 || i.is_power_of_two() {
                 anchor[..n].copy_from_slice(&s[..n]);
-                start = i
+                start = i;
+                if let Some((watch, state, own)) = &watch
+                    && watch.closed(state, s, 8 + 2 * i)
+                {
+                    let maps = self.steps.iter().filter(|s| s.quadratic.is_some());
+                    watch.close(s, *own, i * maps.count());
+                    return Ok(true);
+                }
             }
             let mut executed = false;
             for step in &self.steps {
@@ -686,19 +721,23 @@ impl Block {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 // Algunas funciones descartan todos los registros menos uno antes de
 // convertirlo a color. Seguir únicamente permutaciones de pila comprobadas.
 // La tabla pertenece a una función y se comparte entre sus bandas.
+type Color = std::sync::OnceLock<([f64; 4], usize)>;
 struct Palette {
     source: usize,
     pc: usize,
-    colors: [std::sync::OnceLock<([f64; 4], usize)>; 128],
+    colors: Box<[Color]>,
 }
 impl Palette {
-    fn compile(p: &Program, mut pc: usize, width: usize) -> Option<Box<Self>> {
+    /// `last` es el mayor valor que se espera del registro que se conserva.
+    fn compile(p: &Program, mut pc: usize, width: usize, last: usize) -> Option<Box<Self>> {
+        /// Valores que se recuerdan como mucho.
+        const MOST: usize = 1 << 14;
         let mut slots: Vec<_> = (0..width).collect();
         while slots.len() > 1 {
             let n = slots.len();
@@ -728,7 +767,7 @@ impl Palette {
         Some(Box::new(Self {
             source: *slots.first()?,
             pc,
-            colors: [const { std::sync::OnceLock::new() }; 128],
+            colors: (0..=last.min(MOST)).map(|_| Color::new()).collect(),
         }))
     }
     fn finish(&self, p: &Program, r: &Row, out: &mut [f64]) -> Result<()> {
@@ -760,6 +799,11 @@ pub(in crate::native) struct Repeated {
     initial: Vec<f64>,
     signed: u16,
     blocks: Vec<Block>,
+    watch: Option<Watch>,
+    /// Tramos del programa, si no hace más que iterar un mapa hasta que escapa
+    /// o cae en una trampa y del resultado solo se lee el contador.
+    #[cfg(feature = "simd")]
+    phases: Option<Vec<traps::Phase>>,
     end: usize,
 }
 impl Repeated {
@@ -769,18 +813,15 @@ impl Repeated {
         }
         let mut start = 0;
         let mut initial = vec![];
-        let mut steps = vec![];
-        let mut ends = vec![];
+        let mut known = Steps::default();
         // Se conserva la dirección original de los saltos para volver al intérprete.
         loop {
             let width = n + initial.len();
             if width > WIDTH {
                 return None;
             }
-            if let Some((step, len)) = p.step(start, width) {
-                steps.push(step);
+            if let Some(len) = known.push(p, start, width) {
                 start += len;
-                ends.push(start);
                 break;
             }
             let Number(v) = *p.0.get(start)? else {
@@ -790,56 +831,29 @@ impl Repeated {
             start += 1
         }
         let width = n + initial.len();
-        while let Some((step, len)) = p.step(start, width) {
-            if steps.len() >= 65536 {
+        while let Some(len) = known.push(p, start, width) {
+            if known.order.len() > 65536 {
                 return None;
             }
-            steps.push(step);
             start += len;
-            ends.push(start)
         }
-        // -(b-a) y a-b pueden diferir en el signo de un cero. La suma
-        // posterior lo elimina salvo al sumar -0. Si la traslación cambia
-        // o llega ese valor, conservar la ejecución original.
-        let mut signed = 0u16;
-        let mut changed = 0u16;
-        for step in &steps {
-            if let Some(q) = &step.quadratic
-                && !q.abs_difference
-                && step.code.iter().any(|e| e.op == Neg)
-            {
-                signed |= 1 << q.tx;
-            }
-            for (dst, &src) in step.results.iter().enumerate() {
-                if dst != src {
-                    changed |= 1 << dst;
-                }
-            }
-        }
-        if signed & changed != 0 {
+        let end = start;
+        if known.signed & known.changed != 0 {
             return None;
         }
-        let same = |a: &[Step], b: &[Step]| a.iter().zip(b).all(|(x, y)| x.equivalent(y));
+        let mut steps = known.order.as_slice();
         let mut blocks = vec![];
-        let first = 0;
         while !steps.is_empty() {
             let period = (1..=4)
-                .find(|&k| {
-                    first + 2 * k <= steps.len()
-                        && same(&steps[first..first + k], &steps[first + k..first + 2 * k])
-                })
+                .find(|&k| 2 * k <= steps.len() && steps[..k] == steps[k..2 * k])
                 .unwrap_or(1);
-            let mut times = 1;
-            while first + (times + 1) * period <= steps.len()
-                && same(
-                    &steps[first..first + period],
-                    &steps[first + times * period..first + (times + 1) * period],
-                )
-            {
-                times += 1
-            }
-            let group: Vec<_> = steps.drain(first..first + period).collect();
-            steps.drain(first..first + (times - 1) * period);
+            let (first, rest) = steps.split_at(period);
+            let times = 1 + rest
+                .chunks_exact(period)
+                .take_while(|next| *next == first)
+                .count();
+            steps = &steps[times * period..];
+            let group: Vec<_> = first.iter().map(|&i| known.forms[i].clone()).collect();
             let mut counters = [false; WIDTH];
             for (k, v) in counters[..width].iter_mut().enumerate() {
                 *v = group.iter().all(|s| s.increment(k, width).is_some())
@@ -867,11 +881,21 @@ impl Repeated {
                 return None;
             }
         }
-        let end = *ends.last()?;
+        // Suele ser un contador de los pasos.
+        let steps = blocks.iter().map(|b| b.times.saturating_mul(b.steps.len()));
+        let last = steps.fold(0, usize::saturating_add);
+        let palette = Palette::compile(p, end, width, last);
+        let source = palette.as_ref().map(|palette| palette.source);
+        let watch = source.and_then(|source| Watch::compile(&blocks, source, n, &initial));
         Some(Self {
-            palette: Palette::compile(p, end, width),
+            #[cfg(feature = "simd")]
+            phases: (watch.as_ref())
+                .filter(|watch| watch.shares(n))
+                .and_then(|watch| Self::phases(&blocks, &watch.map, width)),
+            watch,
+            palette,
             initial,
-            signed,
+            signed: known.signed,
             blocks,
             end,
         })
@@ -893,33 +917,309 @@ impl Repeated {
                 + b.constants.capacity() * size_of::<f64>()
         };
         self.blocks.iter().map(steps).sum::<usize>()
-            + self.palette.as_ref().map_or(0, |_| size_of::<Palette>())
+            + self.palette.as_ref().map_or(0, |palette| {
+                size_of::<Palette>() + size_of_val(&*palette.colors)
+            })
     }
     pub(in crate::native) fn run(&self, p: &Program, args: &[f64], out: &mut [f64]) -> Result<()> {
+        let Some((mut r, n)) = self.row(args) else {
+            return p.run(args, out);
+        };
+        self.finish(p, &mut r, n, 0, out)
+    }
+    /// Registros iniciales, si esta entrada admite el plegado.
+    fn row(&self, args: &[f64]) -> Option<(Row, usize)> {
         let mut r = [0.; MAX];
         let n = args.len() + self.initial.len();
         r[..args.len()].copy_from_slice(args);
         r[args.len()..n].copy_from_slice(&self.initial);
-        if self.signed != 0
-            && r[..n]
-                .iter()
-                .enumerate()
-                .any(|(i, x)| self.signed & (1 << i) != 0 && x.to_bits() == (-0.0f64).to_bits())
-        {
-            return p.run(args, out);
-        }
-        for block in &self.blocks {
-            block.run(&mut r, n)?
+        let negative = |(i, x): (usize, &f64)| {
+            self.signed & (1 << i) != 0 && x.to_bits() == (-0.0f64).to_bits()
+        };
+        let plain = self.signed == 0 || !r[..n].iter().enumerate().any(negative);
+        plain.then_some((r, n))
+    }
+    /// Lo que falta desde un bloque.
+    fn finish(
+        &self,
+        p: &Program,
+        r: &mut Row,
+        n: usize,
+        first: usize,
+        out: &mut [f64],
+    ) -> Result<()> {
+        for (i, block) in self.blocks.iter().enumerate().skip(first) {
+            if block.run(r, n, self.watch.as_ref().map(|watch| (watch, i)))? {
+                break;
+            }
         }
         match &self.palette {
-            Some(palette) => palette.finish(p, &r, out),
+            Some(palette) => palette.finish(p, r, out),
             None => p.resume(self.end, &r[..n], out),
         }
     }
+    /// Evalúa las muestras que entrega `next`, varias a la vez, y pasa a `done`
+    /// el número y los colores de cada una, en cualquier orden. Nada si el
+    /// programa no empieza por un mapa que lo permita.
+    #[cfg(feature = "simd")]
+    pub(in crate::native) fn stream(
+        &self,
+        p: &Program,
+        outputs: usize,
+        next: &mut dyn FnMut() -> Option<(usize, [f64; 2])>,
+        done: &mut dyn FnMut(usize, [f64; 4]) -> Result<()>,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Result<()>> {
+        let (map, block) = self.map()?;
+        if outputs > 4 {
+            return None;
+        }
+        let whole = [traps::Phase {
+            end: block.times,
+            traps: Vec::new(),
+        }];
+        let (row, n) = self.row(&[1.; 2])?;
+        let watch = self.watch.as_ref().filter(|watch| watch.shares(2));
+        let watch = watch.map(|watch| watch.with(&row, n));
+        let mut samples = Stream {
+            repeated: self,
+            program: p,
+            map,
+            outputs,
+            closed: None,
+            next,
+            done,
+        };
+        let phases = (
+            self.phases.as_deref().unwrap_or(&whole),
+            self.phases.is_some(),
+        );
+        Some(map.orbits(phases, watch, &mut samples, stop))
+    }
+    /// Prueba para `uniform`, si el programa la admite.
+    #[cfg(feature = "simd")]
+    pub(in crate::native) fn zones<'a>(
+        &'a self,
+        program: &'a Program,
+        outputs: usize,
+    ) -> Option<Zones<'a>> {
+        let phases = self.phases.as_deref()?;
+        let palette = self.palette.as_ref()?;
+        let watch = self.watch.as_ref()?;
+        let (map, _) = self.map()?;
+        let (row, n) = self.row(&[1.; 2])?;
+        // Cada coordenada de la traslación viene de una entrada distinta.
+        // Las trampas suelen estar más juntas que los píxeles de un cuadro.
+        let fits = outputs <= 4
+            && map.tx < 2
+            && map.ty < 2
+            && map.tx != map.ty
+            && phases.iter().all(|phase| phase.traps.is_empty());
+        fits.then(|| Zones {
+            state: watch.with(&row, n),
+            program,
+            repeated: self,
+            palette,
+            phases,
+            map,
+            outputs,
+        })
+    }
+    /// Primer bloque, si es un mapa cuyo contador empieza igual en todas las
+    /// muestras de dos entradas.
+    #[cfg(feature = "simd")]
+    fn map(&self) -> Option<(&Quadratic, &Block)> {
+        let block = self.blocks.first()?;
+        let [step] = block.steps.as_slice() else {
+            return None;
+        };
+        let map = step.quadratic.as_ref()?;
+        let (row, _) = self.row(&[1.; 2])?;
+        let same = map.counter.is_none_or(|(k, _)| k >= 2);
+        (same && map.bound > 0. && map.invariant(&row, block)).then_some((map, block))
+    }
+    /// Agrupa los pasos en tramos, si todos avanzan el mismo mapa. Una condición
+    /// mira el estado que deja el paso anterior, aunque esté en otro bloque.
+    #[cfg(feature = "simd")]
+    fn phases(blocks: &[Block], map: &Quadratic, n: usize) -> Option<Vec<traps::Phase>> {
+        // Pasos seguidos con las mismas condiciones detrás.
+        let mut runs: Vec<(usize, Vec<&Step>)> = Vec::new();
+        for block in blocks {
+            let maps = |step: &Step| step.quadratic.as_ref() == Some(map);
+            let first = block.steps.iter().position(maps);
+            let (before, after) = block.steps.split_at(first.unwrap_or(block.steps.len()));
+            for guard in before {
+                let (count, guards) = runs.last_mut()?;
+                if guards.contains(&guard) {
+                    continue;
+                }
+                let mut guards = guards.clone();
+                guards.push(guard);
+                *count -= 1;
+                runs.push((1, guards));
+            }
+            let Some((_, after)) = after.split_first() else {
+                continue;
+            };
+            let after: Vec<_> = after.iter().collect();
+            let all = after.iter().copied().chain(before).collect();
+            runs.push((block.times - 1, all));
+            runs.push((1, after));
+        }
+        let mut phases: Vec<(usize, Vec<&Step>)> = Vec::new();
+        for (count, guards) in runs {
+            match phases.last_mut() {
+                _ if count == 0 => {}
+                Some(last) if last.1 == guards => last.0 += count,
+                _ => phases.push((count, guards)),
+            }
+        }
+        let mut end = 0;
+        let phases = phases.into_iter().map(|(count, guards)| {
+            end += count;
+            let traps = guards.iter().map(|step| traps::Trap::compile(step, map, n));
+            let traps = traps.collect::<Option<Vec<_>>>()?;
+            (traps.len() <= traps::MOST).then_some(traps::Phase { end, traps })
+        });
+        phases.collect()
+    }
+    /// Si se puede evaluar con `stream`.
+    #[cfg(feature = "simd")]
+    pub(in crate::native) fn streams(&self, outputs: usize) -> bool {
+        outputs <= 4 && self.map().is_some()
+    }
 }
-impl Program {
-    fn step(&self, start: usize, n: usize) -> Option<(Step, usize)> {
-        let slice = &self.0[start..self.len().min(start + 128)];
+/// Demuestra que muchas muestras cercanas dan el mismo resultado.
+#[cfg(feature = "simd")]
+pub(in crate::native) struct Zones<'a> {
+    state: watch::Watching<'a>,
+    program: &'a Program,
+    repeated: &'a Repeated,
+    palette: &'a Palette,
+    phases: &'a [traps::Phase],
+    map: &'a Quadratic,
+    outputs: usize,
+}
+#[cfg(feature = "simd")]
+impl Zones<'_> {
+    /// Resultado de todas las entradas a menos de `radius` de un punto.
+    pub fn uniform(&self, center: [f64; 2], radius: f64) -> Option<[f64; 4]> {
+        let map = self.map;
+        let (mut r, _) = self.repeated.row(&center)?;
+        let radius = radius * (1. + 1e-9) + 1e-12;
+        // Las coordenadas que no son entradas empiezan igual en todas.
+        let loose = map.x < 2 || map.y < 2;
+        let from = ([r[map.x], r[map.y]], if loose { radius } else { 0. });
+        let shift = ([r[map.tx], r[map.ty]], radius);
+        let steps = match self.state.fate(self.phases, from, shift)? {
+            watch::Fate::Closed => self.phases.last()?.end,
+            watch::Fate::Stops(steps) => steps,
+        };
+        map.store(&mut r, [0.; 2], steps);
+        let mut out = [0.; 4];
+        let part = &mut out[..self.outputs];
+        self.palette.finish(self.program, &r, part).ok()?;
+        Some(out)
+    }
+}
+#[cfg(feature = "simd")]
+struct Stream<'a> {
+    repeated: &'a Repeated,
+    program: &'a Program,
+    map: &'a Quadratic,
+    outputs: usize,
+    /// Color de las órbitas que dan todos los pasos.
+    closed: Option<[f64; 4]>,
+    next: &'a mut dyn FnMut() -> Option<(usize, [f64; 2])>,
+    done: &'a mut dyn FnMut(usize, [f64; 4]) -> Result<()>,
+}
+#[cfg(feature = "simd")]
+impl orbits::Samples for Stream<'_> {
+    fn next(&mut self) -> Result<Option<(orbits::Sample, orbits::Orbit)>> {
+        while let Some((id, args)) = (self.next)() {
+            if let Some((r, _)) = self.repeated.row(&args) {
+                let map = self.map;
+                let shift = [r[map.tx], r[map.ty]];
+                if self.repeated.phases.is_some() && !shift.iter().all(|v| v.abs() <= 16.) {
+                    // Las cotas de las trampas suponen magnitudes moderadas.
+                    let mut out = [0.; 4];
+                    self.repeated
+                        .run(self.program, &args, &mut out[..self.outputs])?;
+                    (self.done)(id, out)?;
+                    continue;
+                }
+                let orbit = orbits::Orbit {
+                    at: [r[map.x], r[map.y]],
+                    shift,
+                    steps: 0,
+                    closed: false,
+                };
+                return Ok(Some(((id, args), orbit)));
+            }
+            let mut out = [0.; 4];
+            self.program.run(&args, &mut out[..self.outputs])?;
+            (self.done)(id, out)?;
+        }
+        Ok(None)
+    }
+    fn done(&mut self, (id, args): orbits::Sample, orbit: orbits::Orbit) -> Result<()> {
+        if let Some(color) = self.closed.filter(|_| orbit.closed) {
+            return (self.done)(id, color);
+        }
+        let (mut r, n) = self.repeated.row(&args).ok_or(Error::Render)?;
+        let mut first = 1;
+        if let Some(watch) = self.repeated.watch.as_ref().filter(|_| orbit.closed) {
+            // Desde el principio: en el primer bloque nada la interrumpe.
+            watch.close(&mut r, 0, 0);
+            first = self.repeated.blocks.len();
+        } else {
+            self.map.store(&mut r, orbit.at, orbit.steps);
+        }
+        if self.repeated.phases.is_some() {
+            first = self.repeated.blocks.len();
+        }
+        let mut out = [0.; 4];
+        let part = &mut out[..self.outputs];
+        self.repeated.finish(self.program, &mut r, n, first, part)?;
+        if orbit.closed {
+            self.closed = Some(out);
+        }
+        (self.done)(id, out)
+    }
+}
+/// Pasos de un programa. Suelen ser unas pocas formas repetidas miles de veces.
+#[derive(Default)]
+struct Steps {
+    /// Pasos distintos. Los equivalentes comparten el primero.
+    forms: Vec<Step>,
+    /// Forma de cada paso.
+    order: Vec<usize>,
+    /// Operaciones ya compiladas, con los saltos relativos, y su forma.
+    texts: Vec<(Vec<Op>, usize)>,
+    // -(b-a) y a-b pueden diferir en el signo de un cero. La suma
+    // posterior lo elimina salvo al sumar -0. Si la traslación cambia
+    // o llega ese valor, conservar la ejecución original.
+    signed: u16,
+    changed: u16,
+}
+impl Steps {
+    /// Añade el paso que empieza en `start`. Devuelve cuántas operaciones ocupa.
+    fn push(&mut self, p: &Program, start: usize, n: usize) -> Option<usize> {
+        let slice = &p.0[start..p.len().min(start + 128)];
+        let same = |(ops, _): &&(Vec<Op>, usize)| {
+            slice.get(..ops.len()).is_some_and(|slice| {
+                slice.iter().zip(ops).all(|(a, b)| match (*a, *b) {
+                    (Skip(a), Skip(b)) => a == b + start,
+                    // Un cero negativo no equivale a uno positivo.
+                    (Number(a), Number(b)) => a.to_bits() == b.to_bits(),
+                    (a, b) => a == b,
+                })
+            })
+        };
+        if let Some((ops, form)) = self.texts.iter().find(same) {
+            self.order.push(*form);
+            return Some(ops.len());
+        }
         let stop = slice.iter().position(|op| matches!(op, Skip(_)))?;
         let Skip(end) = slice[stop] else { return None };
         if end > start + slice.len() {
@@ -927,7 +1227,33 @@ impl Program {
         }
         let mut local = slice[..end - start].to_vec();
         local[stop] = Skip(end - start);
-        compile(&local, n)
+        let (step, len) = compile(&local, n)?;
+        if let Some(q) = &step.quadratic
+            && !q.abs_difference
+            && step.code.iter().any(|e| e.op == Neg)
+        {
+            self.signed |= 1 << q.tx;
+        }
+        for (dst, &src) in step.results.iter().enumerate() {
+            if dst != src {
+                self.changed |= 1 << dst;
+            }
+        }
+        let known = self.forms.iter().position(|other| other.equivalent(&step));
+        let form = known.unwrap_or(self.forms.len());
+        if known.is_none() {
+            // Con más, los bloques repetidos no llegarían a compensar.
+            if self.forms.len() == 512 {
+                return None;
+            }
+            self.forms.push(step);
+        }
+        if self.texts.len() < 32 {
+            local.truncate(len);
+            self.texts.push((local, form));
+        }
+        self.order.push(form);
+        Some(len)
     }
 }
 #[cfg(test)]
@@ -1165,7 +1491,7 @@ mod tests {
     #[test]
     fn palette_preserves_stack_order_signed_zero_and_failures() {
         let p = Program::parse(b"{ pop pop 3 -2 roll pop pop dup sin }").unwrap();
-        let palette = Palette::compile(&p, 0, 5).unwrap();
+        let palette = Palette::compile(&p, 0, 5, 127).unwrap();
         let mut r = [0.; MAX];
         for v in [0., -0., 31., 31., 127., 128., 7.25, -8.] {
             r[..5].copy_from_slice(&[42., 3., v, 1., 2.]);
@@ -1182,10 +1508,10 @@ mod tests {
             b"{ add }",
             b"{ 1.5 0 roll pop }",
         ] {
-            assert!(Palette::compile(&Program::parse(body).unwrap(), 0, 2).is_none());
+            assert!(Palette::compile(&Program::parse(body).unwrap(), 0, 2, 9).is_none());
         }
         let p = Program::parse(b"{ exch pop 0 div }").unwrap();
-        let palette = Palette::compile(&p, 0, 2).unwrap();
+        let palette = Palette::compile(&p, 0, 2, 9).unwrap();
         assert!(palette.finish(&p, &r, &mut [0.]).is_err());
         assert!(palette.colors.iter().all(|slot| slot.get().is_none()));
     }

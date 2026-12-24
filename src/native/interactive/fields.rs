@@ -482,7 +482,7 @@ pub(crate) fn appearance_matrix(w: f64, h: f64, rotation: i32) -> Matrix {
     })
 }
 
-#[cfg(feature = "fonts")]
+#[cfg(any(feature = "fonts", feature = "signatures"))]
 impl Document {
     pub(crate) fn widget_rotation(&self, widget: &Dict) -> Result<i32> {
         if let Some(mk) = widget.opt("MK")

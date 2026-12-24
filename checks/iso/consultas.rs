@@ -3,6 +3,7 @@ use super::*;
 use centollo_pdf::native::structure::{
     ContentItem, Dict, FileOwner, Keys, Value as Pdf, decode_string,
 };
+use centollo_pdf::native::write::verify::{Revocation, Trust};
 
 fn nombre(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -21,6 +22,15 @@ fn valor(v: &Pdf) -> Value {
 }
 fn diccionario(d: &Dict) -> Value {
     Value::Object(d.iter().map(|(k, v)| (nombre(k), valor(v))).collect())
+}
+/// Verifica las firmas contra la raíz de prueba que prepara run.py.
+fn comprobadas(doc: &Document, raiz: &str) -> Result<Value, Error> {
+    let trust = Trust::new(&[fs::read(raiz)?])?.revocation(Revocation::IfAvailable);
+    Ok(doc.verify_signatures(&trust)?.iter().map(|r| {
+        json!({"campo":r.field,"clase":format!("{:?}",r.kind),"formato":r.format,
+            "veredicto":format!("{:?}",r.verdict),"cambios":r.changes.map(|c|format!("{c:?}")),
+            "revocacion":r.revocation_checked,"hora":r.proven.is_some()})
+    }).collect())
 }
 fn preferencias(doc: &Document) -> Result<Value, Error> {
     let d = doc.viewer_preferences()?;
@@ -141,6 +151,11 @@ pub(super) fn amplia(doc: &Document, out: &mut Map<String, Value>) {
                 .collect()
         }),
     );
+    if let Ok(raiz) = env::var("RAIZ") {
+        pon("comprobadas", comprobadas(doc, &raiz));
+        pon("admite_firma", Ok(doc.check_signable().is_ok().into()));
+        pon("admite_cambios", Ok(doc.edit().is_ok().into()));
+    }
     pon(
         "articulos",
         doc.articles().map(|a| {

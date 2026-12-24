@@ -1,9 +1,11 @@
 //! Grupo del renderizador, creado solo cuando se valida una partición.
 //! Entre flujos conserva hasta tres hilos dormidos sin datos del documento.
 //! El intérprete conserva el orden de pintura y procesa el primer fragmento.
+use super::filters::Share;
 use crate::trace::{Stage, stage};
 use centollo_raster::Scratch;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -17,9 +19,14 @@ struct Lane {
 #[derive(Default)]
 pub(crate) struct Pool {
     lanes: Vec<Lane>,
+    /// Hilos apartados mientras un flujo largo cede sus puestos a otro trabajo.
+    /// Duermen y no cuentan como ocupados.
+    parked: Vec<Lane>,
     next: usize,
     scratch: Arc<Mutex<Vec<Scratch>>>,
     pub(super) patience: super::deferred::Patience,
+    /// Reparto vigente con los que descomprimen, si los hilos deben pedir sitio.
+    pub(super) share: Option<Arc<Share>>,
     /// Hilos creados y trabajos aplazados desde el principio.
     #[cfg(test)]
     pub(super) started: usize,
@@ -47,17 +54,27 @@ impl Pool {
     }
     pub fn trim(&mut self, keep: usize) {
         if keep == 0 {
-            self.scratch = Arc::default();
+            self.forget();
         }
         let start = keep.min(self.lanes.len());
-        for lane in self.lanes.drain(start..) {
+        for lane in self.lanes.drain(start..).chain(self.parked.drain(..)) {
             drop(lane.tx);
             let _ = lane.thread.join();
         }
     }
 
+    /// Deja `keep` hilos disponibles y aparta los demás. Un flujo largo cambia
+    /// de reparto en cada bloque, y volver a crearlos cuesta más que leerlo.
+    pub fn park(&mut self, keep: usize) {
+        let start = keep.min(self.lanes.len());
+        self.parked.extend(self.lanes.drain(start..));
+    }
     fn grow(&mut self, n: usize) -> Option<()> {
         while self.lanes.len() < n {
+            if let Some(lane) = self.parked.pop() {
+                self.lanes.push(lane);
+                continue;
+            }
             let (tx, rx) = mpsc::channel::<Job>();
             let thread = thread::Builder::new()
                 .spawn(move || {
@@ -74,7 +91,12 @@ impl Pool {
         }
         Some(())
     }
-    /// Espacio de los rellenos aplazados, como mucho uno por hilo.
+    /// Suelta la memoria de los lotes. Los hilos siguen preparados.
+    pub(super) fn forget(&mut self) {
+        self.scratch = Arc::default();
+    }
+    /// Espacio de los rellenos aplazados, como mucho uno por hilo, y de los
+    /// lotes de geometría, uno por fragmento.
     pub(super) fn scratch(&self) -> Arc<Mutex<Vec<Scratch>>> {
         self.scratch.clone()
     }
@@ -89,7 +111,9 @@ impl Pool {
     ) -> Option<Ticket<T>> {
         let (tx, rx) = mpsc::channel();
         self.next = (self.next + 1) % self.lanes.len();
+        let share = self.share.clone();
         let job = move || {
+            let _seat = share.as_ref().map(|share| share.join(|| true));
             let _ = tx.send(job());
         };
         self.lanes[self.next].tx.send(Box::new(job)).ok()?;
@@ -101,43 +125,112 @@ impl Pool {
     }
     // La llamada no devuelve el bloque al decodificador hasta que todos
     // los trabajadores han soltado su referencia, incluso si hay un fallo.
-    // Cada análisis recibe también el número de su fragmento.
     pub fn parse<T: Send + 'static>(
         &mut self,
         data: &Arc<Vec<u8>>,
         parts: Vec<Range<usize>>,
+        threads: usize,
         parse: impl Fn(usize, &[u8]) -> Option<T> + Clone + Send + 'static,
     ) -> Option<Vec<T>> {
-        let (first, rest) = parts.split_first()?;
-        self.grow(rest.len())?;
-        let (tx, rx) = mpsc::channel();
-        for (i, (lane, range)) in self.lanes.iter().zip(rest).enumerate() {
-            let tx = tx.clone();
-            let input = data.clone();
-            let parse = parse.clone();
-            let range = range.clone();
-            let job = move || {
-                let value = {
-                    let _stage = stage(Stage::Geometry);
-                    parse(i + 1, &input[range])
-                };
-                drop(input);
-                let _ = tx.send((i + 1, value));
+        self.start(data, parts, threads, parse)?.finish()
+    }
+    /// Reparte los fragmentos sin esperar. Cada análisis recibe también el
+    /// número del suyo. Los hilos toman el siguiente al terminar, porque no
+    /// todos los núcleos van igual.
+    pub(super) fn start<T: Send + 'static>(
+        &mut self,
+        data: &Arc<Vec<u8>>,
+        parts: Vec<Range<usize>>,
+        threads: usize,
+        parse: impl Fn(usize, &[u8]) -> Option<T> + Clone + Send + 'static,
+    ) -> Option<Work<T>> {
+        self.start_at(data, parts, threads, 0, parse)
+    }
+    /// Como `start`, para un trabajo retenido con `Share::hold`.
+    pub(super) fn start_at<T: Send + 'static>(
+        &mut self,
+        data: &Arc<Vec<u8>>,
+        parts: Vec<Range<usize>>,
+        threads: usize,
+        turn: usize,
+        parse: impl Fn(usize, &[u8]) -> Option<T> + Clone + Send + 'static,
+    ) -> Option<Work<T>> {
+        let count = parts.len();
+        let lanes = threads.min(count).checked_sub(1)?;
+        self.grow(lanes)?;
+        let (tx, found) = mpsc::channel();
+        let queue = Arc::new((AtomicUsize::new(0), parts));
+        let share = self.share.clone();
+        let work = move |input: Arc<Vec<u8>>, tx: mpsc::Sender<_>, share: Option<Arc<Share>>| {
+            let left = || queue.0.load(Ordering::Relaxed) < count;
+            if let Some(share) = &share {
+                share.wait_turn(turn);
+            }
+            let _seat = match &share {
+                Some(share) => match share.join(left) {
+                    None => return,
+                    seat => seat,
+                },
+                None => None,
             };
-            if lane.tx.send(Box::new(job)).is_err() {
+            let _stage = stage(Stage::Geometry);
+            loop {
+                let i = queue.0.fetch_add(1, Ordering::Relaxed);
+                let Some(range) = queue.1.get(i) else { break };
+                if tx.send((i, parse(i, &input[range.clone()]))).is_err() {
+                    break;
+                }
+            }
+            // El canal se cierra cuando ya no queda ninguna referencia.
+            drop(input);
+        };
+        for lane in &self.lanes[..lanes] {
+            let (work, input, tx) = (work.clone(), data.clone(), tx.clone());
+            let share = share.clone();
+            if lane
+                .tx
+                .send(Box::new(move || work(input, tx, share)))
+                .is_err()
+            {
                 self.clear();
                 return None;
             }
         }
-        drop(tx);
-        let mut results: Vec<_> = (0..parts.len()).map(|_| None).collect();
-        results[0] = {
-            let _stage = stage(Stage::Geometry);
-            parse(0, &data[first.clone()])
-        };
+        let input = data.clone();
+        Some(Work {
+            // El intérprete ya ocupa su propio sitio.
+            help: Box::new(move || work(input, tx, None)),
+            share,
+            found,
+            count,
+        })
+    }
+}
+/// Fragmentos repartidos entre los hilos.
+pub(super) struct Work<T> {
+    help: Job,
+    share: Option<Arc<Share>>,
+    found: mpsc::Receiver<(usize, Option<T>)>,
+    count: usize,
+}
+impl<T> Work<T> {
+    /// Ayuda con los que falten y espera a los demás.
+    pub fn finish(self) -> Option<Vec<T>> {
+        (self.help)();
+        let mut results: Vec<_> = (0..self.count).map(|_| None).collect();
         let _stage = stage(Stage::Wait);
-        for (index, value) in rx {
-            results[index] = value;
+        let wait = || {
+            for (index, value) in self.found {
+                results[index] = value;
+            }
+        };
+        match &self.share {
+            // Quien aún esperase sitio ya no tiene nada que hacer.
+            Some(share) => {
+                share.recheck();
+                share.idle(wait);
+            }
+            None => wait(),
         }
         results.into_iter().collect()
     }
@@ -148,30 +241,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reuses_lanes_in_order_and_releases_input_on_failure() {
-        let bytes = Arc::new(b"abc".to_vec());
+    fn results_keep_their_order_and_input_is_released_on_failure() {
+        let bytes = Arc::new(b"abcdefgh".to_vec());
         let mut pool = Pool::default();
-        let parse = |_: usize, b: &[u8]| Some((thread::current().id(), b[0]));
-        let parts = || vec![0..1, 1..2, 2..3];
-        let first = pool.parse(&bytes, parts(), parse).unwrap();
-        assert_eq!(first[0], (thread::current().id(), b'a'));
-        assert_eq!(first[1].1, b'b');
-        assert_eq!(first[2].1, b'c');
-        assert_ne!(first[1].0, first[2].0);
-        for bad in *b"abc" {
-            let failed = pool.parse(&bytes, parts(), move |_, part| {
+        let parts = || (0..8).map(|i| i..i + 1).collect::<Vec<_>>();
+        let parse = |i: usize, b: &[u8]| Some((i, b[0]));
+        let expected: Vec<_> = (0..8).map(|i| (i, bytes[i])).collect();
+        for threads in 1..=4 {
+            let found = pool.parse(&bytes, parts(), threads, parse).unwrap();
+            assert_eq!(found, expected);
+            assert_eq!(pool.len(), threads - 1);
+            assert_eq!(Arc::strong_count(&bytes), 1);
+        }
+        for bad in *b"adh" {
+            let failed = pool.parse(&bytes, parts(), 3, move |_, part| {
                 (part[0] != bad).then_some(part[0])
             });
             assert!(failed.is_none());
             assert_eq!(Arc::strong_count(&bytes), 1);
-            assert_eq!(pool.parse(&bytes, parts(), parse).unwrap(), first);
+            assert_eq!(pool.parse(&bytes, parts(), 3, parse).unwrap(), expected);
         }
-        assert_eq!(pool.len(), 2);
+        // Los hilos que ya existen no se vuelven a crear.
+        assert_eq!((pool.len(), pool.started), (3, 3));
         pool.trim(1);
         assert_eq!(pool.len(), 1);
-        let again = pool.parse(&bytes, parts(), parse).unwrap();
-        assert_eq!(again[..2], first[..2]);
-        assert_ne!(again[2].0, first[2].0);
+        assert_eq!(pool.parse(&bytes, parts(), 3, parse).unwrap(), expected);
+        assert_eq!(pool.started, 4);
+        assert!(pool.parse(&bytes, Vec::new(), 3, parse).is_none());
         pool.clear();
         assert_eq!(pool.len(), 0);
     }

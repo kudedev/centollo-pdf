@@ -6,6 +6,9 @@ use centollo_syntax::{Dict, Error as Syntax, Keys, Value};
 
 #[cfg(any(feature = "jpeg", feature = "jpeg2000"))]
 mod decoded;
+#[cfg(feature = "flate")]
+mod fold;
+mod frame;
 #[cfg(feature = "icc")]
 pub(super) mod icc;
 pub(super) mod palette;
@@ -14,6 +17,7 @@ mod reduce;
 mod viewport;
 #[cfg(feature = "flate")]
 mod window;
+use frame::Frame;
 /// Componentes de color por muestra, como máximo.
 /// Componentes de un color. La norma no pone límite a DeviceN. El modelo de
 /// Adobe, y con él los documentos reales, no pasa de 32.
@@ -47,8 +51,11 @@ pub(super) struct Cache {
     pub(super) lent: usize,
 }
 impl Cache {
-    fn take(&mut self, key: &Key) -> Option<Image> {
-        let pos = self.images.iter().position(|(k, _)| k == key)?;
+    fn take(&mut self, key: &Key, frame: Option<&Frame>) -> Option<Image> {
+        // Una reducción alineada solo sirve en la misma posición.
+        let fits = |img: &Image| img.frame.is_none() || img.frame.as_ref() == frame;
+        let mut images = self.images.iter();
+        let pos = images.position(|(k, img)| k == key && fits(img))?;
         let (_, img) = self.images.remove(pos)?;
         self.bytes -= img.bytes();
         Some(img)
@@ -126,8 +133,15 @@ struct Image {
     /// cuadrado unidad con sus propias muestras (ISO 32000-2, 8.9.6.3).
     mask: Option<Box<Image>>,
     smooth: bool,
+    /// Píxeles de destino a los que corresponde cada celda.
+    frame: Option<Frame>,
 }
 impl Image {
+    /// Si sus muestras no bastan para `size` píxeles. Una alineada ya tiene una
+    /// por píxel, aunque sean menos de las pedidas al redondear el tamaño.
+    fn enlarged(&self, size: [usize; 2]) -> bool {
+        self.frame.is_none() && (size[0] > self.w || size[1] > self.h)
+    }
     fn new(w: usize, h: usize, data: Vec<[u8; 4]>) -> Self {
         Self {
             w,
@@ -135,6 +149,7 @@ impl Image {
             data,
             mask: None,
             smooth: false,
+            frame: None,
         }
     }
     fn bytes(&self) -> usize {
@@ -234,15 +249,17 @@ pub(super) fn draw(
     } else {
         None
     };
-    let image = if let Some(hit) = key.as_ref().and_then(|k| cache.take(k)) {
+    let masked = d.opt("Mask").is_some() || d.opt("SMask").is_some();
+    let aligned = Frame::new(matrix).filter(|_| !masked);
+    let frame = aligned.as_ref().map(|(frame, _)| frame);
+    let image = if let Some(hit) = key.as_ref().and_then(|k| cache.take(k, frame)) {
         stats.image_hits += 1;
         hit
     } else {
         #[cfg(feature = "flate")]
         if let (Some(scan), Some(key)) = (&cache.scan, &key)
             && (size == key.size || d.opt("Interpolate") != Some(&Value::Bool(true)))
-            && d.opt("Mask").is_none()
-            && d.opt("SMask").is_none()
+            && !masked
             && scan.draw(doc, &raw, key, target, inverse, (stats, cancelled.as_ref()))?
         {
             return Ok(());
@@ -254,7 +271,7 @@ pub(super) fn draw(
         {
             return Ok(());
         }
-        let mut image = read(doc, d, raw, (size, intent), cancelled, stats, cache)?;
+        let mut image = read(doc, d, raw, (size, frame, intent), cancelled, stats, cache)?;
         if stencil {
             let [r, g, b] = fill.map(|v| v.round() as u8);
             for p in &mut image.data {
@@ -282,7 +299,7 @@ pub(super) fn draw(
                 doc,
                 dict,
                 Input::Object(mask_id, mask.stream.ok_or(Error::Pdf("SMask"))?),
-                (size, intent),
+                (size, None, intent),
                 cancelled,
                 stats,
                 cache,
@@ -322,8 +339,11 @@ pub(super) fn draw(
         }
         image
     };
-    let filter = d.opt("Interpolate") == Some(&Value::Bool(true))
-        && (size[0] > image.w || size[1] > image.h);
+    let inverse = match aligned {
+        Some((_, cells)) if image.frame.is_some() => cells.inverse().unwrap_or(inverse),
+        _ => inverse,
+    };
+    let filter = d.opt("Interpolate") == Some(&Value::Bool(true)) && image.enlarged(size);
     if filter || image.mask.is_some() {
         target.shade(|p| {
             let [u, v] = inverse.map(p);
@@ -351,7 +371,7 @@ fn read(
     doc: &Document,
     d: &Dict,
     raw: Input,
-    (size, _intent): ([usize; 2], colors::Intent),
+    (size, _frame, _intent): ([usize; 2], Option<&Frame>, colors::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
     _cache: &mut Cache,
@@ -585,7 +605,7 @@ fn read(
             doc,
             &raw,
             pred,
-            [w, h, tw, th],
+            ([w, h, tw, th], _frame),
             cancelled.as_ref(),
             stats.max_workers,
             _cache,

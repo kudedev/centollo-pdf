@@ -8,7 +8,11 @@ pub(super) type Pixels = Arc<Vec<[u8; 4]>>;
 
 mod functions;
 mod mesh;
+#[cfg(feature = "simd")]
+mod orbits;
 mod programs;
+mod ramp;
+mod sweep;
 pub(super) use programs::Memory;
 use programs::Ready;
 #[cfg(feature = "offload")]
@@ -23,7 +27,7 @@ enum Curve {
         last: Vec<f64>,
         exponent: f64,
     },
-    Code(Program, Option<super::calc::repeat::Repeated>),
+    Code(Program, Option<Box<super::calc::repeat::Repeated>>),
     /// Una función por componente.
     Joined(Vec<Function>),
 }
@@ -148,13 +152,13 @@ impl Function {
             4 => {
                 let data = stream(doc, v, d, stats, &|| false)?;
                 (loading.program)(&data);
-                let p = Program::parse(&data)?;
+                let p = Program::read(&data, stats.max_workers)?;
                 let repeated = if inputs <= 2 {
                     super::calc::repeat::Repeated::compile(&p, inputs)
                 } else {
                     None
                 };
-                Curve::Code(p, repeated)
+                Curve::Code(p, repeated.map(Box::new))
             }
             _ => return Err(Error::Unsupported("tipo de función")),
         };
@@ -240,6 +244,57 @@ fn rgb(values: &[f64]) -> Result<[u8; 4]> {
 }
 fn byte(v: f64) -> u8 {
     byte64(v * 255.)
+}
+/// Rejilla RGB de vértices que se pinta mientras se descomprime. Nada si el
+/// flujo o el formato piden el camino general.
+#[cfg(feature = "flate")]
+fn streamed(
+    doc: &Document,
+    v: &Value,
+    (d, scaled): (&Dict, &Dict),
+    (w, h, m): (usize, usize, Matrix),
+    stats: &mut Stats,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<[u8; 4]>>> {
+    let opts = &doc.0.options;
+    if doc.access().is_some() || !filters::flate_only(d) || d.opt("F").is_some() {
+        return Ok(None);
+    }
+    let range = doc
+        .object(v.id()?)?
+        .stream
+        .ok_or(Error::Pdf("flujo de sombreado"))?;
+    let source =
+        doc.0
+            .index
+            .stream_data(&doc.0.bytes, v.id()?, d, range.clone(), opts.surface_bytes)?;
+    // Lo mismo que admitiría `stream`, que guarda los bytes.
+    let budget = opts
+        .decoded_bytes
+        .saturating_sub(stats.bytes_decoded)
+        .min(opts.surface_bytes as u64 / 2) as usize;
+    let workers = stats.max_workers.min(opts.surface_bytes / (6 << 20));
+    let mut output = vec![[0; 4]; w * h];
+    let read = |pos: usize, buf: &mut [u8]| {
+        if stop() {
+            return None;
+        }
+        let at = (range.start + pos) as u64;
+        doc.0.bytes.read_exact_at(buf, at).ok()
+    };
+    let done = mesh::streamed(
+        (&mut output, w),
+        scaled,
+        m,
+        (source.as_ref(), budget),
+        (workers, opts.surface_bytes),
+        &read,
+        stop,
+    )?;
+    Ok(done.map(|bytes| {
+        stats.bytes_decoded += bytes as u64;
+        output
+    }))
 }
 fn stream(
     doc: &Document,
@@ -565,13 +620,13 @@ pub(super) fn raster(
         return Err(Error::Limit("sombreado"));
     }
     if matches!(ty, 4..=7) {
-        let bytes = stream(doc, v, d, stats, stop)?;
-        let _stage = stage(Stage::Mesh);
-        let mut output = vec![[0; 4]; w * h];
         let func = d.opt("Function");
         let func = func.map(|f| Function::load(doc, f, 1, channels, stats));
         let func = func.transpose()?;
         if channels != 3 || func.is_some() {
+            let bytes = stream(doc, v, d, stats, stop)?;
+            let _stage = stage(Stage::Mesh);
+            let mut output = vec![[0; 4]; w * h];
             let mesh = Mesh {
                 dict: d,
                 bytes: &bytes,
@@ -604,15 +659,25 @@ pub(super) fn raster(
             Ok(d)
         });
         let scaled = scaled.transpose()?;
-        mesh::draw(
-            &mut output,
-            w,
-            scaled.as_ref().unwrap_or(d),
-            m,
-            &bytes,
-            (stats.max_workers, opts.surface_bytes),
-            stop,
-        )?;
+        let scaled = scaled.as_ref().unwrap_or(d);
+        #[cfg(feature = "flate")]
+        let ready = match ty {
+            5 => streamed(doc, v, (d, scaled), (w, h, m), stats, stop)?,
+            _ => None,
+        };
+        #[cfg(not(feature = "flate"))]
+        let ready = None;
+        let mut output = match ready {
+            Some(output) => output,
+            None => {
+                let bytes = stream(doc, v, d, stats, stop)?;
+                let _stage = stage(Stage::Mesh);
+                let mut output = vec![[0; 4]; w * h];
+                let limits = (stats.max_workers, opts.surface_bytes);
+                mesh::draw(&mut output, w, scaled, m, &bytes, limits, stop)?;
+                output
+            }
+        };
         if let Some(space) = space {
             let cost = space.cost().saturating_mul((w * h) as u64);
             super::draw::colors::charge(cost, stats, opts.calculations)?;
@@ -766,8 +831,22 @@ impl Area<'_> {
             }),
             _ => None,
         };
-        let factor = if cost >= 256 && self.jobs > 1 { 12 } else { 1 };
-        let band = w * h.div_ceil(self.jobs * factor);
+        let simple = cost < 256 && matches!(grid.shape, Shape::Gradient { .. });
+        // Un degradado sencillo cuesta unos nanosegundos por píxel.
+        let jobs = if simple {
+            self.jobs.min((w * h).div_ceil(1 << 14))
+        } else {
+            self.jobs
+        };
+        let factor = match jobs {
+            1 => 1,
+            _ if cost >= 256 => 12,
+            // Los núcleos lentos toman menos bandas.
+            _ if simple => 4,
+            _ => 1,
+        };
+        let rows = h.div_ceil(jobs * factor);
+        let band = w * rows;
         let unit = if field.is_some() {
             // Con decenas de miles de operaciones, una banda dura tanto que los
             // hilos no terminan a la vez. Unos milisegundos bastan para repartir.
@@ -782,8 +861,17 @@ impl Area<'_> {
         {
             return Ok(output);
         }
+        #[cfg(feature = "simd")]
+        if field.is_none() && self.orbits(func, jobs, &mut output)? {
+            return Ok(output);
+        }
+        let ramp = match grid.shape {
+            Shape::Gradient { domain, .. } => ramp::Ramp::new(func, self.tone, *domain, w * h),
+            Shape::Plane(_) => None,
+        };
+        let sweep = sweep::Sweep::new(&grid);
         let bands = std::sync::Mutex::new(output.chunks_mut(unit).enumerate());
-        everywhere(self.jobs, &|| {
+        everywhere(jobs, &|| {
             let _stage = stage(Stage::Shade);
             loop {
                 let item = bands.lock().map_err(|_| Error::Render)?.next();
@@ -794,12 +882,43 @@ impl Area<'_> {
                     field.compute(i * unit, pixels, stop)?;
                     continue;
                 }
+                if let Some(sweep) = &sweep {
+                    let [left, top] = grid.origin;
+                    for (y, row) in pixels.chunks_mut(w).enumerate() {
+                        if stop() {
+                            return Err(Error::Cancelled);
+                        }
+                        let y = top + i * rows + y;
+                        for (k, run) in row.chunks_mut(sweep::RUN).enumerate() {
+                            let values = sweep.run([left + k * sweep::RUN, y]);
+                            for (pixel, at) in run.iter_mut().zip(values) {
+                                if at.is_nan() {
+                                    continue;
+                                }
+                                *pixel = match ramp.as_ref().and_then(|r| r.color(at)) {
+                                    Some(color) => color,
+                                    None => {
+                                        let mut value = [0.; CHANNELS];
+                                        let value = &mut value[..self.tone.channels];
+                                        func.evaluate(&mut [at, 0.], value)?;
+                                        self.tone.color(value)?
+                                    }
+                                };
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let inputs = grid.walk(i * unit);
                 for (j, (pixel, input)) in pixels.iter_mut().zip(inputs).enumerate() {
                     if j % 256 == 0 && stop() {
                         return Err(Error::Cancelled);
                     }
                     if let Some(args) = input {
+                        if let Some(color) = ramp.as_ref().and_then(|r| r.color(args[0])) {
+                            *pixel = color;
+                            continue;
+                        }
                         let mut value = [0.; CHANNELS];
                         func.evaluate(&mut { args }, &mut value[..self.tone.channels])?;
                         *pixel = self.tone.color(&value)?
@@ -808,6 +927,24 @@ impl Area<'_> {
             }
         })?;
         Ok(output)
+    }
+}
+impl Function {
+    /// Entradas a partir de un píxel, dentro del dominio de la función.
+    fn points(&self, grid: &Grid, from: usize) -> impl Iterator<Item = Option<Point>> {
+        grid.walk(from).map(|input| {
+            let mut point = input?;
+            for (v, &[l, r]) in point.iter_mut().zip(&self.domain) {
+                *v = v.clamp(l, r)
+            }
+            Some(point)
+        })
+    }
+    fn color(&self, tone: Tone, mut value: [f64; 4]) -> Result<[u8; 4]> {
+        for (v, &[l, r]) in value.iter_mut().zip(&self.range) {
+            *v = v.clamp(l, r)
+        }
+        tone.color(&value)
     }
 }
 /// Ejecuta el mismo trabajo en varios hilos, incluido el actual.
@@ -862,23 +999,6 @@ struct Field<'a> {
     batch: &'a Batch,
 }
 impl Field<'_> {
-    /// Entradas a partir de un píxel, dentro del dominio de la función.
-    fn points(&self, from: usize) -> impl Iterator<Item = Option<Point>> {
-        self.grid.walk(from).map(|input| {
-            let mut point = input?;
-            for (v, &[l, r]) in point.iter_mut().zip(&self.function.domain) {
-                *v = v.clamp(l, r)
-            }
-            Some(point)
-        })
-    }
-    fn color(&self, mut value: [f64; 4]) -> Result<[u8; 4]> {
-        let range = &self.function.range;
-        for (v, &[l, r]) in value.iter_mut().zip(range) {
-            *v = v.clamp(l, r)
-        }
-        self.tone.color(&value)
-    }
     fn compute(
         &self,
         from: usize,
@@ -898,7 +1018,7 @@ impl Field<'_> {
         mut eval: impl FnMut(&[Point], &mut [[f64; 4]], usize) -> Result<()>,
     ) -> Result<usize> {
         let channels = self.function.range.len();
-        let points = self.points(from).take(pixels.len());
+        let points = self.function.points(&self.grid, from).take(pixels.len());
         let mut inputs = points.enumerate().filter_map(|(k, p)| Some((k, p?)));
         let mut places = [0; LANES];
         let mut points = [[0.; 2]; LANES];
@@ -916,7 +1036,7 @@ impl Field<'_> {
             total += n;
             eval(&points[..n], &mut values[..n], channels)?;
             for (&place, &value) in places[..n].iter().zip(&values) {
-                pixels[place] = self.color(value)?
+                pixels[place] = self.function.color(self.tone, value)?
             }
         }
     }
@@ -940,7 +1060,7 @@ impl Field<'_> {
             let values = &mut values[..block.len()];
             eval(values, self.function.range.len())?;
             for (pixel, &value) in block.iter_mut().zip(&*values) {
-                *pixel = self.color(value)?
+                *pixel = self.function.color(self.tone, value)?
             }
         }
         Ok(())
