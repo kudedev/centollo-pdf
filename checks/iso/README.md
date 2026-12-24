@@ -24,7 +24,7 @@ El guion espera el evaluador en `../pdf-rust/iso/evaluar` y los recursos de `../
 
 La sonda de `main.rs` y `consultas.rs` traduce al protocolo del evaluador los datos que devuelven las API de Centollo. El programa compila el código de este árbol de trabajo y crea una copia temporal del banco. Primero ejecuta todas las pruebas originales. A continuación incorpora `adicionales.py` a la copia, enlaza la obligación individual que estaba sin prueba y vuelve a ejecutar las seis baterías. Conserva los márgenes de comparación, los patrones de dibujo y los criterios del evaluador.
 
-Al terminar comprueba que se han conservado los nombres, los apartados y los veredictos de todos los casos originales. La ejecución falla si queda un apartado u obligación pendiente en el banco ampliado. Los informes, el detalle de pruebas y los resultados en JSON quedan en `plan/centollo-1.4.0/mediciones/iso/{original,ampliada}/`.
+Al terminar comprueba que se han conservado los nombres, los apartados y los veredictos de todos los casos originales. La ejecución falla si queda un apartado u obligación pendiente en el banco ampliado. Los informes, el detalle de pruebas y los resultados en JSON quedan en `plan/centollo-<versión>/mediciones/iso/{original,ampliada}/`. El guion toma la versión de `Cargo.toml`.
 
 ## Las doce pruebas complementarias
 
