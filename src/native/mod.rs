@@ -401,17 +401,13 @@ impl Document {
     ) -> Result<Self> {
         let root = index.get(&bytes, index.root)?;
         let root = root.value.dict()?.req("Pages")?.id()?;
-        let tree = index.get(&bytes, root)?;
-        let pages = tree.value.dict()?;
-        // Algunos catálogos apuntan directamente a una única hoja.
-        let count = if matches!(opening, Opening::Reconstructed)
-            && pages.opt("Type").and_then(|v| v.name().ok()) == Some(b"Page")
-            && pages.opt("Kids").is_none()
-            && pages.opt("Count").is_none()
-        {
+        // En un archivo reconstruido se cuentan después las páginas que hay.
+        let count = if matches!(opening, Opening::Reconstructed) {
             1
         } else {
-            index.resolve(&bytes, pages.req("Count")?.clone())?.uint()?
+            let tree = index.get(&bytes, root)?;
+            let count = tree.value.dict()?.req("Count")?.clone();
+            index.resolve(&bytes, count)?.uint()?
         };
         if count == 0 || count > options.pages.min(MAX_PAGES) {
             return Err(Error::Limit("páginas"));
@@ -454,6 +450,15 @@ impl Document {
             range,
             self.0.options.surface_bytes,
         )?)
+    }
+    /// Decodifica un flujo de datos. Al mostrar, uno dañado da lo que se pueda
+    /// leer de él.
+    fn decode(&self, d: &centollo_syntax::Dict, src: &[u8], limit: usize) -> Result<Vec<u8>> {
+        Ok(if self.0.preview {
+            filters::decode_view(d, src, limit)?
+        } else {
+            filters::decode(d, src, limit)?
+        })
     }
     fn resolve(&self, v: &Value) -> Result<Value> {
         let mut value = self.0.index.resolve(&self.0.bytes, v.clone())?;
@@ -559,6 +564,7 @@ impl Session {
             parsers: Default::default(),
             stats: Default::default(),
             memory: Default::default(),
+            isolated: Default::default(),
         }
     }
 }
@@ -656,6 +662,9 @@ pub struct Stats {
     pub operations: u64,
     pub calculations: u64,
     pub bytes_decoded: u64,
+    /// Partes ilegibles que se han omitido en una vista de lectura. Si no es
+    /// cero, a la página le puede faltar algo.
+    pub recovered: u64,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
@@ -676,6 +685,8 @@ pub struct Renderer {
     parsers: draw::parallel::Pool,
     stats: Stats,
     memory: shade::Memory,
+    /// Si cada página vista se dibuja aislada del papel por sus modos de mezcla.
+    isolated: std::collections::BTreeMap<usize, bool>,
 }
 impl Renderer {
     /// Activa las apariencias de las anotaciones. Las teselas con apariencias
@@ -882,44 +893,58 @@ impl Renderer {
         }
         let options = &doc.0.options;
         let _surface = doc.reserve(options.surface_bytes)?;
-        let mut canvas = Canvas::new(
-            width as usize,
-            height as usize,
-            options.samples,
-            options.surface_bytes,
-        )?;
         let workers =
             crate::workers::Workers::reserve_until(threads, &cancelled).ok_or(Error::Cancelled)?;
         if cancelled() {
             return Err(Error::Cancelled);
         }
-        canvas.set_threads(workers.0);
         let mut border = centollo_raster::Path::default();
         let tile = Matrix([scale, 0., 0., scale, -(x as f64), -(y as f64)]);
         border.rect(tile, [0., 0., w, h])?;
-        canvas.clip(&border, false)?;
-        let mut stats = Stats {
-            max_workers: workers.0,
-            ..Stats::default()
-        };
         if cache.is_some() {
             self.cache_funds = cache;
         }
         self.images.lent = self.used.saturating_sub(capacity);
-        draw::page(
-            doc,
-            &page,
-            tile.concat(page.matrix),
-            &mut canvas,
-            &stop,
-            (&mut stats, &self.memory),
-            (
-                &mut self.images,
-                &mut self.list,
-                &mut self.forms,
-                &mut self.parsers,
-            ),
-        )?;
+        let (mut canvas, stats) = loop {
+            let size = (width as usize, height as usize);
+            let bytes = options.surface_bytes;
+            // Una superficie aislada ocupa más. Si no cabe, se mezcla con el papel.
+            let isolated = *self
+                .isolated
+                .entry(n)
+                .or_insert_with(|| draw::layers::announces_blending(doc, &page.resources));
+            let surface = isolated
+                .then(|| Canvas::isolated(size.0, size.1, options.samples, bytes).ok())
+                .flatten();
+            let mut canvas = match surface {
+                Some(canvas) => canvas,
+                None => Canvas::new(size.0, size.1, options.samples, bytes)?,
+            };
+            canvas.set_threads(workers.0);
+            canvas.clip(&border, false)?;
+            let mut stats = Stats {
+                max_workers: workers.0,
+                ..Stats::default()
+            };
+            let done = draw::page(
+                doc,
+                &page,
+                tile.concat(page.matrix),
+                (&mut canvas, !isolated),
+                &stop,
+                (&mut stats, &self.memory),
+                (
+                    &mut self.images,
+                    &mut self.list,
+                    &mut self.forms,
+                    &mut self.parsers,
+                ),
+            )?;
+            if done {
+                break (canvas, stats);
+            }
+            self.isolated.insert(n, true);
+        };
         // Los analizadores retenidos también cuentan para el límite de hilos.
         // Con pocos puestos dejarían la salida en uno solo, así que se sueltan
         // cuando hay trabajo para más. Crearlos de nuevo cuesta menos.
@@ -955,6 +980,7 @@ impl Renderer {
         self.stats.operations += stats.operations;
         self.stats.calculations += stats.calculations;
         self.stats.bytes_decoded += stats.bytes_decoded;
+        self.stats.recovered += stats.recovered;
         if let Some(ticket) = ticket {
             ticket.publish(&image);
         }

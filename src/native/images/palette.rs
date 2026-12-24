@@ -25,7 +25,7 @@ pub(in crate::native) fn indexed(
         Value::Dict(dict) => {
             let o = doc.object(lookup.id()?)?;
             let src = &doc.stream(lookup.id()?, &o, "flujo de paleta")?;
-            filters::decode(&dict, src, 1024)?
+            doc.decode(&dict, src, 1024)?
         }
         _ => return Err(Error::Pdf("datos de paleta")),
     };

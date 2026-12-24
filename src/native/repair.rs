@@ -3,8 +3,9 @@ use super::{Bytes, Document, Error, Index, Opening, Options, Result, filters, so
 use std::{path::Path, sync::Arc};
 
 impl Document {
-    /// Abre para visualizar. Si falla la estructura, admite una única revisión
-    /// clásica de hasta 16 MiB, sin cifrado y con objetos inequívocos.
+    /// Abre para visualizar. Si la estructura está dañada, el archivo se recorre
+    /// entero y se muestra lo que se pueda leer de él. `Stats::recovered` indica
+    /// si a una página le puede faltar algo.
     /// Para editar el archivo se debe abrir con `open_with`.
     pub fn open_for_rendering(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         let bytes = source::read_with(path.as_ref(), options.file_bytes, options.threads)?;
@@ -22,10 +23,20 @@ impl Document {
     fn view(bytes: Arc<Bytes>, options: Options) -> Result<Self> {
         let mut doc = match Self::open_source(bytes.clone(), options.clone(), None, "", true) {
             Ok(doc) => doc,
-            Err(error @ Error::Pdf(_)) => {
-                let index = Index::recover_classic(&bytes, filters::decode, options.objects)
-                    .map_err(|_| error)?;
-                return Self::from_index(bytes, index, options, None, Opening::Reconstructed);
+            // Una tabla dañada también puede declarar más objetos de los que
+            // caben. Al recorrer el archivo se aplica el mismo límite.
+            Err(
+                error @ (Error::Pdf(_)
+                | Error::Limit("referencias" | "referencias indirectas" | "páginas")),
+            ) => {
+                let classic = Index::recover_classic(&bytes, filters::decode, options.objects);
+                if let Ok(index) = classic
+                    && let Ok(doc) = Self::reconstructed(bytes.clone(), index, options.clone())
+                    && doc.page(1).is_ok()
+                {
+                    return Ok(doc);
+                }
+                return Self::rebuild(bytes, options, error);
             }
             Err(error) => return Err(error),
         };
@@ -38,6 +49,28 @@ impl Document {
         {
             inner.repaired = true;
         }
+        // La tabla puede leerse y aun así no llevar a las páginas.
+        if let Err(error @ Error::Pdf(_)) = doc.page(1)
+            && let Ok(whole) = Self::rebuild(bytes, options, error)
+            && whole.page(1).is_ok()
+        {
+            return Ok(whole);
+        }
+        Ok(doc)
+    }
+
+    fn rebuild(bytes: Arc<Bytes>, options: Options, error: Error) -> Result<Self> {
+        match Index::rebuild(&bytes, filters::decode_view, options.objects, "") {
+            Ok(index) => Self::reconstructed(bytes, index, options),
+            // Contar por qué no se pudo abrir, no por qué no se pudo reparar.
+            Err(centollo_syntax::Error::Invalid(_)) => Err(error),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn reconstructed(bytes: Arc<Bytes>, index: Index, options: Options) -> Result<Self> {
+        let mut doc = Self::from_index(bytes, index, options, None, Opening::Reconstructed)?;
+        let count = doc.0.tree.lock().map_err(|_| Error::Render)?.survey(&doc)?;
+        Arc::get_mut(&mut doc.0).ok_or(Error::Render)?.count = count;
         Ok(doc)
     }
 

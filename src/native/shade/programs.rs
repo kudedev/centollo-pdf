@@ -5,7 +5,7 @@
 use super::{Batch, Curve, Function};
 use crate::native::offload::Link;
 use centollo_syntax::Id;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Un programa más corto se analiza en unas decenas de microsegundos.
@@ -60,6 +60,11 @@ pub(in crate::native) struct Memory {
     /// Del más antiguo al más reciente, con su tamaño.
     programs: Mutex<Vec<(Key, Arc<Ready>, usize)>>,
     hits: AtomicU64,
+    /// Objetos que una vista tolerante no pudo dibujar. No se reintentan.
+    broken: Mutex<std::collections::BTreeSet<Id>>,
+    damaged: AtomicBool,
+    /// Una mezcla de la página distingue el papel de lo pintado.
+    isolate: AtomicBool,
 }
 impl Memory {
     /// Dibujos que no tuvieron que volver a analizar su función.
@@ -69,6 +74,22 @@ impl Memory {
     pub(super) fn hit(&self) {
         self.hits.fetch_add(1, Ordering::Relaxed);
     }
+    pub(in crate::native) fn is_broken(&self, id: Id) -> bool {
+        self.damaged.load(Ordering::Relaxed)
+            && self.broken.lock().is_ok_and(|list| list.contains(&id))
+    }
+    pub(in crate::native) fn mark_broken(&self, id: Id) {
+        if let Ok(mut list) = self.broken.lock() {
+            list.insert(id);
+            self.damaged.store(true, Ordering::Relaxed);
+        }
+    }
+    pub(in crate::native) fn ask_isolation(&self) {
+        self.isolate.store(true, Ordering::Relaxed);
+    }
+    pub(in crate::native) fn take_isolation(&self) -> bool {
+        self.isolate.swap(false, Ordering::Relaxed)
+    }
     fn programs(&self) -> MutexGuard<'_, Vec<(Key, Arc<Ready>, usize)>> {
         self.programs.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -76,7 +97,11 @@ impl Memory {
         self.programs().iter().map(|p| p.2).sum()
     }
     pub(in crate::native) fn clear(&self) {
-        self.programs().clear()
+        self.programs().clear();
+        if let Ok(mut list) = self.broken.lock() {
+            list.clear();
+            self.damaged.store(false, Ordering::Relaxed);
+        }
     }
     pub(super) fn find(&self, key: Key) -> Option<Arc<Ready>> {
         let mut list = self.programs();

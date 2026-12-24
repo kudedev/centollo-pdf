@@ -250,3 +250,15 @@ fn a_tile_starts_with_default_stroke_parameters() {
     assert_ne!(at(&plain, 8, 8), WHITE);
     assert_eq!(plain, paint("6 w [1 2] 0 d 2 J 2 j /G gs"));
 }
+
+// PaintType 1 trae sus colores. El espacio que acompaña a Pattern no se usa.
+#[test]
+fn a_colored_tile_ignores_the_underlying_color_space() {
+    let tile = cell(
+        "/PaintType 1 /BBox [0 0 16 16] /XStep 90000 /YStep 90000",
+        "1 0 0 rg 0 0 8 16 re f 0 1 0 rg 8 0 8 16 re f",
+    );
+    let resources = "/Pattern << /T 5 0 R >> /ColorSpace << /C [/Pattern /DeviceRGB] >>";
+    let image = render(resources, "/C cs /T scn 0 0 16 16 re f", &[tile]);
+    assert_eq!((at(&image, 4, 8), at(&image, 12, 8)), (RED, GREEN));
+}

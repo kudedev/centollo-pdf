@@ -196,3 +196,20 @@ fn jpeg2000_supplies_color_depth_and_opacity() {
     );
     assert!(four.unwrap()[(3, 3)].0.iter().all(|v| *v < 60));
 }
+
+// ISO 32000-2, 8.9.7: si están las dos formas de una clave, vale la abreviada.
+#[test]
+fn abbreviated_inline_keys_prevail_over_the_full_ones() {
+    let paint = |keys: &str| {
+        let content = format!("q 16 0 0 8 0 0 cm BI {keys} ID \x20\x60 EI Q");
+        page("", content.as_bytes(), &[]).unwrap()
+    };
+    let expected = paint("/W 2 /H 1 /BPC 8 /CS /G");
+    assert_eq!(expected[(3, 3)].0, [32; 3]);
+    for keys in [
+        "/W 2 /H 1 /BPC 8 /CS /G /Width 1 /Height 2 /ColorSpace /DeviceRGB",
+        "/Width 1 /Height 2 /BitsPerComponent 4 /W 2 /H 1 /BPC 8 /CS /G",
+    ] {
+        assert_eq!(paint(keys), expected, "{keys}");
+    }
+}

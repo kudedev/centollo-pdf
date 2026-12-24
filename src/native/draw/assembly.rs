@@ -102,7 +102,7 @@ impl Draw<'_> {
         let source = doc
             .index
             .stream_data(&doc.bytes, id, d, range, 2 * CONTENT)?;
-        let content = filters::decode(d, &source, 4 * CONTENT)?;
+        let content = self.doc.decode(d, &source, 4 * CONTENT)?;
         let mut cur = centollo_syntax::Cursor::new(&content);
         let mut args = Vec::new();
         let mut list = Vec::new();

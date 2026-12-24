@@ -180,3 +180,46 @@ fn mask_backdrops_use_any_color_space() {
     assert_eq!(render(&dark, "0 0 0").unwrap(), [255; 3]);
     assert!(render("/DeviceRGB", "1").is_err());
 }
+
+// El papel no forma parte del grupo de la página (ISO 32000-2, 11.4.7).
+#[test]
+fn the_first_mark_of_a_page_has_no_backdrop_to_blend_with() {
+    let modes = ["Difference", "Screen", "Color", "HardLight", "Multiply"];
+    for mode in modes {
+        let resources = "/XObject << /X 5 0 R >>";
+        let states = format!("/ExtGState << /B << /BM /{mode} >> >>");
+        for (content, form) in [
+            ("/B gs 0.8 0.2 0.4 rg 0 0 8 8 re f", ""),
+            // Un grupo no aislado mezcla con lo que haya detrás de él.
+            (
+                "/X Do",
+                "/Group << /S /Transparency /K true /CS /DeviceRGB >>",
+            ),
+        ] {
+            let doc = Document::from_bytes(pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 16 8] >>".to_vec(),
+                format!("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << {resources} {states} >> >>")
+                    .into_bytes(),
+                stream("", content.as_bytes()),
+                stream(
+                    &format!("/Subtype /Form /BBox [0 0 16 8] {form} /Resources << {states} >>"),
+                    b"/B gs 0.8 0.2 0.4 rg 0 0 8 8 re f",
+                ),
+            ]))
+            .unwrap();
+            let mut renderer = doc.renderer();
+            let image = renderer.render(1, 16).unwrap();
+            assert_eq!(image[(4, 4)].0, [204, 51, 102], "{mode} {content}");
+            assert_eq!(image[(12, 4)].0, [255; 3], "{mode} {content}");
+            // Una vista posterior ya sabe cómo dibujar la página.
+            renderer.render(1, 160).unwrap();
+            assert_eq!(renderer.render(1, 16).unwrap(), image);
+        }
+    }
+    // Donde ya hay pintura, la mezcla es la de siempre.
+    let image = swatch("/Difference", "1 1 0", "1 0 1", 1.)
+        .renderer()
+        .render(1, 16);
+    assert_eq!(image.unwrap()[(8, 4)].0, [0, 255, 255]);
+}

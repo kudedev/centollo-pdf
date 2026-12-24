@@ -72,23 +72,93 @@ pub(super) fn preview_xref(d: &Dict, src: &[u8], limit: usize, expected: usize) 
     decode(d, src, limit)
 }
 
+/// Como `decode`, pero un flujo dañado da lo que se haya podido leer de él.
+/// Solo para mostrar. Los límites siguen siendo errores.
+pub(super) fn decode_view(d: &Dict, source: &[u8], limit: usize) -> Result<Vec<u8>> {
+    match decode(d, source, limit) {
+        Err(Invalid(_) | Incomplete) => {}
+        result => return result,
+    }
+    collect(d, source, limit, Reading::Damaged)
+}
+/// Los primeros `len` bytes de un flujo que puede traer de más o de menos.
+pub(super) fn decode_prefix(d: &Dict, source: &[u8], len: usize) -> Result<Vec<u8>> {
+    // Con sitio para los selectores del predictor.
+    let limit = len.saturating_mul(2).saturating_add(65536);
+    let mut out = collect(d, source, limit, Reading::Prefix)?;
+    out.truncate(len);
+    Ok(out)
+}
+fn collect(d: &Dict, source: &[u8], limit: usize, how: Reading) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    chain(d, source, limit, how, |part| {
+        out.try_reserve(part.len()).map_err(|_| Limit("flujo"))?;
+        out.extend_from_slice(part);
+        Ok(())
+    })?;
+    Ok(out)
+}
+/// Si las muestras no pasan por un códec de imagen.
+pub(super) fn is_plain(d: &Dict) -> bool {
+    let last = match d.opt("Filter") {
+        Some(Value::Array(a)) => a.last(),
+        v => v,
+    };
+    !matches!(
+        last.and_then(|v| v.name().ok()),
+        Some(b"DCTDecode" | b"DCT" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF")
+    )
+}
+
+/// Qué se hace con un flujo que no termina bien.
+#[derive(Clone, Copy, PartialEq)]
+enum Reading {
+    /// Es un error.
+    Strict,
+    /// Vale lo leído antes del daño, dentro del límite.
+    Damaged,
+    /// Vale lo leído hasta el daño o hasta el límite.
+    Prefix,
+}
+impl Reading {
+    fn settle(self, result: Result<()>) -> Result<()> {
+        match result {
+            Err(Invalid(_) | Incomplete) if self != Self::Strict => Ok(()),
+            Err(Limit("bytes decodificados")) if self == Self::Prefix => Ok(()),
+            result => result,
+        }
+    }
+}
+
 pub fn visit(
     d: &Dict,
     source: &[u8],
     limit: usize,
+    emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    chain(d, source, limit, Reading::Strict, emit)
+}
+fn chain(
+    d: &Dict,
+    source: &[u8],
+    limit: usize,
+    how: Reading,
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let _stage = stage(Stage::Inflate);
+    let partial = how != Reading::Strict;
     if d.opt("F").is_some() {
         return Err(Unsupported("flujo externo"));
     }
-    if flate_only(d) {
+    if flate_only(d) && !partial {
         return inflate(source, limit, emit);
     }
     let Some(filter) = d.opt("Filter") else {
-        if source.len() > limit {
-            return Err(Limit("flujo"));
-        }
+        let source = match how {
+            Reading::Prefix => &source[..source.len().min(limit)],
+            _ if source.len() > limit => return Err(Limit("flujo")),
+            _ => source,
+        };
         for part in source.chunks(65536) {
             emit(part)?
         }
@@ -111,108 +181,17 @@ pub fn visit(
         let empty = Dict::new();
         let p = match params {
             Some(Value::Null) | None => &empty,
+            Some(Value::Dict(x)) => x,
+            Some(_) if partial => &empty,
             Some(x) => x.dict()?,
         };
-        let mut out = Vec::new();
-        match key.name()? {
-            b"FlateDecode" | b"Fl" => {
-                inflate(&buf, limit, |bytes| extend(&mut out, bytes, limit))?;
-                predict(&mut out, p)?
-            }
-            b"ASCIIHexDecode" | b"AHx" => {
-                let mut high = None;
-                for &b in buf.iter() {
-                    if b == b'>' {
-                        break;
-                    }
-                    if space(b) {
-                        continue;
-                    }
-                    let v = (b as char).to_digit(16).ok_or(Invalid("ASCIIHex"))? as u8;
-                    if let Some(h) = high.take() {
-                        extend(&mut out, &[h | v], limit)?
-                    } else {
-                        high = Some(v << 4)
-                    }
-                }
-                if let Some(h) = high {
-                    extend(&mut out, &[h], limit)?
-                }
-            }
-            b"ASCII85Decode" | b"A85" => {
-                let mut n = 0u64;
-                let mut len = 0;
-                let mut it = buf.iter().copied().filter(|&b| !space(b));
-                while let Some(c) = it.next() {
-                    if c == b'~' {
-                        if it.next() != Some(b'>') {
-                            return Err(Invalid("ASCII85"));
-                        }
-                        break;
-                    }
-                    if c == b'z' && len == 0 {
-                        extend(&mut out, &[0; 4], limit)?;
-                        continue;
-                    }
-                    if !(b'!'..=b'u').contains(&c) {
-                        return Err(Invalid("ASCII85"));
-                    }
-                    n = n * 85 + u64::from(c - b'!');
-                    len += 1;
-                    if len == 5 {
-                        extend(
-                            &mut out,
-                            &u32::try_from(n)
-                                .map_err(|_| Invalid("ASCII85"))?
-                                .to_be_bytes(),
-                            limit,
-                        )?;
-                        n = 0;
-                        len = 0;
-                    }
-                }
-                if len == 1 {
-                    return Err(Invalid("ASCII85"));
-                }
-                if len > 1 {
-                    for _ in len..5 {
-                        n = n * 85 + 84
-                    }
-                    extend(
-                        &mut out,
-                        &u32::try_from(n)
-                            .map_err(|_| Invalid("ASCII85"))?
-                            .to_be_bytes()[..len - 1],
-                        limit,
-                    )?
-                }
-            }
-            b"RunLengthDecode" | b"RL" => {
-                let mut data = &buf[..];
-                while let Some((&n, rest)) = data.split_first() {
-                    if n == 128 {
-                        break;
-                    }
-                    if n < 128 {
-                        let (head, tail) =
-                            rest.split_at_checked(n as usize + 1).ok_or(Incomplete)?;
-                        extend(&mut out, head, limit)?;
-                        data = tail
-                    } else {
-                        let (&b, tail) = rest.split_first().ok_or(Incomplete)?;
-                        extend(&mut out, &[b; 128][..257 - n as usize], limit)?;
-                        data = tail
-                    }
-                }
-            }
-            b"LZWDecode" | b"LZW" => {
-                lzw(&buf, &mut out, param(p, "EarlyChange", 1)?, limit)?;
-                predict(&mut out, p)?
-            }
-            // El índice ya ha entregado los datos descifrados.
-            b"Crypt" if i == 0 => continue,
-            _ => return Err(Unsupported("filtro de flujo")),
+        let name = key.name()?;
+        // El índice ya ha entregado los datos descifrados.
+        if name == b"Crypt" && i == 0 {
+            continue;
         }
+        let mut out = Vec::new();
+        how.settle(step(name, p, &buf, &mut out, limit, how))?;
         buf = Cow::Owned(out);
     }
     if buf.len() > limit {
@@ -223,13 +202,167 @@ pub fn visit(
     }
     Ok(())
 }
+/// Aplica un filtro de texto o de compresión. Si falla, `out` conserva lo que ya
+/// se había leído.
+fn step(
+    name: &[u8],
+    p: &Dict,
+    buf: &[u8],
+    out: &mut Vec<u8>,
+    limit: usize,
+    how: Reading,
+) -> Result<()> {
+    let partial = how != Reading::Strict;
+    match name {
+        b"FlateDecode" | b"Fl" => {
+            let mut keep = |bytes: &[u8]| extend(out, bytes, limit);
+            #[cfg(feature = "flate")]
+            let read = match how {
+                Reading::Strict => inflate(buf, limit, &mut keep),
+                Reading::Damaged => inflate_part(buf, limit, &mut keep),
+                Reading::Prefix => inflate_part(buf, usize::MAX, &mut keep),
+            };
+            #[cfg(not(feature = "flate"))]
+            let read = inflate(buf, limit, &mut keep);
+            how.settle(read)?;
+            predict(out, p, partial)?
+        }
+        #[cfg(feature = "brotli")]
+        b"BrotliDecode" => {
+            how.settle(brotli(buf, p, |bytes| extend(out, bytes, limit)))?;
+            predict(out, p, partial)?
+        }
+        b"ASCIIHexDecode" | b"AHx" => {
+            let mut high = None;
+            for &b in buf.iter() {
+                if b == b'>' {
+                    break;
+                }
+                if space(b) {
+                    continue;
+                }
+                let Some(v) = (b as char).to_digit(16) else {
+                    if partial {
+                        continue;
+                    }
+                    return Err(Invalid("ASCIIHex"));
+                };
+                let v = v as u8;
+                if let Some(h) = high.take() {
+                    extend(out, &[h | v], limit)?
+                } else {
+                    high = Some(v << 4)
+                }
+            }
+            if let Some(h) = high {
+                extend(out, &[h], limit)?
+            }
+        }
+        b"ASCII85Decode" | b"A85" => {
+            let mut n = 0u64;
+            let mut len = 0;
+            let mut it = buf.iter().copied().filter(|&b| !space(b));
+            while let Some(c) = it.next() {
+                if c == b'~' {
+                    if it.next() != Some(b'>') {
+                        return Err(Invalid("ASCII85"));
+                    }
+                    break;
+                }
+                if c == b'z' && len == 0 {
+                    extend(out, &[0; 4], limit)?;
+                    continue;
+                }
+                if !(b'!'..=b'u').contains(&c) {
+                    return Err(Invalid("ASCII85"));
+                }
+                n = n * 85 + u64::from(c - b'!');
+                len += 1;
+                if len == 5 {
+                    extend(
+                        out,
+                        &u32::try_from(n)
+                            .map_err(|_| Invalid("ASCII85"))?
+                            .to_be_bytes(),
+                        limit,
+                    )?;
+                    n = 0;
+                    len = 0;
+                }
+            }
+            if len == 1 {
+                return Err(Invalid("ASCII85"));
+            }
+            if len > 1 {
+                for _ in len..5 {
+                    n = n * 85 + 84
+                }
+                extend(
+                    out,
+                    &u32::try_from(n)
+                        .map_err(|_| Invalid("ASCII85"))?
+                        .to_be_bytes()[..len - 1],
+                    limit,
+                )?
+            }
+        }
+        b"RunLengthDecode" | b"RL" => {
+            let mut data = buf;
+            while let Some((&n, rest)) = data.split_first() {
+                if n == 128 {
+                    break;
+                }
+                if n < 128 {
+                    let (head, tail) = rest.split_at_checked(n as usize + 1).ok_or(Incomplete)?;
+                    extend(out, head, limit)?;
+                    data = tail
+                } else {
+                    let (&b, tail) = rest.split_first().ok_or(Incomplete)?;
+                    extend(out, &[b; 128][..257 - n as usize], limit)?;
+                    data = tail
+                }
+            }
+        }
+        b"LZWDecode" | b"LZW" => {
+            how.settle(lzw(buf, out, param(p, "EarlyChange", 1)?, limit))?;
+            predict(out, p, partial)?
+        }
+        _ => return Err(Unsupported("filtro de flujo")),
+    }
+    Ok(())
+}
+/// Extensión de ISO 32000-2 de la PDF Association. Admite los predictores de
+/// Flate. Un diccionario compartido queda pendiente.
+#[cfg(feature = "brotli")]
+fn brotli(src: &[u8], p: &Dict, mut emit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    use std::io::Read;
+    if p.opt("D").is_some() {
+        return Err(Unsupported("diccionario Brotli"));
+    }
+    // RFC 7932 reserva esta cabecera. Una extensión ajena la usa para ventanas
+    // de hasta 1 GiB.
+    if src.first().is_some_and(|b| b & 0x7f == 0x11) {
+        return Err(Invalid("Brotli"));
+    }
+    let mut reader = brotli_decompressor::Decompressor::new(src, 0);
+    let mut block = vec![0; 65536];
+    loop {
+        match reader.read(&mut block) {
+            Ok(0) => return Ok(()),
+            Ok(n) => emit(&block[..n])?,
+            Err(_) => return Err(Invalid("Brotli")),
+        }
+    }
+}
+/// Añade lo que quepa hasta `max`, y falla si no cabe todo.
 fn extend(out: &mut Vec<u8>, b: &[u8], max: usize) -> Result<()> {
-    if b.len() > max.saturating_sub(out.len()) {
+    let fit = &b[..b.len().min(max.saturating_sub(out.len()))];
+    out.try_reserve(fit.len())
+        .map_err(|_| Limit("bytes decodificados"))?;
+    out.extend_from_slice(fit);
+    if fit.len() < b.len() {
         return Err(Limit("bytes decodificados"));
     }
-    out.try_reserve(b.len())
-        .map_err(|_| Limit("bytes decodificados"))?;
-    out.extend_from_slice(b);
     Ok(())
 }
 #[cfg(not(feature = "flate"))]
@@ -314,6 +447,38 @@ fn inflate_stream(
         }
     }
     Ok(())
+}
+/// Entrega hasta el último byte legible antes de devolver el error.
+#[cfg(feature = "flate")]
+fn inflate_part(src: &[u8], limit: usize, mut emit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let mut sent = 0;
+    let result = inflate_stream(src, limit, false, |part| {
+        sent += part.len();
+        emit(part)
+    });
+    if !matches!(result, Err(Invalid(_))) {
+        return result;
+    }
+    // El decodificador no entrega el bloque en el que falla. Volver a leerlo
+    // hasta ese punto y desde ahí byte a byte.
+    let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
+    let mut block = vec![0; 65536];
+    while sent > 0 {
+        let want = sent.min(block.len());
+        match decoder.read(src, &mut block[..want]) {
+            Some((n, false)) if n > 0 => sent -= n,
+            _ => return result,
+        }
+    }
+    let mut filled = 0;
+    while let Some((1, _)) = decoder.read(src, &mut block[filled..=filled]) {
+        filled += 1;
+        if filled == block.len() {
+            break;
+        }
+    }
+    emit(&block[..filled])?;
+    result
 }
 fn param(p: &Dict, key: &str, default: usize) -> Result<usize> {
     Ok(p.opt(key).map(Value::uint).transpose()?.unwrap_or(default))
@@ -605,13 +770,17 @@ impl Predictor {
     }
 }
 
-fn predict(data: &mut Vec<u8>, p: &Dict) -> Result<()> {
+fn predict(data: &mut Vec<u8>, p: &Dict, partial: bool) -> Result<()> {
     let Some(pred) = Predictor::parse(p)? else {
         return Ok(());
     };
     let encoded = pred.encoded();
     if !data.len().is_multiple_of(encoded) {
-        return Err(Incomplete);
+        if !partial {
+            return Err(Incomplete);
+        }
+        // La última fila está cortada. Se completa con ceros.
+        data.resize(data.len().next_multiple_of(encoded), 0);
     }
     let mut dst: usize = 0;
     for off in (0..data.len()).step_by(encoded) {
@@ -1202,12 +1371,15 @@ mod tests {
             );
             let params = Cursor::new(d.as_bytes()).value().unwrap();
             let mut rows = from.repeat(2);
-            predict(&mut rows, params.dict().unwrap()).unwrap();
+            predict(&mut rows, params.dict().unwrap(), false).unwrap();
             assert_eq!(rows, to.repeat(2));
             if from.len() > 1 {
                 let mut short = from;
                 short.pop();
-                assert_eq!(predict(&mut short, params.dict().unwrap()), Err(Incomplete));
+                assert_eq!(
+                    predict(&mut short, params.dict().unwrap(), false),
+                    Err(Incomplete)
+                );
             }
         }
     }
@@ -1228,7 +1400,7 @@ mod tests {
             .value()
             .unwrap();
         let mut data = vec![1, 1, 1, 1, 2, 1, 2, 3];
-        predict(&mut data, v.dict().unwrap()).unwrap();
+        predict(&mut data, v.dict().unwrap(), false).unwrap();
         assert_eq!(data, [1, 2, 3, 2, 4, 6]);
     }
 
@@ -1241,7 +1413,7 @@ mod tests {
             assert_eq!(predictor.input_len(plain.len()).unwrap(), encoded.len());
             assert!(predictor.input_len(plain.len() - 1).is_err());
             let mut buf = encoded.to_vec();
-            predict(&mut buf, params).unwrap();
+            predict(&mut buf, params, false).unwrap();
             assert_eq!(buf, plain);
             for n in 1..=encoded.len() {
                 let mut out = Vec::new();

@@ -96,14 +96,71 @@ pub(super) fn standard_roman(name: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
+/// Caracteres de Arial, Times New Roman y Courier New a partir del glifo 98. Los
+/// anteriores son los de ASCII desde el glifo 3.
+const WINDOWS_ORDER: &str = "\
+    ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\
+    ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔÒÚÛÙ";
+
+/// Carácter de un glifo en las fuentes de Windows. Un PDF que no las incrusta ni
+/// da su texto solo dice el número.
+pub(super) fn windows_glyph(glyph: u32) -> Option<char> {
+    match glyph {
+        3..=97 => char::from_u32(glyph + 29),
+        98.. => WINDOWS_ORDER.chars().nth(glyph as usize - 98),
+        _ => None,
+    }
+}
+
+/// Si una fuente ordena sus glifos como las de Windows.
+pub(super) fn is_windows(name: &[u8]) -> bool {
+    let families = [b"Arial".as_slice(), b"TimesNewRoman", b"CourierNew"];
+    is_standard(name) && families.iter().any(|f| base_name(name).starts_with(f))
+}
+
+/// Nombre de una de las catorce fuentes estándar, o de un alias habitual.
+pub(super) fn is_standard(name: &[u8]) -> bool {
+    let name = base_name(name);
+    let families = [
+        b"Helvetica".as_slice(),
+        b"ArialMT",
+        b"Arial",
+        b"Times-Roman",
+        b"TimesNewRomanPSMT",
+        b"TimesNewRomanPS",
+        b"TimesNewRoman",
+        b"Times",
+        b"CourierNewPSMT",
+        b"CourierNewPS",
+        b"CourierNew",
+        b"Courier",
+        b"Symbol",
+        b"ZapfDingbats",
+    ];
+    let style = families
+        .iter()
+        .find_map(|family| name.strip_prefix(*family));
+    style.is_some_and(|style| {
+        let style = style.strip_suffix(b"MT").unwrap_or(style);
+        if style.is_empty() {
+            return true;
+        }
+        let style = style.strip_prefix(b",").or(style.strip_prefix(b"-"));
+        matches!(
+            style.unwrap_or_default(),
+            b"Bold" | b"Italic" | b"Oblique" | b"BoldItalic" | b"BoldOblique"
+        )
+    })
+}
+
 pub(super) fn lookup(
     name: &[u8],
     descriptor: Option<&Dict>,
     prefer_serif: bool,
 ) -> Result<&'static [u8]> {
     let name = base_name(name);
-    if super::symbols::family(name).is_some() {
-        return Ok(include_bytes!("../../../assets/symbols/DejaVuSans.ttf"));
+    if let Some(program) = super::symbols::program(name) {
+        return Ok(program);
     }
     // Las anchuras de la fuente de origen se conservan al avanzar el texto.
     // Para el contorno, respetar primero las familias de métricas conocidas.

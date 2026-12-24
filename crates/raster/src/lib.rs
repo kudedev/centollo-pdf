@@ -1321,6 +1321,7 @@ impl Canvas {
         }
     }
     pub fn finish(mut self) -> Vec<Color> {
+        self.lay_on_paper();
         if self.pending.is_none()
             && let Some(runs) = self.runs.take()
         {

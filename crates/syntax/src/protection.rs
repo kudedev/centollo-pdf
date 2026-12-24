@@ -2,10 +2,16 @@
 //! interpretan los objetos del documento. La autenticación y las operaciones
 //! con las claves corresponden a pdf-crypt.
 use super::*;
-use pdf_crypt::{CryptFilter, Dictionary, Handler, Method, Password, Permissions, Refused};
+use pdf_crypt::{CryptFilter, Dictionary, Fault, Handler, Method, Password, Permissions, Refused};
 
 pub(super) struct Protection {
-    handler: Handler,
+    /// Falta si la contraseña solo protege los adjuntos y no se conoce.
+    handler: Option<Handler>,
+    /// Permisos que declara un documento abierto sin contraseña.
+    declared: Permissions,
+    metadata: bool,
+    strings: Method,
+    streams: Method,
     dictionary: Option<Id>,
     shared_file_filter: bool,
     /// Filtro de los adjuntos que no indican el suyo.
@@ -18,6 +24,22 @@ fn integer(value: &Value) -> Result<i64> {
         return Err(Invalid("entero de Encrypt"));
     }
     Ok(n as i64)
+}
+
+/// Copia del diccionario con sus valores indirectos resueltos, también los de
+/// los filtros de `CF` (ISO 32000-2, 7.3.10).
+fn direct(index: &Index, data: &[u8], d: &Dict, depth: usize) -> Result<Dict> {
+    let mut out = Dict::new();
+    for (key, value) in d {
+        let mut value = index.resolve(data, value.clone())?;
+        if depth > 0
+            && let Value::Dict(inner) = &value
+        {
+            value = Value::Dict(direct(index, data, inner, depth - 1)?);
+        }
+        out.insert(key.clone(), value);
+    }
+    Ok(out)
 }
 
 fn fields(d: &Dict) -> Result<Dictionary> {
@@ -64,6 +86,15 @@ fn fields(d: &Dict) -> Result<Dictionary> {
     Ok(fields)
 }
 
+/// Texto descifrado. Hay productores que cifran un texto vacío como el vector
+/// inicial solo, sin el bloque de relleno.
+fn clear(result: std::result::Result<Vec<u8>, pdf_crypt::Error>, len: usize) -> Option<Vec<u8>> {
+    match result {
+        Err(e) if len == 16 && matches!(e.fault, Fault::Short { .. }) => Some(Vec::new()),
+        result => result.ok(),
+    }
+}
+
 impl Protection {
     pub(super) fn open(
         index: &Index,
@@ -71,26 +102,52 @@ impl Protection {
         entry: &Value,
         file_id: &[u8],
         password: &str,
+        view: bool,
     ) -> Result<Self> {
         if password.len() > 4096 {
             return Err(Limit("contraseña"));
         }
         let dictionary = entry.id().ok();
         let value = index.resolve(data, entry.clone())?;
-        let fields = fields(value.dict()?)?;
+        let value = direct(index, data, value.dict()?, 2)?;
+        let fields = fields(&value)?;
         // El adjunto hereda StmF salvo que EFF indique otro filtro.
-        let shared_file_filter = match value.dict()?.opt("EFF") {
-            None => true,
-            Some(eff) => Some(eff.name()?) == fields.stm_f.as_deref(),
-        };
-        let handler =
-            Handler::open(&fields, file_id, &Password(password).encodings()).map_err(|why| {
-                match why {
+        let eff = value.opt("EFF").map(Value::name).transpose()?;
+        let shared_file_filter = eff.is_none_or(|eff| Some(eff) == fields.stm_f.as_deref());
+        let identity = |name: &Option<Vec<u8>>| name.as_deref().is_none_or(|n| n == b"Identity");
+        let handler = match Handler::open(&fields, file_id, &Password(password).encodings()) {
+            Ok(handler) => Some(handler),
+            // Si textos y contenidos no se cifran, la página se puede mostrar
+            // sin la contraseña, que solo hace falta para los adjuntos.
+            Err(Refused::Password)
+                if view
+                    && password.is_empty()
+                    && matches!(fields.v, 4 | 5)
+                    && identity(&fields.stm_f)
+                    && identity(&fields.str_f) =>
+            {
+                None
+            }
+            Err(why) => {
+                return Err(match why {
                     Refused::Password => Error::Password,
                     Refused::Malformed(_) => Invalid("Encrypt"),
                     _ => Unsupported("manejador de cifrado"),
-                }
-            })?;
+                });
+            }
+        };
+        let Some(handler) = handler else {
+            return Ok(Self {
+                handler: None,
+                declared: Permissions::from_p(fields.p.unwrap_or_default(), fields.r),
+                metadata: false,
+                strings: Method::Identity,
+                streams: Method::Identity,
+                dictionary,
+                shared_file_filter,
+                files: Method::Identity,
+            });
+        };
         if !handler.faults().is_empty() {
             return Err(Invalid("permisos de Encrypt"));
         }
@@ -99,12 +156,13 @@ impl Protection {
         {
             return Err(Unsupported("filtro de cifrado"));
         }
-        let files = match value.dict()?.opt("EFF") {
-            Some(eff) => handler.named(eff.name()?),
-            None => handler.streams().clone(),
-        };
+        let files = eff.map_or_else(|| handler.streams().clone(), |eff| handler.named(eff));
         Ok(Self {
-            handler,
+            declared: handler.permissions(),
+            metadata: handler.encrypts_metadata(),
+            strings: handler.strings().clone(),
+            streams: handler.streams().clone(),
+            handler: Some(handler),
             dictionary,
             shared_file_filter,
             files,
@@ -112,8 +170,8 @@ impl Protection {
     }
 
     pub(super) fn permissions(&self) -> Access {
-        let owner = self.handler.owner();
-        let allows = |p| owner || self.handler.permissions().contains(p);
+        let owner = self.handler.as_ref().is_some_and(Handler::owner);
+        let allows = |p| owner || self.declared.contains(p);
         Access {
             owner,
             copy: allows(Permissions::COPY),
@@ -127,17 +185,14 @@ impl Protection {
     }
 
     pub(super) fn strings(&self, id: Id, value: &mut Value) -> Result<()> {
-        if self.dictionary == Some(id)
-            || matches!(self.handler.strings(), Method::Identity | Method::None)
-        {
+        if self.dictionary == Some(id) || matches!(self.strings, Method::Identity | Method::None) {
             return Ok(());
         }
+        let handler = self.handler.as_ref().ok_or(Error::Password)?;
         match value {
             Value::Bytes(b) => {
-                *b = self
-                    .handler
-                    .decrypt_string((id.0, id.1), b)
-                    .map_err(|_| Invalid("cadena cifrada"))?;
+                *b = clear(handler.decrypt_string((id.0, id.1), b), b.len())
+                    .ok_or(Invalid("cadena cifrada"))?;
             }
             Value::Array(values) => {
                 for v in values {
@@ -180,7 +235,12 @@ impl Protection {
             Some(Value::Dict(d)) => d.opt("Name").map(Value::name).transpose()?,
             _ => None,
         };
-        Ok(Some(self.handler.named(name.unwrap_or(b"Identity"))))
+        let name = name.unwrap_or(b"Identity");
+        Ok(Some(match &self.handler {
+            Some(handler) => handler.named(name),
+            None if name == b"Identity" => Method::Identity,
+            None => return Err(Error::Password),
+        }))
     }
 
     pub(super) fn stream<'a>(
@@ -192,19 +252,21 @@ impl Protection {
     ) -> Result<std::borrow::Cow<'a, [u8]>> {
         let ty = d.opt("Type").and_then(|v| v.name().ok());
         let own = self.named(d)?;
-        if ty == Some(b"XRef")
-            || own.is_none() && ty == Some(b"Metadata") && !self.handler.encrypts_metadata()
-        {
+        if ty == Some(b"XRef") || own.is_none() && ty == Some(b"Metadata") && !self.metadata {
             return Ok(data.into());
         }
         let file = ty == Some(b"EmbeddedFile");
         if file && !self.permissions().copy {
             return Err(Unsupported("copia de adjuntos no autorizada"));
         }
+        // Sin contraseña no se sabe si el adjunto está cifrado.
+        if file && own.is_none() && self.handler.is_none() {
+            return Err(Error::Password);
+        }
         let method = match &own {
             Some(method) => method,
             None if file => &self.files,
-            None => self.handler.streams(),
+            None => &self.streams,
         };
         match method {
             Method::Identity | Method::None => return Ok(data.into()),
@@ -214,11 +276,11 @@ impl Protection {
         if data.len() > limit {
             return Err(Limit("flujo cifrado"));
         }
-        let plain = self
-            .handler
-            .decrypt_stream((id.0, id.1), data, Some(method))
-            .map_err(|_| Invalid("flujo cifrado"))?;
-        Ok(plain.into())
+        let handler = self.handler.as_ref().ok_or(Error::Password)?;
+        let plain = handler.decrypt_stream((id.0, id.1), data, Some(method));
+        Ok(clear(plain, data.len())
+            .ok_or(Invalid("flujo cifrado"))?
+            .into())
     }
 }
 
@@ -235,9 +297,9 @@ impl Protection {
         let p = self.permissions();
         if !(p.modify || p.fill_forms || p.annotate)
             || !self.shared_file_filter
-            || !self.handler.encrypts_metadata()
-            || !matches!(self.handler.strings(), Method::Aes128 | Method::Aes256)
-            || self.handler.strings() != self.handler.streams()
+            || !self.metadata
+            || !matches!(self.strings, Method::Aes128 | Method::Aes256)
+            || self.strings != self.streams
         {
             return Err(Unsupported("protección no editable"));
         }
@@ -253,8 +315,9 @@ impl Protection {
         if self.output_reference()? == id {
             return Err(Unsupported("modificación de Encrypt"));
         }
+        let handler = self.handler.as_ref().ok_or(Error::Password)?;
         let ivs = pdf_crypt::Ivs::new();
-        super::protected_output::protect_value(&self.handler, &ivs, id, value)?;
+        super::protected_output::protect_value(handler, &ivs, id, value)?;
         let Some(data) = data else {
             return Ok(None);
         };
@@ -269,8 +332,7 @@ impl Protection {
         {
             return Err(Unsupported("filtro de revisión protegida"));
         }
-        let bytes = self
-            .handler
+        let bytes = handler
             .encrypt_stream((id.0, id.1), data, None, &ivs)
             .map_err(|_| Invalid("flujo protegido"))?;
         dict.insert(b"Length".to_vec(), Value::Num(bytes.len() as f64));

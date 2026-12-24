@@ -340,3 +340,80 @@ fn first_symbolic_glyph_needs_matching_width_and_visible_unicode() {
         assert_eq!(draw(doc), expected);
     }
 }
+
+#[test]
+fn a_lone_unicode_table_also_receives_symbolic_codes() {
+    let font = truetype(&[(0, 0, &[(0x0b, 2), (0x41, 1)])], ["x", "y"]);
+    assert_eq!(simple(&font, SYMBOLIC, "", 0x41), Shape::Full);
+    assert_eq!(simple(&font, SYMBOLIC, "", 0x0b), Shape::Top);
+}
+
+#[test]
+fn a_named_space_is_never_another_glyph() {
+    let font = truetype(&[(1, 0, &[(0x42, 1)])], ["x", "y"]);
+    let changes = "/Encoding << /Differences [66 /space] >>";
+    assert_eq!(simple(&font, NONSYMBOLIC, changes, 0x42), Shape::Blank);
+}
+
+/// Dibuja con una fuente sin incrustar.
+fn substitute(font: &str, text: &str, extra: &str) -> RgbImage {
+    let descriptor = format!(
+        "<< /Type /FontDescriptor /FontName /X /Flags {NONSYMBOLIC} /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 1000 /Descent 0 /CapHeight 700 /StemV 80 >>"
+    );
+    render(
+        font,
+        &format!("BT /F 12 Tf 1 3 Td {text} Tj ET"),
+        &[descriptor.into_bytes(), extra.as_bytes().to_vec()],
+    )
+}
+
+#[test]
+fn substitutes_without_an_encoding_use_the_standard_one() {
+    let font = |encoding: &str| {
+        format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ArialMT /FontDescriptor 6 0 R {encoding} >>"
+        )
+    };
+    // El código 0xf1 es æ en StandardEncoding y ñ en WinAnsi.
+    let ae = substitute(&font(WIN), "<e6>", "null");
+    assert_eq!(substitute(&font(""), "<f1>", "null"), ae);
+    assert_ne!(substitute(&font(WIN), "<f1>", "null"), ae);
+    // Un código sin carácter no dibuja nada.
+    let blank = substitute(&font(""), "<a0>", "null");
+    assert!(blank.as_raw().iter().all(|&v| v == 255));
+}
+
+#[test]
+fn only_unknown_families_are_narrowed_to_their_widths() {
+    let draw = |name: &str, width: u32| {
+        let font = format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /{name} /FontDescriptor 6 0 R /FirstChar 72 /LastChar 72 /Widths [{width}] {WIN} >>"
+        );
+        let image = substitute(&font, "(H)", "null");
+        (0..16)
+            .filter(|&x| (0..16).any(|y| at(&image, x, y) != WHITE))
+            .count()
+    };
+    assert_eq!(draw("Arial", 722), draw("Arial", 400));
+    assert!(draw("Desconocida", 400) + 2 < draw("Desconocida", 722));
+}
+
+// Sin archivo ni ToUnicode, un CID es el número de glifo de la fuente original.
+#[test]
+#[cfg(feature = "font-styles")]
+fn known_windows_fonts_are_read_by_glyph_number() {
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding /Identity-H /DescendantFonts [7 0 R] >>";
+    let descendant = |width: u32| {
+        format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 6 0 R /DW {width} >>"
+        )
+    };
+    let simple = "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FontDescriptor 6 0 R /Encoding /WinAnsiEncoding >>";
+    // 0x24 es la A y 0x70 la é, con las anchuras de Arial.
+    for (cid, letter, width) in [("<0024>", "(A)", 667), ("<0070>", "<e9>", 556)] {
+        let expected = substitute(simple, letter, "null");
+        assert_eq!(substitute(font, cid, &descendant(width)), expected);
+        // Con otra anchura no es la misma fuente.
+        assert_ne!(substitute(font, cid, &descendant(300)), expected);
+    }
+}

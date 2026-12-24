@@ -416,7 +416,9 @@ impl Slot {
         }
         const DIGITS: &[u8] = b"0123456789ABCDEF";
         for (pair, byte) in self.bytes[self.digits.clone()]
-            .chunks_exact_mut(2)
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
             .zip(message)
         {
             pair[0] = DIGITS[usize::from(byte >> 4)];

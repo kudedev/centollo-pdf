@@ -1,11 +1,20 @@
 //! Repertorio y avances de las dos familias de símbolos estándar sin incrustar.
-//! Los anchos se expresan en milésimas de em. Los contornos son de DejaVu Sans.
+//! Los anchos se expresan en milésimas de em. Los contornos son los de PDFium.
 use super::*;
 
 pub(super) fn family(name: &[u8]) -> Option<&'static [(char, u16); 224]> {
     match name {
         b"Symbol" | b"SymbolMT" => Some(&SYMBOL),
         b"ZapfDingbats" => Some(&DINGBATS),
+        _ => None,
+    }
+}
+
+/// Programa CFF de la familia, con su codificación propia.
+pub(super) fn program(name: &[u8]) -> Option<&'static [u8]> {
+    match name {
+        b"Symbol" | b"SymbolMT" => Some(include_bytes!("../../../assets/symbols/ChromSymbol.cff")),
+        b"ZapfDingbats" => Some(include_bytes!("../../../assets/symbols/ChromDingbats.cff")),
         _ => None,
     }
 }
@@ -30,11 +39,13 @@ pub(super) fn apply(
         if default {
             widths[usize::from(n)] = f64::from(width) / 1000.;
         }
-        if width == 0 || ids.contains_key(&n) {
+        if width == 0 {
             continue;
         }
         mapping.entry(n.into()).or_insert_with(|| ch.to_string());
-        if let Some(id) = cmap.map_unicode(ch) {
+        if !ids.contains_key(&n)
+            && let Some(id) = cmap.map_unicode(ch)
+        {
             ids.insert(n, id);
         }
     }

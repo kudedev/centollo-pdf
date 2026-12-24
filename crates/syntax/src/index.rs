@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 mod recovery;
+mod salvage;
 #[cfg(feature = "write")]
 mod strict;
 
@@ -123,7 +124,9 @@ pub struct Index {
     decode: Decode,
     cache: Mutex<Cache>,
     #[cfg(feature = "passwords")]
-    protection: Option<Box<protection::Protection>>,
+    protection: Option<Arc<protection::Protection>>,
+    /// Solo en un índice reconstruido: sus objetos se leen con tolerancia.
+    found: Option<Box<salvage::Found>>,
 }
 fn at(data: &[u8], pos: usize) -> Result<Cursor<'_>> {
     if pos >= data.len() {
@@ -419,6 +422,7 @@ impl Index {
             cache: Mutex::default(),
             #[cfg(feature = "passwords")]
             protection: None,
+            found: None,
         };
         #[cfg(feature = "passwords")]
         let mut encrypted: Option<(Value, Vec<u8>)> = None;
@@ -598,12 +602,13 @@ impl Index {
         }
         #[cfg(feature = "passwords")]
         if let Some((entry, identifier)) = encrypted {
-            me.protection = Some(Box::new(protection::Protection::open(
+            me.protection = Some(Arc::new(protection::Protection::open(
                 &me,
                 data,
                 &entry,
                 &identifier,
                 _password,
+                preview,
             )?));
         }
         Ok(me)
@@ -868,14 +873,24 @@ impl Index {
         }
         match self.entries.get(id.0 as usize).map(|&v| Slot(v).entry()) {
             Some(Entry::Plain(offset, g)) if g == id.1 => {
-                let obj = Self::plain(bytes, offset, id, |child| {
+                let source = match &self.found {
+                    Some(known) => known.until(bytes, offset),
+                    None => bytes,
+                };
+                let found = Self::plain(source, offset, id, |child| {
                     match self.lookup(bytes, child, depth + 1) {
                         Err(Invalid("número")) if self.recovery.is_some() => {
                             self.joined_length(bytes, child)
                         }
                         result => result?.value.uint(),
                     }
-                })?;
+                });
+                let obj = match (&self.found, found) {
+                    (Some(known), Err(Invalid(_) | Incomplete)) => {
+                        salvage::read(bytes, offset, id, known)?
+                    }
+                    (_, found) => found?,
+                };
                 #[cfg(feature = "passwords")]
                 if let Some(p) = &self.protection {
                     let mut obj = obj;

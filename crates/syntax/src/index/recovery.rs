@@ -16,7 +16,12 @@ type Repairs = BTreeMap<usize, Repair>;
 
 pub(super) struct Recovery {
     limit: usize,
+    /// Un archivo pequeño, sin cifrar y con una sola revisión clásica admite
+    /// primero las reparaciones que comprueban toda su estructura.
+    classic: bool,
     repairs: OnceLock<Result<Repairs>>,
+    /// Reconstrucción completa, que se hace una vez y solo tras un error.
+    whole: OnceLock<Option<Box<Index>>>,
 }
 
 struct Layout {
@@ -77,13 +82,16 @@ impl Index {
 
     /// Habilita la recuperación de longitudes y del último diccionario.
     /// No hay coste de recorrido del fichero hasta el primer error.
+    /// Lo que siga sin poder leerse se busca en el archivo entero.
     pub fn allow_stream_recovery(&mut self, size: usize, limit: usize) {
-        if size > MAX_BYTES || !self.single_classic || self.access().is_some() {
+        if self.found.is_some() {
             return;
         }
         self.recovery = Some(Box::new(Recovery {
             limit,
+            classic: size <= MAX_BYTES && self.single_classic && self.access().is_none(),
             repairs: OnceLock::new(),
+            whole: OnceLock::new(),
         }));
         #[cfg(feature = "write")]
         {
@@ -107,7 +115,9 @@ impl Index {
             cache: Mutex::default(),
             recovery: Some(Box::new(Recovery {
                 limit,
+                classic: true,
                 repairs: OnceLock::from(Ok(repairs)),
+                whole: OnceLock::new(),
             })),
             #[cfg(feature = "write")]
             revision: Revision {
@@ -117,10 +127,25 @@ impl Index {
             },
             #[cfg(feature = "passwords")]
             protection: None,
+            found: None,
         })
     }
 
     pub(super) fn retry_object(&self, bytes: &[u8], id: Id, error: Error) -> Result<Object> {
+        let repair = self.recovery.as_ref().ok_or(error)?;
+        if repair.classic
+            && let Ok(object) = self.repair_object(bytes, id, error)
+        {
+            return Ok(object);
+        }
+        let whole = repair.whole.get_or_init(|| {
+            let index = self.rebuilt(bytes, repair.limit).ok()?;
+            Some(Box::new(index))
+        });
+        let object = whole.as_ref().ok_or(error)?.get(bytes, id);
+        object.map_err(|_| error)
+    }
+    fn repair_object(&self, bytes: &[u8], id: Id, error: Error) -> Result<Object> {
         let repair = self.recovery.as_ref().ok_or(error)?;
         let Some(Entry::Plain(offset, generation)) =
             self.entries.get(id.0 as usize).map(|&v| Slot(v).entry())

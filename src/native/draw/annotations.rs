@@ -4,181 +4,198 @@ use super::*;
 
 impl Draw<'_> {
     pub(super) fn annotations(&mut self, page: &Page) -> Result<()> {
-        let annotations = self.doc.annotation_values(page)?;
+        let annotations = match self.doc.annotation_values(page) {
+            Ok(list) => list,
+            Err(e) => return self.forgive(Err(e)),
+        };
         if annotations.is_empty() {
             return Ok(());
         }
-        let need = if let Some(form) = self
-            .doc
-            .object(self.doc.0.index.root)?
-            .value
-            .dict()?
-            .opt("AcroForm")
-        {
-            matches!(
-                self.doc.resolve(form)?.dict()?.opt("NeedAppearances"),
-                Some(Value::Bool(true))
-            )
-        } else {
-            false
+        let need = match self.needs_appearances() {
+            Err(Error::Pdf(_)) if self.tolerant() => false,
+            need => need?,
         };
         let base = self.base;
-        for (i, value) in annotations.into_iter().enumerate() {
+        let saved = self.state.clone();
+        for (i, value) in annotations.iter().enumerate() {
             self.base = base;
             self.state.matrix = base;
             // Una entrada nula o sin posición no tiene apariencia pintable.
             // Conservar los índices originales para los campos posteriores.
-            let Value::Dict(ref d) = value else { continue };
-            let Some(rect) = d.opt("Rect") else { continue };
-            if !visible(d)? || !self.doc.object_visible(d)? {
-                continue;
+            let Value::Dict(d) = value else { continue };
+            let clip = self.canvas.snapshot_clip();
+            let drawn = self.annotation(page, i, d, need);
+            if drawn.is_err() {
+                self.forgive(drawn)?;
+                self.canvas.restore_clip(clip)?;
+                self.state = saved.clone();
+                self.path.clear();
             }
-            let [x, y, a, b] = bounds(Matrix::default(), self.doc.resolve(rect)?.numbers()?);
-            if x >= a || y >= b {
-                continue;
-            }
-            // NoRotate conserva la esquina superior izquierda en el espacio de dispositivo.
-            if d.opt("F").map(Value::uint).transpose()?.unwrap_or(0) & 16 != 0 {
-                let [u, v] = base.map([x, b]);
-                let scale = base.0[0].hypot(base.0[1]);
-                self.base = Matrix([scale, 0., 0., -scale, u - scale * x, v + scale * b]);
-                self.state.matrix = self.base;
-            }
-            let is_widget = d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Widget");
-            let mut widget =
-                if is_widget && (need || d.opt("AP").is_none() || !self.doc.3.is_empty()) {
-                    Some(self.doc.widget(page, i, d)?)
-                } else {
-                    None
-                };
-            if let Some(w) = &widget
-                && (d.opt("AP").is_none()
-                    || ((w.edited || need)
-                        && matches!(
-                            w.field.kind,
-                            FieldKind::Text | FieldKind::Combo | FieldKind::List
-                        )))
-            {
-                self.widget_preview(&w.field, [x, y, a, b], d)?;
-                continue;
-            }
-            let Some(ap) = d.opt("AP") else {
-                let Some(subtype) = d.opt("Subtype") else {
-                    continue;
-                };
-                match subtype.name()? {
-                    b"Text" => {
-                        // La nota emergente no tiene una apariencia obligatoria.
-                        // Solo se pinta su icono, nunca el comentario almacenado.
-                        let ink = match d.opt("C") {
-                            Some(v) => {
-                                let v = self.doc.resolve(v)?;
-                                match v.array()? {
-                                    [] => [1., 0.9, 0.3].map(channel),
-                                    c => color(c)?,
-                                }
-                            }
-                            None => [1., 0.9, 0.3].map(channel),
-                        };
-                        let m = self.base.concat(Matrix([a - x, 0., 0., b - y, x, y]));
-                        self.path.clear();
-                        self.path.rect(m, [0., 0., 1., 1.])?;
-                        self.canvas.fill_ink(&self.path, ink, false)?;
-                        self.path.clear();
-                        let pen = if ink.iter().sum::<f32>() > 382.5 {
-                            0
-                        } else {
-                            255
-                        };
-                        for y in [0.26, 0.46, 0.66] {
-                            self.path.rect(m, [0.18, y, 0.64, 0.08])?;
-                        }
-                        self.canvas.fill(&self.path, [pen; 3], false)?;
-                        self.path.clear();
-                        continue;
-                    }
-                    kind => self.markup(kind, d, [x, y, a, b])?,
-                }
-                continue;
-            };
-            let ap = self.doc.resolve(ap)?;
-            let normal = ap.dict()?.req("N")?;
-            let obj = if let Value::Ref(id) = normal {
-                Some(self.doc.object(*id)?)
-            } else {
-                None
-            };
-            let id = if obj.is_some_and(|o| o.stream.is_some()) {
-                if let Some(w) = &widget
-                    && w.edited
-                {
-                    self.widget_preview(&w.field, [x, y, a, b], d)?;
-                    continue;
-                }
-                normal.id()?
-            } else {
-                let states = self.doc.resolve(normal)?;
-                // Solo la elección entre apariencias necesita el valor del
-                // campo. Un flujo normal único se pinta sin recorrer padres.
-                if is_widget && widget.is_none() && d.opt("AS").is_none() {
-                    widget = Some(self.doc.widget(page, i, d)?);
-                }
-                let name = if let Some(state) = widget.as_ref().and_then(|w| w.state.as_deref()) {
-                    state
-                } else {
-                    let Some(state) = d.opt("AS") else { continue };
-                    state.name()?
-                };
-                let Some(Value::Ref(id)) = states.dict()?.get(name) else {
-                    if let Some(w) = &widget
-                        && matches!(w.field.kind, FieldKind::Checkbox | FieldKind::Radio)
-                    {
-                        self.widget_preview(&w.field, [x, y, a, b], d)?;
-                        continue;
-                    }
-                    continue;
-                };
-                *id
-            };
-            let form = self.doc.object(id)?;
-            let dict = form.value.dict()?;
-            if self.doc.0.preview && (form.stream.is_none() || dict.opt("BBox").is_none()) {
-                if is_widget && widget.is_none() {
-                    widget = Some(self.doc.widget(page, i, d)?);
-                }
-                if let Some(w) = &widget {
-                    self.widget_preview(&w.field, [x, y, a, b], d)?;
-                }
-                continue;
-            }
-            let m = dict
-                .opt("Matrix")
-                .map(Value::numbers)
-                .transpose()?
-                .map(Matrix)
-                .unwrap_or_default();
-            let bbox = dict.req("BBox")?.rectangle()?;
-            // Una apariencia recortada a una caja vacía no pinta nada.
-            // La anotación sigue disponible para consultar su destino.
-            if bbox[0] == bbox[2] || bbox[1] == bbox[3] {
-                continue;
-            }
-            let [u, v, r, s] = bounds(m, bbox);
-            if r <= u || s <= v {
-                return Err(Error::Pdf("apariencia sin superficie"));
-            }
-            let (dx, dy) = ((a - x) / (r - u), (b - y) / (s - v));
-            self.state.matrix = self
-                .base
-                .concat(Matrix([dx, 0., 0., dy, x - dx * u, y - dy * v]));
-            let mut items = Dict::new();
-            items.insert(b"AP".to_vec(), Value::Ref(id));
-            let mut res = page.resources.clone();
-            res.insert(b"XObject".to_vec(), Value::Dict(items));
-            self.operator(b"Do", &[Value::Name(b"AP".to_vec())], &res)?;
         }
         self.base = base;
         self.state.matrix = base;
+        Ok(())
+    }
+    fn needs_appearances(&self) -> Result<bool> {
+        let root = self.doc.object(self.doc.0.index.root)?.value;
+        let Some(form) = root.dict()?.opt("AcroForm") else {
+            return Ok(false);
+        };
+        let form = self.doc.resolve(form)?;
+        Ok(form.dict()?.opt("NeedAppearances") == Some(&Value::Bool(true)))
+    }
+    fn annotation(&mut self, page: &Page, i: usize, d: &Dict, need: bool) -> Result<()> {
+        let base = self.base;
+        let Some(rect) = d.opt("Rect") else {
+            return Ok(());
+        };
+        if !visible(d)? || !self.doc.object_visible(d)? {
+            return Ok(());
+        }
+        let [x, y, a, b] = bounds(Matrix::default(), self.doc.resolve(rect)?.numbers()?);
+        if x >= a || y >= b {
+            return Ok(());
+        }
+        // NoRotate conserva la esquina superior izquierda en el espacio de dispositivo.
+        if d.opt("F").map(Value::uint).transpose()?.unwrap_or(0) & 16 != 0 {
+            let [u, v] = base.map([x, b]);
+            let scale = base.0[0].hypot(base.0[1]);
+            self.base = Matrix([scale, 0., 0., -scale, u - scale * x, v + scale * b]);
+            self.state.matrix = self.base;
+        }
+        let is_widget = d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Widget");
+        let mut widget = if is_widget && (need || d.opt("AP").is_none() || !self.doc.3.is_empty()) {
+            Some(self.doc.widget(page, i, d)?)
+        } else {
+            None
+        };
+        if let Some(w) = &widget
+            && (d.opt("AP").is_none()
+                || ((w.edited || need)
+                    && matches!(
+                        w.field.kind,
+                        FieldKind::Text | FieldKind::Combo | FieldKind::List
+                    )))
+        {
+            self.widget_preview(&w.field, [x, y, a, b], d)?;
+            return Ok(());
+        }
+        let Some(ap) = d.opt("AP") else {
+            let Some(subtype) = d.opt("Subtype") else {
+                return Ok(());
+            };
+            match subtype.name()? {
+                b"Text" => {
+                    // La nota emergente no tiene una apariencia obligatoria.
+                    // Solo se pinta su icono, nunca el comentario almacenado.
+                    let ink = match d.opt("C") {
+                        Some(v) => {
+                            let v = self.doc.resolve(v)?;
+                            match v.array()? {
+                                [] => [1., 0.9, 0.3].map(channel),
+                                c => color(c)?,
+                            }
+                        }
+                        None => [1., 0.9, 0.3].map(channel),
+                    };
+                    let m = self.base.concat(Matrix([a - x, 0., 0., b - y, x, y]));
+                    self.path.clear();
+                    self.path.rect(m, [0., 0., 1., 1.])?;
+                    self.canvas.fill_ink(&self.path, ink, false)?;
+                    self.path.clear();
+                    let pen = if ink.iter().sum::<f32>() > 382.5 {
+                        0
+                    } else {
+                        255
+                    };
+                    for y in [0.26, 0.46, 0.66] {
+                        self.path.rect(m, [0.18, y, 0.64, 0.08])?;
+                    }
+                    self.canvas.fill(&self.path, [pen; 3], false)?;
+                    self.path.clear();
+                    return Ok(());
+                }
+                kind => self.markup(kind, d, [x, y, a, b])?,
+            }
+            return Ok(());
+        };
+        let ap = self.doc.resolve(ap)?;
+        let normal = ap.dict()?.req("N")?;
+        let obj = if let Value::Ref(id) = normal {
+            Some(self.doc.object(*id)?)
+        } else {
+            None
+        };
+        let id = if obj.is_some_and(|o| o.stream.is_some()) {
+            if let Some(w) = &widget
+                && w.edited
+            {
+                self.widget_preview(&w.field, [x, y, a, b], d)?;
+                return Ok(());
+            }
+            normal.id()?
+        } else {
+            let states = self.doc.resolve(normal)?;
+            // Solo la elección entre apariencias necesita el valor del
+            // campo. Un flujo normal único se pinta sin recorrer padres.
+            if is_widget && widget.is_none() && d.opt("AS").is_none() {
+                widget = Some(self.doc.widget(page, i, d)?);
+            }
+            let name = if let Some(state) = widget.as_ref().and_then(|w| w.state.as_deref()) {
+                state
+            } else {
+                let Some(state) = d.opt("AS") else {
+                    return Ok(());
+                };
+                state.name()?
+            };
+            let Some(Value::Ref(id)) = states.dict()?.get(name) else {
+                if let Some(w) = &widget
+                    && matches!(w.field.kind, FieldKind::Checkbox | FieldKind::Radio)
+                {
+                    self.widget_preview(&w.field, [x, y, a, b], d)?;
+                    return Ok(());
+                }
+                return Ok(());
+            };
+            *id
+        };
+        let form = self.doc.object(id)?;
+        let dict = form.value.dict()?;
+        if self.doc.0.preview && (form.stream.is_none() || dict.opt("BBox").is_none()) {
+            if is_widget && widget.is_none() {
+                widget = Some(self.doc.widget(page, i, d)?);
+            }
+            if let Some(w) = &widget {
+                self.widget_preview(&w.field, [x, y, a, b], d)?;
+            }
+            return Ok(());
+        }
+        let m = dict
+            .opt("Matrix")
+            .map(Value::numbers)
+            .transpose()?
+            .map(Matrix)
+            .unwrap_or_default();
+        let bbox = dict.req("BBox")?.rectangle()?;
+        // Una apariencia recortada a una caja vacía no pinta nada.
+        // La anotación sigue disponible para consultar su destino.
+        if bbox[0] == bbox[2] || bbox[1] == bbox[3] {
+            return Ok(());
+        }
+        let [u, v, r, s] = bounds(m, bbox);
+        if r <= u || s <= v {
+            return Err(Error::Pdf("apariencia sin superficie"));
+        }
+        let (dx, dy) = ((a - x) / (r - u), (b - y) / (s - v));
+        self.state.matrix = self
+            .base
+            .concat(Matrix([dx, 0., 0., dy, x - dx * u, y - dy * v]));
+        let mut items = Dict::new();
+        items.insert(b"AP".to_vec(), Value::Ref(id));
+        let mut res = page.resources.clone();
+        res.insert(b"XObject".to_vec(), Value::Dict(items));
+        self.operator(b"Do", &[Value::Name(b"AP".to_vec())], &res)?;
         Ok(())
     }
 

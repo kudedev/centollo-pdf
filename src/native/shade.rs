@@ -1,5 +1,7 @@
 use super::calc::lanes::{Batch, LANES};
-use super::{Document, Error, Result, Stats, calc::Program, draw::colors::Space, filters};
+#[cfg(feature = "flate")]
+use super::filters;
+use super::{Document, Error, Result, Stats, calc::Program, draw::colors::Space};
 use crate::trace::{Stage, stage};
 use centollo_raster::{Matrix, Point, byte64};
 use centollo_syntax::{Dict, Keys, Value};
@@ -366,7 +368,7 @@ fn stream(
             .map_err(|e| if stop() { Error::Cancelled } else { e.into() })?;
             out
         }
-        None => filters::decode(d, encoded, left as usize)?,
+        None => doc.decode(d, encoded, left as usize)?,
     };
     stats.bytes_decoded += data.len() as u64;
     Ok(data)

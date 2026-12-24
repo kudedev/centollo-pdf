@@ -67,7 +67,7 @@ impl Profile {
             .decoded_bytes
             .saturating_sub(stats.bytes_decoded)
             .min(8 << 20) as usize;
-        let bytes = filters::decode(d, &doc.stream(profile.id()?, &obj, "perfil ICC")?, max)?;
+        let bytes = doc.decode(d, &doc.stream(profile.id()?, &obj, "perfil ICC")?, max)?;
         stats.bytes_decoded += bytes.len() as u64;
         let mut result = Self::parse(&bytes, n)?;
         result.limits = limits;

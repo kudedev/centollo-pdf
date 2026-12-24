@@ -126,7 +126,7 @@ mod tests {
     fn example(index: [u32; 5], format: u16) -> Vec<u8> {
         let mut bytes = vec![0; 180];
         bytes[..6].copy_from_slice(&[0, 1, 0, 0, 0, 4]);
-        for (row, (tag, start, len)) in bytes[12..76].chunks_exact_mut(16).zip([
+        for (row, (tag, start, len)) in bytes[12..76].as_chunks_mut::<16>().0.iter_mut().zip([
             (b"head", 76u32, 54u32),
             (b"maxp", 132, 6),
             (b"loca", 140, 20),
@@ -138,11 +138,11 @@ mod tests {
         }
         bytes[126..128].copy_from_slice(&format.to_be_bytes());
         bytes[136..138].copy_from_slice(&4u16.to_be_bytes());
-        for (row, v) in bytes[140..160].chunks_exact_mut(4).zip(index) {
+        for (row, v) in bytes[140..160].as_chunks_mut::<4>().0.iter_mut().zip(index) {
             row.copy_from_slice(&v.to_be_bytes());
         }
         bytes.resize(196, 0);
-        for (i, chunk) in bytes[160..].chunks_exact_mut(12).enumerate() {
+        for (i, chunk) in bytes[160..].as_chunks_mut::<12>().0.iter_mut().enumerate() {
             chunk.fill(i as u8 + 1);
         }
         bytes

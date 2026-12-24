@@ -54,7 +54,7 @@ fn encoded<'a>(
         .decoded_bytes
         .saturating_sub(stats.bytes_decoded);
     let budget = limit.min(usize::try_from(remaining).unwrap_or(usize::MAX));
-    let prefix = super::filters::decode(&filters, source, budget)?;
+    let prefix = doc.decode(&filters, source, budget)?;
     stats.bytes_decoded += prefix.len() as u64;
     Ok((prefix.into(), own))
 }
@@ -273,7 +273,7 @@ pub(super) fn expand(
             };
             let globals = if let Some(g) = p.opt("JBIG2Globals") {
                 let obj = doc.object(g.id()?)?;
-                let data = super::filters::decode(
+                let data = doc.decode(
                     obj.value.dict()?,
                     &doc.stream(g.id()?, &obj, "JBIG2Globals")?,
                     limit,

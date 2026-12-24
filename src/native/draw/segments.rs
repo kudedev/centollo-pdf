@@ -116,8 +116,10 @@ fn contours(
         let pt = |i: usize| m.map([nums[i], nums[i + 1]]);
         let near = |last: usize| {
             nums[..last]
-                .chunks_exact(2)
-                .all(|p| m.map([p[0], p[1]]).iter().all(|v| v.abs() < FAR))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|&p| m.map(p).iter().all(|v| v.abs() < FAR))
         };
         match (word, n) {
             // Un contorno que no se cierra lo termina el intérprete.
