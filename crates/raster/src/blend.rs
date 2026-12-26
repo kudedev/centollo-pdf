@@ -296,6 +296,12 @@ pub(super) fn luminance(rgb: Color) -> u8 {
     ((30 * r + 59 * g + 11 * b + 50) / 100) as u8
 }
 fn over(base: [u8; 4], src: Color, alpha: f32) -> [u8; 4] {
+    if alpha == 1. {
+        return [src[0], src[1], src[2], 255];
+    }
+    if alpha == 0. {
+        return if base[3] == 0 { [0; 4] } else { base };
+    }
     let keep = (1. - alpha) * f32::from(base[3]) / 255.;
     let a = alpha + keep;
     if a == 0. {
@@ -307,6 +313,38 @@ fn over(base: [u8; 4], src: Color, alpha: f32) -> [u8; 4] {
     }
     output[3] = byte(a * 255.);
     output
+}
+
+// Con la misma opacidad en las cuatro subfilas, el factor común se
+// cancela en la media ponderada. Los bordes conservan todos sus pesos.
+fn resolve_four(line: &mut [[u8; 4]], colors: &[Color], alpha: &[u8]) {
+    let w = line.len();
+    let mut colors = colors.chunks_exact(w);
+    let [a, b, c, d] = std::array::from_fn(|_| colors.next().unwrap());
+    let mut alpha = alpha.chunks_exact(w);
+    let [aa, ab, ac, ad] = std::array::from_fn(|_| alpha.next().unwrap());
+    for (x, pixel) in line.iter_mut().enumerate() {
+        let weights = [aa[x], ab[x], ac[x], ad[x]];
+        if weights == [aa[x]; 4] {
+            if aa[x] != 0 {
+                for i in 0..3 {
+                    pixel[i] = super::runs::mean(a[x][i], b[x][i], c[x][i], d[x][i]);
+                }
+                pixel[3] = aa[x];
+            }
+        } else {
+            let [q, r, s, t] = weights.map(u32::from);
+            let sum = q + r + s + t;
+            for i in 0..3 {
+                let total = q * u32::from(a[x][i])
+                    + r * u32::from(b[x][i])
+                    + s * u32::from(c[x][i])
+                    + t * u32::from(d[x][i]);
+                pixel[i] = ((total + sum / 2) / sum) as u8;
+            }
+            pixel[3] = ((sum + 2) / 4) as u8;
+        }
+    }
 }
 
 impl Canvas {
@@ -474,6 +512,13 @@ impl Canvas {
                     }
                     continue;
                 }
+                if self.samples == 4
+                    && let Some(alpha) = &self.alpha
+                {
+                    let from = y * 4 * self.width;
+                    resolve_four(line, &self.pixels[from..], &alpha[from..]);
+                    continue;
+                }
                 for (x, pixel) in line.iter_mut().enumerate() {
                     let mut total = [0u32; 3];
                     let mut sum = 0;
@@ -504,6 +549,39 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn four_samples_match_the_weighted_mean_including_transparent_pixels() {
+        let w = 1024;
+        let colors: Vec<_> = (0..4 * w)
+            .map(|i| [i as u8, (i / 7) as u8, (i / 13) as u8])
+            .collect();
+        let alpha: Vec<_> = (0..4 * w)
+            .map(|i| {
+                let x = i % w;
+                if x < 256 {
+                    x as u8
+                } else {
+                    (x + (i / w) * (x / 17)) as u8
+                }
+            })
+            .collect();
+        let mut line = vec![[0; 4]; w];
+        resolve_four(&mut line, &colors, &alpha);
+        for (x, pixel) in line.into_iter().enumerate() {
+            let mut sum = 0;
+            let mut total = [0; 3];
+            for i in (x..4 * w).step_by(w) {
+                let a = u32::from(alpha[i]);
+                sum += a;
+                for (v, c) in total.iter_mut().zip(colors[i]) {
+                    *v += a * u32::from(c);
+                }
+            }
+            let [r, g, b] = total.map(|v| ((v + sum / 2) / sum.max(1)) as u8);
+            assert_eq!(pixel, [r, g, b, ((sum + 2) / 4) as u8]);
+        }
+    }
+
     #[test]
     fn transparent_backdrop_and_parallel_resolution_preserve_rgba() {
         let (w, h) = (601, 511);

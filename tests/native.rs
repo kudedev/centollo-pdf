@@ -709,6 +709,33 @@ fn stencils_inline_bytes_and_stream_boundaries() {
     assert_eq!(doc.renderer().render(1, 16).unwrap()[(3, 4)].0, *b" EI");
 }
 #[test]
+fn aligned_soft_mask_repeats_the_correct_rows_and_columns() {
+    let doc = resources(
+        "/XObject <</I 5 0 R>>",
+        b"16 0 0 8 0 0 cm /I Do",
+        &[
+            stream(
+                "/Subtype/Image /Width 4 /Height 6 /ColorSpace/DeviceRGB /BitsPerComponent 8 /SMask 6 0 R",
+                &[0; 4 * 6 * 3],
+            ),
+            stream(
+                "/Subtype/Image /Width 2 /Height 2 /ColorSpace/DeviceGray /BitsPerComponent 8",
+                &[0, 64, 128, 255],
+            ),
+        ],
+    );
+    let image = doc.renderer().render(1, 16).unwrap();
+    for y in 0..8 {
+        for x in 0..16 {
+            assert_eq!(
+                image[(x, y)].0,
+                [[[255, 191], [127, 0]][y as usize / 4][x as usize / 8]; 3]
+            );
+        }
+    }
+}
+
+#[test]
 fn soft_mask_removes_matte() {
     let doc = resources(
         "/XObject <</I 5 0 R>>",

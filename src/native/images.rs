@@ -378,17 +378,31 @@ pub(super) fn draw(
                 && (size[0] > alpha.w || size[1] > alpha.h);
             // Con Matte ambas tienen las mismas muestras (11.6.5.2).
             let aligned = image.w.is_multiple_of(alpha.w) && image.h.is_multiple_of(alpha.h);
-            if matte.is_none() && (!aligned || alpha.smooth) {
-                image.mask = Some(Box::new(alpha));
+            let Some(matte) = matte else {
+                if !aligned || alpha.smooth {
+                    image.mask = Some(Box::new(alpha));
+                } else if (image.w, image.h) == (alpha.w, alpha.h) {
+                    for (p, mask) in image.data.iter_mut().zip(&alpha.data) {
+                        p[3] = mask[0];
+                    }
+                } else {
+                    let (dx, dy) = (image.w / alpha.w, image.h / alpha.h);
+                    for (y, row) in image.data.chunks_exact_mut(image.w).enumerate() {
+                        let mask = &alpha.data[y / dy * alpha.w..];
+                        for (block, a) in row.chunks_exact_mut(dx).zip(mask) {
+                            for p in block {
+                                p[3] = a[0];
+                            }
+                        }
+                    }
+                }
                 break 'mask;
-            }
+            };
             for (i, p) in image.data.iter_mut().enumerate() {
                 let x = (i % image.w) as f64 + 0.5;
                 let y = (i / image.w) as f64 + 0.5;
                 p[3] = alpha.pixel(x / image.w as f64, 1. - y / image.h as f64)[0];
-                if let Some(matte) = matte
-                    && p[3] != 0
-                {
+                if p[3] != 0 {
                     let f = p[3] as f64 / 255.;
                     for i in 0..3 {
                         p[i] = byte64((p[i] as f64 - (1. - f) * matte[i]) / f)

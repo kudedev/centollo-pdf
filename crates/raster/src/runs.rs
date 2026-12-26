@@ -21,8 +21,10 @@ impl Runs {
         if samples != 4 || w * h < 65536 {
             return None;
         }
-        // Ampliar la superficie ocuparía más que estas marcas y su salida.
-        let budget = spare.min((w * h * samples).max(16 << 20));
+        // Una imagen a tamaño de página ocupa cuatro bytes por píxel.
+        // Reservar margen para los tramos y las filas de trabajo sin
+        // sobrepasar lo que queda del límite de la superficie.
+        let budget = spare.min((w * h * 5).max(16 << 20));
         let lanes = if w * h >= 2 << 20 { 16 } else { 8 };
         let remaining = budget.checked_sub(h * size_of::<Vec<Mark>>() + (lanes * 4 + 1) * w * 3)?;
         let mut rows = Vec::new();
@@ -335,15 +337,16 @@ impl Mark {
             blend: Blend::Multiply,
             ..Default::default()
         };
-        for (i, dst) in row.iter_mut().enumerate().take(end).skip(l as usize) {
+        let first = (l.ceil() as usize).min(end);
+        let last = (r as usize).clamp(first, end);
+        for i in (l as usize..first).chain(last..end) {
             let x = i as f64;
             let cover = (r.min(x + 1.) - l.max(x)) as f32;
-            if cover == 1. {
-                for (d, s) in dst.iter_mut().zip(self.color) {
-                    *d = ((u16::from(*d) * u16::from(s) + 127) / 255) as u8;
-                }
-            } else {
-                blend.write(dst, None, 0, self.color, cover);
+            blend.write(&mut row[i], None, 0, self.color, cover);
+        }
+        for dst in &mut row[first..last] {
+            for (d, s) in dst.iter_mut().zip(self.color) {
+                *d = ((u16::from(*d) * u16::from(s) + 127) / 255) as u8;
             }
         }
     }

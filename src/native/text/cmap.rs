@@ -47,8 +47,50 @@ fn utf16(raw: &[u8]) -> Result<String> {
         .map(|v| v.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect())
 }
+/// Un intervalo UTF-16 consecutivo puede describir todo el plano básico.
+/// Guardar el primer intervalo largo en lugar de crear miles de cadenas.
+/// Las entradas posteriores (incluido un CMap derivado) tienen prioridad.
+#[derive(Debug, Default)]
+pub(super) struct Unicode {
+    pub explicit: HashMap<u32, String>,
+    linear: Option<(std::ops::RangeInclusive<u32>, u16)>,
+}
+impl Unicode {
+    pub fn is_empty(&self) -> bool {
+        self.linear.is_none() && self.explicit.is_empty()
+    }
+
+    fn scalar(first: u16, offset: u32) -> char {
+        let unit = first.wrapping_add(offset as u16);
+        char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER)
+    }
+
+    pub fn lookup<'a>(&'a self, code: u32, buf: &'a mut [u8; 4]) -> Option<&'a str> {
+        if let Some(text) = self.explicit.get(&code) {
+            return Some(text);
+        }
+        let (range, first) = self.linear.as_ref()?;
+        if !range.contains(&code) {
+            return None;
+        }
+        Some(Self::scalar(*first, code - range.start()).encode_utf8(buf))
+    }
+
+    /// Las codificaciones simples y las fuentes de sustitución consultan
+    /// o completan el mapa entero al elegir los glifos.
+    pub fn expand(&mut self) {
+        if let Some((range, first)) = self.linear.take() {
+            for (i, code) in range.enumerate() {
+                self.explicit
+                    .entry(code)
+                    .or_insert_with(|| Self::scalar(first, i as u32).to_string());
+            }
+        }
+    }
+}
+
 /// Añade las correspondencias de un CMap a las del que toma como base.
-pub(super) fn parse(data: &[u8], mut map: HashMap<u32, String>) -> Result<HashMap<u32, String>> {
+pub(super) fn parse(data: &[u8], mut map: Unicode) -> Result<Unicode> {
     let mut c = Cursor::new(data);
     let mut count = 0usize;
     let mut total = 0usize;
@@ -107,12 +149,19 @@ pub(super) fn parse(data: &[u8], mut map: HashMap<u32, String>) -> Result<HashMa
                             return Err(Error::Pdf("array de CMap"));
                         }
                         for (index, value) in (first..=last).zip(values) {
-                            map.insert(index, utf16(&target(value)?)?);
+                            map.explicit.insert(index, utf16(&target(value)?)?);
                         }
                     } else {
                         let mut raw = target(v)?;
+                        if len >= 256
+                            && map.is_empty()
+                            && let [hi, lo] = raw[..]
+                        {
+                            map.linear = Some((first..=last, u16::from_be_bytes([hi, lo])));
+                            continue;
+                        }
                         for index in first..=last {
-                            map.insert(index, utf16(&raw)?);
+                            map.explicit.insert(index, utf16(&raw)?);
                             for b in raw.iter_mut().rev() {
                                 *b = b.wrapping_add(1);
                                 if *b != 0 {
@@ -323,17 +372,42 @@ mod tests {
             ("00000000", Error::Limit("entradas CMap")),
         ] {
             let source = format!("1 beginbfrange <{start}> <FFFFFFFF> <> endbfrange");
-            let error = parse(source.as_bytes(), HashMap::new()).unwrap_err();
+            let error = parse(source.as_bytes(), Unicode::default()).unwrap_err();
             assert_eq!(error.to_string(), expected.to_string());
         }
     }
     #[test]
+    fn large_unicode_ranges_preserve_overrides_surrogates_and_wrap() {
+        let base = parse(
+            b"1 beginbfrange <0000> <FFFF> <0001> endbfrange",
+            Unicode::default(),
+        )
+        .unwrap();
+        assert!(base.explicit.is_empty());
+        let mut map = parse(b"2 beginbfchar <0041> <00660069> <0042> <> endbfchar", base).unwrap();
+        let mut buf = [0; 4];
+        for (code, text) in [
+            (0x40, "A"),
+            (0x41, "fi"),
+            (0x42, ""),
+            (0xd7ff, "�"),
+            (0xffff, "\0"),
+        ] {
+            assert_eq!(map.lookup(code, &mut buf), Some(text));
+        }
+        assert_eq!(map.lookup(65536, &mut buf), None);
+        map.expand();
+        assert_eq!(map.explicit.len(), 65536);
+        assert_eq!(map.explicit[&0x41], "fi");
+        assert_eq!(map.explicit[&0xd7ff], "�");
+    }
+    #[test]
     fn ranges_and_ligatures() {
-        let m=parse(b"1 beginbfchar <01> <00660069> endbfchar 2 beginbfrange <02> <04> <0041> <06> <07> [<00F1> <D83DDE80>] endbfrange", HashMap::new()).unwrap();
-        assert_eq!(m[&1], "fi");
-        assert_eq!(m[&4], "C");
-        assert_eq!(m[&6], "ñ");
-        assert_eq!(m[&7], "🚀");
+        let m=parse(b"1 beginbfchar <01> <00660069> endbfchar 2 beginbfrange <02> <04> <0041> <06> <07> [<00F1> <D83DDE80>] endbfrange", Unicode::default()).unwrap();
+        assert_eq!(m.explicit[&1], "fi");
+        assert_eq!(m.explicit[&4], "C");
+        assert_eq!(m.explicit[&6], "ñ");
+        assert_eq!(m.explicit[&7], "🚀");
         // Un mapa derivado cambia o vacía lo que hereda. Un código puede
         // tener hasta cuatro bytes.
         let m = parse(
@@ -341,8 +415,11 @@ mod tests {
             m,
         )
         .unwrap();
-        assert_eq!([&m[&1], &m[&2], &m[&4]], ["B", "A", ""]);
-        assert_eq!(m[&0xd840_dc0b], "\u{2000b}");
+        assert_eq!(
+            [&m.explicit[&1], &m.explicit[&2], &m.explicit[&4]],
+            ["B", "A", ""]
+        );
+        assert_eq!(m.explicit[&0xd840_dc0b], "\u{2000b}");
         assert!(parse(b"1 beginbfrange <00000000> <FFFFFFFF> <0041> endbfrange", m).is_err());
     }
 }
@@ -351,11 +428,11 @@ mod tests {
 fn postscript_headers_are_skipped_with_bounded_nesting() {
     let source = b"/CIDSystemInfo << /Registry (Adobe) def /Ordering (UCS) def >> def
         1 beginbfchar <01> <0041> endbfchar";
-    let map = parse(source, HashMap::new()).unwrap();
-    assert_eq!(map[&1], "A");
+    let map = parse(source, Unicode::default()).unwrap();
+    assert_eq!(map.explicit[&1], "A");
     assert!(matches!(
-        parse(&b"<<".repeat(33), HashMap::new()),
+        parse(&b"<<".repeat(33), Unicode::default()),
         Err(Error::Limit(_))
     ));
-    assert!(parse(b"/CIDSystemInfo <<", HashMap::new()).is_err());
+    assert!(parse(b"/CIDSystemInfo <<", Unicode::default()).is_err());
 }

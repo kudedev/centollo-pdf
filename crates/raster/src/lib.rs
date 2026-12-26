@@ -1226,6 +1226,9 @@ impl Canvas {
         self.drain();
         match &self.runs {
             Some(runs) if self.pending.is_none() => runs.split(self.width, self.height).1,
+            None if !self.flat && self.samples == 4 && self.pixels.len() >= 1 << 20 => {
+                (self.width * self.height / 65536).min(self.height)
+            }
             _ => 1,
         }
     }
@@ -1375,7 +1378,11 @@ fn paint(p: &mut [Color], l: f64, r: f64, c: Color) {
     if start != first {
         mix(&mut p[first], c, start as f64 - l)
     }
-    p[start..end].fill(c);
+    if end - start >= 16 && c == [c[0]; 3] {
+        p[start..end].as_flattened_mut().fill(c[0]);
+    } else {
+        p[start..end].fill(c);
+    }
     if end < p.len() && r > end as f64 {
         mix(&mut p[end], c, r - end as f64)
     }

@@ -144,9 +144,9 @@ struct Font {
     simple: Vec<Option<Glyph>>,
     cid: Option<cmap::Cid>,
     implicit_encoding: bool,
-    mapping: HashMap<u32, String>,
+    mapping: cmap::Unicode,
 }
-fn unicode_mapping(doc: &Document, d: &Dict) -> Result<HashMap<u32, String>> {
+fn unicode_mapping(doc: &Document, d: &Dict) -> Result<cmap::Unicode> {
     // Cada mapa puede partir de otro. El más general se lee primero.
     let mut chain = Vec::new();
     let mut next = d.opt("ToUnicode").cloned();
@@ -162,7 +162,7 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<HashMap<u32, String>> {
     chain
         .iter()
         .rev()
-        .try_fold(HashMap::new(), |map, data| cmap::parse(data, map))
+        .try_fold(cmap::Unicode::default(), |map, data| cmap::parse(data, map))
 }
 impl Font {
     fn load(doc: &Document, d: &Dict) -> Result<Self> {
@@ -170,7 +170,7 @@ impl Font {
         // contornos. Si está dañado, la vista aún puede usar la codificación
         // propia de la fuente. Los límites de lectura se propagan siempre.
         let mut mapping = match unicode_mapping(doc, d) {
-            Err(Error::Pdf(_)) if doc.0.preview => HashMap::new(),
+            Err(Error::Pdf(_)) if doc.0.preview => cmap::Unicode::default(),
             result => result?,
         };
         let implicit_encoding = mapping.is_empty() && d.opt("Encoding").is_none();
@@ -309,10 +309,13 @@ impl Font {
             sfnt = false;
         }
         let embedded = face.is_some();
+        if !embedded || cid.is_none() {
+            mapping.expand();
+        }
         #[cfg(feature = "arabic")]
         let arabic = if !embedded
             && cid.as_ref().is_none_or(|c| c.vertical.is_none())
-            && mapping.values().any(|s| arabic::mapped(s))
+            && mapping.explicit.values().any(|s| arabic::mapped(s))
         {
             Some(arabic::Fallback::new()?)
         } else {
@@ -347,7 +350,7 @@ impl Font {
         }
         .ok_or(Error::Unsupported("formato de fuente"))?;
         let ids = if cid.is_none() {
-            let mut ids = encoding::simple(doc, d, &face, embedded, &mut mapping)?;
+            let mut ids = encoding::simple(doc, d, &face, embedded, &mut mapping.explicit)?;
             if !embedded
                 && d.opt("Encoding").is_none_or(
                     |v| matches!(v,Value::Dict(data) if data.opt("BaseEncoding").is_none()),
@@ -356,7 +359,7 @@ impl Font {
                 if widths.is_empty() {
                     first = 0;
                 }
-                symbols::apply(d, &face, &mut widths, &mut mapping, &mut ids)?;
+                symbols::apply(d, &face, &mut widths, &mut mapping.explicit, &mut ids)?;
             }
             ids
         } else {
@@ -457,12 +460,9 @@ impl Font {
             None => true,
         }
     }
-    /// Texto de un código de una fuente compuesta, en el orden de 9.10.2.
+    /// Texto de un código compuesto sin entrada en ToUnicode (9.10.2).
     /// La colección normaliza los códigos de uso privado y los radicales.
-    fn text<'a>(&'a self, code: &cmap::Code, buf: &'a mut [u8; 4]) -> Option<&'a str> {
-        if let Some(text) = self.mapping.get(&code.source) {
-            return Some(text);
-        }
+    fn unmapped<'a>(&'a self, code: &cmap::Code, buf: &'a mut [u8; 4]) -> Option<&'a str> {
         #[cfg(feature = "cjk")]
         if let Some(text) = self.collection.and_then(|c| c.text(code.cid)) {
             return Some(text);
@@ -500,7 +500,12 @@ impl Font {
             return Some(ch);
         }
         let mut buf = [0; 4];
-        let Some(text) = self.text(code, &mut buf) else {
+        let mut mapped = [0; 4];
+        let Some(text) = self
+            .mapping
+            .lookup(code.source, &mut mapped)
+            .or_else(|| self.unmapped(code, &mut buf))
+        else {
             return self.windows_character(code.cid);
         };
         let mut chars = text.chars();
@@ -614,7 +619,7 @@ impl Font {
             // Algunas fuentes simbólicas empiezan el subconjunto en GID 0.
             // Exigir carácter explícito y coincidencia de la anchura.
             && !(self.symbolic_subset && !self.widths.is_empty() && usize::from(code) == self.first
-                && self.mapping.get(&u32::from(code)).is_some_and(|s| !s.trim().is_empty())
+                && self.mapping.explicit.get(&u32::from(code)).is_some_and(|s| !s.trim().is_empty())
                 && (advance - metric()).abs() <= 0.0005);
         if hidden {
         } else if let Some(shape) = scaler.outline(id) {
@@ -623,7 +628,8 @@ impl Font {
                 drawn.map_err(|_| Error::Pdf("contorno"))?;
             }
         }
-        let text = self.mapping.get(&u32::from(code));
+        let mut mapped = [0; 4];
+        let text = self.mapping.lookup(u32::from(code), &mut mapped);
         let ch = text.and_then(|s| s.chars().next()).unwrap_or(ch);
         if let Some(spare) = &self.spare
             && outline.ops.is_empty()
@@ -892,8 +898,8 @@ impl Fonts {
                 && font.cid.is_none()
                 && font.widths.len() <= 256
                 && font.ids.len() <= 256
-                && font.mapping.len() <= 256
-                && font.mapping.values().all(|v| v.len() <= 32)
+                && font.mapping.explicit.len() <= 256
+                && font.mapping.explicit.values().all(|v| v.len() <= 32)
             {
                 out.0.insert(id, font);
             }
@@ -934,7 +940,7 @@ impl Fonts {
             .get_mut(&key)
             .ok_or(Error::Pdf("fuente de edición"))?;
         let code = font.next(bytes)?;
-        let ch = match font.mapping.get(&code.source) {
+        let ch = match font.mapping.lookup(code.source, &mut [0; 4]) {
             Some(s) => {
                 let mut chars = s.chars();
                 chars.next().filter(|_| chars.next().is_none())
@@ -1213,10 +1219,11 @@ impl Fonts {
                         let replacement =
                             self.marked.iter_mut().flatten().next().or(label.as_mut());
                         let mut buf = [0; 4];
-                        let value = match glyphs.mapping.get(&item.source) {
-                            Some(text) => text.as_str(),
+                        let mut mapped = [0; 4];
+                        let value = match glyphs.mapping.lookup(item.source, &mut mapped) {
+                            Some(text) => text,
                             None if glyphs.cid.is_some() => {
-                                glyphs.text(&item, &mut buf).unwrap_or("\u{fffd}")
+                                glyphs.unmapped(&item, &mut buf).unwrap_or("\u{fffd}")
                             }
                             None => {
                                 let hidden = t.mode == 3 && !glyphs.embedded;
@@ -1437,8 +1444,8 @@ impl PageFont {
         if font.cid.is_none() && code > 255 {
             return Err(Error::Pdf("código simple"));
         }
-        let value = match font.mapping.get(&code.into()) {
-            Some(s) => s.clone(),
+        let value = match font.mapping.lookup(code.into(), &mut [0; 4]) {
+            Some(s) => s.to_owned(),
             None if font.cid.is_none() => unicode(code as u8, font.embedded).to_string(),
             _ => return Err(Error::Unsupported("código sin Unicode")),
         };
