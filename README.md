@@ -1,6 +1,6 @@
 # CENTOLLO PDF
 
-**1.6.1 experimental** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Conformidad y rendimiento de 1.1.0](arena/lectura-1.1.md)
+**1.7.0** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Interactividad en PDF Arena](docs/interactividad.md#segunda-ronda)
 
 Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos. De forma opcional, reparte con la GPU los sombreados con miles de operaciones por píxel, con el mismo resultado byte a byte.
 
@@ -11,6 +11,12 @@ Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página 
 ## Motor nativo
 
 El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
+
+## Novedades de 1.7.0
+
+- El zoom reutiliza las muestras de imágenes y máscaras entre subfilas y compone por franjas para reducir las copias de superficies grandes.
+- La apertura de fuentes incrustadas conserva los intervalos largos de Unicode sin crear una cadena por cada código.
+- La sobreimpresión de negro en PDF/X consulta el perfil de impresión al pintar. También se corrige el reparto de hilos en la descompresión compartida.
 
 ## Cambios de la rama experimental 1.6.1
 
