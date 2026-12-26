@@ -3108,6 +3108,90 @@ fn a_shared_soft_mask_is_reused_without_sharing_the_colors() {
 
 #[test]
 #[cfg(feature = "fonts")]
+fn consecutive_pages_reuse_font_objects_not_resource_names() {
+    // En la segunda página cambia la fuente llamada F. La fuente incrustada
+    // de la primera página reaparece como G, con otro tamaño y otro color.
+    let bytes = pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]/MediaBox[0 0 80 40]>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Resources<</Font<</F 7 0 R/C 10 0 R>>>>/Contents 5 0 R>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Resources<</Font<</G 7 0 R/F 13 0 R/C 10 0 R>>>>/Contents 6 0 R>>".to_vec(),
+        stream("", b"BT /F 6 Tf 5 10 Td (Ada) Tj /C 8 Tf <0001> Tj ET"),
+        stream("", b"1 0 0 rg BT /F 10 Tf 3 19 Td (Ada) Tj /G 9 Tf (Ada) Tj /C 12 Tf <00010002> Tj ET"),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Example/Encoding/WinAnsiEncoding/FontDescriptor 8 0 R>>".to_vec(),
+        b"<</Type/FontDescriptor/FontName/Example/FontFile3 9 0 R>>".to_vec(),
+        stream("/Subtype /Type1C", include_bytes!("../assets/chromserif/ChromSerif.cff")),
+        b"<</Subtype/Type0/Encoding/Identity-H/DescendantFonts[11 0 R]/ToUnicode 12 0 R>>".to_vec(),
+        b"<</Subtype/CIDFontType2/BaseFont/Helvetica/W[1 [500 700]]>>".to_vec(),
+        stream("", b"1 beginbfrange <0001> <0002> <0041> endbfrange"),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Courier>>".to_vec(),
+    ]);
+    let renderer = |cache_bytes| {
+        Document::from_bytes_with(
+            bytes.clone(),
+            Options {
+                cache_bytes,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .renderer()
+    };
+    let mut warm = renderer(Options::default().cache_bytes);
+    let mut cold = renderer(0);
+    let mut small = renderer(16 << 10);
+    for (n, side) in [(1, 320), (2, 240), (1, 8), (2, 320)] {
+        let expected = cold.render(n, side).unwrap();
+        assert!(warm.render(n, side).unwrap() == expected);
+        assert!(small.render(n, side).unwrap() == expected);
+        assert!(
+            small.cached_list_bytes() + small.cached_pixel_bytes() + small.cached_image_bytes()
+                <= 16 << 10
+        );
+    }
+    assert_eq!(cold.stats().font_hits, 0);
+    assert_eq!(small.stats().font_hits, 0);
+    assert_eq!(warm.stats().font_hits, 6);
+    warm.trim_cache(0);
+    assert_eq!(warm.cached_list_bytes(), 0);
+    assert!(warm.render(1, 241).unwrap() == cold.render(1, 241).unwrap());
+    assert_eq!(warm.stats().font_hits, 6);
+    warm.clear();
+    assert_eq!(warm.cached_list_bytes(), 0);
+    warm.render(2, 242).unwrap();
+    assert_eq!(warm.stats().font_hits, 6);
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn direct_fonts_do_not_share_state_across_pages() {
+    let page = |name: &str| {
+        format!("<</Type/Page/Parent 2 0 R/Resources<</Font<</F <</Subtype/Type1/BaseFont/{name}>>>>>>/Contents 5 0 R>>").into_bytes()
+    };
+    let bytes = pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]/MediaBox[0 0 80 40]>>".to_vec(),
+        page("Helvetica"),
+        page("Courier"),
+        stream("", b"BT /F 12 Tf 3 15 Td (WWii) Tj ET"),
+    ]);
+    let mut reader = Document::from_bytes(bytes.clone()).unwrap().renderer();
+    let first = reader.render(1, 320).unwrap();
+    let second = reader.render(2, 320).unwrap();
+    assert!(first != second);
+    assert!(
+        second
+            == Document::from_bytes(bytes)
+                .unwrap()
+                .renderer()
+                .render(2, 320)
+                .unwrap()
+    );
+    assert_eq!(reader.stats().font_hits, 0);
+}
+
+#[test]
+#[cfg(feature = "fonts")]
 fn shared_glyphs_keep_their_own_matrix_and_font_between_pages() {
     let page = |id| format!("<< /Type /Page /Parent 2 0 R /Contents {id} 0 R >>").into_bytes();
     let doc = Document::from_bytes(pdf(&[

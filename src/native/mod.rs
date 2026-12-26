@@ -671,6 +671,8 @@ pub struct Stats {
     pub window_hits: u64,
     pub list_hits: u64,
     pub form_hits: u64,
+    /// Fuentes ya preparadas que se reutilizaron en un dibujo posterior.
+    pub font_hits: u64,
     /// Lotes de geometría validados y aplicados en orden.
     pub geometry_batches: u64,
     pub max_workers: usize,
@@ -1027,6 +1029,7 @@ impl Renderer {
         self.stats.window_hits += stats.window_hits;
         self.stats.list_hits += stats.list_hits;
         self.stats.form_hits += stats.form_hits;
+        self.stats.font_hits += stats.font_hits;
         self.stats.geometry_batches += stats.geometry_batches;
         self.stats.operations += stats.operations;
         self.stats.calculations += stats.calculations;

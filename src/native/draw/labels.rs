@@ -83,6 +83,11 @@ fn label(input: &[u8], terminated: bool) -> Option<Label> {
 }
 
 impl Label {
+    /// La traslación no afecta a la cobertura ni a los avances.
+    fn scale(&self) -> (f64, [f64; 4]) {
+        let [a, b, c, d, ..] = self.line.0;
+        (self.size, [a, b, c, d])
+    }
     /// Deja el texto al principio de la etiqueta.
     fn place(&self, t: &mut Text) {
         t.size = self.size;
@@ -126,8 +131,15 @@ impl Style {
     /// tamaño que se pinta de otra forma.
     fn draw(&self, input: &[u8], labels: &[Label]) -> Option<Drawn> {
         let mut text = self.text.clone();
-        labels.first()?.place(&mut text);
+        let first = labels.first()?;
+        first.place(&mut text);
         let tiny = Kit::tiny(&text, self.matrix);
+        // Amortizar la tabla entre las etiquetas de la misma escala.
+        let blank = if tiny && labels.len() >= 16 {
+            self.kit.blank_advances(&text, self.matrix)
+        } else {
+            None
+        };
         let mut dabs = Vec::new();
         let mut shapes = self.view.chunk(self.budget);
         let mut path = Path::default();
@@ -135,10 +147,20 @@ impl Style {
         for label in labels {
             let input = &input[used..];
             label.place(&mut text);
-            if input[label.name.clone()] != self.name || Kit::tiny(&text, self.matrix) != tiny {
+            let same = label.scale() == first.scale();
+            if input[label.name.clone()] != self.name
+                || (!same && Kit::tiny(&text, self.matrix) != tiny)
+            {
                 return None;
             }
             let bytes = &input[label.text.clone()];
+            if same
+                && let Some(steps) = &blank
+                && text.advance_blank(steps, bytes)
+            {
+                used += label.len;
+                continue;
+            }
             if tiny {
                 self.kit
                     .dabs(&mut text, bytes, self.matrix, self.size, &mut dabs)?;
@@ -326,8 +348,7 @@ impl Draw<'_> {
             let t = &mut self.state.text;
             row.place(t);
             t.font = Some(font);
-            let [a, b, c, d, ..] = t.line.0;
-            let style = (font, row.size, [a, b, c, d]);
+            let style = (font, row.scale());
             // En esta serie no cambian el espaciado ni la escala horizontal.
             // La traslación no afecta al área. Esperar una repetición evita
             // calcular una tabla por etiqueta cuando se alternan los estilos.
@@ -337,16 +358,11 @@ impl Draw<'_> {
             } else if blank.is_none() {
                 blank = Some(self.fonts.blank_advances(t, self.state.matrix, self.canvas));
             }
-            if let Some(Some(steps)) = &blank {
-                let mut dx = 0.;
-                for &code in &bytes[used..][row.text.clone()] {
-                    dx += steps[code as usize];
-                }
-                if dx.is_finite() {
-                    t.cursor = t.line.concat(Matrix([1., 0., 0., 1., dx, 0.]));
-                    used += row.len;
-                    continue;
-                }
+            if let Some(Some(steps)) = &blank
+                && t.advance_blank(steps, &bytes[used..][row.text.clone()])
+            {
+                used += row.len;
+                continue;
             }
             let Value::Bytes(buf) = &mut text else {
                 unreachable!()

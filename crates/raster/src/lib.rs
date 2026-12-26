@@ -601,10 +601,13 @@ pub struct Dab {
     area: f32,
 }
 impl Dab {
+    /// Una marca menor no puede cambiar ningún canal de la superficie opaca.
+    pub const MIN_AREA: f64 = FAINT;
+
     /// `None` si queda fuera de la superficie o no puede cambiar ningún canal.
     pub fn new([x, y]: Point, area: f64, [width, height]: [usize; 2]) -> Option<Self> {
         let inside = x >= 0. && y >= 0. && x < width as f64 && y < height as f64;
-        (inside && area >= FAINT).then(|| Self {
+        (inside && area >= Self::MIN_AREA).then(|| Self {
             x,
             row: y as u32,
             area: area.min(1.) as f32,

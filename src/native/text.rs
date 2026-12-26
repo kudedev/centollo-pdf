@@ -112,11 +112,12 @@ impl Outline {
 struct Glyph {
     outline: Outline,
     advance: f64,
-    area: f64,
-    center: Point,
+    ink: std::sync::OnceLock<(f64, Point)>,
 }
 struct Font {
     scaler: ScalerFont,
+    /// Reserva del programa incrustado. Las sustitutas usan datos estáticos.
+    program_bytes: usize,
     /// Sustituto de los glifos que faltan en un archivo de fuente dañado.
     spare: Option<ScalerFont>,
     embedded: bool,
@@ -302,6 +303,7 @@ impl Font {
                 widths.push(n.number()? / 1000.)
             }
         }
+        let program_bytes = data.as_ref().map_or(0, Vec::capacity);
         let mut face = data.map(|bytes| skrifa::Font::new(bytes, 0));
         // Sin un programa legible quedan la codificación y las anchuras.
         if doc.0.preview && matches!(face, Some(None)) {
@@ -371,6 +373,7 @@ impl Font {
             // la matriz de texto. A un píxel por em, el redondeo de 26.6
             // llega a desplazar varios píxeles un trazo al ampliar la página.
             scaler: outlines(face),
+            program_bytes,
             spare,
             embedded,
             standard: name.is_some_and(substitute::is_standard),
@@ -650,8 +653,23 @@ impl Font {
                 outline.condense(ratio);
             }
         }
+        Ok(Glyph {
+            outline,
+            advance,
+            ink: Default::default(),
+        })
+    }
+}
+impl Glyph {
+    /// Solo el texto que se reduce a un punto necesita el centro y el área.
+    /// Se miden en el espacio del glifo, así que sirven para cualquier vista.
+    fn ink(&self) -> Result<(f64, Point)> {
+        if let Some(&v) = self.ink.get() {
+            return Ok(v);
+        }
         let mut shape = Path::default();
-        outline.append(&mut shape, Matrix([16., 0., 0., 16., 0., 0.]))?;
+        self.outline
+            .append(&mut shape, Matrix([16., 0., 0., 16., 0., 0.]))?;
         let mut area = 0.;
         let mut center = [0.; 2];
         for contour in shape.contours() {
@@ -667,12 +685,9 @@ impl Font {
         if area != 0. {
             center = center.map(|c| c / (3. * area * 16.))
         }
-        Ok(Glyph {
-            outline,
-            advance,
-            area: area.abs() / 512.,
-            center,
-        })
+        let ink = (area.abs() / 512., center);
+        let _ = self.ink.set(ink);
+        Ok(ink)
     }
 }
 pub(super) fn unicode(c: u8, embedded: bool) -> char {
@@ -728,11 +743,48 @@ impl Text {
         (g.advance * self.size + self.spacing + if code == 32 { self.word } else { 0. })
             * self.horizontal
     }
+    fn blank_advances(
+        &self,
+        glyphs: &[Option<Glyph>],
+        m: Matrix,
+        threshold: f64,
+    ) -> Option<[f64; 256]> {
+        let [a, b, c, d, ..] = self.glyph_transform(m.concat(self.cursor)).0;
+        if a.hypot(b).max(c.hypot(d)) >= 0.7 {
+            return None;
+        }
+        let coverage = (a * d - b * c).abs();
+        // Un código todavía desconocido o visible invalida la suma y
+        // obliga a mostrar la cadena completa por el recorrido normal.
+        let mut steps = [f64::NAN; 256];
+        for (code, glyph) in glyphs.iter().enumerate() {
+            if let Some(g) = glyph
+                && (g.outline.ops.is_empty() || g.ink().ok()?.0 * coverage < threshold)
+            {
+                steps[code] = self.advance(g, code as u8);
+            }
+        }
+        Some(steps)
+    }
+    pub fn advance_blank(&mut self, steps: &[f64; 256], bytes: &[u8]) -> bool {
+        let mut dx = 0.;
+        for &code in bytes {
+            dx += steps[code as usize];
+        }
+        if !dx.is_finite() {
+            return false;
+        }
+        self.cursor = self.line.concat(Matrix([1., 0., 0., 1., dx, 0.]));
+        true
+    }
 }
 /// Glifos ya resueltos de una fuente simple. Permite componer etiquetas en
 /// otros hilos, que no pueden cargar los que falten.
 pub(super) struct Kit(Vec<Option<Glyph>>);
 impl Kit {
+    pub fn blank_advances(&self, t: &Text, m: Matrix) -> Option<[f64; 256]> {
+        t.blank_advances(&self.0, m, Dab::MIN_AREA)
+    }
     /// Si el texto es tan pequeño que cada glifo se reduce a su área.
     pub fn tiny(t: &Text, m: Matrix) -> bool {
         let [a, b, c, d, ..] = t.glyph_transform(m.concat(t.cursor)).0;
@@ -773,7 +825,8 @@ impl Kit {
         let [a, b, c, d, ..] = t.glyph_transform(m.concat(t.cursor)).0;
         let coverage = (a * d - b * c).abs();
         self.walk(t, bytes, m, |g, m| {
-            out.extend(Dab::new(m.map(g.center), g.area * coverage, size));
+            let (area, center) = g.ink().ok()?;
+            out.extend(Dab::new(m.map(center), area * coverage, size));
             Some(())
         })
     }
@@ -811,12 +864,88 @@ impl Text {
 #[derive(Default)]
 pub(super) struct Reuse(HashMap<Id, Font>);
 
-/// Contornos sin transformar de la página anterior del mismo renderizador.
-/// Los índices de fuentes directas solo tienen sentido dentro de una página.
+/// Las fuentes indirectas son estables dentro de la revisión. Un nombre
+/// de recurso o el índice de una fuente directa solo vale en su ámbito.
+enum SavedFont {
+    Font(Box<Font>),
+    Outlines(Vec<Option<Glyph>>),
+}
 #[derive(Default)]
-pub(super) struct GlyphCache {
-    fonts: Vec<(Id, Vec<Option<Glyph>>)>,
+pub(super) struct FontCache {
+    fonts: Vec<(Id, SavedFont)>,
     pub bytes: usize,
+}
+
+impl Font {
+    fn outline_bytes(&self) -> usize {
+        self.simple.capacity() * size_of::<Option<Glyph>>()
+            + self
+                .simple
+                .iter()
+                .flatten()
+                .map(|g| g.outline.ops.capacity() * size_of::<Op>())
+                .sum::<usize>()
+    }
+
+    fn retained_bytes(&self, outlines: usize) -> Option<usize> {
+        // Las tablas personalizadas, las sustituciones complejas y las
+        // métricas verticales pueden poseer recursos adicionales.
+        if self.custom.is_some()
+            || self.spare.is_some()
+            || matches!(self.scaler.font().kind(), skrifa::font::Kind::Type1(_))
+        {
+            return None;
+        }
+        #[cfg(feature = "arabic")]
+        if self.arabic.is_some() {
+            return None;
+        }
+        #[cfg(feature = "cjk")]
+        if self.substitute.get().is_some() {
+            return None;
+        }
+        // Incluir las celdas vacías y los metadatos de las tablas.
+        fn cost<K, V>(m: &HashMap<K, V>) -> usize {
+            m.capacity() * 2 * (size_of::<(K, V)>() + 1)
+        }
+        // Reservar margen para las tablas internas del escalador. Una fuente
+        // simple puede crear además un índice de nombres por glifo. Las CID
+        // horizontales se consultan directamente por número.
+        const SCALER: usize = 16 << 10;
+        let names = if self.cid.is_none() {
+            let per_name = if self.embedded { 255 } else { 63 };
+            self.scaler.font().num_glyphs() as usize * (per_name + size_of::<[u32; 3]>())
+        } else {
+            0
+        };
+        let mut bytes = size_of::<Self>()
+            + SCALER
+            + names
+            + self.program_bytes
+            + outlines
+            + self.widths.capacity() * size_of::<f64>()
+            + cost(&self.ids)
+            + cost(&self.mapping.explicit)
+            + self
+                .mapping
+                .explicit
+                .values()
+                .map(String::capacity)
+                .sum::<usize>()
+            + cost(&self.glyphs)
+            + self
+                .glyphs
+                .values()
+                .map(|g| g.outline.ops.capacity() * size_of::<Op>())
+                .sum::<usize>();
+        if let Some(cid) = &self.cid {
+            if cid.vertical.is_some() {
+                return None;
+            }
+            bytes += cost(&cid.widths) + cid.ids.as_ref().map_or(0, Vec::capacity);
+        }
+        Some(bytes)
+    }
 }
 
 /// Extracción secuencial con un máximo de cuatro fuentes simples reutilizadas.
@@ -843,7 +972,8 @@ impl TextReader {
 #[derive(Default)]
 pub(super) struct Fonts {
     pub reuse: Reuse,
-    pub previous: GlyphCache,
+    pub previous: FontCache,
+    pub hits: u64,
     /// Nombres ya resueltos dentro de los recursos del flujo en curso.
     pub local: Option<HashMap<Vec<u8>, FontKey>>,
     fonts: HashMap<FontKey, Font>,
@@ -897,36 +1027,46 @@ fn plain(desc: &Dict) -> Dict {
     dict
 }
 impl Fonts {
-    pub fn keep_glyphs(&mut self, available: usize) -> GlyphCache {
-        let mut cache = GlyphCache::default();
-        const FONTS: usize = 4;
-        let overhead = FONTS * size_of::<(Id, Vec<Option<Glyph>>)>();
+    pub fn keep_fonts(&mut self, available: usize) -> FontCache {
+        let mut cache = FontCache::default();
+        const FONTS: usize = 12;
+        let overhead = FONTS * size_of::<(Id, SavedFont)>();
         if available < overhead {
             return cache;
         }
-        for (&key, font) in &mut self.fonts {
-            let FontKey::Indirect(id) = key else { continue };
-            if font.simple.is_empty() || font.cid.is_some() {
+        // Elegir siempre las mismas fuentes cuando la cuota se agota.
+        let mut ids: Vec<_> = self
+            .fonts
+            .keys()
+            .filter_map(|key| match key {
+                FontKey::Indirect(id) => Some(*id),
+                FontKey::Direct(_) => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(font) = self.fonts.remove(&FontKey::Indirect(id)) else {
                 continue;
+            };
+            let outlines = font.outline_bytes();
+            let left = available - cache.bytes.max(overhead);
+            let (entry, bytes) = if let Some(cost) = font.retained_bytes(outlines)
+                && cost <= left
+            {
+                (SavedFont::Font(Box::new(font)), cost)
+            } else if font.cid.is_none() && !font.simple.is_empty() && outlines <= left {
+                (SavedFont::Outlines(font.simple), outlines)
+            } else {
+                continue;
+            };
+            if cache.fonts.is_empty() {
+                cache.fonts.reserve_exact(FONTS);
+                cache.bytes = overhead;
             }
-            let slots = font.simple.capacity() * size_of::<Option<Glyph>>();
-            let paths = font
-                .simple
-                .iter()
-                .flatten()
-                .map(|glyph| glyph.outline.ops.capacity() * size_of::<Op>())
-                .sum::<usize>();
-            let cost = slots + paths;
-            if cache.bytes.max(overhead) + cost <= available {
-                if cache.fonts.is_empty() {
-                    cache.fonts.reserve_exact(FONTS);
-                    cache.bytes = overhead;
-                }
-                cache.fonts.push((id, std::mem::take(&mut font.simple)));
-                cache.bytes += cost;
-                if cache.fonts.len() == FONTS {
-                    break;
-                }
+            cache.fonts.push((id, entry));
+            cache.bytes += bytes;
+            if cache.fonts.len() == FONTS {
+                break;
             }
         }
         cache
@@ -1072,6 +1212,19 @@ impl Fonts {
                 slot.insert(font);
                 return Ok(id);
             }
+            let mut outlines = None;
+            if let FontKey::Indirect(key) = id
+                && let Some(i) = self.previous.fonts.iter().position(|(id, _)| *id == key)
+            {
+                match self.previous.fonts.swap_remove(i).1 {
+                    SavedFont::Font(font) => {
+                        self.hits += 1;
+                        slot.insert(*font);
+                        return Ok(id);
+                    }
+                    SavedFont::Outlines(glyphs) => outlines = Some(glyphs),
+                }
+            }
             let resolved;
             let desc = match source {
                 Value::Dict(desc) => desc,
@@ -1092,11 +1245,10 @@ impl Fonts {
                     }
                     font => font?,
                 };
-                if let FontKey::Indirect(key) = id
+                if let Some(glyphs) = outlines
                     && font.cid.is_none()
-                    && let Some(i) = self.previous.fonts.iter().position(|(id, _)| *id == key)
                 {
-                    font.simple = self.previous.fonts.swap_remove(i).1;
+                    font.simple = glyphs;
                 }
                 slot.insert(font);
             }
@@ -1128,22 +1280,7 @@ impl Fonts {
         {
             return None;
         }
-        let [a, b, c, d, ..] = t.glyph_transform(m.concat(t.cursor)).0;
-        if a.hypot(b).max(c.hypot(d)) >= 0.7 {
-            return None;
-        }
-        let coverage = (a * d - b * c).abs();
-        // Un código todavía desconocido o visible invalida la suma y
-        // obliga a mostrar la cadena completa por el recorrido normal.
-        let mut steps = [f64::NAN; 256];
-        for (code, glyph) in font.simple.iter().enumerate() {
-            if let Some(g) = glyph
-                && (g.outline.ops.is_empty() || g.area * coverage < threshold)
-            {
-                steps[code] = t.advance(g, code as u8);
-            }
-        }
-        Some(steps)
+        t.blank_advances(&font.simple, m, threshold)
     }
     pub fn show(
         &mut self,
@@ -1185,10 +1322,11 @@ impl Fonts {
         {
             for &code in bytes {
                 let g = glyphs.glyph(code.into(), None)?;
-                let area = g.area * coverage;
+                let (area, center) = g.ink()?;
+                let area = area * coverage;
                 if !g.outline.ops.is_empty() && (threshold == 0. || area >= threshold) {
                     let [u, v] = base.map([x, t.rise]);
-                    canvas.speck(Matrix([a, b, c, d, u, v]).map(g.center), area, color);
+                    canvas.speck(Matrix([a, b, c, d, u, v]).map(center), area, color);
                 }
                 x += t.advance(g, code);
             }
@@ -1300,9 +1438,10 @@ impl Fonts {
                     }
                     if visible && t.mode % 4 != 3 && !g.outline.ops.is_empty() {
                         if tiny && t.mode == 0 {
-                            let area = g.area * coverage;
+                            let (area, center) = g.ink()?;
+                            let area = area * coverage;
                             if threshold == 0. || area >= threshold {
-                                canvas.speck(transform.map(g.center), area, color);
+                                canvas.speck(transform.map(center), area, color);
                             }
                         } else {
                             g.outline.append(&mut self.path, transform)?;

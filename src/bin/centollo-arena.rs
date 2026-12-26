@@ -37,7 +37,7 @@ fn report(page: usize, seconds: f64, renderer: &Renderer) -> io::Result<()> {
     #[allow(unused_mut)]
     let mut line = json!({"page":page, "draw_s":seconds, "workers":stats.max_workers,
         "operations":stats.operations, "calculations":stats.calculations,
-        "geometry_batches":stats.geometry_batches});
+        "geometry_batches":stats.geometry_batches, "font_hits":stats.font_hits});
     // La primera página incluye la apertura.
     #[cfg(feature = "trace")]
     {
