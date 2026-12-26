@@ -89,6 +89,27 @@ trait Source: Sync {
         span: Range<usize>,
         buffer: &'a mut Vec<[u8; 4]>,
     ) -> &'a [[u8; 4]];
+    /// Si el tramo ya está en la caché, la lista de dibujo puede compartirlo.
+    fn cached(&self, _: &Self::Row, _: Range<usize>) -> Option<Samples> {
+        None
+    }
+    fn capture(
+        &self,
+        row: &Self::Row,
+        span: Range<usize>,
+        buffer: &mut Vec<[u8; 4]>,
+    ) -> Option<(usize, Samples)> {
+        let visible = self.trim(row, span);
+        if visible.is_empty() {
+            return None;
+        }
+        let start = visible.start;
+        if let Some(colors) = self.cached(row, visible.clone()) {
+            return Some((start, colors));
+        }
+        let colors = self.colors(row, visible, buffer);
+        (!colors.is_empty()).then(|| (start, colors.into()))
+    }
     /// Quita los extremos que se sabe transparentes.
     fn trim(&self, _: &Self::Row, span: Range<usize>) -> Range<usize> {
         span
@@ -153,6 +174,62 @@ where
         buffer.resize(span.len(), [0; 4]);
         (self.fill)(row, span.start, buffer);
         buffer
+    }
+}
+/// Las filas de una celda sin giro vuelven a aparecer en posiciones no
+/// consecutivas. Cada una tiene una sola copia, incluso entre franjas.
+struct Pattern<R, F> {
+    rows: Vec<std::sync::OnceLock<Samples>>,
+    columns: Range<usize>,
+    select: R,
+    draw: F,
+}
+impl<R, F> Pattern<R, F>
+where
+    F: Fn(usize) -> Samples,
+{
+    fn line(&self, y: usize) -> &Samples {
+        self.rows[y].get_or_init(|| (self.draw)(y))
+    }
+}
+impl<R, F> Source for Pattern<R, F>
+where
+    R: Fn(f64) -> Option<usize> + Sync,
+    F: Fn(usize) -> Samples + Sync,
+{
+    type Row = Option<usize>;
+    fn row(&self, y: f64) -> Self::Row {
+        (self.select)(y)
+    }
+    fn same(&self, a: &Self::Row, b: &Self::Row) -> bool {
+        a == b
+    }
+    fn storage(&self, rows: Range<usize>, columns: Range<usize>, clip: &Clip, _: usize) -> usize {
+        let whole = columns == self.columns
+            && clip.span().is_some_and(|[l, r]| {
+                l as usize <= columns.start && r.ceil() as usize >= columns.end
+            });
+        let count = if whole {
+            self.rows.len().min(rows.len() * 4)
+        } else {
+            rows.len() * 4
+        };
+        count.saturating_mul(columns.len() * 4 + 2 * size_of::<usize>())
+    }
+    fn cached(&self, row: &Self::Row, span: Range<usize>) -> Option<Samples> {
+        let y = (*row)?;
+        (span == self.columns).then(|| self.line(y).clone())
+    }
+    fn colors<'a>(
+        &'a self,
+        row: &Self::Row,
+        span: Range<usize>,
+        _: &'a mut Vec<[u8; 4]>,
+    ) -> &'a [[u8; 4]] {
+        let Some(y) = *row else {
+            return &[];
+        };
+        &self.line(y)[span.start - self.columns.start..span.end - self.columns.start]
     }
 }
 /// Píxeles que coinciden con los de la superficie a partir de `left` y `top`.
@@ -344,6 +421,26 @@ impl Canvas {
         self.sample(region, &Spans { prepare, fill });
     }
 
+    /// Repite una celda ya proyectada a las columnas de la región. Cada
+    /// índice elegido por `select` debe estar en `0..height` y `draw` debe
+    /// entregar exactamente una muestra por columna de la región.
+    pub fn repeat_rows(
+        &mut self,
+        region: [usize; 4],
+        height: usize,
+        select: impl Fn(f64) -> Option<usize> + Sync,
+        draw: impl Fn(usize) -> Arc<[[u8; 4]]> + Sync,
+    ) {
+        self.sample(
+            region,
+            &Pattern {
+                rows: (0..height).map(|_| Default::default()).collect(),
+                columns: region[0]..region[2],
+                select,
+                draw,
+            },
+        );
+    }
     /// Pinta píxeles ya calculados para los de `region`, fila a fila.
     pub fn place(&mut self, region: [usize; 4], data: &[[u8; 4]]) {
         let [left, top, right, _] = region;
@@ -449,7 +546,7 @@ impl Canvas {
         texture: &X,
     ) -> bool {
         if self.runs.is_none()
-            || !self.clip.2
+            || (!self.clip.2 && self.pending.is_some())
             || self.alpha.is_some()
             || self.composite.knockout
             || self.composite.backdrop.is_some()
@@ -482,10 +579,27 @@ impl Canvas {
             });
             mask + size_of::<Composite>() + 2 * size_of::<usize>()
         };
-        let bytes = texture
-            .storage(top..bottom, left..right, &self.clip, chunk)
-            .saturating_add(height * 4 * size_of::<Strip>())
-            .saturating_add(blend_bytes);
+        let simple_clip = self.clip.2;
+        let capacity = |first: usize| {
+            if simple_clip {
+                4
+            } else {
+                (first..first + 4)
+                    .map(|j| clip[j].spans().len())
+                    .sum::<usize>()
+            }
+        };
+        // En recortes disjuntos cada intervalo puede requerir un tramo.
+        // covered() solo combina intervalos, nunca aumenta su número.
+        let bytes = if simple_clip {
+            texture
+                .storage(top..bottom, left..right, &self.clip, chunk)
+                .saturating_add(height * 4 * size_of::<Strip>())
+        } else {
+            let count = (top..bottom).map(|y| capacity(y * 4)).sum::<usize>();
+            count.saturating_mul(size_of::<Strip>() + width * 4 + 2 * size_of::<usize>())
+        }
+        .saturating_add(blend_bytes);
         runs.insert_strips(top..bottom, bytes, |marks, rows| {
             // No retener una máscara de página entera por una sola marca.
             let blend = (!composite.simple()).then(|| {
@@ -503,55 +617,53 @@ impl Canvas {
                     for (i, dst) in lines.iter_mut().enumerate() {
                         let at = n * chunk + i;
                         let first = (top + at) * 4;
-                        if !(first..first + 4).any(|j| {
+                        if simple_clip && !(first..first + 4).any(|j| {
                             matches!(clip[j], Row::One([l, r]) if l < r && l < right as f64 && r > left as f64)
                         }) {
                             continue;
                         }
-                        dst.reserve_exact(4);
+                        dst.reserve_exact(capacity(first));
                         for k in 0..4 {
                             let state = texture.row((first + k) as f64 * 0.25 + 0.125);
-                            let Row::One(span @ [l, r]) = clip[first + k] else { unreachable!() };
-                            let a = left.max(l as usize);
-                            let b = right.min(r.ceil() as usize);
-                            if l >= r || a >= b {
-                                continue;
-                            }
-                            // Una muestra puede cruzar el límite entre píxeles.
-                            // Solo se comparte su color, cada fondo se mezcla aparte.
-                            let (a, colors) = if let Some((prev, bounds, start, cached)) = &previous
-                                && *bounds == span && texture.same(prev, &state)
-                            {
-                                if k != 0 && let Some(strip) = dst.last_mut()
-                                    && strip.rows.end == k as u8 && Arc::ptr_eq(&strip.colors, cached)
+                            let mut sampled = None;
+                            for span @ [l, r] in clip[first + k].covered() {
+                                let a = left.max(l as usize);
+                                let b = right.min(r.ceil() as usize);
+                                if a >= b {
+                                    continue;
+                                }
+                                // Una muestra puede cruzar el límite entre píxeles.
+                                // Solo se comparte su color, cada fondo se mezcla aparte.
+                                let (a, colors) = if let Some((prev, bounds, start, cached)) = &previous
+                                    && *bounds == span && texture.same(prev, &state)
                                 {
-                                    strip.rows.end += 1;
-                                    continue;
-                                }
-                                (*start, cached.clone())
-                            } else {
-                                let visible = texture.trim(&state, a..b);
-                                if visible.is_empty() {
-                                    continue;
-                                }
-                                let (a, b) = (visible.start, visible.end);
-                                let colors = texture.colors(&state, a..b, &mut buffer);
-                                if colors.is_empty() {
-                                    continue;
-                                }
-                                let colors: Arc<[_]> = colors.into();
-                                previous = Some((state, span, a, colors.clone()));
-                                (a, colors)
-                            };
-                            dst.push(Strip {
-                                after: marks[at].len(),
-                                blend: blend.clone(),
-                                mask_start: at * stride,
-                                left: a,
-                                clip: span,
-                                rows: k as u8..k as u8 + 1,
-                                colors,
-                            });
+                                    if k != 0 && let Some(strip) = dst.last_mut()
+                                        && strip.rows.end == k as u8 && strip.clip == span
+                                        && strip.left == *start && Arc::ptr_eq(&strip.colors, cached)
+                                    {
+                                        strip.rows.end += 1;
+                                        continue;
+                                    }
+                                    (*start, cached.clone())
+                                } else {
+                                    let Some((a, colors)) = texture.capture(&state, a..b, &mut buffer)
+                                    else { continue; };
+                                    sampled = Some((span, a, colors.clone()));
+                                    (a, colors)
+                                };
+                                dst.push(Strip {
+                                    after: marks[at].len(),
+                                    blend: blend.clone(),
+                                    mask_start: at * stride,
+                                    left: a,
+                                    clip: span,
+                                    rows: k as u8..k as u8 + 1,
+                                    colors,
+                                });
+                            }
+                            if let Some((span, a, colors)) = sampled {
+                                previous = Some((state, span, a, colors));
+                            }
                         }
                     }
                 }

@@ -345,6 +345,56 @@ pub struct Faint {
     alpha: f32,
 }
 
+// Contorno de un trazo recto. Preparar una sola vez sus cuatro aristas
+// evita volver a proyectarlas y dividir en cada banda de dos píxeles.
+struct FaintQuad {
+    rows: std::ops::Range<usize>,
+    edges: [Option<(stripes::Side, i32)>; 4],
+}
+impl FaintQuad {
+    fn new(path: &Path, scale: usize, end: usize) -> Option<Self> {
+        let [a, b, c, d, e] = path.points.as_slice() else {
+            return None;
+        };
+        if a != e || !path.boxes.is_empty() || !path.deferred.is_empty() || path.starts != [0] {
+            return None;
+        }
+        let s = scale as f64;
+        let mut rows = std::ops::Range { start: end, end: 0 };
+        let edges = [[*a, *b], [*b, *c], [*c, *d], [*d, *e]].map(|[a, b]| {
+            let [from, to] = [a, b].map(|p| first_sample(p[1] * s).min(end));
+            if from == to {
+                return None;
+            }
+            let (ends, first, last, sign) = if from < to {
+                ([a, b], from, to, 1)
+            } else {
+                ([b, a], to, from, -1)
+            };
+            rows.start = rows.start.min(first);
+            rows.end = rows.end.max(last);
+            Some((stripes::Side::new(ends, [first, last], s), sign))
+        });
+        Some(Self { rows, edges })
+    }
+    fn scan(
+        &self,
+        band: &std::ops::Range<usize>,
+        rows: &mut [Crossings],
+    ) -> std::ops::Range<usize> {
+        let active = band.start.max(self.rows.start)..band.end.min(self.rows.end);
+        if !active.is_empty() {
+            for &(side, sign) in self.edges.iter().flatten() {
+                let from = band.start.max(side.first as usize);
+                let to = band.end.min(side.end as usize);
+                for y in from..to {
+                    rows[y - band.start].push(side.at(y), sign);
+                }
+            }
+        }
+        active
+    }
+}
 impl Faint {
     /// Si no deja marca en la superficie.
     pub fn is_empty(&self) -> bool {
@@ -540,7 +590,8 @@ impl Canvas {
             .limit
             .saturating_sub(self.pixels.len() * size_of::<Color>())
             .saturating_sub(self.integrated.len() * size_of::<Ink>());
-        let slots = available / (width * BAND * 4 * size_of::<Ink>());
+        let band_bytes = width * BAND * 4 * size_of::<Ink>();
+        let slots = available / band_bytes;
         let scale = if samples >= 4 && list.len() >= 16 && slots > 0 {
             4
         } else {
@@ -553,6 +604,18 @@ impl Canvas {
         };
         let height = BAND / scale;
         let stride = width * scale;
+        // Priorizar la memoria de las bandas. Si no sobra para las aristas
+        // o el trazo es más complejo, se sigue usando el barrido general.
+        let mut quads = Vec::new();
+        if scale == 4
+            && list.len() <= (available - threads * band_bytes) / size_of::<Option<FaintQuad>>()
+            && quads.try_reserve_exact(list.len()).is_ok()
+        {
+            quads.extend(
+                list.iter()
+                    .map(|line| FaintQuad::new(&line.outline, scale, self.height * scale)),
+            );
+        }
         let clip = &self.clip.0;
         let failed = std::sync::Mutex::new(None);
         let bands = self.integrated.chunks_mut(height * width).enumerate();
@@ -581,22 +644,26 @@ impl Canvas {
                     }
                     fine.as_mut_slice()
                 };
-                for Faint {
-                    outline,
-                    ink,
-                    alpha,
-                } in list
-                {
-                    let found = batch::scan(
+                for (i, line) in list.iter().enumerate() {
+                    let Faint {
                         outline,
-                        scale,
-                        scale,
-                        band.end / scale,
-                        &band,
-                        base,
-                        batch::CROSSINGS,
-                        &mut rows,
-                    );
+                        ink,
+                        alpha,
+                    } = line;
+                    let found = if let Some(Some(quad)) = quads.get(i) {
+                        Ok(quad.scan(&band, &mut rows))
+                    } else {
+                        batch::scan(
+                            outline,
+                            scale,
+                            scale,
+                            band.end / scale,
+                            &band,
+                            base,
+                            batch::CROSSINGS,
+                            &mut rows,
+                        )
+                    };
                     let active = match found {
                         Ok(active) => active,
                         Err(e) => {

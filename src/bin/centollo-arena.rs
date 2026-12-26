@@ -217,8 +217,7 @@ fn run(
     let mut status = ExitCode::SUCCESS;
     for &n in pages {
         let start = Instant::now();
-        let result = document.page_size(n).and_then(|pt| {
-            let image = renderer.render(n, side)?;
+        let result = renderer.render_with_size(n, side).and_then(|(pt, image)| {
             let seconds = start.elapsed().as_secs_f64();
             report(n, seconds, &renderer)?;
             write_ppm(prefix, n, &image)?;

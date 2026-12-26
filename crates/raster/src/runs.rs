@@ -734,6 +734,81 @@ impl Canvas {
 mod tests {
     use super::*;
     #[test]
+    fn disjoint_clips_share_fractional_columns_and_respect_the_strip_budget() {
+        let (w, h) = (400, 260);
+        let pixels: Vec<_> = (0..100 * 80).map(|i| [i as u8, 77, 155, 181]).collect();
+        let draw = |budget: Option<usize>| {
+            let mut canvas = Canvas::new(w, h, 4, 16 << 20).unwrap();
+            let mut clip = Path::default();
+            // El primer hueco cae dentro de la columna 30.
+            for (x, width) in [(12.25, 18.05), (30.75, 23.5), (70.25, 42.)] {
+                clip.rect(Matrix::default(), [x, 20.25, width, 66.5])
+                    .unwrap();
+            }
+            canvas.clip(&clip, false).unwrap();
+            assert!(!canvas.clip.2);
+            canvas
+                .set_composite(Composite {
+                    mask: Some(Arc::new((0..w * h).map(|i| (i % 251) as u8).collect())),
+                    opacity: 0.73,
+                    ..Default::default()
+                })
+                .unwrap();
+            if let Some(limit) = budget {
+                canvas.runs.as_mut().unwrap().remaining = limit;
+            } else {
+                canvas.materialize();
+            }
+            canvas.place([10, 10, 110, 90], &pixels);
+            assert_eq!(canvas.runs.is_some(), budget == Some(2 << 20));
+            canvas.finish()
+        };
+        let expected = draw(None);
+        assert!(expected == draw(Some(2 << 20)));
+        assert!(expected == draw(Some(1024)));
+    }
+
+    #[test]
+    fn repeating_rows_are_shared_across_bands() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (w, h) = (400, 260);
+        let draw = |defer: bool, cropped: bool| {
+            let mut canvas = Canvas::new(w, h, 4, 16 << 20).unwrap();
+            canvas.set_threads(4);
+            if cropped {
+                let mut clip = Path::default();
+                clip.rect(Matrix::default(), [50.3, 1.25, 200.5, 238.7])
+                    .unwrap();
+                canvas.clip(&clip, false).unwrap();
+            }
+            if defer {
+                // Caben los tramos y tres filas, pero no una copia por subfila.
+                canvas.runs.as_mut().unwrap().remaining = 200_000;
+            } else {
+                canvas.materialize();
+            }
+            let calls = AtomicUsize::new(0);
+            canvas.repeat_rows(
+                [10, 0, w - 10, h],
+                3,
+                |y| Some((y * 4.) as usize % 3),
+                |k| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    (10..w - 10)
+                        .map(|x| [x as u8, 80 * k as u8, 62, 171])
+                        .collect()
+                },
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+            assert_eq!(canvas.runs.is_some(), defer && !cropped);
+            canvas.finish()
+        };
+        for crop in [false, true] {
+            assert!(draw(false, crop) == draw(true, crop));
+        }
+    }
+
+    #[test]
     fn deferred_layers_match_full_samples_with_masks_and_fractional_clips() {
         let (w, h) = (400, 260);
         let mut pixels = vec![[0u8; 4]; 340 * 180];

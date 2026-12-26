@@ -2,7 +2,9 @@ use super::super::shade::Pixels;
 use super::tiling::Tiling;
 use super::*;
 use centollo_raster::{Blend, Composite, Point, byte};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "icc")]
+use std::sync::OnceLock;
 // Las separaciones de proceso y el negro puro se simulan sobre el fondo en modo 1.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Overprint {
@@ -1343,13 +1345,6 @@ impl Draw<'_> {
         Ok(())
     }
 }
-/// Fila de una celda ya promediada a lo ancho de cada píxel.
-struct Strip<'a>(usize, &'a [[u8; 4]]);
-impl PartialEq for Strip<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
 impl Draw<'_> {
     /// Repite una celda sin girar. `cell` lleva cada punto de la superficie a la
     /// capa. La fila elegida no depende de X, ni la columna de Y: cada fila de la
@@ -1364,7 +1359,6 @@ impl Draw<'_> {
             .flat_map(|x| (0..taps).map(move |i| x as f64 + (f64::from(i) + 0.5) / f64::from(taps)))
             .map(|x| index(cell([x, 0.])[0], w))
             .collect();
-        let rows: Vec<OnceLock<Vec<[u8; 4]>>> = (0..h).map(|_| OnceLock::new()).collect();
         let strip = |row: usize| {
             let source = &layer.data[row * w..][..w];
             let mean = |places: &[Option<usize>]| {
@@ -1378,16 +1372,11 @@ impl Draw<'_> {
             };
             columns.chunks_exact(taps as usize).map(mean).collect()
         };
-        self.canvas.shade_lines(
+        self.canvas.repeat_rows(
             [left, top, right, bottom],
-            |y| {
-                let row = index(cell([0., y])[1], h)?;
-                Some(Strip(row, rows[row].get_or_init(|| strip(row))))
-            },
-            |strip, x| match strip {
-                Some(Strip(_, row)) => Some(row[x as usize - left]),
-                None => Some([0; 4]),
-            },
+            h,
+            |y| index(cell([0., y])[1], h),
+            strip,
         );
     }
 }

@@ -3737,6 +3737,30 @@ fn layout_inherits_boxes_and_defers_unrelated_streams() {
 }
 
 #[test]
+fn rendered_size_includes_inherited_crop_rotation_and_user_unit() {
+    let doc = Document::from_bytes(pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/MediaBox[0 0 100 80]/CropBox[10 10 90 60]/Rotate 90/Count 1/Kids[3 0 R]>>"
+            .to_vec(),
+        b"<</Type/Page/Parent 2 0 R/UserUnit 2/Contents 4 0 R>>".to_vec(),
+        stream("", b"1 0 0 rg 10 10 30 24 re f"),
+    ]))
+    .unwrap();
+    let mut renderer = doc.renderer();
+    let expected = doc
+        .renderer()
+        .render_region(1, 1.5, [0, 0, 150, 240])
+        .unwrap();
+    for _ in 0..2 {
+        let (size, image) = renderer.render_with_size(1, 240).unwrap();
+        assert_eq!(size, [100., 160.]);
+        assert_eq!(size, doc.page_size(1).unwrap());
+        assert_eq!(image.dimensions(), (150, 240));
+        assert!(image.as_raw() == expected.as_raw());
+    }
+}
+
+#[test]
 #[cfg(feature = "fonts")]
 fn sequential_text_reader_keeps_font_ids_and_graphics_state_local() {
     let doc = Document::from_bytes(pdf(&[

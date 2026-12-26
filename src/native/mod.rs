@@ -732,21 +732,45 @@ impl Renderer {
         self.cache_funds = None;
     }
     pub fn render(&mut self, page: usize, side: u32) -> Result<RgbImage> {
+        self.render_with_size(page, side).map(|(_, image)| image)
+    }
+    /// Dibuja la página y devuelve también el tamaño visible en puntos,
+    /// incluido el giro. Reutiliza los recursos y las anotaciones resueltos
+    /// al determinar la escala.
+    pub fn render_with_size(&mut self, n: usize, side: u32) -> Result<([f32; 2], RgbImage)> {
         if !(1..=MAX_SIDE).contains(&side) {
             return Err(Error::Size);
         }
-        let [w, h] = self.session.document.page(page)?.size;
+        let page = self.session.document.page(n)?;
+        let [w, h] = page.size;
+        let size = page.size.map(|v| v as f32);
         let scale = side as f64 / w.max(h);
         let dim = |v: f64| ((v * scale).round() as u32).clamp(1, side);
-        self.region(
-            page,
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: dim(w),
+            height: dim(h),
+        };
+        let image = self.draw_prepared(n, page, scale, region)?;
+        Ok((size, image))
+    }
+    fn draw_prepared(
+        &mut self,
+        n: usize,
+        page: pages::Page,
+        scale: f64,
+        region: Region,
+    ) -> Result<RgbImage> {
+        let current = self.session.epoch.clone();
+        let epoch = current.load(Ordering::Acquire);
+        self.draw_until(
+            n,
             scale,
-            Region {
-                x: 0,
-                y: 0,
-                width: dim(w),
-                height: dim(h),
-            },
+            region,
+            self.session.document.0.options.threads,
+            Arc::new(move || current.load(Ordering::Acquire) != epoch),
+            Some(page),
         )
     }
     pub fn render_region(
@@ -757,7 +781,8 @@ impl Renderer {
     ) -> Result<RgbImage> {
         // Si el cliente calculó el zoom de página en f32, recuperar la
         // razón exacta antes de proyectar los límites de las teselas.
-        let [w, h] = self.session.document.page(page)?.size;
+        let prepared = self.session.document.page(page)?;
+        let [w, h] = prepared.size;
         let longest = w.max(h);
         let side = (longest * f64::from(scale)).round();
         let ratio = side / longest;
@@ -766,8 +791,9 @@ impl Renderer {
         } else {
             f64::from(scale)
         };
-        self.region(
+        self.draw_prepared(
             page,
+            prepared,
             exact,
             Region {
                 x: x.into(),
@@ -805,6 +831,7 @@ impl Renderer {
             region,
             self.session.document.0.options.threads,
             Arc::new(move || current.load(Ordering::Acquire) != epoch || stop()),
+            None,
         )
     }
     fn at_generation(
@@ -822,6 +849,7 @@ impl Renderer {
             region,
             threads,
             Arc::new(move || current.load(Ordering::Acquire) != epoch),
+            None,
         )
     }
     fn draw_until(
@@ -831,6 +859,7 @@ impl Renderer {
         region: Region,
         threads: usize,
         stop: Cancel,
+        prepared: Option<pages::Page>,
     ) -> Result<RgbImage> {
         let _stage = stage(Stage::Page);
         let cancelled = || stop();
@@ -886,7 +915,10 @@ impl Renderer {
         } else {
             None
         };
-        let mut page = doc.page(n)?;
+        let mut page = match prepared {
+            Some(page) => page,
+            None => doc.page(n)?,
+        };
         if !self.annotations {
             page.annotations.clear();
         }

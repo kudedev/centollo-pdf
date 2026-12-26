@@ -15,8 +15,9 @@ const ROWS: usize = 8;
 // una fila no depende de la banda en la que se calcula.
 const FRACTION: u32 = 32;
 const UNIT: f64 = (1u64 << FRACTION) as f64;
-// Píxeles de altura de una banda. Sus máscaras caben en la caché del hilo.
-const BAND: usize = 4;
+// En páginas estrechas recorrer menos veces la lista de piezas. En una
+// ampliación, limitar a unos 1,5 MiB la máscara de cada trabajador.
+const BAND_BYTES: usize = 1536 << 10;
 // Límites de una trama. Fuera de ellos se usa el barrido normal.
 const WORK: f64 = 1e9;
 const BOXES: usize = 65536;
@@ -88,7 +89,9 @@ impl Mask {
         self.bits[at] |= !(u64::MAX << len) << shift;
     }
     /// Marca las muestras de `from` a `to`, sin incluir la última.
-    #[inline]
+    // El tramo que cruza palabras es infrecuente en una trama fina.
+    // Mantener su bucle fuera del recorrido de una sola palabra.
+    #[inline(never)]
     fn mark(&mut self, y: usize, from: usize, to: usize) {
         let first = from / BITS;
         let shift = from % BITS;
@@ -420,9 +423,9 @@ fn add_contours(parts: &[Shapes], all: &mut Shapes, budget: usize, samples: usiz
     }
     Some(())
 }
-/// Une las piezas de todas las partes sin las repetidas. Un plano puede escribir muchas veces la misma
-/// línea y volver a pintarla no cambia el resultado. Se compara cada una con la
-/// última de su grupo, así que en algún caso puede quedar una de más.
+/// Combina las piezas de las distintas partes. Un plano puede escribir muchas
+/// veces la misma línea sin cambiar el resultado. Si se agotan los sondeos
+/// puede quedar una copia de más, pero nunca se omite una pieza distinta.
 fn unique(parts: &[Shapes]) -> Vec<Piece> {
     let total = parts.iter().map(|part| part.pieces.len()).sum::<usize>();
     let size = (2 * total).next_power_of_two();
@@ -434,11 +437,18 @@ fn unique(parts: &[Shapes]) -> Vec<Piece> {
             (hash.rotate_left(26) ^ v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         });
         let slot = (hash >> 32) as usize;
-        let last = &mut seen[slot & (size - 1)];
-        // Una entrada sin usar señala la primera pieza. Si es la misma, sobra.
-        if kept.get(*last as usize) != Some(&piece) {
-            *last = kept.len() as u32;
+        // Comprobar hasta cuatro vecinos. Una colisión aislada no debe
+        // expulsar la pieza anterior ni disparar el coste de buscarla.
+        let mut i = slot & (size - 1);
+        for _ in 1..4 {
+            if seen[i] == 0 || kept[seen[i] as usize - 1] == piece {
+                break;
+            }
+            i = (i + 1) & (size - 1);
+        }
+        if seen[i] == 0 || kept[seen[i] as usize - 1] != piece {
             kept.push(piece);
+            seen[i] = kept.len() as u32;
         }
     }
     kept
@@ -525,14 +535,15 @@ impl Canvas {
         self.materialize();
         // Cada trabajador mantiene solo una banda de máscaras.
         let line = w * scale * WORDS * size_of::<u64>();
+        let band = (BAND_BYTES / line).clamp(1, 6);
         let jobs = self
             .threads
             .min(budget / line)
-            .min(self.height.div_ceil(BAND));
+            .min(self.height.div_ceil(band));
         if jobs == 0 {
             return Err(Limit);
         }
-        let height = (budget / jobs / line).min(BAND);
+        let height = (budget / jobs / line).min(band);
         let clip = &self.clip.0;
         let phases: Vec<_> = (0..self.height * scale)
             .map(|y| (phase(y) * UNIT) as i64)
@@ -707,6 +718,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn collisions_do_not_discard_different_edges() {
+        // La pendiente izquierda no interviene en la clave.
+        let piece = |slope| Piece {
+            rows: [0, 8],
+            x: [3, 100],
+            slope: [slope, 1],
+        };
+        let part = Shapes {
+            pieces: (0..4).chain(0..4).map(piece).collect(),
+            ..Shapes::default()
+        };
+        assert_eq!(unique(&[part]), (0..4).map(piece).collect::<Vec<_>>());
+        let part = Shapes {
+            pieces: (0..9).cycle().take(27).map(piece).collect(),
+            ..Shapes::default()
+        };
+        let kept = unique(&[part]);
+        assert!((0..9).all(|s| kept.contains(&piece(s))));
     }
 
     #[test]
