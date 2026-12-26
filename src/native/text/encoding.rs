@@ -72,7 +72,23 @@ pub(super) fn simple(
     let mut builtin_text = HashMap::new();
     let mut names = HashMap::<u16, String>::new();
     match base.map(Value::name).transpose()? {
-        Some(b"WinAnsiEncoding") => {}
+        Some(b"WinAnsiEncoding") => {
+            // WinAnsi no asigna el código cero. Para una Type 1 de base
+            // sin métricas, usar el avance del espacio y no el de .notdef
+            // de la sustituta. Differences, si existe, se aplica después.
+            if !embedded
+                && d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Type1")
+                && d.opt("BaseFont")
+                    .and_then(|v| v.name().ok())
+                    .is_some_and(substitute::is_standard)
+                && d.opt("Widths").is_none()
+                && d.opt("FontDescriptor").is_none()
+                && !unicode_map.contains_key(&0)
+                && let Some(space) = cmap.map_unicode(' ')
+            {
+                ids.insert(0, space);
+            }
+        }
         Some(b"MacRomanEncoding") => {
             use skrifa::raw::tables::name::MacRomanMapping;
             // ASCII coincide con WinAnsi. Para los demás códigos separamos

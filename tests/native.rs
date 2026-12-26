@@ -3065,6 +3065,94 @@ fn vector_print_colors_match_icc_samples_and_keep_overprint_local() {
 }
 
 #[test]
+fn streamed_rgb_matches_raw_including_the_last_partial_block() {
+    let doc = Document::from_bytes(scene(&[PAINT], false)).unwrap();
+    let image = doc.renderer().render(1, 257).unwrap();
+    let mut bytes = Vec::new();
+    image.write_rgb(&mut bytes).unwrap();
+    assert_eq!(
+        bytes.len(),
+        image.width() as usize * image.height() as usize * 3
+    );
+    assert_eq!(bytes, image.as_raw());
+    assert!(image.write_rgb(&mut [0u8; 100][..]).is_err());
+}
+
+#[test]
+fn a_shared_soft_mask_is_reused_without_sharing_the_colors() {
+    let image = |gray| {
+        stream(
+            "/Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /SMask 7 0 R",
+            &[gray, gray],
+        )
+    };
+    let doc = resources(
+        "/XObject << /A 5 0 R /B 6 0 R >>",
+        b"q 8 0 0 8 0 0 cm /A Do Q q 8 0 0 8 8 0 cm /B Do Q",
+        &[
+            image(20),
+            image(80),
+            stream(
+                "/Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+                &[255, 0],
+            ),
+        ],
+    );
+    let mut renderer = doc.renderer();
+    let pixels = renderer.render(1, 16).unwrap();
+    assert_eq!(renderer.stats().image_hits, 1);
+    for (x, gray) in [(1, 20), (6, 255), (9, 80), (14, 255)] {
+        assert_eq!(pixels[(x, 4)].0, [gray; 3]);
+    }
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn shared_glyphs_keep_their_own_matrix_and_font_between_pages() {
+    let page = |id| format!("<< /Type /Page /Parent 2 0 R /Contents {id} 0 R >>").into_bytes();
+    let doc = Document::from_bytes(pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 16 8] /Resources << /Font << /F 7 0 R /G 8 0 R >> >> >>".to_vec(),
+        page(5), page(6),
+        stream("", b"BT /F 3 Tf 1 4 Td (Ada) Tj ET"),
+        stream("", b"BT /F 5 Tf 1 1 Td (Ada) Tj /G 2 Tf (Ada) Tj ET"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_vec(),
+    ])).unwrap();
+    let mut render = doc.renderer();
+    render.render(1, 64).unwrap();
+    let reused = render.render(2, 257).unwrap();
+    assert!(render.cached_list_bytes() > 0);
+    render.trim_cache(0);
+    assert_eq!(render.cached_list_bytes(), 0);
+    assert_eq!(reused, render.render(2, 257).unwrap());
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn winansi_unassigned_zero_uses_space_metrics_only_without_explicit_widths() {
+    let paint = |encoding: &str, metrics: &str, hex: &str| {
+        let res = format!(
+            "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding {encoding} {metrics} >> >>"
+        );
+        let body = format!("BT /F 4 Tf 1 2 Td <{hex}> Tj ET");
+        resources(&res, body.as_bytes(), &[])
+            .renderer()
+            .render(1, 200)
+            .unwrap()
+    };
+    let win = "/WinAnsiEncoding";
+    let expected = paint(win, "", "20412042");
+    assert_eq!(paint(win, "", "00410042"), expected);
+    assert_ne!(
+        paint(win, "/FirstChar 0 /LastChar 0 /Widths [700]", "00410042"),
+        expected
+    );
+    let diff = "<< /BaseEncoding /WinAnsiEncoding /Differences [0 /A] >>";
+    assert_eq!(paint(diff, "", "0042"), paint(win, "", "4142"));
+}
+
+#[test]
 #[cfg(feature = "fonts")]
 fn direct_font_resources_match_indirect_references() {
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";

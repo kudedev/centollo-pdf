@@ -1265,12 +1265,26 @@ impl Draw<'_> {
                 painted?;
             } else {
                 let nested = self.pattern_depth > 0;
-                // Muestras por píxel a lo ancho. Los niveles interiores usan la
-                // misma densidad: su error se suma en todos los exteriores.
+                // La cuadrícula de una celda oblicua no coincide con la de la
+                // página. Afinar solo la exterior, dejando espacio a las hijas.
                 const TAPS: u32 = 4;
-                let scale = f64::from(TAPS);
-                let side = |n: f64| -> usize { ((n * scale).round() as usize).clamp(64, 1600) };
-                let size = [side(pw * (a - x) / dx), side(ph * (b - y) / dy)];
+                let grid = |scale: f64| {
+                    [pw * (a - x) / dx, ph * (b - y) / dy]
+                        .map(|n| ((n * scale).round() as usize).clamp(64, 1600))
+                };
+                let mut size = grid(f64::from(TAPS));
+                if !nested && (u * v != 0. || r * s != 0.) {
+                    let [w, h] = grid(6.);
+                    let available = self
+                        .doc
+                        .0
+                        .options
+                        .surface_bytes
+                        .saturating_sub(self.layers.live);
+                    if w * h * 4 * (self.layer_samples([w, h]) + 2) <= available / 2 {
+                        size = [w, h];
+                    }
+                }
                 self.pattern_depth += 1;
                 let (layer, local) = self.layer(id, d, ([x, y, a, b], size), None, None)?;
                 self.pattern_depth -= 1;
@@ -1305,7 +1319,7 @@ impl Draw<'_> {
                             self.repeat(&layer, TAPS, |[px, py]| cell(inv.map([px, py])));
                         } else if let Some(tiling) = {
                             // El giro cruza las muestras con los píxeles de la capa.
-                            let taps = if nested { TAPS } else { 2 * TAPS };
+                            let taps = if nested { 2 * TAPS } else { 4 * TAPS };
                             let reach = 0.25 / self.canvas.samples() as f64;
                             let period = [dx * local.0[0], dy * local.0[3].abs()];
                             Tiling::new(&layer, local.concat(inv), period, (taps, reach))

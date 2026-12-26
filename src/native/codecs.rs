@@ -204,6 +204,93 @@ pub(super) fn jpx(
     })
 }
 
+/// Entrega franjas de un JPEG secuencial directamente al reductor. Si la
+/// sesión no se puede completar, el llamante descarta las filas provisionales
+/// y utiliza el decodificador de imagen completa con su tolerancia habitual.
+#[cfg(feature = "jpeg")]
+pub(super) fn jpeg_rows(
+    source: &[u8],
+    [w, h, channels]: [usize; 3],
+    stop: &super::Cancel,
+    mut accept: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<bool> {
+    use zune_jpeg::{
+        JpegDecoder, ScanlineReadStatus, ScanlineStatus,
+        zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+    };
+    let cs = match channels {
+        1 => ColorSpace::Luma,
+        3 => ColorSpace::RGB,
+        _ => return Ok(false),
+    };
+    let options = DecoderOptions::default()
+        .set_max_width(w)
+        .set_max_height(h)
+        .jpeg_set_out_colorspace(cs);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(source), options);
+    let check = stop.clone();
+    decoder.set_cancel(move || check());
+    if decoder.decode_headers().is_err()
+        || !decoder.info().is_some_and(|info| {
+            info.sof.is_sequential_dct()
+                && (usize::from(info.width), usize::from(info.height)) == (w, h)
+        })
+    {
+        return Ok(false);
+    }
+    let stride = w * channels;
+    let mut scan = decoder.scanline_output();
+    if !matches!(scan.start(), Ok(ScanlineStatus::Ready)) || scan.output_row_bytes() != Some(stride)
+    {
+        return Ok(false);
+    }
+    // Varias filas de MCU por franja para repartir la conversión de color
+    // entre hilos sin volver a copiar las muestras.
+    let rows = ((2 << 20) / stride / 16 * 16).max(16).min(h);
+    let mut block = vec![0; rows * stride];
+    let mut next = 0;
+    while next < h {
+        let count = rows.min(h - next);
+        let mut filled = 0;
+        while filled < count {
+            if stop() {
+                return Err(Error::Cancelled);
+            }
+            let dst = &mut block[filled * stride..count * stride];
+            match scan.read_scanlines(dst, stride) {
+                Ok(ScanlineReadStatus::RowsProcessed { rows }) if rows > 0 => filled += rows,
+                _ => return Ok(false),
+            }
+        }
+        accept(&block[..count * stride])?;
+        next += count;
+    }
+    Ok(matches!(scan.finish(), Ok(ScanlineStatus::Complete)))
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn jpeg_stripes_match_whole_output_and_propagate_consumer_errors() {
+    use zune_jpeg::{JpegDecoder, zune_core::bytestream::ZCursor};
+    let data = &include_bytes!("../../tests/data/rgb.jpg")[..];
+    let expected = JpegDecoder::new(ZCursor::new(data)).decode().unwrap();
+    let stop: super::Cancel = std::sync::Arc::new(|| false);
+    let mut actual = Vec::new();
+    assert!(
+        jpeg_rows(data, [4, 3, 3], &stop, |rows| {
+            actual.extend_from_slice(rows);
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(actual, expected);
+    assert!(!jpeg_rows(data, [4, 5, 3], &stop, |_| panic!()).unwrap());
+    assert!(matches!(
+        jpeg_rows(data, [4, 3, 3], &stop, |_| Err(Error::Cancelled)),
+        Err(Error::Cancelled)
+    ));
+}
+
 #[cfg(any(feature = "jpeg", feature = "ccitt", feature = "jbig2"))]
 pub(super) fn expand(
     doc: &Document,
@@ -262,6 +349,8 @@ pub(super) fn expand(
                 .set_max_height(h)
                 .jpeg_set_out_colorspace(cs);
             let mut decoder = JpegDecoder::new_with_options(ZCursor::new(source), options);
+            let check = stop.clone();
+            decoder.set_cancel(move || check());
             decoder
                 .decode_headers()
                 .map_err(|_| Error::Pdf("cabecera JPEG"))?;

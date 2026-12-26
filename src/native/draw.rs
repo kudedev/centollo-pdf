@@ -128,6 +128,11 @@ pub(super) fn page(
     }
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
+    #[cfg(feature = "fonts")]
+    {
+        draw.fonts.previous = std::mem::take(&mut draw.forms.glyphs);
+        draw.forms.bytes -= draw.fonts.previous.bytes;
+    }
     parsers.trim(draw.canvas.workers().saturating_sub(1));
     let result = if let Some(cached) = list.as_ref().filter(|l| l.matches(&page.contents)) {
         cached.replay(&mut draw, &page.resources, parsers)
@@ -148,6 +153,13 @@ pub(super) fn page(
     #[cfg(feature = "fonts")]
     {
         draw.stats.recovered += draw.fonts.replaced;
+        // Los formularios tienen prioridad en su cuota. No guardar datos
+        // de una página cancelada o con sustituciones por daños.
+        if result.is_ok() && draw.fonts.replaced == 0 {
+            let spare = doc.0.options.form_capacity().saturating_sub(forms.bytes);
+            forms.glyphs = draw.fonts.keep_glyphs(spare.min(512 << 10));
+            forms.bytes += forms.glyphs.bytes;
+        }
     }
     // Una cancelación puede interrumpir el flujo antes de reducir el grupo.
     // Las anotaciones pueden necesitar todos los puestos de la superficie.

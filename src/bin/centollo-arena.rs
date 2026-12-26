@@ -24,7 +24,7 @@ fn write_ppm(prefix: &OsStr, page: usize, pixels: &RgbImage) -> io::Result<()> {
     let mut out = File::create(name)?;
     let (w, h) = pixels.dimensions();
     write!(out, "P6\n{w} {h}\n255\n")?;
-    out.write_all(pixels.as_raw().as_ref())
+    pixels.write_rgb(out)
 }
 
 /// Añade una línea por página al archivo de CENTOLLO_REPORT. La salida que lee

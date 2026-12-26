@@ -588,11 +588,23 @@ impl RgbImage {
         (self.width, self.height)
     }
     pub fn as_raw(&self) -> Vec<u8> {
-        let mut out = vec![0; self.data.len() * 3];
-        for (out, pixel) in out.as_chunks_mut().0.iter_mut().zip(&self.data[..]) {
-            *out = pixel.0;
+        self.data
+            .iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>()
+            .into_flattened()
+    }
+    /// Escribe RGB contiguo sin reservar una segunda imagen completa.
+    pub fn write_rgb(&self, mut out: impl io::Write) -> io::Result<()> {
+        let mut block = [[0; 3]; 8192];
+        for pixels in self.data.chunks(block.len()) {
+            let dst = &mut block[..pixels.len()];
+            for (p, value) in dst.iter_mut().zip(pixels) {
+                *p = value.0;
+            }
+            out.write_all(dst.as_flattened())?;
         }
-        out
+        Ok(())
     }
     pub fn enumerate_pixels(&self) -> impl Iterator<Item = (u32, u32, &Rgb)> {
         self.data

@@ -811,6 +811,14 @@ impl Text {
 #[derive(Default)]
 pub(super) struct Reuse(HashMap<Id, Font>);
 
+/// Contornos sin transformar de la página anterior del mismo renderizador.
+/// Los índices de fuentes directas solo tienen sentido dentro de una página.
+#[derive(Default)]
+pub(super) struct GlyphCache {
+    fonts: Vec<(Id, Vec<Option<Glyph>>)>,
+    pub bytes: usize,
+}
+
 /// Extracción secuencial con un máximo de cuatro fuentes simples reutilizadas.
 pub struct TextReader {
     doc: Document,
@@ -835,6 +843,7 @@ impl TextReader {
 #[derive(Default)]
 pub(super) struct Fonts {
     pub reuse: Reuse,
+    pub previous: GlyphCache,
     /// Nombres ya resueltos dentro de los recursos del flujo en curso.
     pub local: Option<HashMap<Vec<u8>, FontKey>>,
     fonts: HashMap<FontKey, Font>,
@@ -888,6 +897,41 @@ fn plain(desc: &Dict) -> Dict {
     dict
 }
 impl Fonts {
+    pub fn keep_glyphs(&mut self, available: usize) -> GlyphCache {
+        let mut cache = GlyphCache::default();
+        const FONTS: usize = 4;
+        let overhead = FONTS * size_of::<(Id, Vec<Option<Glyph>>)>();
+        if available < overhead {
+            return cache;
+        }
+        for (&key, font) in &mut self.fonts {
+            let FontKey::Indirect(id) = key else { continue };
+            if font.simple.is_empty() || font.cid.is_some() {
+                continue;
+            }
+            let slots = font.simple.capacity() * size_of::<Option<Glyph>>();
+            let paths = font
+                .simple
+                .iter()
+                .flatten()
+                .map(|glyph| glyph.outline.ops.capacity() * size_of::<Op>())
+                .sum::<usize>();
+            let cost = slots + paths;
+            if cache.bytes.max(overhead) + cost <= available {
+                if cache.fonts.is_empty() {
+                    cache.fonts.reserve_exact(FONTS);
+                    cache.bytes = overhead;
+                }
+                cache.fonts.push((id, std::mem::take(&mut font.simple)));
+                cache.bytes += cost;
+                if cache.fonts.len() == FONTS {
+                    break;
+                }
+            }
+        }
+        cache
+    }
+
     pub fn retain_simple(&mut self, out: &mut Reuse) {
         for (key, font) in self.fonts.drain() {
             if out.0.len() == 4 {
@@ -1040,7 +1084,7 @@ impl Fonts {
                 self.programs
                     .insert(id, std::sync::Arc::new(type3::Programs::load(doc, desc)?));
             } else {
-                let font = match Font::load(doc, desc) {
+                let mut font = match Font::load(doc, desc) {
                     // Una fuente ilegible se cambia por otra con su nombre.
                     Err(Error::Pdf(_)) if self.extracted.is_none() && doc.0.preview => {
                         self.replaced += 1;
@@ -1048,6 +1092,12 @@ impl Fonts {
                     }
                     font => font?,
                 };
+                if let FontKey::Indirect(key) = id
+                    && font.cid.is_none()
+                    && let Some(i) = self.previous.fonts.iter().position(|(id, _)| *id == key)
+                {
+                    font.simple = self.previous.fonts.swap_remove(i).1;
+                }
                 slot.insert(font);
             }
             if matches!(id, FontKey::Direct(_)) {

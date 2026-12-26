@@ -355,7 +355,12 @@ impl Canvas {
         h: usize,
         to_parent: super::Matrix,
     ) -> Result<Arc<Vec<[u8; 4]>>> {
-        self.settle_samples();
+        // Una capa plana conserva una sola muestra por píxel. Consultar el
+        // fondo de un grupo hijo no obliga a multiplicar esa memoria.
+        let flat = self.flat && self.twin.is_none() && self.alpha.is_some();
+        if !flat {
+            self.settle_samples();
+        }
         let count = w.checked_mul(h).ok_or(Limit)?;
         let mut data = Vec::new();
         data.try_reserve_exact(count).map_err(|_| Limit)?;
@@ -375,8 +380,13 @@ impl Canvas {
                         *pixel = initial;
                         continue;
                     }
-                    let line = (v * self.samples as f64) as usize;
-                    let line = line.min(self.height * self.samples - 1);
+                    if flat && self.pixels.is_empty() {
+                        *pixel = initial;
+                        continue;
+                    }
+                    let samples = if flat { 1 } else { self.samples };
+                    let line = (v * samples as f64) as usize;
+                    let line = line.min(self.height * samples - 1);
                     *pixel = match self.sampled(line * self.width + u as usize) {
                         ([r, g, b], 255) => [r, g, b, 255],
                         (color, a) => over(initial, color, f32::from(a) / 255.),
@@ -419,10 +429,25 @@ impl Canvas {
         if self.alpha.is_none() {
             return;
         }
-        self.flush();
+        if !self.flat {
+            self.flush();
+        } else if self.pixels.is_empty() {
+            self.alpha = None;
+            self.pixels = vec![[255; 3]; self.width * self.height];
+            return;
+        }
         let alpha = self.alpha.take().unwrap_or_default();
         super::bands(self.threads, self.width, &mut self.pixels, |first, band| {
-            for (pixel, &a) in band.iter_mut().zip(&alpha[first * self.width..]) {
+            let start = first * self.width;
+            let coverage = &alpha[start..start + band.len()];
+            if coverage.iter().all(|&a| a == 255) {
+                return;
+            }
+            if coverage.iter().all(|&a| a == 0) {
+                band.as_flattened_mut().fill(255);
+                return;
+            }
+            for (pixel, &a) in band.iter_mut().zip(coverage) {
                 let (a, rest) = (u32::from(a), 255 * (255 - u32::from(a)));
                 *pixel = pixel.map(|v| ((u32::from(v) * a + rest + 127) / 255) as u8);
             }
@@ -549,6 +574,31 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flat_backdrops_and_paper_match_expanded_layers() {
+        use crate::Matrix;
+        let run = |expand: bool, painted: bool| {
+            let mut canvas = Canvas::isolated(33, 17, 4, 1 << 20).unwrap();
+            if painted {
+                canvas.start_layer(1);
+                for (i, p) in canvas.pixels.iter_mut().enumerate() {
+                    *p = [40, i as u8, 201];
+                    canvas.alpha.as_mut().unwrap()[i] = (i * 13) as u8;
+                }
+            }
+            if expand {
+                canvas.expand();
+            }
+            let map = Matrix([0.7, 0.15, 0.1, 0.9, -1.5, 0.25]);
+            let backdrop = canvas.group_backdrop(50, 23, map).unwrap();
+            assert_eq!(canvas.flat, !expand);
+            (backdrop, canvas.finish())
+        };
+        for painted in [false, true] {
+            assert_eq!(run(false, painted), run(true, painted));
+        }
+    }
+
     #[test]
     fn four_samples_match_the_weighted_mean_including_transparent_pixels() {
         let w = 1024;

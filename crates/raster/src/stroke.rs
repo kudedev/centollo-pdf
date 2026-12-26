@@ -533,24 +533,70 @@ impl Canvas {
         let (width, samples) = (self.width, self.samples);
         let threads = 1 + list.len() * self.height / (1 << 14);
         let threads = threads.min(self.threads).min(self.height.div_ceil(BAND));
+        // Mantener separadas las muestras hasta dibujar la última raya.
+        // Si dos trazos se tocan, mezclar sus opacidades ya promediadas
+        // dejaría ver el fondo en la unión. Limitar la reserva a una banda.
+        let available = self
+            .limit
+            .saturating_sub(self.pixels.len() * size_of::<Color>())
+            .saturating_sub(self.integrated.len() * size_of::<Ink>());
+        let slots = available / (width * BAND * 4 * size_of::<Ink>());
+        let scale = if samples >= 4 && list.len() >= 16 && slots > 0 {
+            4
+        } else {
+            1
+        };
+        let threads = if scale == 4 {
+            threads.min(slots)
+        } else {
+            threads
+        };
+        let height = BAND / scale;
+        let stride = width * scale;
         let clip = &self.clip.0;
         let failed = std::sync::Mutex::new(None);
-        let bands = self.integrated.chunks_mut(BAND * width).enumerate();
+        let bands = self.integrated.chunks_mut(height * width).enumerate();
         share(threads, bands, |next| {
             let mut rows = Vec::from_iter((0..BAND).map(|_| Crossings::default()));
             let mut spans = Vec::new();
-            while let Some((i, target)) = next() {
-                let band = i * BAND..i * BAND + target.len() / width;
+            let mut fine = Vec::new();
+            while let Some((i, pixels)) = next() {
+                let base = i * BAND;
+                let band = base..base + pixels.len() / width * scale;
+                let target = if scale == 1 {
+                    &mut *pixels
+                } else {
+                    fine.resize(band.len() * stride, [0.; 3]);
+                    for (dst, src) in fine
+                        .chunks_exact_mut(stride * scale)
+                        .zip(pixels.chunks_exact(width))
+                    {
+                        let (first, rest) = dst.split_at_mut(stride);
+                        for (group, pixel) in first.chunks_exact_mut(scale).zip(src) {
+                            group.fill(*pixel);
+                        }
+                        for line in rest.chunks_exact_mut(stride) {
+                            line.copy_from_slice(first);
+                        }
+                    }
+                    fine.as_mut_slice()
+                };
                 for Faint {
                     outline,
                     ink,
                     alpha,
                 } in list
                 {
-                    let height = band.end;
-                    let base = band.start;
-                    let limit = batch::CROSSINGS;
-                    let found = batch::scan(outline, 1, 1, height, &band, base, limit, &mut rows);
+                    let found = batch::scan(
+                        outline,
+                        scale,
+                        scale,
+                        band.end / scale,
+                        &band,
+                        base,
+                        batch::CROSSINGS,
+                        &mut rows,
+                    );
                     let active = match found {
                         Ok(active) => active,
                         Err(e) => {
@@ -561,11 +607,14 @@ impl Canvas {
                         }
                     };
                     for y in active {
-                        let clip = &clip[y * samples + samples / 2];
-                        let target = &mut target[(y - base) * width..][..width];
+                        let clip = &clip[(y * samples + samples / 2) / scale];
+                        let target = &mut target[(y - base) * stride..][..stride];
                         let row = rows[y - base].intersect_in(clip, false, &mut spans);
                         for &[l, r] in row.spans() {
-                            let (start, end) = (first_sample(l), first_sample(r).min(width));
+                            let (start, end) = (
+                                first_sample(l * scale as f64),
+                                first_sample(r * scale as f64).min(stride),
+                            );
                             if start < end {
                                 for p in &mut target[start..end] {
                                     for i in 0..3 {
@@ -573,6 +622,24 @@ impl Canvas {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                if scale == 4 {
+                    for (dst, chunk) in pixels
+                        .chunks_exact_mut(width)
+                        .zip(fine.chunks_exact(stride * scale))
+                    {
+                        for (x, pixel) in dst.iter_mut().enumerate() {
+                            let mut total = [0.; 3];
+                            for line in chunk.chunks_exact(stride) {
+                                for sample in &line[x * 4..x * 4 + 4] {
+                                    for k in 0..3 {
+                                        total[k] += sample[k];
+                                    }
+                                }
+                            }
+                            *pixel = total.map(|v| v / 16.);
                         }
                     }
                 }

@@ -279,7 +279,7 @@ mod tests {
             intent: Default::default(),
             offset: start,
             size: [64, 64],
-            tint: [0; 3],
+            usage: Usage::Image([0; 3]),
         };
         let inv = Matrix([1. / 64., 0., 0., -1. / 64., 0.25, 0.5]);
         for jobs in [1, 4] {

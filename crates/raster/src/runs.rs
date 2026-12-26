@@ -276,8 +276,16 @@ impl Canvas {
             // Cada hilo estrena la memoria de su banda.
             self.pixels = vec![[0; 3]; n];
             bands(self.threads, width * 4, &mut self.pixels, |first, band| {
+                // En papel blanco o negro se inicializa la franja de una vez.
+                // El vector nuevo ya contiene ceros.
+                if runs.paper == [runs.paper[0]; 3] {
+                    if runs.paper[0] != 0 {
+                        band.as_flattened_mut().fill(runs.paper[0]);
+                    }
+                } else {
+                    band.fill(runs.paper);
+                }
                 for (i, row) in band.chunks_exact_mut(width * 4).enumerate() {
-                    row.fill(runs.paper);
                     runs.paint_row(first + i, row, width);
                 }
             });

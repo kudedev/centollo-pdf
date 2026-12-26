@@ -36,6 +36,8 @@ impl Entry {
 pub(crate) struct Forms {
     items: VecDeque<Entry>,
     pub(crate) bytes: usize,
+    #[cfg(feature = "fonts")]
+    pub(super) glyphs: super::super::text::GlyphCache,
 }
 
 impl Draw<'_> {

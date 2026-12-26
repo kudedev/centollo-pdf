@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn adjacent_faint_stripes_share_a_pixel_without_leaking_paper() {
+    let run = |workers| {
+        let mut canvas = Canvas::new(20, 67, 4, 1 << 20).unwrap();
+        canvas.set_threads(workers);
+        let stripes = (0..20)
+            .map(|i| {
+                let mut outline = Path::default();
+                outline
+                    .rect(Matrix::default(), [i as f64 + 0.25, 0., 1., 67.])
+                    .unwrap();
+                Faint {
+                    outline,
+                    ink: if i % 2 == 0 {
+                        [0., 0., 0.]
+                    } else {
+                        [200., 0., 0.]
+                    },
+                    alpha: 1.,
+                }
+            })
+            .collect::<Vec<_>>();
+        canvas.paint_faint(&stripes).unwrap();
+        canvas.finish()
+    };
+    let pixels = run(1);
+    for row in pixels.chunks_exact(20) {
+        assert_eq!(row[1], [150, 0, 0]);
+        assert_eq!(row[2], [50, 0, 0]);
+    }
+    assert_eq!(pixels, run(4));
+}
+
+#[test]
 fn closed_miters_match_the_union_of_segments_and_joins() {
     let m = Matrix([1.12, -0.07, 0.13, 1.24, 4.1, 7.3]);
     let inverse = m.inverse().unwrap();

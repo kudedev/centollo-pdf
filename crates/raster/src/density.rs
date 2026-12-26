@@ -10,7 +10,7 @@ pub(super) const BITS: usize = u64::BITS as usize;
 const WORDS: usize = 4;
 pub(super) const COLUMNS: usize = BITS * WORDS;
 // Filas de la rejilla en cada píxel. Se reparten entre sus subfilas.
-const ROWS: usize = 4;
+const ROWS: usize = 8;
 // Los bordes avanzan en coma fija. Las sumas de enteros son exactas, así que
 // una fila no depende de la banda en la que se calcula.
 const FRACTION: u32 = 32;
@@ -357,7 +357,7 @@ impl Shapes {
 /// Barrer juntos los contornos restantes. Un agujero puede anular una vuelta
 /// exterior. Si también podría anular piezas de la trama, la unión por bits
 /// perdería información y hay que conservar todas las vueltas.
-fn add_contours(parts: &[Shapes], all: &mut Shapes, budget: usize) -> Option<()> {
+fn add_contours(parts: &[Shapes], all: &mut Shapes, budget: usize, samples: usize) -> Option<()> {
     let n: usize = parts.iter().map(|p| p.other.points.len()).sum();
     if n == 0 {
         return Some(());
@@ -366,8 +366,10 @@ fn add_contours(parts: &[Shapes], all: &mut Shapes, budget: usize) -> Option<()>
         return None;
     }
     let (width, height) = all.size;
-    let scale = all.scale;
-    let band = 0..height * scale;
+    // Las curvas y los huecos conservan el mismo barrido que en un
+    // relleno normal. Solo las piezas finas necesitan la rejilla extra.
+    let repeat = all.scale / samples;
+    let band = 0..height * samples;
     // Durante el barrido conviven los vértices, las filas y sus cruces.
     // Reservar margen para el crecimiento de cada vector de cruces.
     let fixed = band.len() * size_of::<Crossings>() + n * (size_of::<Point>() + size_of::<usize>());
@@ -385,8 +387,8 @@ fn add_contours(parts: &[Shapes], all: &mut Shapes, budget: usize) -> Option<()>
     rows.resize_with(band.len(), Crossings::default);
     let active = batch::scan(
         &path,
-        scale,
-        scale,
+        samples,
+        samples,
         height,
         &band,
         0,
@@ -407,7 +409,10 @@ fn add_contours(parts: &[Shapes], all: &mut Shapes, budget: usize) -> Option<()>
                 if f64::from(winding) * all.direction > 0. || all.pieces.len() >= BOXES {
                     return None;
                 }
-                all.add(y..y + 1, [left, right].map(|x| ([x, 0.], 0.)));
+                all.add(
+                    y * repeat..(y + 1) * repeat,
+                    [left, right].map(|x| ([x, 0.], 0.)),
+                );
             }
             winding += step;
             left = right;
@@ -441,6 +446,7 @@ fn unique(parts: &[Shapes]) -> Vec<Piece> {
 fn contours(
     path: &Path,
     size: (usize, usize),
+    samples: usize,
     scale: usize,
     jobs: usize,
     budget: usize,
@@ -481,7 +487,7 @@ fn contours(
     if all.thin <= 1024 {
         return None;
     }
-    add_contours(&parts, &mut all, budget)?;
+    add_contours(&parts, &mut all, budget, samples)?;
     let mut pieces = unique(&parts);
     pieces.append(&mut all.pieces);
     Some(pieces)
@@ -497,11 +503,23 @@ impl Canvas {
             return Ok(false);
         }
         let samples = self.samples;
-        let sub = ROWS.div_ceil(samples);
-        let scale = sub * samples;
         let w = self.width;
         let budget = self.limit.saturating_sub(w * self.height * samples * 3);
-        let Some(pieces) = contours(path, self.dimensions(), scale, self.threads, budget) else {
+        // Si la rejilla fina no cabe en una banda de una fila, conservar
+        // la resolución anterior en vez de rechazar el dibujo.
+        let line = w * samples * WORDS * size_of::<u64>();
+        let sub = ROWS
+            .div_ceil(samples)
+            .min((budget / line).max(4_usize.div_ceil(samples)));
+        let scale = sub * samples;
+        let Some(pieces) = contours(
+            path,
+            self.dimensions(),
+            samples,
+            scale,
+            self.threads,
+            budget,
+        ) else {
             return Ok(false);
         };
         self.materialize();
@@ -546,9 +564,21 @@ impl Canvas {
                     for &span in clip[first * samples + j].spans() {
                         mask.count(y, part..part + sub, span, &mut counts);
                     }
-                    for (pixel, &n) in row.iter_mut().zip(&counts) {
+                    for (x, (pixel, &n)) in row.iter_mut().zip(&counts).enumerate() {
                         if n > 0 {
-                            mix(pixel, ink, n as f32 / (COLUMNS * sub) as f32);
+                            // Una única muestra entre 512 se redondearía siempre
+                            // a cero en un canal de ocho bits. Repartir el residuo
+                            // por píxeles, en coordenadas independientes de la banda.
+                            let n = n as usize;
+                            let hits = if n < sub {
+                                if (x + first + y) % sub >= n {
+                                    continue;
+                                }
+                                sub
+                            } else {
+                                n
+                            };
+                            mix(pixel, ink, hits as f32 / (COLUMNS * sub) as f32);
                         }
                     }
                 }
@@ -791,7 +821,7 @@ mod tests {
         }
         let mut reverse = path.clone();
         reverse.rect(Matrix::default(), [5., 0., -3., 6.]).unwrap();
-        assert!(contours(&reverse, (12, 6), 4, 1, 1 << 20).is_none());
+        assert!(contours(&reverse, (12, 6), 4, 4, 1, 1 << 20).is_none());
         path.begin([1.5, 0.]).unwrap();
         for p in [
             [3., 0.],

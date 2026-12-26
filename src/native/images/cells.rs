@@ -11,6 +11,7 @@ const BLOCK: usize = 4 << 20;
 const LINES: usize = 257;
 
 /// De las muestras medias al color que representan.
+#[derive(Clone, Copy)]
 pub(super) struct Reading<'a> {
     /// Ancho y alto de la imagen y de la salida.
     pub size: [usize; 4],
@@ -217,7 +218,7 @@ impl<'a> Cells<'a> {
         Ok(self.pixels)
     }
     /// Suma filas enteras y cierra las de salida que completan.
-    fn run(&mut self, data: &[u8]) -> centollo_syntax::Result<()> {
+    pub(super) fn run(&mut self, data: &[u8]) -> centollo_syntax::Result<()> {
         let [w, h, tw, th] = self.reading.size;
         if (self.cancelled)() {
             return Err(Syntax::Limit("cancelación"));
@@ -261,7 +262,7 @@ impl<'a> Cells<'a> {
         let direct = (mono || (plain && self.reading.bits == 8))
             && match self.depth {
                 1 => (tw..=2 * tw).contains(&w),
-                3 => w == tw,
+                3 => (tw..=2 * tw).contains(&w),
                 _ => false,
             };
         let band = |first: usize, lane: &mut Lane, dst: &mut [[u8; 4]]| {
@@ -338,9 +339,20 @@ impl<'a> Cells<'a> {
     }
     fn direct_row(&self, src: &[u8], dst: &mut [[u8; 4]]) {
         let invert = if self.scale == Scale::Inverse { 255 } else { 0 };
-        if self.depth == 3 {
+        if self.depth == 3 && src.len() == dst.len() * 3 {
             for (p, &[r, g, b]) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
                 *p = [r ^ invert, g ^ invert, b ^ invert, 255];
+            }
+        } else if self.depth == 3 {
+            let pixels = src.as_chunks::<3>().0;
+            let mut start = 0;
+            for (p, &end) in dst.iter_mut().zip(&self.ends) {
+                let (a, b) = (pixels[start], pixels[end - 1]);
+                for k in 0..3 {
+                    p[k] = ((u16::from(a[k] ^ invert) + u16::from(b[k] ^ invert) + 1) >> 1) as u8;
+                }
+                p[3] = 255;
+                start = end;
             }
         } else if src.len() == dst.len() {
             for (p, &v) in dst.iter_mut().zip(src) {
@@ -778,11 +790,11 @@ mod tests {
     fn direct_rows_match_the_means_with_both_decode_directions() {
         for range in [[0., 1.], [1., 0.]] {
             for w in [13, 14, 25, 26] {
+                check([w, 17, 13, 12], 3, 8, range, 37);
                 check([w, 17, 13, 12], 1, 8, range, 17);
                 check([w, 17, 13, 12], 1, 1, range, 17);
                 check([w, 17, 13, 12], 1, 1, range, 1024);
             }
-            check([13, 17, 13, 12], 3, 8, range, 37);
         }
     }
 

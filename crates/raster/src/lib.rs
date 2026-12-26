@@ -745,7 +745,7 @@ impl Canvas {
     pub fn clip_bounds(&self) -> Option<[usize; 4]> {
         let band = &self.clip.1;
         let (mut left, mut right) = (self.width, 0);
-        for row in self.clip.visible() {
+        for row in self.clip.distinct_rows() {
             for &[l, r] in row.spans() {
                 if l < r {
                     left = left.min(l as usize);
@@ -981,6 +981,13 @@ impl Canvas {
             true => [blend::luminance(color); 3],
             false => color,
         });
+        // En modo normal sin máscara toda la fila comparte la opacidad.
+        // Solo los dos bordes necesitan calcular su cobertura.
+        let uniform = composite.linear()
+            && composite.mask.is_none()
+            && composite.transfer.is_none()
+            && !composite.gray
+            && composite.opacity >= f32::MIN_POSITIVE;
         let mut covers = self
             .alpha
             .as_mut()
@@ -1008,15 +1015,46 @@ impl Canvas {
                         let a = l as usize;
                         let b = (r.ceil() as usize).min(width);
                         // Lo opaco sustituye a lo que hubiera.
-                        let inner = match plain {
-                            Some(_) => (l.ceil() as usize).min(b)..(r as usize).min(b),
-                            None => b..b,
+                        let inner = if plain.is_some() || uniform {
+                            (l.ceil() as usize).min(b)..(r as usize).min(b)
+                        } else {
+                            b..b
                         };
                         let inner = inner.start..inner.end.max(inner.start);
                         if let Some(color) = plain {
                             pixels[inner.clone()].fill(color);
                             if let Some(cover) = cover.as_deref_mut() {
                                 cover[inner.clone()].fill(255);
+                            }
+                        } else if uniform {
+                            let opacity = composite.opacity;
+                            let dst = &mut pixels[inner.clone()];
+                            if let Some(alpha) = cover.as_deref_mut() {
+                                let alpha = &mut alpha[inner.clone()];
+                                if alpha.iter().all(|&a| a == 0) {
+                                    dst.fill(color);
+                                    alpha.fill(byte(opacity * 255.));
+                                } else {
+                                    for (pixel, a) in dst.iter_mut().zip(alpha) {
+                                        let total = opacity + f32::from(*a) / 255. * (1. - opacity);
+                                        if *a == 0 {
+                                            *pixel = color;
+                                        } else {
+                                            for (d, s) in pixel.iter_mut().zip(color) {
+                                                let v = f32::from(*d);
+                                                *d = byte(v + (f32::from(s) - v) * opacity / total);
+                                            }
+                                        }
+                                        *a = byte(total * 255.);
+                                    }
+                                }
+                            } else {
+                                for pixel in dst {
+                                    for (d, s) in pixel.iter_mut().zip(color) {
+                                        let v = f32::from(*d);
+                                        *d = byte(v + (f32::from(s) - v) * opacity);
+                                    }
+                                }
                             }
                         }
                         for i in (a..inner.start).chain(inner.end..b) {

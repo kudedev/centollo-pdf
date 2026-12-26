@@ -525,18 +525,22 @@ impl Canvas {
                         to = to.max(r.ceil() as usize);
                     }
                 }
-                let (from, to) = (from.max(left), to.min(right));
+                let (mut from, mut to) = (from.max(left), to.min(right));
                 if from >= to {
                     continue;
                 }
-                // Una máscara vacía no toca el fondo, salvo en un grupo con
-                // calado. Comprobarla antes de interpolar la textura.
+                // Saltar también los márgenes transparentes de la máscara.
+                // El calado puede borrar el fondo incluso con opacidad cero.
                 let base = first / samples * width;
                 if !composite.knockout
                     && let Some(mask) = &composite.mask
-                    && mask[base + from..base + to].iter().all(|&a| a == 0)
                 {
-                    continue;
+                    let part = &mask[base + from..base + to];
+                    let Some(left) = part.iter().position(|&a| a != 0) else {
+                        continue;
+                    };
+                    to = from + part.iter().rposition(|&a| a != 0).unwrap() + 1;
+                    from += left;
                 }
                 states.clear();
                 states.extend((first..first + samples).map(|j| texture.row(height(j * sub))));
@@ -659,12 +663,31 @@ impl Composite {
                 match a {
                     255 => *dst = [r, g, b],
                     0 => {}
-                    _ => mix(dst, [r, g, b], f64::from(a) / 255.),
+                    _ => {
+                        // El divisor impar impide empates. Redondear el
+                        // numerador entero da el mismo resultado que mix.
+                        let a = u16::from(a);
+                        for (d, s) in dst.iter_mut().zip([r, g, b]) {
+                            *d = ((u16::from(s) * a + u16::from(*d) * (255 - a) + 127) / 255) as u8;
+                        }
+                    }
                 }
             }
             return;
         }
         let place = base + first + start;
+        if self.simple()
+            && let Some(below) = alpha.as_deref_mut()
+            && below.iter().all(|&a| a == 0)
+        {
+            for ((dst, alpha), &[r, g, b, a]) in row.iter_mut().zip(below).zip(colors) {
+                if a != 0 {
+                    *dst = [r, g, b];
+                    *alpha = a;
+                }
+            }
+            return;
+        }
         if self.knockout || self.gray || self.transfer.is_some() || self.blend != Blend::Normal {
             for (i, (dst, &[r, g, b, a])) in row.iter_mut().zip(colors).enumerate() {
                 let alpha = alpha.as_deref_mut().map(|a| &mut a[i]);

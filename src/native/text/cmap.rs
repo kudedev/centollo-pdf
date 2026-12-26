@@ -56,6 +56,26 @@ pub(super) struct Unicode {
     linear: Option<(std::ops::RangeInclusive<u32>, u16)>,
 }
 impl Unicode {
+    // Los productores suelen dividir un tramo consecutivo en grupos de
+    // 256 códigos. Conservarlo compacto también entre bloques beginbfrange.
+    fn consecutive(&mut self, first: u32, last: u32, unit: u16) -> bool {
+        if !self.explicit.is_empty() {
+            return false;
+        }
+        if let Some((range, start)) = &mut self.linear {
+            let origin = *range.start();
+            if range.end().checked_add(1) != Some(first)
+                || start.wrapping_add((first - origin) as u16) != unit
+            {
+                return false;
+            }
+            *range = origin..=last;
+        } else {
+            self.linear = Some((first..=last, unit));
+        }
+        true
+    }
+
     pub fn is_empty(&self) -> bool {
         self.linear.is_none() && self.explicit.is_empty()
     }
@@ -154,10 +174,9 @@ pub(super) fn parse(data: &[u8], mut map: Unicode) -> Result<Unicode> {
                     } else {
                         let mut raw = target(v)?;
                         if len >= 256
-                            && map.is_empty()
                             && let [hi, lo] = raw[..]
+                            && map.consecutive(first, last, u16::from_be_bytes([hi, lo]))
                         {
-                            map.linear = Some((first..=last, u16::from_be_bytes([hi, lo])));
                             continue;
                         }
                         for index in first..=last {
@@ -375,6 +394,26 @@ mod tests {
             let error = parse(source.as_bytes(), Unicode::default()).unwrap_err();
             assert_eq!(error.to_string(), expected.to_string());
         }
+    }
+    #[test]
+    fn consecutive_ranges_keep_their_offsets_and_inherited_exceptions() {
+        let base = parse(
+            b"1 beginbfrange <0000> <00ff> <ff00> endbfrange
+              2 beginbfrange <0100> <01ff> <0000> <0200> <02ff> <0100> endbfrange",
+            Unicode::default(),
+        )
+        .unwrap();
+        assert!(base.explicit.is_empty());
+        let mut buf = [0; 4];
+        assert_eq!(base.lookup(0x141, &mut buf), Some("A"));
+        let map = parse(
+            b"2 beginbfrange <0300> <03ff> <0041> <0200> <02ff> <0042> endbfrange",
+            base,
+        )
+        .unwrap();
+        assert_eq!(map.lookup(0x300, &mut buf), Some("A"));
+        assert_eq!(map.lookup(0x200, &mut buf), Some("B"));
+        assert_eq!(map.lookup(0x141, &mut buf), Some("A"));
     }
     #[test]
     fn large_unicode_ranges_preserve_overrides_surrogates_and_wrap() {
