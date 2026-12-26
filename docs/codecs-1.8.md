@@ -6,7 +6,7 @@ Centollo mantiene en el repositorio tres variantes del código de Hayro. Las opc
 - [JBIG2](../crates/jbig2/) convierte palabras de 32 bits a filas compactas, con la polaridad que espera PDF. Para las regiones MMR comparte el decodificador CCITT.
 - [JPEG 2000](../crates/jpeg2000/) convierte por separado el color y la opacidad. Con `SMaskInData` ausente o igual a cero evita convertir el plano de opacidad. Si el PDF pide los cuatro componentes para el color, conserva los cuatro.
 
-El motor expande las muestras monocromas por fila y reutiliza el espacio de cada hilo. Una imagen de 2.848 × 4.047 píxeles necesita 1.440.732 bytes en el búfer intermedio frente a 11.525.856 bytes en 1.7.0. El cálculo de los límites sigue contando el tamaño expandido y la cancelación continúa activa. La memoria máxima del proceso también incluye el documento, el decodificador y las superficies de dibujo.
+El motor procesa las muestras monocromas por filas y reutiliza el espacio de cada hilo. Una imagen de 2.848 × 4.047 píxeles necesita 1.440.732 bytes en el búfer intermedio frente a 11.525.856 bytes en 1.7.0. El cálculo de los límites sigue contando el tamaño expandido y la cancelación continúa activa. La memoria máxima del proceso también incluye el documento, el decodificador y las superficies de dibujo.
 
 ## Primera medición frente a 1.7.0
 
@@ -44,6 +44,29 @@ En `perf_codecs_jpx.pdf` el tiempo de CPU pasó de 123,60 a 99,00 ms y la median
 Los nueve PDF produjeron imágenes idénticas en todas las rondas. También coincidieron las primeras páginas de los 813 documentos reales y los 696 dibujos de interactividad con la primera revisión de 1.8.0. Las pruebas del códec cubren los dos símbolos de cada estado MQ y la reconstrucción de columnas con orígenes pares e impares. La prueba `jpeg2000_odd_tiles_keep_blank_blocks_clear` comprueba además que una tesela no hereda muestras de otra al reutilizar la memoria.
 
 Para repetir la serie, guarda el adaptador de `8419ab2` como `target/antes`. Usa directorios nuevos con [el generador](../checks/codec_inputs.py), una vez con las opciones predeterminadas y otra con `--opacity`. Reúne los ocho archivos `jpx_*.pdf` junto a `perf_codecs_jpx.pdf` del corpus de PDF.js y ejecuta [el comparador](../checks/measure_codecs.py) con `--rounds 20 --side 1000` y los dos binarios.
+
+## Segunda medición de CCITT y JBIG2
+
+Se comparó `42a1569`, que ya incluye los cambios de JPEG 2000, con tres mejoras adicionales.
+
+- CCITT identifica los códigos de dos dimensiones mediante una tabla y agrupa los cambios de color que coinciden con la fila anterior.
+- JBIG2 precalcula las transiciones aritméticas y procesa filas blancas completas cuando lo permiten el contexto y el intervalo del decodificador.
+- [La reducción de imágenes monocromas](../src/native/images/cells.rs) cuenta las muestras encendidas directamente sobre los bits empaquetados. Calcula la media exacta de celdas completas de hasta 8 × 8 muestras, también con `Decode [1 0]`. Las celdas que llegan en varios bloques, los perfiles de color, las paletas y las transparencias conservan el cálculo general.
+
+Se hicieron tres series de 20 rondas alternas por archivo y resolución en el mismo equipo y perfil de CPU. Los tiempos son las medianas de los 60 dibujos de la primera página, en milisegundos. Los porcentajes comparan las medianas sin redondear. La última columna cuenta cuántas veces el dibujo tardó menos en la misma ronda.
+
+| PDF y lado mayor | Dibujo anterior | Dibujo actual | Cambio | Cambio de CPU | Rondas más rápidas |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `perf_codecs_ccitt.pdf`, 1.000 px | 5,16 | 3,82 | −26,0 % | −19,5 % | 59/60 |
+| `perf_codecs_jbig2.pdf`, 1.000 px | 11,28 | 9,91 | −12,2 % | −16,2 % | 59/60 |
+| `5163325.pdf`, 1.000 px | 6,46 | 5,60 | −13,3 % | −14,9 % | 56/60 |
+| `5163325.pdf`, 4.000 px | 37,96 | 36,97 | −2,6 % | −2,3 % | 35/60 |
+
+A 4.000 px el escaneo se dibuja casi a tamaño original. En las tres series, la diferencia de tiempo de dibujo fue de +0,4 %, −1,0 % y −2,9 %. La ganancia a esa escala es incierta. La mediana de la RSS máxima pasó de 96,44 a 96,55 MiB. A 1.000 px la mediana de la RSS se mantuvo en los tres documentos.
+
+Las imágenes coincidieron byte por byte con `42a1569` en todas las rondas, en las primeras páginas de los 813 PDF de PDF.js y en los 696 dibujos de interactividad. También coincidieron las salidas compactas de 108 imágenes sintéticas CCITT de grupo 4 y 111 variantes de codificación JBIG2. Se repitieron las baterías locales de Arena e ISO con los resultados indicados a continuación.
+
+Para repetir la medición, guarda los dos adaptadores `release` con nombres distintos y usa [el comparador](../checks/measure_codecs.py) con `--rounds 20 --side 1000` tres veces, con una ruta CSV nueva por serie. Repite con `--side 4000` para el escaneo. Cada ronda verifica el SHA-256 de ambas imágenes.
 
 ## Comprobaciones de compatibilidad
 

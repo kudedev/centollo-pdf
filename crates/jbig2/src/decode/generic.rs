@@ -439,6 +439,20 @@ macro_rules! decode_default_template_fast_loop {
                 continue;
             }
 
+            // A blank neighborhood keeps context zero for as long as
+            // the decoder can emit zeros without renormalizing. Limit the
+            // trial to 16-bit widths so Qe * width fits in a u32.
+            let start = y as usize * stride;
+            let back = if ($params).prev2_next_mask == 0 { 1 } else { 2 };
+            if $bitmap.width <= u32::from(u16::MAX)
+                && $contexts[0].mps() == 0
+                && $bitmap.data[start.saturating_sub(back * stride)..start].iter().all(|&w| w == 0)
+                && $decoder.decode_mps_run($contexts[0], $bitmap.width)
+            {
+                $bitmap.data[start..start + stride].fill(0);
+                continue;
+            }
+
             let has_prev2 = y >= 2;
             let has_prev1 = y >= 1;
             let mut val_prev2 = if has_prev2 {
@@ -463,7 +477,10 @@ macro_rules! decode_default_template_fast_loop {
                     let uniform = |row: usize| {
                         if y as usize >= row {
                             let start = word - row * stride;
-                            $bitmap.data[start] == fill && $bitmap.data[start + 1] == fill
+                            // The byte loop will shift in the rest of the next word.
+                            // Only its first byte is already part of the window.
+                            $bitmap.data[start] == fill
+                                && ($bitmap.data[start + 1] ^ fill) >> (WORD_BITS - BYTE_BITS) == 0
                         } else {
                             fill == 0
                         }
@@ -1070,3 +1087,72 @@ const DEFAULT_TEMPLATE3_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplate
     prev1_next_mask: 0x0010,
     full_context: 0x03ff,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryBudget;
+    use alloc::vec;
+
+    #[test]
+    fn fast_rows_match_pixel_decoding_across_templates() -> Result<()> {
+        for template in [
+            Template::Template0,
+            Template::Template1,
+            Template::Template2,
+            Template::Template3,
+        ] {
+            let mut at = TEMPLATE0_DEFAULT.map(|(x, y)| AdaptiveTemplatePixel { x, y });
+            let gather = match template {
+                Template::Template0 => ContextGatherer::gather_template0_default,
+                Template::Template1 => ContextGatherer::gather_template1_default,
+                Template::Template2 => ContextGatherer::gather_template2_default,
+                Template::Template3 => ContextGatherer::gather_template3_default,
+            };
+            if matches!(template, Template::Template2 | Template::Template3) {
+                at[0].x = 2;
+            }
+            for width in [1, 7, 8, 31, 32, 33, 40, 63, 64, 129, 2550] {
+                for input in [&[0xff; 128], &[0x00; 128], &[0x5a; 128]] {
+                    let mut fast = Bitmap::new(width, 20, &mut MemoryBudget::new(None))?;
+                    let mut reference = fast.clone();
+                    let mut states =
+                        vec![ArithmeticDecoderContext::default(); 1 << template.context_bits()];
+                    let mut expected = states.clone();
+                    let mut decoder = ArithmeticDecoder::new(input);
+                    let mut scalar = ArithmeticDecoder::new(input);
+                    let cancel = Cancel(None);
+                    decode_bitmap_arithmetic_coding(
+                        &mut fast,
+                        &mut decoder,
+                        &mut states,
+                        template,
+                        false,
+                        &at,
+                        cancel,
+                    )?;
+                    let mut gatherer = ContextGatherer::new(template, &at);
+                    decode_loop!(
+                        &mut reference,
+                        &mut scalar,
+                        &mut expected,
+                        &mut gatherer,
+                        false,
+                        sltp_context(template),
+                        gather,
+                        cancel
+                    );
+                    assert_eq!(fast.data, reference.data, "{template:?} width={width}");
+                    // Also compare the next arithmetic decisions at the end of the region.
+                    for _ in 0..32 {
+                        assert_eq!(
+                            decoder.read_bit(&mut states[0]),
+                            scalar.read_bit(&mut expected[0])
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

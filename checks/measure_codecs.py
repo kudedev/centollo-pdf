@@ -1,4 +1,4 @@
-"""Mide PDF con JPEG y JPEG 2000 en Linux y verifica todos los píxeles."""
+"""Mide el dibujo de la primera página de cada PDF en Linux y verifica todos los píxeles."""
 import argparse
 import csv
 import hashlib

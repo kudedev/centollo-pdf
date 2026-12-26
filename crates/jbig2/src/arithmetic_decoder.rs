@@ -1,4 +1,4 @@
-// Copy of hayro-jpeg2000's arithmetic decoder; keep the two in sync.
+// Modified for Centollo. Use the same MQ transitions as Centollo JPEG 2000.
 
 pub(crate) struct ArithmeticDecoder<'a> {
     data: &'a [u8],
@@ -31,11 +31,6 @@ impl<'a> ArithmeticDecoder<'a> {
     #[inline(always)]
     pub(crate) fn is_exhausted(&self) -> bool {
         self.markers_seen > MAX_MARKERS
-    }
-
-    #[inline(always)]
-    pub(crate) fn read_bit(&mut self, context: &mut ArithmeticDecoderContext) -> u32 {
-        self.decode(context)
     }
 
     fn initialize(&mut self) {
@@ -89,59 +84,24 @@ impl<'a> ArithmeticDecoder<'a> {
     }
 
     #[inline(always)]
-    #[allow(unused, reason = "for reference")]
-    fn exchange_lps(&mut self, context: &mut ArithmeticDecoderContext, qe_entry: &QeData) -> u32 {
-        let cond = (self.a < qe_entry.qe) as u32;
-        let inv_cond = 1 - cond;
-
-        self.a = qe_entry.qe;
-        let d = context.mps() ^ inv_cond;
-        context.xor_mps(inv_cond & (qe_entry.switch as u32));
-        let cond_u8 = cond as u8;
-        let inv_cond_u8 = inv_cond as u8;
-        context.set_index(cond_u8 * qe_entry.nmps + inv_cond_u8 * qe_entry.nlps);
-
-        d
-    }
-
-    #[inline(always)]
-    #[allow(unused, reason = "for reference")]
-    fn exchange_mps(&mut self, context: &mut ArithmeticDecoderContext, qe_entry: &QeData) -> u32 {
-        let cond = (self.a < qe_entry.qe) as u32;
-        let inv_cond = 1 - cond;
-        let d = context.mps() ^ cond;
-        context.xor_mps(cond & (qe_entry.switch as u32));
-        let cond_u8 = cond as u8;
-        let inv_cond_u8 = inv_cond as u8;
-        context.set_index(cond_u8 * qe_entry.nlps + inv_cond_u8 * qe_entry.nmps);
-        d
-    }
-
-    #[inline(always)]
-    pub(crate) fn decode(&mut self, context: &mut ArithmeticDecoderContext) -> u32 {
-        let qe_entry = &QE_TABLE[context.index() as usize];
-
-        self.a -= qe_entry.qe;
-
-        if (self.c >> 16) < self.a && self.a & 0x8000 != 0 {
-            return context.mps();
+    pub(crate) fn read_bit(&mut self, context: &mut ArithmeticDecoderContext) -> u32 {
+        let state = context.0;
+        let entry = &TRANSITIONS[state as usize];
+        let qe = u32::from(entry.qe);
+        self.a -= qe;
+        let upper = (self.c >> 16) >= self.a;
+        if !upper && self.a & 0x8000 != 0 {
+            return u32::from(state >> 7);
         }
 
-        let is_lps = ((self.c >> 16) >= self.a) as u32;
-
-        let lps_mask = is_lps.wrapping_neg();
-        self.c -= (self.a << 16) & lps_mask;
-
-        let cond = (self.a < qe_entry.qe) as u32;
-
-        self.a = (self.a & !lps_mask) | (qe_entry.qe & lps_mask);
-
-        let d = context.mps() ^ cond ^ is_lps;
-
-        context.xor_mps((cond ^ is_lps) & (qe_entry.switch as u32));
-
-        let pick_nlps = ((cond ^ is_lps) as u8).wrapping_neg();
-        context.set_index(qe_entry.nmps ^ ((qe_entry.nmps ^ qe_entry.nlps) & pick_nlps));
+        // Conditional exchange swaps the two symbols when A - Qe < Qe.
+        let lps = upper ^ (self.a < qe);
+        if upper {
+            self.c -= self.a << 16;
+            self.a = qe;
+        }
+        let d = u32::from(state >> 7) ^ u32::from(lps);
+        context.0 = entry.next[usize::from(lps)];
 
         self.renormalize();
 
@@ -151,7 +111,7 @@ impl<'a> ArithmeticDecoder<'a> {
     // Decodes `count` MPS at once if none would renormalize; otherwise decodes nothing and returns false.
     #[inline(always)]
     pub(crate) fn decode_mps_run(&mut self, context: ArithmeticDecoderContext, count: u32) -> bool {
-        let total_qe = QE_TABLE[context.index() as usize].qe * count;
+        let total_qe = u32::from(TRANSITIONS[context.0 as usize].qe) * count;
         let floor = ((self.c >> 16) + 1).max(0x8000);
 
         if self.a >= floor + total_qe {
@@ -184,29 +144,14 @@ pub(crate) struct ArithmeticDecoderContext(u8);
 
 impl ArithmeticDecoderContext {
     #[inline(always)]
-    pub(crate) fn index(self) -> u32 {
-        (self.0 & 0x7F) as u32
-    }
-
-    #[inline(always)]
     pub(crate) fn mps(self) -> u32 {
         (self.0 >> 7) as u32
-    }
-
-    #[inline(always)]
-    fn set_index(&mut self, index: u8) {
-        self.0 = (self.0 & 0x80) | index;
-    }
-
-    #[inline(always)]
-    fn xor_mps(&mut self, val: u32) {
-        self.0 ^= ((val & 1) << 7) as u8;
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct QeData {
-    qe: u32,
+    qe: u16,
     nmps: u8,
     nlps: u8,
     switch: bool,
@@ -228,7 +173,7 @@ macro_rules! qe {
 }
 
 #[rustfmt::skip]
-static QE_TABLE: [QeData; 47] = qe!(
+const QE_TABLE: [QeData; 47] = qe!(
     0x5601, 1, 1, true,
     0x3401, 2, 6, false,
     0x1801, 3, 9, false,
@@ -277,3 +222,64 @@ static QE_TABLE: [QeData; 47] = qe!(
     0x0001, 45, 43, false,
     0x5601, 46, 46, false,
 );
+
+// The high bit of a context stores the most probable symbol. Index by the
+// complete byte so decoding needs no separate sign switch or index update.
+#[derive(Clone, Copy)]
+struct Transition {
+    qe: u16,
+    next: [u8; 2],
+}
+
+static TRANSITIONS: [Transition; 256] = {
+    let mut table = [Transition {
+        qe: 0,
+        next: [0; 2],
+    }; 256];
+    let mut i = 0;
+    while i < QE_TABLE.len() {
+        let q = QE_TABLE[i];
+        let mut sign = 0;
+        while sign <= 128 {
+            let mps = sign as u8;
+            table[i + sign] = Transition {
+                qe: q.qe,
+                next: [q.nmps | mps, q.nlps | (mps ^ ((q.switch as u8) << 7))],
+            };
+            sign += 128;
+        }
+        i += 1;
+    }
+    table
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_stops_before_a_symbol_change_or_renormalization() {
+        for (index, q) in QE_TABLE.iter().enumerate() {
+            for sign in [0, 0x80] {
+                for code in [0, 0x9000, 0xfffe] {
+                    let mut batch = ArithmeticDecoder::new(&[0x0f; 32]);
+                    batch.a = 0xffff;
+                    batch.c = code << 16;
+                    let mut ctx = ArithmeticDecoderContext(index as u8 | sign);
+                    let mut scalar = ArithmeticDecoder::new(batch.data);
+                    scalar.a = batch.a;
+                    scalar.c = batch.c;
+                    let n = (batch.a - 0x8000.max(code + 1)) / u32::from(q.qe);
+                    assert!(!batch.decode_mps_run(ctx, n + 1));
+                    assert_eq!((batch.a, batch.c), (scalar.a, scalar.c));
+                    assert!(batch.decode_mps_run(ctx, n));
+                    for _ in 0..n {
+                        assert_eq!(scalar.read_bit(&mut ctx), u32::from(sign >> 7));
+                    }
+                    assert_eq!((batch.a, batch.c), (scalar.a, scalar.c));
+                    assert_eq!(ctx.0, index as u8 | sign);
+                }
+            }
+        }
+    }
+}

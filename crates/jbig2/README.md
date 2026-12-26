@@ -12,4 +12,6 @@ SHA-256 del archivo `.crate` de origen en crates.io, antes de las modificaciones
 
 El decodificador de regiones MMR y la cancelación usan [centollo-ccitt](../ccitt/). Se han adaptado `src/cancel.rs` y `src/decode/generic.rs`. En `src/lib.rs`, `PageBitmap::store_packed_into` convierte las palabras del mapa de bits a filas PDF de un bit por píxel. Invierte la polaridad y descarta el relleno de cada palabra. Se excluye la integración opcional con `image`.
 
+En `src/arithmetic_decoder.rs` se precalculan las transiciones de cada estado MQ para los dos símbolos posibles. En las cuatro plantillas predeterminadas de regiones genéricas, `src/decode/generic.rs` puede resolver una fila blanca entera cuando las filas de referencia están en blanco y el intervalo aritmético garantiza todos los símbolos sin renormalizar. El resto de las filas se procesa por palabras, bytes o píxeles.
+
 El manifiesto declara el paquete local sin publicación en crates.io. Para probarlo desde la raíz del repositorio se puede ejecutar `cargo test --locked -p centollo-jbig2`.

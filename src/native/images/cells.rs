@@ -85,6 +85,38 @@ static BITS: [[u8; 8]; 256] = {
     table
 };
 
+/// Ocho sumas parciales en el mismo orden de lectura que las muestras.
+static PREFIX: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut counts = [0; 8];
+        let mut x = 0;
+        while x < 8 {
+            counts[x] = (i >> (7 - x)).count_ones() as u8;
+            x += 1;
+        }
+        table[i] = u64::from_ne_bytes(counts);
+        i += 1;
+    }
+    table
+};
+
+/// Media redondeada de una celda monocroma de hasta 64 muestras.
+static GRAY: [[u8; 65]; 65] = {
+    let mut table = [[0; 65]; 65];
+    let mut area = 1;
+    while area <= 64 {
+        let mut n = 0;
+        while n <= area {
+            table[area][n] = ((255 * n + area / 2) / area) as u8;
+            n += 1;
+        }
+        area += 1;
+    }
+    table
+};
+
 impl<'a> Cells<'a> {
     pub fn new(
         reading: Reading<'a>,
@@ -219,18 +251,19 @@ impl<'a> Cells<'a> {
         let grain = (stop - first).div_ceil(tasks);
         // Cerca del tamaño original muchas celdas ocupan una sola fila.
         // Si ya vienen en gris o RGB, escribirlas sin búferes intermedios.
-        let direct = (self.reading.bits == 8 || (self.reading.bits == 1 && self.depth == 1))
-            && self.reading.transparent.is_none()
+        let plain = self.reading.transparent.is_none()
             && self.reading.palette.is_none()
             && self.reading.space.is_none()
-            && self.scale != Scale::Other
+            && self.scale != Scale::Other;
+        #[cfg(feature = "icc")]
+        let plain = plain && self.reading.profile.is_none();
+        let mono = plain && self.reading.bits == 1 && self.depth == 1;
+        let direct = (mono || (plain && self.reading.bits == 8))
             && match self.depth {
                 1 => (tw..=2 * tw).contains(&w),
                 3 => w == tw,
                 _ => false,
             };
-        #[cfg(feature = "icc")]
-        let direct = direct && self.reading.profile.is_none();
         let band = |first: usize, lane: &mut Lane, dst: &mut [[u8; 4]]| {
             let mut row = top(first).max(start);
             for (i, line) in dst.chunks_exact_mut(tw).enumerate() {
@@ -248,6 +281,16 @@ impl<'a> Cells<'a> {
                         self.direct_row(src, line);
                     }
                     row += 1;
+                    continue;
+                }
+                // Una celda de hasta 8 × 8 cabe en el contador de un byte.
+                // Si la banda la corta, conservar la suma general entre llamadas.
+                if mono && w <= 8 * tw && lane.rows == 0 && bottom <= end && bottom - row <= 8 {
+                    let at = (row - start) * self.stride;
+                    let rows = bottom - row;
+                    let src = &data[at..at + rows * self.stride];
+                    self.mono_row(src, rows, &mut lane.samples, line);
+                    row = bottom;
                     continue;
                 }
                 while row < bottom.min(end) {
@@ -315,6 +358,33 @@ impl<'a> Cells<'a> {
                 *p = [gray, gray, gray, 255];
                 start = end;
             }
+        }
+    }
+    fn mono_row(&self, src: &[u8], rows: usize, sums: &mut Vec<u8>, dst: &mut [[u8; 4]]) {
+        let invert = if self.scale == Scale::Inverse { 255 } else { 0 };
+        sums.resize(self.stride * 8, 0);
+        let mut base = 0u8;
+        for (x, group) in sums.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            // Cada byte de la palabra cuenta los unos hasta esa columna.
+            // Ocho filas suman como máximo 64, sin acarreo entre columnas.
+            let mut prefix = 0u64;
+            for row in src.chunks_exact(self.stride) {
+                prefix += PREFIX[usize::from(row[x] ^ invert)];
+            }
+            *group = prefix.to_ne_bytes().map(|n| base.wrapping_add(n));
+            base = group[7];
+        }
+        let mut start = 0;
+        let mut before = 0;
+        for (p, &end) in dst.iter_mut().zip(&self.ends) {
+            // La resta módulo 256 es exacta aunque el acumulado dé la vuelta.
+            let after = sums[end - 1];
+            let ones = after.wrapping_sub(before);
+            let area = (end - start) * rows;
+            let v = GRAY[area][usize::from(ones)];
+            *p = [v, v, v, 255];
+            before = after;
+            start = end;
         }
     }
     fn add(&self, lane: &mut Lane, row: &[u8], last: bool) {
@@ -675,6 +745,10 @@ mod tests {
             let mut cells = Cells::new(reading, (workers, 256 << 20), &keep).unwrap();
             for part in data.chunks(piece) {
                 cells.push(part).unwrap();
+                // Forzar cortes dentro de una celda sin generar bloques de 4 MiB.
+                if bits == 1 && channels == 1 {
+                    cells.flush().unwrap();
+                }
             }
             assert!(cells.finish().unwrap() == expected, "{size:?} {bits}");
         }
@@ -709,6 +783,22 @@ mod tests {
                 check([w, 17, 13, 12], 1, 1, range, 1024);
             }
             check([13, 17, 13, 12], 3, 8, range, 37);
+        }
+    }
+
+    #[test]
+    fn monochrome_prefixes_wrap_and_ignore_padding_in_both_polarities() {
+        for range in [[0., 1.], [1., 0.]] {
+            for size in [
+                [2048, 48, 256, 6],
+                [2013, 43, 256, 6],
+                [1599, 53, 201, 6],
+                [257, 9, 31, 3],
+            ] {
+                for piece in [1537, 1 << 20] {
+                    check(size, 1, 1, range, piece);
+                }
+            }
         }
     }
 

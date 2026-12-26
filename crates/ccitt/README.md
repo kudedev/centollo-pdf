@@ -12,4 +12,6 @@ SHA-256 del archivo `.crate` de origen en crates.io, antes de las modificaciones
 
 Los grupos 3 y 4 usan el mismo decodificador de cambios de color. La función `decode_packed_into` escribe los intervalos negros en filas de un bit por muestra, con la polaridad que indica el PDF. Comprueba el tamaño de salida y exige que lleguen las filas declaradas. El código añadido está en `src/packed.rs` y se exporta desde `src/lib.rs`.
 
+En las filas bidimensionales, `src/codes.rs` identifica el modo y la longitud del código mediante una tabla de siete bits. Cuando se encadenan varios códigos verticales sin desplazamiento, `src/context.rs` copia en bloque los cambios de color que coinciden con la fila anterior. El borde derecho limita cuántos bits se consumen, incluso si la fila siguiente empieza con el mismo código.
+
 El manifiesto declara el paquete local sin publicación en crates.io. Para probarlo desde la raíz del repositorio se puede ejecutar `cargo test --locked -p centollo-ccitt`.
