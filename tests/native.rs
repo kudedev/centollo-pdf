@@ -3250,6 +3250,47 @@ fn direct_font_resources_match_indirect_references() {
 }
 
 #[test]
+#[cfg(feature = "fonts")]
+fn shared_truetype_program_keeps_each_encoding_and_width() {
+    let bytes = include_bytes!("../assets/liberation/LiberationSans-Regular.ttf");
+    let draw = |second: u8| {
+        let font = |file, width, encoding| {
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /LiberationSans
+                /FontDescriptor << /Type /FontDescriptor /FontFile2 {file} 0 R >>
+                /FirstChar 65 /LastChar 65 /Widths [{width}] /Encoding {encoding} >>"
+            )
+            .into_bytes()
+        };
+        let doc = resources(
+            "/Font << /A 5 0 R /B 6 0 R >>",
+            b"BT /A 4 Tf 0 2 Td (AA) Tj /B 4 Tf 8 0 Td (AA) Tj ET",
+            &[
+                font(7, 620, "/WinAnsiEncoding"),
+                font(
+                    second,
+                    950,
+                    "<< /BaseEncoding /WinAnsiEncoding /Differences [65 /W] >>",
+                ),
+                stream("", bytes),
+                stream("", bytes),
+            ],
+        );
+        let out = doc.renderer().render(1, 128).unwrap();
+        let half = |offset: u32| {
+            out.enumerate_pixels()
+                .filter(|(x, _, p)| *x / 64 == offset && p.0 != [255; 3])
+                .map(|(x, y, _)| (x % 64, y))
+                .collect::<Vec<_>>()
+        };
+        assert!(!half(0).is_empty() && !half(1).is_empty());
+        assert_ne!(half(0), half(1));
+        out
+    };
+    assert_eq!(draw(7), draw(8));
+}
+
+#[test]
 #[cfg(feature = "icc")]
 fn cmyk_vectors_images_palettes_and_decode_agree() {
     let cmyk = include_bytes!("../assets/icc/CGATS001Compat-v2-micro.icc");
@@ -3287,6 +3328,22 @@ fn cmyk_vectors_images_palettes_and_decode_agree() {
         .unwrap();
     assert_eq!(im[(2, 4)].0, [255; 3]);
     assert_eq!(im[(14, 4)], expected[(14, 4)]);
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn indexed_spaces_share_the_icc_profile_but_keep_their_own_palette() {
+    let profile = moxcms::ColorProfile::new_gray_with_gamma(1.)
+        .encode()
+        .unwrap();
+    let res = "/ColorSpace << /A [/Indexed [/ICCBased 5 0 R] 1 <8000>]
+                            /B [/Indexed [/ICCBased 5 0 R] 1 <0080>] >>";
+    let body = b"/A cs 0 sc 0 0 8 8 re f /B cs 0 sc 8 0 8 8 re f";
+    let mut r = resources(res, body, &[stream("/N 1", &profile)]).renderer();
+    let im = r.render(1, 16).unwrap();
+    assert!((180..=195).contains(&im[(3, 3)].0[0]));
+    assert_eq!(im[(12, 3)].0, [0; 3]);
+    assert_eq!(r.stats().bytes_decoded, (body.len() + profile.len()) as u64);
 }
 
 #[test]

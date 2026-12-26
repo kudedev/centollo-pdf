@@ -58,11 +58,19 @@ La página se compone como un grupo aislado. Si un relleno opaco ya cubre toda l
 
 Un grupo de transparencia solo copia lo que tiene debajo si su contenido usa algún modo de fusión distinto de Normal o la sobreimpresión en modo 1. Los grupos grandes o ampliados se dibujan en los píxeles de la página, por franjas si no caben enteros. Los pequeños o repetidos se dibujan una vez en una capa propia.
 
+Si las columnas del grupo se proyectan sobre columnas consecutivas del padre sin giro y el fondo se puede leer directamente, se copia cada fila de una vez. La transformación sigue eligiendo la subfila exacta. Los píxeles de opacidad cero conservan los canales de color a cero al generar la salida RGBA.
+
 Una imagen o una capa sin giro puede aportar la misma muestra a varias filas. El motor calcula qué filas de la página alcanza la imagen a partir de los centros de las subfilas. Si coinciden la muestra y el recorte, puede compartir los colores antes de componerlos sobre cada fondo. Las máscaras sin giro también reutilizan los índices de columnas. Con giro se conserva la transformación completa.
 
 En superficies opacas de cuatro muestras, cada tramo de imagen puede intercalarse entre los rellenos de su fila. Se guarda la posición en el orden de pintura y se descuenta el almacenamiento del presupuesto de intervalos. Si el muestreo no cabe o el recorte tiene varios intervalos por subfila, el motor compone sobre la superficie completa. Un formulario con tramos de imagen queda fuera de la caché de rellenos planos.
 
 En mallas de triángulos, cada vértice conserva los límites de muestreo. Las máscaras alineadas con los píxeles pueden mantener el tamaño exacto de la rejilla. Se puede reutilizar la última superficie de una malla antes de recortarla o mezclarla cuando coinciden la referencia, la matriz y las dimensiones. La caché se limita al dibujo en curso.
+
+Las mallas de Coons y tensoriales (tipos 6 y 7) usan una resolución común para que coincidan las aristas compartidas. Todos los parches se validan y cuentan para el límite de cuatro millones de celdas, incluso fuera del recorte. El motor calcula una sola vez las bases de Bernstein y descarta los parches y las celdas cuya caja no alcanza ningún centro de muestra.
+
+El índice temporal de parches visibles puede ocupar hasta 8 MiB del espacio disponible. Si no cabe, el motor vuelve a leer los parches en serie. Cuando hay trabajo suficiente, distribuye las filas en hasta doce franjas según la posición de los parches y los hilos disponibles. Cada franja conserva el orden del PDF y las coordenadas originales. Los parches que cruzan los cortes pueden añadir como máximo un 25 % de trabajo de subdivisión sobre los visibles, siempre dentro del límite de cuatro millones de celdas.
+
+Al reducir imágenes de ocho bits con celdas de hasta dos filas y dos columnas, el motor puede promediar directamente las muestras grises o RGB. En imágenes indexadas consulta la paleta antes de promediar. Dos paletas con la misma referencia ICC pueden reutilizar el perfil durante el dibujo y mantienen sus propias tablas de colores.
 
 Una celda de patrón girada se muestrea con la posición guardada como fracción del período, sin dividir en cada muestra. En el nivel exterior cada píxel toma ocho muestras por subfila, a alturas alternas. Los patrones anidados usan la misma densidad en todos los niveles.
 
@@ -127,6 +135,8 @@ El motor conserva las últimas funciones de tipo 4 ya analizadas, de modo que ot
 Un renderizador puede reutilizar los rellenos opacos de un formulario vectorial en páginas distintas del mismo documento. La clave incluye la referencia PDF, la transformación, el color inicial, el tamaño de superficie y el recorte rectangular. Se reproducen las marcas en orden sobre el fondo actual. El texto, los trazos, las máscaras, las tintas externas y los formularios anidados se interpretan normalmente. La caché necesita cuatro muestras verticales y una superficie apta para el dibujo diferido.
 
 Los formularios y las fuentes comparten una dieciseisava parte de `cache_bytes`, con un máximo de 2 MiB por renderizador. Los formularios tienen prioridad y admiten hasta 32 entradas. Con el espacio libre, el motor puede conservar hasta doce fuentes indirectas del último dibujo. Para aprovecharlas al pasar página, usa el mismo `Renderer` durante la lectura.
+
+Las fuentes TrueType que apuntan al mismo objeto `FontFile2` pueden compartir los bytes descomprimidos mientras el programa siga disponible. Cada diccionario conserva su codificación, sus anchuras y su correspondencia de glifos. El cálculo de la cuota sigue contando el tamaño completo de cada fuente.
 
 La clave de cada fuente es su referencia PDF completa dentro de la misma revisión. Dos páginas pueden usar `/F1` para tipos de letra diferentes. Para las fuentes simples y CID horizontales compatibles que caben en la cuota, se reutilizan el programa, la codificación, las métricas y los contornos. Si solo caben los contornos de una fuente simple, se conservan por separado. La posición, el tamaño y el color se aplican de nuevo en cada dibujo. Solo el texto diminuto que se representa mediante puntos necesita calcular el área y el centro de los glifos.
 

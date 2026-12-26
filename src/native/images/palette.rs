@@ -8,6 +8,7 @@ pub(in crate::native) fn indexed(
     space: &[Value],
     bits: usize,
     stats: &mut Stats,
+    last: &mut colors::LastProfile,
 ) -> Result<Vec<[u8; 3]>> {
     let [kind, base, high, lookup] = space else {
         return Err(Error::Unsupported("espacio de color de imagen"));
@@ -15,7 +16,7 @@ pub(in crate::native) fn indexed(
     if kind.name()? != b"Indexed" || bits > 8 {
         return Err(Error::Unsupported("espacio de color de imagen"));
     }
-    let (channels, base) = colors::sampled(doc, base, stats)?;
+    let (channels, base) = colors::sampled(doc, base, stats, last)?;
     let high = doc.resolve(high)?.uint()?;
     if high > 255 {
         return Err(Error::Pdf("límite de paleta"));

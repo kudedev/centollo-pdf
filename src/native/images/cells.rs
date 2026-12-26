@@ -250,21 +250,18 @@ impl<'a> Cells<'a> {
         let mut lanes = std::mem::take(&mut self.lanes);
         let mut pixels = std::mem::take(&mut self.pixels);
         let grain = (stop - first).div_ceil(tasks);
-        // Cerca del tamaño original muchas celdas ocupan una sola fila.
-        // Si ya vienen en gris o RGB, escribirlas sin búferes intermedios.
+        // Cerca del tamaño original, las celdas de hasta 2 × 2 pueden
+        // pintarse sin sumas intermedias. Una paleta ya entrega RGB.
         let plain = self.reading.transparent.is_none()
-            && self.reading.palette.is_none()
             && self.reading.space.is_none()
-            && self.scale != Scale::Other;
+            && self.scale != Scale::Other
+            && (self.reading.palette.is_none() || self.scale == Scale::Same);
         #[cfg(feature = "icc")]
         let plain = plain && self.reading.profile.is_none();
         let mono = plain && self.reading.bits == 1 && self.depth == 1;
         let direct = (mono || (plain && self.reading.bits == 8))
-            && match self.depth {
-                1 => (tw..=2 * tw).contains(&w),
-                3 => (tw..=2 * tw).contains(&w),
-                _ => false,
-            };
+            && matches!(self.depth, 1 | 3)
+            && (tw..=2 * tw).contains(&w);
         let band = |first: usize, lane: &mut Lane, dst: &mut [[u8; 4]]| {
             let mut row = top(first).max(start);
             for (i, line) in dst.chunks_exact_mut(tw).enumerate() {
@@ -272,16 +269,23 @@ impl<'a> Cells<'a> {
                     return Err(Syntax::Limit("cancelación"));
                 }
                 let bottom = top(first + i + 1);
-                if direct && lane.rows == 0 && bottom == row + 1 && bottom <= end {
+                if direct
+                    && lane.rows == 0
+                    && bottom <= end
+                    && (bottom == row + 1 || (!mono && bottom == row + 2))
+                {
                     let at = (row - start) * self.stride;
                     let src = &data[at..at + self.stride];
                     if self.reading.bits == 1 {
                         expand(src, 1, &mut lane.samples, w);
                         self.direct_row(&lane.samples, line);
-                    } else {
+                    } else if bottom == row + 1 && self.reading.palette.is_none() {
                         self.direct_row(src, line);
+                    } else {
+                        let last = (bottom - 1 - start) * self.stride;
+                        self.small_cells(src, &data[last..last + self.stride], line);
                     }
-                    row += 1;
+                    row = bottom;
                     continue;
                 }
                 // Una celda de hasta 8 × 8 cabe en el contador de un byte.
@@ -337,6 +341,36 @@ impl<'a> Cells<'a> {
         self.next = stop - usize::from(partial);
         result
     }
+    /// Celdas de una o dos filas y columnas. Duplicar el extremo si
+    /// coincide con el inicio conserva la media con un solo redondeo.
+    fn small_cells(&self, a: &[u8], b: &[u8], dst: &mut [[u8; 4]]) {
+        let invert = if self.scale == Scale::Inverse { 255 } else { 0 };
+        if let Some(table) = self.reading.palette {
+            self.four(dst, |x| (table[a[x] as usize], table[b[x] as usize]));
+        } else if self.depth == 3 {
+            let (a, b) = (a.as_chunks::<3>().0, b.as_chunks::<3>().0);
+            self.four(dst, |x| {
+                (a[x].map(|v| v ^ invert), b[x].map(|v| v ^ invert))
+            });
+        } else {
+            self.four(dst, |x| ([a[x] ^ invert; 3], [b[x] ^ invert; 3]));
+        }
+    }
+
+    fn four(&self, dst: &mut [[u8; 4]], pair: impl Fn(usize) -> ([u8; 3], [u8; 3])) {
+        let mut start = 0;
+        for (p, &end) in dst.iter_mut().zip(&self.ends) {
+            let (a, b) = pair(start);
+            let (c, d) = pair(end - 1);
+            for k in 0..3 {
+                p[k] = ((u16::from(a[k]) + u16::from(b[k]) + u16::from(c[k]) + u16::from(d[k]) + 2)
+                    >> 2) as u8;
+            }
+            p[3] = 255;
+            start = end;
+        }
+    }
+
     fn direct_row(&self, src: &[u8], dst: &mut [[u8; 4]]) {
         let invert = if self.scale == Scale::Inverse { 255 } else { 0 };
         if self.depth == 3 && src.len() == dst.len() * 3 {
@@ -783,6 +817,54 @@ mod tests {
             check(size, 1, 2, [1., 0.], 77_777);
             check(size, 4, 8, [0.25, 0.75], 1 << 30);
             check(size, 4, 8, [0., 1.], 1 << 20);
+        }
+    }
+
+    #[test]
+    fn indexed_cells_average_colors_across_partial_rows() {
+        let keep: Cancel = Arc::new(|| false);
+        let colors: Vec<_> = (0..=255u8)
+            .map(|k| [k, k.rotate_left(5), 255 - k])
+            .collect();
+        let indices: Vec<_> = (0..17 * 13).map(|n| (n * 47) as u8).collect();
+        let rgb: Vec<_> = indices
+            .iter()
+            .flat_map(|&i| colors[usize::from(i)])
+            .collect();
+        for size in [
+            [17, 13, 17, 13],
+            [17, 13, 9, 7],
+            [17, 13, 12, 8],
+            [17, 13, 10, 5],
+        ] {
+            let reading = Reading {
+                size,
+                channels: 1,
+                bits: 8,
+                palette: Some(&colors),
+                space: None,
+                #[cfg(feature = "icc")]
+                profile: None,
+                ranges: &[[0., 1.]; INKS],
+                transparent: None,
+            };
+            let mut indexed = Cells::new(reading, (4, 1 << 20), &keep).unwrap();
+            for chunk in indices.chunks(45) {
+                indexed.push(chunk).unwrap();
+                indexed.flush().unwrap();
+            }
+            let mut reference = Cells::new(
+                Reading {
+                    channels: 3,
+                    palette: None,
+                    ..reading
+                },
+                (1, 1 << 20),
+                &keep,
+            )
+            .unwrap();
+            reference.push(&rgb).unwrap();
+            assert_eq!(indexed.finish().unwrap(), reference.finish().unwrap());
         }
     }
 

@@ -273,7 +273,7 @@ impl Draw<'_> {
                 raw,
                 (self.stencil_matrix(d)?, self.state.fill, self.state.intent),
                 self.cancelled,
-                (self.stats, &mut self.images),
+                (self.stats, &mut self.images, &mut self.last_profile),
             );
         }
         let space = self.doc.resolve(d.req("ColorSpace")?)?;
@@ -355,7 +355,7 @@ impl Draw<'_> {
             images::Input::Inline(&gray),
             (matrix, self.state.fill, self.state.intent),
             self.cancelled,
-            (self.stats, &mut self.images),
+            (self.stats, &mut self.images, &mut self.last_profile),
         )
     }
 }

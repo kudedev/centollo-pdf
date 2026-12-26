@@ -468,7 +468,7 @@ fn resolved(
             (Conversion::Pattern(count, space), [0.; 3])
         }
         (b"Indexed", [_, _, _, _]) => {
-            let palette = images::palette::indexed(doc, &Dict::default(), items, 8, stats)?;
+            let palette = images::palette::indexed(doc, &Dict::default(), items, 8, stats, last)?;
             let initial = palette[0].map(f32::from);
             (Conversion::Indexed(palette), initial)
         }
@@ -592,10 +592,11 @@ pub(in crate::native) fn sampled(
     doc: &Document,
     base: &Value,
     stats: &mut Stats,
+    last: &mut LastProfile,
 ) -> Result<(usize, Option<Space>)> {
     let mut allowed = SPECIAL.to_vec();
     allowed.retain(|k| *k != b"Indexed");
-    nested(doc, base, stats, &mut None, &allowed)
+    nested(doc, base, stats, last, &allowed)
 }
 
 /// Indica si todas las tintas son `None`, que nunca dejan marca.

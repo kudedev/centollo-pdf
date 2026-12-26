@@ -118,6 +118,8 @@ struct Font {
     scaler: ScalerFont,
     /// Reserva del programa incrustado. Las sustitutas usan datos estáticos.
     program_bytes: usize,
+    /// Fichero TrueType ya verificado, independiente de la codificación PDF.
+    program_id: Option<Id>,
     /// Sustituto de los glifos que faltan en un archivo de fuente dañado.
     spare: Option<ScalerFont>,
     embedded: bool,
@@ -166,7 +168,7 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<cmap::Unicode> {
         .try_fold(cmap::Unicode::default(), |map, data| cmap::parse(data, map))
 }
 impl Font {
-    fn load(doc: &Document, d: &Dict) -> Result<Self> {
+    fn load(doc: &Document, d: &Dict, fonts: &Fonts) -> Result<Self> {
         // ToUnicode es independiente de los códigos que seleccionan los
         // contornos. Si está dañado, la vista aún puede usar la codificación
         // propia de la fuente. Los límites de lectura se propagan siempre.
@@ -224,6 +226,8 @@ impl Font {
             _ => return Err(Error::Unsupported("tipo de fuente")),
         };
         let mut data = None;
+        let mut program_id = None;
+        let mut shared = None;
         let mut damaged = false;
         let mut sfnt = false;
         let mut missing = d.opt("Widths").map(|_| 0.);
@@ -242,23 +246,35 @@ impl Font {
                 .or_else(|| fd.opt("FontFile3"))
                 .or_else(|| fd.opt("FontFile"))
             {
-                let obj = doc.object(file.id()?)?;
-                let src = &doc.stream(file.id()?, &obj, "archivo de fuente")?;
-                let dict = obj.value.dict()?;
-                data = Some(match filters::decode(dict, src, 32 << 20) {
-                    // Aprovechar los contornos que se puedan leer.
-                    Err(
-                        centollo_syntax::Error::Invalid(_) | centollo_syntax::Error::Incomplete,
-                    ) if doc.0.preview => {
-                        damaged = true;
-                        let mut bytes = doc.decode(dict, src, 32 << 20)?;
-                        let whole = dict.opt("Length1").and_then(|v| v.uint().ok());
-                        let whole = whole.unwrap_or(0).min(32 << 20);
-                        bytes.resize(whole.max(bytes.len()), 0);
-                        bytes
-                    }
-                    result => result?,
-                });
+                let id = file.id()?;
+                if fd.opt("FontFile2").is_some()
+                    && matches!(
+                        d.opt("Subtype").and_then(|v| v.name().ok()),
+                        Some(b"CIDFontType2" | b"TrueType")
+                    )
+                {
+                    program_id = Some(id);
+                    shared = fonts.program(id);
+                }
+                if shared.is_none() {
+                    let obj = doc.object(id)?;
+                    let src = &doc.stream(id, &obj, "archivo de fuente")?;
+                    let dict = obj.value.dict()?;
+                    data = Some(match filters::decode(dict, src, 32 << 20) {
+                        // Aprovechar los contornos que se puedan leer.
+                        Err(
+                            centollo_syntax::Error::Invalid(_) | centollo_syntax::Error::Incomplete,
+                        ) if doc.0.preview => {
+                            damaged = true;
+                            let mut bytes = doc.decode(dict, src, 32 << 20)?;
+                            let whole = dict.opt("Length1").and_then(|v| v.uint().ok());
+                            let whole = whole.unwrap_or(0).min(32 << 20);
+                            bytes.resize(whole.max(bytes.len()), 0);
+                            bytes
+                        }
+                        result => result?,
+                    });
+                }
             }
         }
         if doc.0.preview
@@ -303,8 +319,18 @@ impl Font {
                 widths.push(n.number()? / 1000.)
             }
         }
-        let program_bytes = data.as_ref().map_or(0, Vec::capacity);
-        let mut face = data.map(|bytes| skrifa::Font::new(bytes, 0));
+        // Dos diccionarios pueden usar el mismo FontFile2 con distintos
+        // mapas, anchuras o índices CID. Solo se comparten los bytes.
+        let (program_bytes, mut face) = match shared {
+            Some(font) => (
+                font.program_bytes,
+                Some(skrifa::Font::new(font.scaler.font().source().clone(), 0)),
+            ),
+            None => (
+                data.as_ref().map_or(0, Vec::capacity),
+                data.map(|bytes| skrifa::Font::new(bytes, 0)),
+            ),
+        };
         // Sin un programa legible quedan la codificación y las anchuras.
         if doc.0.preview && matches!(face, Some(None)) {
             face = None;
@@ -374,6 +400,7 @@ impl Font {
             // llega a desplazar varios píxeles un trazo al ampliar la página.
             scaler: outlines(face),
             program_bytes,
+            program_id: program_id.filter(|_| embedded && !damaged),
             spare,
             embedded,
             standard: name.is_some_and(substitute::is_standard),
@@ -1175,6 +1202,21 @@ impl Fonts {
         Ok(key)
     }
 
+    fn program(&self, id: Id) -> Option<&Font> {
+        let previous = self
+            .previous
+            .fonts
+            .iter()
+            .filter_map(|(_, saved)| match saved {
+                SavedFont::Font(font) => Some(font.as_ref()),
+                SavedFont::Outlines(_) => None,
+            });
+        self.fonts
+            .values()
+            .chain(previous)
+            .find(|font| font.program_id == Some(id))
+    }
+
     fn resolve_font(&mut self, doc: &Document, res: &Dict, name: &[u8]) -> Result<FontKey> {
         let fonts = res.req("Font")?;
         let resolved;
@@ -1205,56 +1247,54 @@ impl Fonts {
         if self.fonts.len() + self.programs.len() >= 128 {
             return Err(Error::Limit("fuentes"));
         }
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.fonts.entry(id) {
-            if let FontKey::Indirect(key) = id
-                && let Some(font) = self.reuse.0.remove(&key)
-            {
-                slot.insert(font);
-                return Ok(id);
-            }
-            let mut outlines = None;
-            if let FontKey::Indirect(key) = id
-                && let Some(i) = self.previous.fonts.iter().position(|(id, _)| *id == key)
-            {
-                match self.previous.fonts.swap_remove(i).1 {
-                    SavedFont::Font(font) => {
-                        self.hits += 1;
-                        slot.insert(*font);
-                        return Ok(id);
-                    }
-                    SavedFont::Outlines(glyphs) => outlines = Some(glyphs),
+        if let FontKey::Indirect(key) = id
+            && let Some(font) = self.reuse.0.remove(&key)
+        {
+            self.fonts.insert(id, font);
+            return Ok(id);
+        }
+        let mut outlines = None;
+        if let FontKey::Indirect(key) = id
+            && let Some(i) = self.previous.fonts.iter().position(|(id, _)| *id == key)
+        {
+            match self.previous.fonts.swap_remove(i).1 {
+                SavedFont::Font(font) => {
+                    self.hits += 1;
+                    self.fonts.insert(id, *font);
+                    return Ok(id);
                 }
+                SavedFont::Outlines(glyphs) => outlines = Some(glyphs),
             }
-            let resolved;
-            let desc = match source {
-                Value::Dict(desc) => desc,
-                _ => {
-                    resolved = doc.resolve(source)?;
-                    resolved.dict()?
+        }
+        let resolved;
+        let desc = match source {
+            Value::Dict(desc) => desc,
+            _ => {
+                resolved = doc.resolve(source)?;
+                resolved.dict()?
+            }
+        };
+        if desc.req("Subtype")?.name()? == b"Type3" {
+            self.programs
+                .insert(id, std::sync::Arc::new(type3::Programs::load(doc, desc)?));
+        } else {
+            let mut font = match Font::load(doc, desc, self) {
+                // Una fuente ilegible se cambia por otra con su nombre.
+                Err(Error::Pdf(_)) if self.extracted.is_none() && doc.0.preview => {
+                    self.replaced += 1;
+                    Font::load(doc, &plain(desc), self)?
                 }
+                font => font?,
             };
-            if desc.req("Subtype")?.name()? == b"Type3" {
-                self.programs
-                    .insert(id, std::sync::Arc::new(type3::Programs::load(doc, desc)?));
-            } else {
-                let mut font = match Font::load(doc, desc) {
-                    // Una fuente ilegible se cambia por otra con su nombre.
-                    Err(Error::Pdf(_)) if self.extracted.is_none() && doc.0.preview => {
-                        self.replaced += 1;
-                        Font::load(doc, &plain(desc))?
-                    }
-                    font => font?,
-                };
-                if let Some(glyphs) = outlines
-                    && font.cid.is_none()
-                {
-                    font.simple = glyphs;
-                }
-                slot.insert(font);
+            if let Some(glyphs) = outlines
+                && font.cid.is_none()
+            {
+                font.simple = glyphs;
             }
-            if matches!(id, FontKey::Direct(_)) {
-                self.direct.push(desc.clone());
-            }
+            self.fonts.insert(id, font);
+        }
+        if matches!(id, FontKey::Direct(_)) {
+            self.direct.push(desc.clone());
         }
         Ok(id)
     }

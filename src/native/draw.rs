@@ -1884,7 +1884,7 @@ impl Draw<'_> {
                 input,
                 (matrix, self.state.fill, self.state.intent),
                 self.cancelled,
-                (self.stats, &mut self.images),
+                (self.stats, &mut self.images, &mut self.last_profile),
             );
             if replace_mask {
                 self.canvas.set_composite(self.state.composite.clone())?;
@@ -1903,7 +1903,7 @@ impl Draw<'_> {
             input,
             (matrix, [0.; 3], self.state.intent),
             self.cancelled,
-            (self.stats, &mut self.images),
+            (self.stats, &mut self.images, &mut self.last_profile),
         )?;
         let mold = mold.rgba().iter().map(|p| p[3]).collect();
         let saved = self.state.composite.mask.clone();

@@ -270,7 +270,7 @@ pub(super) fn draw(
     raw: Input,
     (matrix, fill, inherited): (Matrix, centollo_raster::Ink, colors::Intent),
     cancelled: &super::Cancel,
-    (stats, cache): (&mut Stats, &mut Cache),
+    (stats, cache, last): (&mut Stats, &mut Cache, &mut colors::LastProfile),
 ) -> Result<()> {
     let _stage = stage(Stage::Image);
     if target.outside(matrix, [0., 0., 1., 1.]) {
@@ -340,7 +340,15 @@ pub(super) fn draw(
         {
             return Ok(());
         }
-        let mut image = read(doc, d, raw, (size, frame, intent), cancelled, stats, cache)?;
+        let mut image = read(
+            doc,
+            d,
+            raw,
+            (size, frame, intent),
+            cancelled,
+            stats,
+            (cache, last),
+        )?;
         if stencil {
             let [r, g, b] = fill.map(|v| v.round() as u8);
             for p in &mut image.data {
@@ -392,7 +400,7 @@ pub(super) fn draw(
                     (size, None, intent),
                     cancelled,
                     stats,
-                    cache,
+                    (cache, last),
                 )?;
                 if inverted {
                     for p in &mut alpha.data {
@@ -480,7 +488,7 @@ fn read(
     (size, _frame, _intent): ([usize; 2], Option<&Frame>, colors::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    _cache: &mut Cache,
+    (_cache, last): (&mut Cache, &mut colors::LastProfile),
 ) -> Result<Image> {
     // Tras autenticar el flujo, las rutas de lectura posicional sobre el
     // archivo todavía cifrado no son aplicables.
@@ -585,10 +593,10 @@ fn read(
                     return Err(Error::Unsupported("ICC"));
                 }
             } else if kind.name()? == b"Indexed" {
-                palette = Some(palette::indexed(doc, d, values, bits, stats)?);
+                palette = Some(palette::indexed(doc, d, values, bits, stats, last)?);
                 1
             } else {
-                let (channels, space) = colors::sampled(doc, &space, stats)?;
+                let (channels, space) = colors::sampled(doc, &space, stats, last)?;
                 tones = space;
                 channels
             }
@@ -668,7 +676,7 @@ fn read(
     if d.opt("Filter").is_none() && raw.data(doc).len() != packed {
         if doc.0.preview {
             let view = (size, _frame, _intent);
-            return trimmed(doc, d, &raw, packed, view, cancelled, stats, _cache);
+            return trimmed(doc, d, &raw, packed, view, cancelled, stats, (_cache, last));
         }
         return Err(Error::Pdf("longitud de imagen"));
     }
@@ -812,7 +820,7 @@ fn read(
     let exact = d.opt("Filter").is_none() && raw.data(doc).len() == packed;
     if result.is_err() && doc.0.preview && !exact && filters::is_plain(d) {
         let view = (size, _frame, _intent);
-        return trimmed(doc, d, &raw, packed, view, cancelled, stats, _cache);
+        return trimmed(doc, d, &raw, packed, view, cancelled, stats, (_cache, last));
     }
     #[cfg_attr(not(feature = "jpeg2000"), allow(unused_mut))]
     let mut data = result?;
@@ -839,7 +847,7 @@ fn trimmed(
     view: ([usize; 2], Option<&Frame>, colors::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    cache: &mut Cache,
+    cache: (&mut Cache, &mut colors::LastProfile),
 ) -> Result<Image> {
     if packed > doc.0.options.surface_bytes {
         return Err(Error::Limit("imagen decodificada"));
