@@ -10,6 +10,11 @@ SHA-256 del archivo `.crate` de origen en crates.io, antes de las modificaciones
 
 ## Adaptaciones de Centollo
 
-La variante local anterior de Centollo aportó paralelismo por filas de bloques y reutilización de hilos en `src/j2c/bitplane.rs` y `src/j2c/decode.rs`. En `src/lib.rs`, la versión 1.8.0 permite convertir el último componente por separado para las máscaras de opacidad de PDF. Se excluyen el adaptador para `image`, el ejemplo de conversión a PNG y el perfil CMYK exclusivo del adaptador. Se conservan los [perfiles de color utilizados](assets/README.md) con su [aviso CC0](assets/LICENSE.txt).
+- `src/j2c/decode.rs` reparte filas de bloques entre hilos y reutiliza el equipo entre subbandas. Los bloques ausentes en todas las capas escriben ceros en su propia región. Cuando una tesela cubre el canal entero sin recorte ni remuestreo, el motor reconstruye directamente sobre el plano de destino.
+- `src/j2c/idwt.rs` alterna el plano de destino con un espacio auxiliar para las resoluciones intermedias. Las transformadas inversas 5/3 y 9/7 combinan los pasos horizontales y verticales por filas y mantienen el tratamiento simétrico de los bordes.
+- `src/j2c/arithmetic_decoder.rs` precalcula las dos transiciones del contexto MQ. `src/j2c/bitplane.rs` comparte los datos de los paquetes y reinicia las marcas de cada columna al escribirla.
+- `src/lib.rs` reordena los canales moviendo sus búferes y permite convertir por separado el último componente para las máscaras de opacidad de PDF.
+
+Se excluyen el adaptador para `image`, el ejemplo de conversión a PNG y el perfil CMYK exclusivo del adaptador. Se conservan los [perfiles de color utilizados](assets/README.md) con su [aviso CC0](assets/LICENSE.txt).
 
 El manifiesto declara el paquete local sin publicación en crates.io. Para probarlo desde la raíz del repositorio se puede ejecutar `cargo test --locked -p centollo-jpeg2000`.

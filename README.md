@@ -15,7 +15,7 @@ El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se 
 ## Novedades de 1.8.0 experimental
 
 - CCITT, JBIG2 y JPEG 2000 se mantienen en el repositorio a partir del [código de Hayro y sus licencias originales](vendor/README.md). Cargo resuelve los tres códecs por ruta local. Se conservan las opciones `ccitt`, `jbig2`, `jpeg2000` y `simd`.
-- Las imágenes CCITT y JBIG2 mantienen un bit por píxel hasta procesar cada fila. JPEG 2000 separa el color de la opacidad y evita convertir esta última cuando el PDF la ignora.
+- Las imágenes CCITT y JBIG2 mantienen un bit por píxel hasta procesar cada fila. JPEG 2000 reconstruye las imágenes por filas, evita copias de canales completos y convierte la opacidad solo cuando el PDF la usa.
 - [Comparación con 1.7.0 y pruebas de compatibilidad](docs/codecs-1.8.md).
 
 ## Novedades de 1.7.0

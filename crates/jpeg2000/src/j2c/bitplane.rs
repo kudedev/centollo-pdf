@@ -974,8 +974,6 @@ mod fast_path {
                             return None;
                         }
                     }
-
-                    reset_for_next_bitplane(ctx);
                 }
                 1 => significance_propagation_pass(ctx, decoder),
                 2 => magnitude_refinement_pass(ctx, decoder),
@@ -1037,6 +1035,7 @@ mod fast_path {
                     cleanup!(3);
                 }
 
+                // Reset the four zero-coded flags here, avoiding a second pass.
                 flags & !FLAG_ZERO_CODED_ALL
             },
         );
@@ -1255,9 +1254,7 @@ mod fast_path {
             let bit = decoder.read_bit(&mut ctx.contexts[ctx_label as usize]);
             let coefficient_idx =
                 column.coefficient_idx + coefficient_in_stripe as usize * column.stride;
-            if bit == 1 {
-                push_magnitude_bit(ctx, coefficient_idx, bit);
-            }
+            push_magnitude_bit(ctx, coefficient_idx, bit);
             ctx.coefficient_states[coefficient_idx]
                 .set_decoded_bit_position(ctx.current_bit_position);
             *flags |= FLAG_MAGNITUDE_REFINED_THIS << shift;
@@ -1316,13 +1313,6 @@ mod fast_path {
             16
         } else {
             14 + ((flags & FLAG_SIGNIFICANT_NEIGHBORS != 0) as u8)
-        }
-    }
-
-    #[inline(always)]
-    fn reset_for_next_bitplane(ctx: &mut BitPlaneDecodeContext) {
-        for flags in &mut ctx.stripe_flags {
-            *flags &= !FLAG_ZERO_CODED_ALL;
         }
     }
 

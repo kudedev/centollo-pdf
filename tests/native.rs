@@ -2968,6 +2968,33 @@ fn jpeg2000_parallel_block_rows_match_the_lossless_samples() {
 
 #[cfg(feature = "jpeg2000")]
 #[test]
+fn jpeg2000_odd_tiles_keep_blank_blocks_clear() {
+    use centollo_jpeg2000::{DecoderContext, Image};
+    // Gris sin pérdidas, Pillow 12.1.1. Origen de imagen y mosaico (1, 3),
+    // teselas 51 × 37, cuatro niveles, regiones 32 × 32 y bloques 16 × 16.
+    // Solo la primera tesela tiene detalle. Las siguientes reutilizan el búfer.
+    let bytes = include_bytes!("data/odd-tiles.jp2");
+    let image = Image::new(bytes, &Default::default()).unwrap();
+    let mut context = DecoderContext::default();
+    let expected: Vec<u8> = (0..77)
+        .flat_map(|y| {
+            (0..103).map(move |x| {
+                if x < 51 && y < 37 {
+                    ((3 * x + 7 * y + 5 * (x ^ y)) % 256) as u8
+                } else {
+                    128
+                }
+            })
+        })
+        .collect();
+    for _ in 0..2 {
+        let pixels = image.decode(&mut context).unwrap().data_u8().unwrap();
+        assert_eq!(pixels, expected);
+    }
+}
+
+#[cfg(feature = "jpeg2000")]
+#[test]
 fn jpeg2000_reuses_workers_across_sub_bands_of_one_component() {
     use centollo_jpeg2000::{CancelHandle, DecodeSettings, DecoderContext, Image};
     use std::{

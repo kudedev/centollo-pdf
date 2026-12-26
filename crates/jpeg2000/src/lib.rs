@@ -196,12 +196,9 @@ impl<'a> Image<'a> {
         }
 
         if let Some(cdef) = &decoded_image.boxes.channel_definition {
-            // Assumes each component is referenced only once.
-            // TODO: Move the components instead of cloning them.
-            let mut components = decoded_image
-                .decoded_components
-                .iter()
-                .cloned()
+            // Move the planes, including their SIMD padding, without copying pixels.
+            let mut components = core::mem::take(decoded_image.decoded_components)
+                .into_iter()
                 .zip(
                     cdef.channel_definitions
                         .iter()

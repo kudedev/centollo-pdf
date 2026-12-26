@@ -8,9 +8,9 @@ Centollo mantiene en el repositorio tres variantes del código de Hayro. Las opc
 
 El motor expande las muestras monocromas por fila y reutiliza el espacio de cada hilo. Una imagen de 2.848 × 4.047 píxeles necesita 1.440.732 bytes en el búfer intermedio frente a 11.525.856 bytes en 1.7.0. El cálculo de los límites sigue contando el tamaño expandido y la cancelación continúa activa. La memoria máxima del proceso también incluye el documento, el decodificador y las superficies de dibujo.
 
-## Medición local frente a 1.7.0
+## Primera medición frente a 1.7.0
 
-El 26 de diciembre de 2026 se compararon la versión 1.7.0 (`244cbf2`) y el árbol experimental. Se usó Linux con un Intel Core i9-14900K, ocho CPU lógicas, compilación `release` y las opciones predeterminadas. Se alternó el orden de los binarios en 20 rondas por archivo, con un proceso por versión y ronda. Las columnas muestran medianas en milisegundos. La CPU suma el tiempo de usuario y sistema de todos los hilos del proceso. El tiempo de dibujo lo comunica el motor. Se verificó el SHA-256 de cada imagen PPM en todas las rondas.
+El 26 de diciembre de 2026 se compararon la versión 1.7.0 (`244cbf2`) y la primera revisión experimental de 1.8.0 (`8419ab2`). Se usó Linux con un Intel Core i9-14900K, ocho CPU lógicas, compilación `release` y las opciones predeterminadas. Se alternó el orden de los binarios en 20 rondas por archivo, con un proceso por versión y ronda. Las columnas muestran medianas en milisegundos. La CPU suma el tiempo de usuario y sistema de todos los hilos del proceso. El tiempo de dibujo lo comunica el motor. Se verificó el SHA-256 de cada imagen PPM en todas las rondas.
 
 | PDF y lado mayor | Dibujo 1.7.0 | Dibujo 1.8.0 | Cambio | CPU 1.7.0 | CPU 1.8.0 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -22,6 +22,28 @@ El 26 de diciembre de 2026 se compararon la versión 1.7.0 (`244cbf2`) y el árb
 | JPEG 2000 sintético con alfa aplicado, 1.000 px | 93,83 | 80,90 | −13,8 % | 171,01 | 158,69 |
 
 En la primera página del escaneo CCITT `5163325.pdf`, la mediana de la memoria máxima residente pasó de 117,09 a 96,54 MiB (−17,6 %). El caso JPEG 2000 sin alfa no mostró una mejora clara. Estos resultados describen los archivos medidos y pueden variar con el documento y el equipo.
+
+## Segunda medición de JPEG 2000
+
+Se comparó `8419ab2` con el decodificador que reconstruye cada plano por filas. El nuevo código también evita copiar los canales al ordenarlos y precalcula las transiciones del decodificador aritmético MQ. El perfil de CPU, el equipo y el método son los de la primera medición. Cada columna de tiempos corresponde a una nueva serie de 20 rondas alternas a 1.000 px. Los cambios se calculan antes de redondear las medianas.
+
+| PDF | Dibujo anterior (ms) | Dibujo actual (ms) | Cambio | Cambio de CPU | Cambio de RSS máxima |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `perf_codecs_jpx.pdf` | 60,40 | 42,67 | −29,4 % | −19,9 % | −15,2 % |
+| `jpx_gray.pdf` | 55,12 | 47,79 | −13,3 % | −4,0 % | −24,2 % |
+| `jpx_lossy.pdf` | 71,62 | 54,93 | −23,3 % | −11,3 % | −15,1 % |
+| `jpx_raw.pdf` | 20,66 | 18,39 | −11,0 % | −3,4 % | −17,8 % |
+| `jpx_rgb.pdf` | 121,20 | 110,86 | −8,5 % | −4,0 % | −13,8 % |
+| `jpx_rgba_0.pdf` | 70,04 | 39,69 | −43,3 % | −27,3 % | −38,8 % |
+| `jpx_rgba_1.pdf` | 75,69 | 45,96 | −39,3 % | −25,4 % | −36,5 % |
+| `jpx_small.pdf` | 3,35 | 3,47 | +3,5 % | +6,0 % | 0,0 % |
+| `jpx_tiles.pdf` | 114,71 | 111,10 | −3,1 % | −2,0 % | +0,1 % |
+
+En `perf_codecs_jpx.pdf` el tiempo de CPU pasó de 123,60 a 99,00 ms y la mediana de la RSS máxima de 104,66 a 88,73 MiB. En `jpx_small.pdf` la diferencia de 0,12 ms cambió de signo en tres repeticiones de 30 rondas (−1,3 %, −2,2 % y −2,7 %). En esa imagen de 101 × 77 píxeles no se aprecia una diferencia estable.
+
+Los nueve PDF produjeron imágenes idénticas en todas las rondas. También coincidieron las primeras páginas de los 813 documentos reales y los 696 dibujos de interactividad con la primera revisión de 1.8.0. Las pruebas del códec cubren los dos símbolos de cada estado MQ y la reconstrucción de columnas con orígenes pares e impares. La prueba `jpeg2000_odd_tiles_keep_blank_blocks_clear` comprueba además que una tesela no hereda muestras de otra al reutilizar la memoria.
+
+Para repetir la serie, guarda el adaptador de `8419ab2` como `target/antes`. Usa directorios nuevos con [el generador](../checks/codec_inputs.py), una vez con las opciones predeterminadas y otra con `--opacity`. Reúne los ocho archivos `jpx_*.pdf` junto a `perf_codecs_jpx.pdf` del corpus de PDF.js y ejecuta [el comparador](../checks/measure_codecs.py) con `--rounds 20 --side 1000` y los dos binarios.
 
 ## Comprobaciones de compatibilidad
 
