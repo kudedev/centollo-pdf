@@ -47,7 +47,12 @@ impl Canvas {
         if src.iter().any(|p| p[3] != 255) {
             return false;
         }
-        self.materialize();
+        // La imagen opaca sustituye todo el papel, incluso las marcas
+        // pendientes. Las subfilas se escriben solo si luego hay que expandir.
+        self.queue = Default::default();
+        if self.runs.take().is_some() {
+            self.pixels.resize(self.width * self.height, [0; 3]);
+        }
         self.pending = None;
         self.integrated.clear();
         let mut previous = None;
@@ -78,6 +83,8 @@ impl Canvas {
         }
         if self.flat {
             let width = self.width;
+            self.pixels
+                .resize(width * self.height * self.samples, [0; 3]);
             for y in (0..self.height).rev() {
                 for j in (0..self.samples).rev() {
                     self.pixels
@@ -92,6 +99,24 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opaque_page_replaces_deferred_paint_before_expansion() {
+        let mut c = Canvas::new(512, 256, 4, 8 << 20).unwrap();
+        let mut path = Path::default();
+        path.rect(Matrix::default(), [6.25, 2.5, 400., 150.])
+            .unwrap();
+        c.fill(&path, [7; 3], false).unwrap();
+        assert!(c.runs.is_some());
+        let inv = Matrix([1. / 512., 0., 0., -1. / 256., 0., 1.]);
+        assert!(c.blit_nearest(&[[83, 83, 83, 255]], 1, inv));
+        assert_eq!(c.pixels.len(), 512 * 256);
+        c.fill(&path, [31; 3], false).unwrap();
+        let result = c.finish();
+        assert_eq!(result[0], [83; 3]);
+        assert_eq!(result[2 * 512 + 10], [57; 3]);
+        assert_eq!(result[3 * 512 + 10], [31; 3]);
+    }
+
     #[test]
     fn blit_matches_sampling_even_with_following_subpixel_overlay() {
         let src = [

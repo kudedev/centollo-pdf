@@ -78,18 +78,21 @@ impl Programs {
                 .or_else(|| procedures.opt(".notdef"))
                 .map(Value::id)
                 .transpose()?;
-            let text = map.get(&u32::from(code)).cloned().unwrap_or_else(|| {
-                let inferred: String = std::str::from_utf8(name)
-                    .ok()
-                    .into_iter()
-                    .flat_map(agl::name_to_chars)
-                    .collect();
-                if inferred.is_empty() {
-                    unicode(code, false).to_string()
-                } else {
-                    inferred
-                }
-            });
+            let text = map
+                .lookup(u32::from(code), &mut [0; 4])
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let inferred: String = std::str::from_utf8(name)
+                        .ok()
+                        .into_iter()
+                        .flat_map(agl::name_to_chars)
+                        .collect();
+                    if inferred.is_empty() {
+                        unicode(code, false).to_string()
+                    } else {
+                        inferred
+                    }
+                });
             chars.push(Character {
                 id,
                 width: width * matrix.0[0],

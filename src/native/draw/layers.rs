@@ -7,27 +7,67 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Overprint {
     mode_one: bool,
-    pub(super) fill_ink: Option<Color>,
-    pub(super) stroke_ink: Option<Color>,
+    pub(super) fill_ink: Option<ProcessInk>,
+    pub(super) stroke_ink: Option<ProcessInk>,
     stroke: bool,
     fill: bool,
     pub(super) fill_black: bool,
     pub(super) stroke_black: bool,
 }
-impl Overprint {
-    pub(super) fn process(args: &[Value], space: &Option<colors::Space>) -> Result<Option<Color>> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ProcessInk {
+    Black(f32),
+    Color(Color),
+}
+impl ProcessInk {
+    pub(super) fn select(args: &[Value], space: &Option<colors::Space>) -> Result<Option<Self>> {
         if let Some(space) = space {
-            return Ok(space.process(Some(args)));
+            return Ok(space.process(Some(args)).map(Self::Color));
         }
         if let [c, m, y, k] = args
             && c.number()? == 0.
             && m.number()? == 0.
             && y.number()? == 0.
         {
-            return Ok(Some([255. - channel(k.number()?); 3]));
+            return Ok(Some(Self::Black(channel(k.number()?))));
         }
         Ok(None)
     }
+    fn rgb(self) -> Color {
+        match self {
+            Self::Black(k) => [255. - k; 3],
+            Self::Color(color) => color,
+        }
+    }
+}
+
+#[cfg(feature = "icc")]
+impl Draw<'_> {
+    /// Seleccionar K no obliga a descomprimir el destino PDF/X. Solo lo
+    /// necesitamos al pintar con sobreimpresión activa, incluso si se activó
+    /// después de elegir el color. Cero tinta deja el fondo intacto.
+    pub(super) fn print_ink(&mut self, stroke: bool) {
+        let op = &mut self.state.overprint;
+        if !op.mode_one || !matches!(self.state.composite.blend, Blend::Normal | Blend::Multiply) {
+            return;
+        }
+        let ink = match stroke {
+            true if op.stroke => &mut op.stroke_ink,
+            false if op.fill => &mut op.fill_ink,
+            _ => return,
+        };
+        if let Some(ProcessInk::Black(k)) = *ink
+            && k > 0.
+            && let Some(curve) = self
+                .layers
+                .black
+                .get_or_init(|| colors::print_black(self.doc, self.stats))
+        {
+            *ink = Some(ProcessInk::Color(curve[k.round() as usize].map(f32::from)));
+        }
+    }
+}
+impl Overprint {
     // Sin una simulación posible se pinta sin sobreimpresión, como pide
     // ISO 32000-2, 8.6.7, a los dispositivos que no la admiten.
     fn simulation(self, blend: Blend, stroke: bool) -> Option<Color> {
@@ -35,13 +75,14 @@ impl Overprint {
             return None;
         }
         if stroke && self.stroke {
-            self.stroke_ink
+            self.stroke_ink.map(ProcessInk::rgb)
         } else if !stroke && self.fill {
-            self.fill_ink
+            self.fill_ink.map(ProcessInk::rgb)
         } else {
             None
         }
     }
+
     pub(super) fn composite(self, mut c: Composite, stroke: bool) -> Composite {
         if self
             .simulation(c.blend, stroke)
@@ -105,6 +146,88 @@ struct Group {
     inverse: Matrix,
     bounds: [usize; 4],
 }
+impl Group {
+    /// La máscara se lee en los centros de píxel. Sin giro cada columna
+    /// y cada fila de la capa se localizan una sola vez.
+    fn write_mask(
+        &self,
+        buffer: &mut [u8],
+        width: usize,
+        threads: usize,
+        convert: impl Fn([u8; 4]) -> u8 + Sync,
+    ) {
+        let [left, top, right, bottom] = self.bounds;
+        if left >= right || top >= bottom {
+            return;
+        }
+        let [w, h] = self.layer.size;
+        let [a, b, c, d, e, f] = self.inverse.0;
+        let columns = (b == 0. && c == 0.).then(|| {
+            (left..right)
+                .map(|x| {
+                    let u = a * (x as f64 + 0.5) + e;
+                    if (0.0..w as f64).contains(&u) {
+                        u as usize
+                    } else {
+                        w
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let area = &mut buffer[top * width..bottom * width];
+        centollo_raster::bands(threads, width, area, |first, band| {
+            for (i, row) in band.chunks_exact_mut(width).enumerate() {
+                let y = (top + first + i) as f64 + 0.5;
+                let dst = &mut row[left..right];
+                if let Some(columns) = &columns {
+                    let v = d * y + f;
+                    if (0.0..h as f64).contains(&v) {
+                        let source = &self.layer.data[v as usize * w..][..w];
+                        for (out, &x) in dst.iter_mut().zip(columns) {
+                            if let Some(&pixel) = source.get(x) {
+                                *out = convert(pixel);
+                            }
+                        }
+                    }
+                } else {
+                    for (x, out) in (left..right).zip(dst) {
+                        if let Some(pixel) = self.layer.at(self.inverse.map([x as f64 + 0.5, y])) {
+                            *out = convert(pixel);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+#[test]
+fn mask_rows_match_the_layer_for_reflections_clips_and_rotation() {
+    let (w, h) = (400, 400);
+    for inverse in [
+        Matrix([0.75, 0., 0., -0.5, -12.75, 180.25]),
+        Matrix([-0.5, 0., 0., 0.9, 180.25, -33.]),
+        Matrix([0., -0.5, 0.6, 0., -3.25, 173.]),
+    ] {
+        let group = Group {
+            layer: Arc::new(Layer {
+                size: [171, 151],
+                data: Arc::new((0..171 * 151).map(|i| [0, 0, 0, i as u8]).collect()),
+            }),
+            inverse,
+            bounds: [20, 33, 387, 391],
+        };
+        let mut mask = vec![47; w * h];
+        group.write_mask(&mut mask, w, 4, |p| p[3]);
+        for (i, &v) in mask.iter().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let pixel = ((20..387).contains(&x) && (33..391).contains(&y))
+                .then(|| inverse.map([x as f64 + 0.5, y as f64 + 0.5]))
+                .and_then(|p| group.layer.at(p));
+            assert_eq!(v, pixel.map_or(47, |p| p[3]));
+        }
+    }
+}
+
 /// Cuadrícula de una capa y su paso desde las coordenadas del grupo.
 struct Grid {
     matrix: Matrix,
@@ -136,6 +259,8 @@ impl Layer {
 const MAX_LAYER: f64 = 2048.;
 #[derive(Default)]
 pub(super) struct Layers {
+    #[cfg(feature = "icc")]
+    black: OnceLock<Option<Box<[[u8; 3]; 256]>>>,
     cache: Vec<(Id, State, Arc<Layer>)>,
     /// Mallas recientes, de la más antigua a la última.
     shadings: Vec<Shading>,
@@ -436,31 +561,19 @@ impl Draw<'_> {
                 self.state.composite.transfer = output;
                 let group = group?;
                 // Fuera del grupo la máscara vale lo que su fondo.
-                let [left, top, right, bottom] = group.as_ref().map_or([0; 4], |g| g.bounds);
                 let (w, h) = self.canvas.dimensions();
                 let mut buffer = vec![transfer[usize::from(byte(backdrop))]; w * h];
-                let threads = self.canvas.workers();
-                centollo_raster::bands(threads, w, &mut buffer, |first, band| {
-                    for (i, row) in band.chunks_exact_mut(w).enumerate() {
-                        let y = first + i;
-                        if !(top..bottom).contains(&y) {
-                            continue;
-                        }
-                        for (x, dst) in row.iter_mut().enumerate().take(right).skip(left) {
-                            if let Some([r, g, b, a]) = group.as_ref().and_then(|g| {
-                                g.layer.at(g.inverse.map([x as f64 + 0.5, y as f64 + 0.5]))
-                            }) {
-                                let level = if lum {
-                                    let color = luminance([r, g, b].map(f32::from));
-                                    byte(backdrop + (color - backdrop) * f32::from(a) / 255.)
-                                } else {
-                                    a
-                                };
-                                *dst = transfer[usize::from(level)]
-                            }
-                        }
-                    }
-                });
+                if let Some(group) = group {
+                    group.write_mask(&mut buffer, w, self.canvas.workers(), |[r, g, b, a]| {
+                        let level = if lum {
+                            let color = luminance([r, g, b].map(f32::from));
+                            byte(backdrop + (color - backdrop) * f32::from(a) / 255.)
+                        } else {
+                            a
+                        };
+                        transfer[usize::from(level)]
+                    });
+                }
                 self.state.composite.mask = Some(Arc::new(buffer))
             }
             b"OP" | b"op" => {

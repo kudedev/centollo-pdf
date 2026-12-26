@@ -150,6 +150,64 @@ fn outside(points: &[Point], [dx, dy]: Point, w: usize, h: usize) -> bool {
         || points.iter().all(|p| p[1] > h as f64 + dy)
 }
 
+/// Contorno cerrado de un trazo con ingletes, por ejemplo una letra.
+/// Recorremos el borde derecho hacia delante y el izquierdo hacia atrás.
+/// Si las uniones caben en las respectivas mitades del segmento basta
+/// con el punto de intersección. En un lado corto se conserva la vuelta
+/// interior por el vértice, igual que al unir los rectángulos por separado.
+fn miter_ring(
+    contour: &[Point],
+    m: Matrix,
+    inv: Matrix,
+    radius: f64,
+    limit: f64,
+    edges: &mut [Vec<Point>; 2],
+) -> bool {
+    edges.iter_mut().for_each(Vec::clear);
+    let mut b = inv.map(contour[0]);
+    let Some(a) = contour.iter().rev().map(|&p| inv.map(p)).find(|&p| p != b) else {
+        return false;
+    };
+    let Some((mut incoming, mut length)) = direction(a, b) else {
+        return false;
+    };
+    for &p in &contour[1..] {
+        let c = inv.map(p);
+        if b == c {
+            continue;
+        }
+        let Some((outgoing, next)) = direction(b, c) else {
+            return false;
+        };
+        let [x, y] = incoming;
+        let [u, v] = outgoing;
+        let cross = x * v - y * u;
+        let denominator = 1. + (x * u + y * v);
+        if denominator <= 1e-10 {
+            return false;
+        }
+        let miter = 2. / denominator <= limit * limit;
+        let short = 2. * radius * cross.abs() >= length.min(next) * denominator;
+        let normal = [y + v, -x - u];
+        for (edge, side) in edges.iter_mut().zip([1., -1.]) {
+            let outer = cross.signum() == side;
+            if (outer && miter) || (!outer && !short) {
+                edge.push(m.map(shift(b, normal, radius * side / denominator)));
+            } else {
+                edge.push(m.map(shift(b, [y, -x], radius * side)));
+                if !outer {
+                    edge.push(m.map(b));
+                }
+                edge.push(m.map(shift(b, [v, -u], radius * side)));
+            }
+        }
+        b = c;
+        incoming = outgoing;
+        length = next;
+    }
+    true
+}
+
 // Los remates pertenecen solo a los extremos abiertos. Los vértices
 // internos y el cierre usan la unión aunque el remate sea redondo.
 fn continuous(
@@ -322,11 +380,31 @@ impl Canvas {
             }
         });
         let mut outline = Path::default();
+        let mut ring = [Vec::new(), Vec::new()];
         let margin = extent(m, r, s);
         for contour in path.contours() {
             if dense.is_some() || pattern.is_empty() {
                 if !outside(contour, margin, self.width, self.height) {
                     let closed = contour.first() == contour.last();
+                    if closed
+                        && contour.len() >= 9
+                        && contour.len() <= 65536
+                        && s.join == 0
+                        && pattern.is_empty()
+                        && miter_ring(contour, m, inv, r, s.miter, &mut ring)
+                    {
+                        outline.begin(ring[0][0])?;
+                        for &point in &ring[0][1..] {
+                            outline.line(point)?;
+                        }
+                        outline.close()?;
+                        outline.begin(ring[1][0])?;
+                        for &point in ring[1][1..].iter().rev() {
+                            outline.line(point)?;
+                        }
+                        outline.close()?;
+                        continue;
+                    }
                     let vertices = contour.iter().map(|&p| inv.map(p));
                     continuous(&mut outline, vertices, closed, m, r, s)?;
                 }

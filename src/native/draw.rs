@@ -961,6 +961,13 @@ impl Draw<'_> {
             let composite = self.state.composite.clone();
             // La sobreimpresión depende del color actual. No afecta a imágenes,
             // formularios ni sombreados, que traen los suyos.
+            #[cfg(feature = "icc")]
+            if !matches!(op, b"Do" | b"sh") {
+                self.print_ink(false);
+                if matches!(op, b"B" | b"B*" | b"b" | b"b*") {
+                    self.print_ink(true);
+                }
+            }
             self.canvas.set_composite(if matches!(op, b"Do" | b"sh") {
                 composite
             } else {
@@ -1073,7 +1080,7 @@ impl Draw<'_> {
                     };
                 }
                 self.state.overprint.fill_ink =
-                    layers::Overprint::process(a, &self.state.fill_space)?;
+                    layers::ProcessInk::select(a, &self.state.fill_space)?;
                 self.state.overprint.fill_black =
                     self.state.fill_space.is_none() && a.len() == 4 && a[3].number()? >= 1.;
                 self.state.fill =
@@ -1095,7 +1102,7 @@ impl Draw<'_> {
                     };
                 }
                 self.state.overprint.stroke_ink =
-                    layers::Overprint::process(a, &self.state.stroke_space)?;
+                    layers::ProcessInk::select(a, &self.state.stroke_space)?;
                 self.state.overprint.stroke_black =
                     self.state.stroke_space.is_none() && a.len() == 4 && a[3].number()? >= 1.;
                 self.state.stroke =
@@ -1122,8 +1129,12 @@ impl Draw<'_> {
                 if op == b"cs" {
                     self.state.pattern = None;
                     self.state.fill_space = space;
-                    self.state.overprint.fill_ink =
-                        self.state.fill_space.as_ref().and_then(|s| s.process(None));
+                    self.state.overprint.fill_ink = self
+                        .state
+                        .fill_space
+                        .as_ref()
+                        .and_then(|s| s.process(None))
+                        .map(layers::ProcessInk::Color);
                     self.state.overprint.fill_black = black_ink;
                     self.state.fill = c;
                 } else {
@@ -1133,7 +1144,8 @@ impl Draw<'_> {
                         .state
                         .stroke_space
                         .as_ref()
-                        .and_then(|s| s.process(None));
+                        .and_then(|s| s.process(None))
+                        .map(layers::ProcessInk::Color);
                     self.state.overprint.stroke_black = black_ink;
                     self.state.stroke = c;
                 }
@@ -1879,6 +1891,8 @@ impl Draw<'_> {
         result
     }
     fn stroke_composite(&mut self) -> Result<()> {
+        #[cfg(feature = "icc")]
+        self.print_ink(true);
         self.canvas.set_composite(centollo_raster::Composite {
             opacity: self.state.stroke_opacity,
             ..self

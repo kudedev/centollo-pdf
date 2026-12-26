@@ -102,6 +102,55 @@ fn row(v: f64, h: usize) -> Option<usize> {
         .contains(&v)
         .then(|| (((1. - v) * h as f64) as usize).min(h - 1))
 }
+/// Filas de pantalla alcanzadas por una imagen sin giro. La ordenada de
+/// cada muestra es monótona incluso si la imagen está reflejada. Buscar
+/// los dos cortes con la misma operación que usa el muestreo evita perder
+/// bordes a media subfila por redondear una segunda matriz inversa.
+fn image_rows(target: &Canvas, inverse: Matrix) -> (usize, usize) {
+    let [_, b, c, d, _, f] = inverse.0;
+    let h = target.dimensions().1;
+    if b != 0. || c != 0. || !d.is_finite() || !f.is_finite() {
+        return (0, h);
+    }
+    let samples = target.samples();
+    let edge = |limit: f64| {
+        let (mut lo, mut hi) = (0, h * samples);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let v = d * ((mid as f64 + 0.5) / samples as f64) + f;
+            if (v < limit) == (d >= 0.) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let (a, b) = (edge(0.), edge(1.));
+    if a == b {
+        return (0, 0);
+    }
+    (a.min(b) / samples, a.max(b).div_ceil(samples))
+}
+#[test]
+fn image_rows_include_exactly_the_sampled_lines_for_either_direction() {
+    for samples in [1, 3, 4, 8] {
+        let canvas = Canvas::new(8, 41, samples, 1 << 20).unwrap();
+        for d in [-2., -0.125, 0., 0.125, 0.49, 2.] {
+            for f in [-3., -0.25, 0., 0.25, 1., 3., 12.] {
+                let inv = Matrix([1., 0., 0., d, 0., f]);
+                let (top, bottom) = image_rows(&canvas, inv);
+                for y in 0..41 {
+                    let visible = (0..samples).any(|k| {
+                        let at = ((y * samples + k) as f64 + 0.5) / samples as f64;
+                        (0.0..1.0).contains(&(d * at + f))
+                    });
+                    assert_eq!((top..bottom).contains(&y), visible, "{samples} {d} {f} {y}");
+                }
+            }
+        }
+    }
+}
 /// Conversión de las muestras que no son de dispositivo, ICC ni paleta.
 struct Tones {
     space: Space,
@@ -329,17 +378,31 @@ pub(super) fn draw(
                 && (size[0] > alpha.w || size[1] > alpha.h);
             // Con Matte ambas tienen las mismas muestras (11.6.5.2).
             let aligned = image.w.is_multiple_of(alpha.w) && image.h.is_multiple_of(alpha.h);
-            if matte.is_none() && (!aligned || alpha.smooth) {
-                image.mask = Some(Box::new(alpha));
+            let Some(matte) = matte else {
+                if !aligned || alpha.smooth {
+                    image.mask = Some(Box::new(alpha));
+                } else if (image.w, image.h) == (alpha.w, alpha.h) {
+                    for (p, mask) in image.data.iter_mut().zip(&alpha.data) {
+                        p[3] = mask[0];
+                    }
+                } else {
+                    let (dx, dy) = (image.w / alpha.w, image.h / alpha.h);
+                    for (y, row) in image.data.chunks_exact_mut(image.w).enumerate() {
+                        let mask = &alpha.data[y / dy * alpha.w..];
+                        for (block, a) in row.chunks_exact_mut(dx).zip(mask) {
+                            for p in block {
+                                p[3] = a[0];
+                            }
+                        }
+                    }
+                }
                 break 'mask;
-            }
+            };
             for (i, p) in image.data.iter_mut().enumerate() {
                 let x = (i % image.w) as f64 + 0.5;
                 let y = (i / image.w) as f64 + 0.5;
                 p[3] = alpha.pixel(x / image.w as f64, 1. - y / image.h as f64)[0];
-                if let Some(matte) = matte
-                    && p[3] != 0
-                {
+                if p[3] != 0 {
                     let f = p[3] as f64 / 255.;
                     for i in 0..3 {
                         p[i] = byte64((p[i] as f64 - (1. - f) * matte[i]) / f)
@@ -365,9 +428,10 @@ pub(super) fn draw(
             });
         }
     } else if !target.blit_nearest(&image.data, image.w, inverse) {
-        let (w, h) = target.dimensions();
+        let w = target.dimensions().0;
+        let (top, bottom) = image_rows(target, inverse);
         target.shade_nearest(
-            [0, 0, w, h],
+            [0, top, w, bottom],
             inverse,
             (&image.data, image.w),
             |u| column(u, image.w),

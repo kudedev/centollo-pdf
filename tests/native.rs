@@ -709,6 +709,33 @@ fn stencils_inline_bytes_and_stream_boundaries() {
     assert_eq!(doc.renderer().render(1, 16).unwrap()[(3, 4)].0, *b" EI");
 }
 #[test]
+fn aligned_soft_mask_repeats_the_correct_rows_and_columns() {
+    let doc = resources(
+        "/XObject <</I 5 0 R>>",
+        b"16 0 0 8 0 0 cm /I Do",
+        &[
+            stream(
+                "/Subtype/Image /Width 4 /Height 6 /ColorSpace/DeviceRGB /BitsPerComponent 8 /SMask 6 0 R",
+                &[0; 4 * 6 * 3],
+            ),
+            stream(
+                "/Subtype/Image /Width 2 /Height 2 /ColorSpace/DeviceGray /BitsPerComponent 8",
+                &[0, 64, 128, 255],
+            ),
+        ],
+    );
+    let image = doc.renderer().render(1, 16).unwrap();
+    for y in 0..8 {
+        for x in 0..16 {
+            assert_eq!(
+                image[(x, y)].0,
+                [[[255, 191], [127, 0]][y as usize / 4][x as usize / 8]; 3]
+            );
+        }
+    }
+}
+
+#[test]
 fn soft_mask_removes_matte() {
     let doc = resources(
         "/XObject <</I 5 0 R>>",
@@ -4130,6 +4157,36 @@ fn image_soft_mask_overrides_graphics_mask_and_color_key_only_for_that_image() {
     let pixels = doc.renderer().render(1, 16).unwrap();
     assert_eq!(pixels[(3, 4)].0, [255, 0, 0]);
     assert_eq!(pixels[(12, 4)].0, [255; 3]);
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn pdfx_overprint_uses_the_black_ink_of_the_output_profile() {
+    let cmyk = include_bytes!("../assets/icc/CGATS001Compat-v2-micro.icc");
+    let draw = |profile: &[u8], body: &[u8]| {
+        let data = pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /S /GTS_PDFX /DestOutputProfile 5 0 R >>] >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /ExtGState << /Ink << /OP true /OPM 1 >> >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", body),
+            stream("/N 4", profile),
+        ]);
+        let doc = Document::from_bytes(data).unwrap();
+        let mut renderer = doc.renderer();
+        let im = renderer.render(1, 16).unwrap();
+        (im, renderer.stats().bytes_decoded)
+    };
+    let ordinary = b"0 0 0 1 k 0 0 16 8 re f /Ink gs 0 0 0 0 K 2 w 1 0 m 1 8 l S";
+    assert_eq!(draw(cmyk, ordinary).1, ordinary.len() as u64);
+    let body = b"0 0 0 1 k 0 0 4 8 re f 1 0 0 rg 8 0 8 8 re f 0 0 0 1 k /Ink gs 4 0 8 8 re f 0 0 0 1 K 2 w 4 0 m 4 8 l S 0 0 0 0 K 14 0 m 14 8 l S";
+    let (im, decoded) = draw(cmyk, body);
+    assert_eq!(decoded, (body.len() + cmyk.len()) as u64);
+    let black = im[(2, 4)].0;
+    assert_ne!(black, [0; 3]);
+    assert_eq!(im[(6, 4)].0, black);
+    assert_eq!(im[(10, 4)].0, [black[0], 0, 0]);
+    assert_eq!(im[(14, 4)].0, [255, 0, 0]);
+    assert_eq!(draw(b"bad ICC", body).0[(6, 4)].0, [0; 3]);
 }
 
 #[test]

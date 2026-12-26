@@ -1,4 +1,58 @@
 use super::*;
+
+#[test]
+fn closed_miters_match_the_union_of_segments_and_joins() {
+    let m = Matrix([1.12, -0.07, 0.13, 1.24, 4.1, 7.3]);
+    let inverse = m.inverse().unwrap();
+    for (radius, limit) in [(0.8, 10.), (4.1, 1.1), (12., 3.)] {
+        let mut style = stroke(radius * 2., 0, 0);
+        style.matrix = m;
+        style.miter = limit;
+        let mut path = Path::default();
+        for n in [12, 49, 80] {
+            for i in 0..n {
+                let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                let r = if n == 49 || i % 2 == 0 { 44. } else { 23. };
+                let p = m.map([77. + r * angle.cos(), 61. + r * angle.sin()]);
+                if i == 0 {
+                    path.begin(p).unwrap()
+                } else {
+                    path.line(p).unwrap()
+                }
+                if i == 3 {
+                    path.line(p).unwrap();
+                }
+            }
+            path.close().unwrap();
+            let mut reference = Path::default();
+            let points = path.contours().next().unwrap();
+            continuous(
+                &mut reference,
+                points.iter().map(|&p| inverse.map(p)),
+                true,
+                m,
+                radius,
+                &style,
+            )
+            .unwrap();
+            let canvas = || Canvas::new(192, 180, 4, 4 << 20).unwrap();
+            let (ring, _) = canvas().outline(&path, &style).unwrap().unwrap();
+            assert_eq!(ring.starts.len(), 2);
+            let render = |p| {
+                let mut c = canvas();
+                c.fill(p, [0; 3], false).unwrap();
+                c.finish()
+            };
+            let (a, b) = (render(&ring), render(&reference));
+            assert_eq!(
+                a.iter().zip(b).filter(|(x, y)| **x != *y).count(),
+                0,
+                "{n} {radius}"
+            );
+            path.clear();
+        }
+    }
+}
 fn stroke(width: f64, cap: u8, join: u8) -> Stroke<'static> {
     Stroke {
         matrix: Matrix::default(),

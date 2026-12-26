@@ -118,7 +118,7 @@ impl Fallback {
 
 impl Font {
     pub(super) fn arabic_width(&self, code: u32) -> Option<f64> {
-        let s = self.mapping.get(&code).filter(|s| mapped(s))?;
+        let s = self.mapping.explicit.get(&code).filter(|s| mapped(s))?;
         Some(self.arabic.as_ref()?.width(s))
     }
 
@@ -140,7 +140,12 @@ impl Font {
         while !bytes.is_empty() {
             let mut rest = *bytes;
             let code = self.next(&mut rest)?;
-            let Some(s) = self.mapping.get(&code.source).filter(|s| mapped(s)) else {
+            let Some(s) = self
+                .mapping
+                .explicit
+                .get(&code.source)
+                .filter(|s| mapped(s))
+            else {
                 break;
             };
             if visual.len() + s.len() > 16384 {

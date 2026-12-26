@@ -11,6 +11,8 @@ pub(super) struct Runs {
     background: Option<Mark>,
     prefix: Option<Arc<Layer>>,
     rows: Vec<Vec<Mark>>,
+    // Solo se reserva al encontrar la primera textura que cabe en la lista.
+    strips: Vec<Vec<texture::Strip>>,
     remaining: usize,
 }
 
@@ -19,8 +21,10 @@ impl Runs {
         if samples != 4 || w * h < 65536 {
             return None;
         }
-        // Ampliar la superficie ocuparía más que estas marcas y su salida.
-        let budget = spare.min((w * h * samples).max(16 << 20));
+        // Una imagen a tamaño de página ocupa cuatro bytes por píxel.
+        // Reservar margen para los tramos y las filas de trabajo sin
+        // sobrepasar lo que queda del límite de la superficie.
+        let budget = spare.min((w * h * 5).max(16 << 20));
         let lanes = if w * h >= 2 << 20 { 16 } else { 8 };
         let remaining = budget.checked_sub(h * size_of::<Vec<Mark>>() + (lanes * 4 + 1) * w * 3)?;
         let mut rows = Vec::new();
@@ -29,6 +33,7 @@ impl Runs {
         Some(Self {
             paper: [255; 3],
             rows,
+            strips: Vec::new(),
             remaining,
             background: None,
             prefix: None,
@@ -36,7 +41,10 @@ impl Runs {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.background.is_none() && self.prefix.is_none() && self.rows.iter().all(Vec::is_empty)
+        self.strips.is_empty()
+            && self.background.is_none()
+            && self.prefix.is_none()
+            && self.rows.iter().all(Vec::is_empty)
     }
 
     #[inline]
@@ -77,10 +85,54 @@ impl Runs {
     fn prefix(&self, y: usize) -> &[Mark] {
         self.prefix.as_deref().map_or(&[], |layer| layer.line(y))
     }
+    fn strips(&self, y: usize) -> &[texture::Strip] {
+        self.strips.get(y).map_or(&[], Vec::as_slice)
+    }
+
+    /// Una textura se intercala entre las marcas que había al recibirla y
+    /// las que lleguen después. Las reservas salen del mismo cupo.
+    pub(super) fn insert_strips(
+        &mut self,
+        lines: std::ops::Range<usize>,
+        bytes: usize,
+        draw: impl FnOnce(&[Vec<Mark>], &mut [Vec<texture::Strip>]),
+    ) -> bool {
+        let overhead = if self.strips.is_empty() {
+            self.rows.len() * size_of::<Vec<texture::Strip>>()
+        } else {
+            0
+        };
+        let Some(left) = self.remaining.checked_sub(bytes.saturating_add(overhead)) else {
+            return false;
+        };
+        if self.strips.is_empty() {
+            if self.strips.try_reserve_exact(self.rows.len()).is_err() {
+                return false;
+            }
+            self.strips.resize_with(self.rows.len(), Vec::new);
+        }
+        self.remaining = left;
+        draw(&self.rows[lines.clone()], &mut self.strips[lines]);
+        true
+    }
+
     fn paint_marks(&self, y: usize, dst: &mut [Color], w: usize) {
-        for run in self.prefix(y).iter().chain(&self.rows[y]) {
-            let start = usize::from(run.row) * w;
-            queue::shade(&mut dst[start..start + w], run.span, run.color, run.weight);
+        let mut marks = self.rows[y].iter().enumerate().peekable();
+        let paint = |dst: &mut [Color], run: &Mark| {
+            let start = run.subrow() * w;
+            run.paint(&mut dst[start..start + w]);
+        };
+        for run in self.prefix(y) {
+            paint(dst, run);
+        }
+        for strip in self.strips(y) {
+            while let Some((_, run)) = marks.next_if(|(i, _)| *i < strip.after) {
+                paint(dst, run);
+            }
+            strip.paint(dst, w);
+        }
+        for (_, run) in marks {
+            paint(dst, run);
         }
     }
 
@@ -88,7 +140,12 @@ impl Runs {
     // estimado y no solo por altura evita franjas muy desiguales.
     fn weight(&self, y: usize, w: usize) -> usize {
         const EDGE_COST: usize = 32;
-        w + (self.rows[y].len() + self.prefix(y).len()) * EDGE_COST
+        let images = self
+            .strips(y)
+            .iter()
+            .map(texture::Strip::work)
+            .sum::<usize>();
+        w + images + (self.rows[y].len() + self.prefix(y).len()) * EDGE_COST
     }
     /// Coste total y número de franjas que conviene resolver a la vez.
     pub(super) fn split(&self, w: usize, h: usize) -> (usize, usize) {
@@ -129,6 +186,10 @@ impl Runs {
                 for run in self.prefix(y0 + i).iter().chain(marks) {
                     left = left.min(run.span[0]);
                     right = right.max(run.span[1]);
+                }
+                for strip in self.strips(y0 + i) {
+                    left = left.min(strip.left as f64);
+                    right = right.max(strip.end() as f64);
                 }
                 let right = (right.ceil() as usize).min(w);
                 let left = (left as usize).min(right);
@@ -249,10 +310,46 @@ pub(super) struct Mark {
     /// Fracción de la altura de la subfila que ocupa.
     weight: f32,
     color: Color,
-    /// Subfila dentro de su píxel.
+    /// Los dos bits bajos indican la subfila. El siguiente distingue
+    /// Multiply sin aumentar el tamaño de todas las marcas de la página.
     row: u8,
 }
 impl Mark {
+    const MULTIPLY: u8 = 4;
+    fn subrow(&self) -> usize {
+        usize::from(self.row & 3)
+    }
+
+    pub(super) fn with_multiply(mut self, multiply: bool) -> Self {
+        if multiply {
+            self.row |= Self::MULTIPLY;
+        }
+        self
+    }
+
+    pub(super) fn paint(&self, row: &mut [Color]) {
+        if self.row & Self::MULTIPLY == 0 {
+            return queue::shade(row, self.span, self.color, self.weight);
+        }
+        let [l, r] = self.span;
+        let end = (r.ceil() as usize).min(row.len());
+        let blend = Composite {
+            blend: Blend::Multiply,
+            ..Default::default()
+        };
+        let first = (l.ceil() as usize).min(end);
+        let last = (r as usize).clamp(first, end);
+        for i in (l as usize..first).chain(last..end) {
+            let x = i as f64;
+            let cover = (r.min(x + 1.) - l.max(x)) as f32;
+            blend.write(&mut row[i], None, 0, self.color, cover);
+        }
+        for dst in &mut row[first..last] {
+            for (d, s) in dst.iter_mut().zip(self.color) {
+                *d = ((u16::from(*d) * u16::from(s) + 127) / 255) as u8;
+            }
+        }
+    }
     pub(super) fn new(line: usize, span: Span, color: Color, weight: f32) -> Self {
         Self {
             span,
@@ -367,7 +464,7 @@ impl Canvas {
             self.materialize();
         }
         let row = &mut self.pixels[i * self.width..(i + 1) * self.width];
-        queue::shade(row, mark.span, mark.color, mark.weight);
+        mark.paint(row);
     }
 
     // Conservar los intervalos cuando se guarda el estado después de un
@@ -448,7 +545,10 @@ impl Canvas {
         if self.pending.is_some() || !self.simple() || !self.clip.2 {
             return None;
         }
-        self.runs.as_ref()?;
+        // Fills solo guarda intervalos de tinta plana.
+        if !self.runs.as_ref()?.strips.is_empty() {
+            return None;
+        }
         let rows = self.clip.1.clone();
         let span = self.clip.span().filter(|span| span[0] < span[1])?;
         Some(Window {
@@ -530,7 +630,7 @@ impl Canvas {
         }
         for line in fills.window.lines() {
             for mark in fills.layer.line(line) {
-                self.paint_part(line * 4 + usize::from(mark.row), mark);
+                self.paint_part(line * 4 + mark.subrow(), mark);
             }
         }
         true
@@ -540,6 +640,115 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn images_follow_the_marks_across_clipping_and_early_flush() {
+        let render = |defer: bool, flush: bool| {
+            let mut canvas = Canvas::new(500, 300, 4, 12 << 20).unwrap();
+            canvas.set_threads(4);
+            if !defer {
+                canvas.materialize();
+            }
+            let mut p = Path::default();
+            p.rect(Matrix::default(), [35.1, 21.3, 376.6, 199.4])
+                .unwrap();
+            canvas.fill(&p, [120, 45, 80], false).unwrap();
+            let saved = canvas.save_clip();
+            canvas.clip(&p, false).unwrap();
+            let fills = canvas.begin_fills(65536);
+            for i in [3, 11] {
+                canvas.shade_lines(
+                    [22, 16, 445, 247],
+                    |y| (y * 2.) as u8,
+                    |&v, x| Some([v, x as u8, 193, v.wrapping_add(i)]),
+                );
+                let mut shape = Path::default();
+                shape
+                    .rect(Matrix::default(), [80.4, 72.7, 86.8, 77.])
+                    .unwrap();
+                canvas.fill(&shape, [47, i, 3], false).unwrap();
+            }
+            if defer {
+                assert!(canvas.runs.is_some());
+                assert!(canvas.end_fills(fills.unwrap(), 65536).is_none());
+            }
+            canvas.restore_clip(saved).unwrap();
+            if flush {
+                canvas.materialize();
+            }
+            canvas.finish()
+        };
+        let expected = render(false, true);
+        for flush in [false, true] {
+            assert!(render(true, flush) == expected);
+        }
+    }
+
+    #[test]
+    fn repeated_texture_rows_fit_and_a_second_image_can_force_a_flush() {
+        let render = |defer: bool| {
+            let mut canvas = Canvas::new(1024, 1024, 4, 32 << 20).unwrap();
+            canvas.set_threads(4);
+            if !defer {
+                canvas.materialize();
+            }
+            let source: Vec<_> = (0..256 * 32)
+                .map(|x| [x as u8, (x / 10) as u8, 28, (x / 3) as u8])
+                .collect();
+            for i in 0..5 {
+                let inv = Matrix([1., 0., 0., -1., i as f64 * 2., 1024.]);
+                canvas.shade_nearest(
+                    [0, 100, 1024, 990],
+                    inv,
+                    (&source, 256),
+                    |x| Some((x as usize / 4) % 256),
+                    |y| {
+                        Some(if i == 0 {
+                            (y as usize / 32) % 32
+                        } else {
+                            (y * 4.) as usize % 32
+                        })
+                    },
+                );
+                if i == 0 {
+                    assert_eq!(canvas.runs.is_some(), defer);
+                }
+            }
+            assert!(canvas.runs.is_none());
+            canvas.finish()
+        };
+        assert!(render(true) == render(false));
+    }
+
+    #[test]
+    fn multiply_on_paper_keeps_partial_edges_and_order() {
+        let draw = |defer: bool| {
+            let mut c = Canvas::new(300, 300, 4, 8 << 20).unwrap();
+            let mut p = Path::default();
+            p.rect(Matrix::default(), [26.8, 11.6, 184.8, 209.6])
+                .unwrap();
+            c.fill(&p, [80, 52, 209], false).unwrap();
+            if !defer {
+                c.materialize();
+            }
+            c.set_composite(Composite {
+                blend: Blend::Multiply,
+                ..Default::default()
+            })
+            .unwrap();
+            for n in 0..3 {
+                p.clear();
+                p.rect(Matrix::default(), [22.3 + n as f64 * 8.6, 5., 200.4, 116.7])
+                    .unwrap();
+                c.fill(&p, [35, 41, 32], false).unwrap();
+            }
+            c.set_composite(Composite::default()).unwrap();
+            c.drain();
+            assert_eq!(c.runs.is_some(), defer);
+            c.finish()
+        };
+        assert!(draw(true) == draw(false));
+    }
+
     #[test]
     fn uniform_rectangle_clip_preserves_saved_clip_and_subrow_edges() {
         let (w, h) = (419, 261);

@@ -209,6 +209,20 @@ impl<'a> Cells<'a> {
         let mut lanes = std::mem::take(&mut self.lanes);
         let mut pixels = std::mem::take(&mut self.pixels);
         let grain = (stop - first).div_ceil(tasks);
+        // Cerca del tamaño original muchas celdas ocupan una sola fila.
+        // Si ya vienen en gris o RGB, escribirlas sin búferes intermedios.
+        let direct = self.reading.bits == 8
+            && self.reading.transparent.is_none()
+            && self.reading.palette.is_none()
+            && self.reading.space.is_none()
+            && self.scale != Scale::Other
+            && match self.depth {
+                1 => (tw..=2 * tw).contains(&w),
+                3 => w == tw,
+                _ => false,
+            };
+        #[cfg(feature = "icc")]
+        let direct = direct && self.reading.profile.is_none();
         let band = |first: usize, lane: &mut Lane, dst: &mut [[u8; 4]]| {
             let mut row = top(first).max(start);
             for (i, line) in dst.chunks_exact_mut(tw).enumerate() {
@@ -216,6 +230,12 @@ impl<'a> Cells<'a> {
                     return Err(Syntax::Limit("cancelación"));
                 }
                 let bottom = top(first + i + 1);
+                if direct && lane.rows == 0 && bottom == row + 1 && bottom <= end {
+                    let at = (row - start) * self.stride;
+                    self.direct_row(&data[at..at + self.stride], line);
+                    row += 1;
+                    continue;
+                }
                 while row < bottom.min(end) {
                     let at = (row - start) * self.stride;
                     self.add(lane, &data[at..at + self.stride], bottom - row == 1);
@@ -258,6 +278,30 @@ impl<'a> Cells<'a> {
         self.rows = end;
         self.next = stop - usize::from(partial);
         result
+    }
+    fn direct_row(&self, src: &[u8], dst: &mut [[u8; 4]]) {
+        let invert = if self.scale == Scale::Inverse { 255 } else { 0 };
+        if self.depth == 3 {
+            for (p, &[r, g, b]) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
+                *p = [r ^ invert, g ^ invert, b ^ invert, 255];
+            }
+        } else if src.len() == dst.len() {
+            for (p, &v) in dst.iter_mut().zip(src) {
+                let gray = v ^ invert;
+                *p = [gray, gray, gray, 255];
+            }
+        } else {
+            // Una o dos columnas. Para una, ambos extremos son la misma
+            // muestra. Invertir antes de redondear respeta Decode [1 0].
+            let mut start = 0;
+            for (p, &end) in dst.iter_mut().zip(&self.ends) {
+                let a = u16::from(src[start] ^ invert);
+                let b = u16::from(src[end - 1] ^ invert);
+                let gray = ((a + b + 1) >> 1) as u8;
+                *p = [gray, gray, gray, 255];
+                start = end;
+            }
+        }
     }
     fn add(&self, lane: &mut Lane, row: &[u8], last: bool) {
         lane.rows += 1;
@@ -627,6 +671,16 @@ mod tests {
             check(size, 1, 2, [1., 0.], 77_777);
             check(size, 4, 8, [0.25, 0.75], 1 << 30);
             check(size, 4, 8, [0., 1.], 1 << 20);
+        }
+    }
+
+    #[test]
+    fn direct_rows_match_the_means_with_both_decode_directions() {
+        for range in [[0., 1.], [1., 0.]] {
+            for w in [13, 14, 25, 26] {
+                check([w, 17, 13, 12], 1, 8, range, 17);
+            }
+            check([13, 17, 13, 12], 3, 8, range, 37);
         }
     }
 
