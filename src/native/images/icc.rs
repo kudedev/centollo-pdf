@@ -186,7 +186,7 @@ impl Profile {
         }
         Ok(Conversion {
             transform: self.transform(intent).clone(),
-            input: Vec::with_capacity(width * n),
+            input: Vec::new(),
             output: vec![0; width * 3],
             channels: n,
             limits: self.limits,
@@ -194,6 +194,7 @@ impl Profile {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Conversion {
     transform: Arc<Transform8BitExecutor>,
     input: Vec<u8>,
@@ -203,20 +204,24 @@ pub(super) struct Conversion {
 }
 
 impl Conversion {
-    pub fn add(&mut self, sample: impl Fn(usize) -> u8) {
-        self.input.extend((0..self.channels).map(|i| {
-            let [lo, hi] = self.limits[i];
-            sample(i).clamp(lo, hi)
-        }));
-    }
-    pub fn finish(&mut self, row: &mut [[u8; 4]]) -> centollo_syntax::Result<()> {
+    /// Convierte una fila de muestras y conserva la opacidad de los píxeles.
+    pub fn convert(&mut self, values: &[u8], row: &mut [[u8; 4]]) -> centollo_syntax::Result<()> {
+        let mut source = values;
+        if self.limits[..self.channels] != [[0, 255]; 4][..self.channels] {
+            self.input.clear();
+            for sample in values.chunks_exact(self.channels) {
+                let sample = sample.iter().zip(&self.limits);
+                self.input
+                    .extend(sample.map(|(&v, &[lo, hi])| v.clamp(lo, hi)));
+            }
+            source = &self.input;
+        }
         self.transform
-            .transform(&self.input, &mut self.output)
+            .transform(source, &mut self.output)
             .map_err(|_| Syntax::Unsupported("transformación ICC"))?;
         for (pixel, color) in row.iter_mut().zip(self.output.as_chunks::<3>().0) {
-            pixel[..3].copy_from_slice(color);
+            [pixel[0], pixel[1], pixel[2]] = *color;
         }
-        self.input.clear();
         Ok(())
     }
 }

@@ -18,6 +18,18 @@ pub(super) fn grouped_contours(path: &Path) -> impl Iterator<Item = (&[Point], i
     })
 }
 
+/// Esquinas de los rectángulos compactados, con el sentido de su contorno.
+pub(super) fn corners(path: &Path) -> impl Iterator<Item = ([Point; 4], i32)> {
+    let boxes = path.boxes.iter().zip(&path.box_turns);
+    boxes.map(|(&[l, t, r, b], &sign)| {
+        let mut corners = [[l, t], [r, t], [r, b], [l, b]];
+        if let Some([a, b]) = path.box_axis {
+            corners = corners.map(|[x, y]| [a * x - b * y, b * x + a * y]);
+        }
+        (corners, i32::from(sign))
+    })
+}
+
 /// Distribuye un trazado grande por subfilas sin separar los cruces de
 /// una misma muestra. Un resultado vacío indica que basta el barrido normal.
 pub(super) fn fill_bands(
@@ -27,10 +39,8 @@ pub(super) fn fill_bands(
 ) -> Result<Vec<std::ops::Range<usize>>> {
     const MAX_WORK: usize = 4 * CROSSINGS;
     const TARGET: usize = CROSSINGS / 4;
-    if path.points.len().saturating_mul(clip.len()) <= CROSSINGS
-        || !path.boxes.is_empty()
-        || clip.is_empty()
-    {
+    let sides = path.points.len() + 4 * path.boxes.len();
+    if sides.saturating_mul(clip.len()) <= CROSSINGS || clip.is_empty() {
         return Ok(Vec::new());
     }
     // Marcar el inicio y el fin de cada lado. La suma acumulada da el
@@ -41,7 +51,7 @@ pub(super) fn fill_bands(
     let row =
         |p: Point| first_sample(p[1] * samples as f64).clamp(clip.start, clip.end) - clip.start;
     let mut work = 0;
-    for (points, _) in grouped_contours(path) {
+    let mut contour = |points: &[Point]| -> Result<()> {
         let mut last = row(points[points.len() - 1]);
         for &p in points {
             let next = row(p);
@@ -55,6 +65,13 @@ pub(super) fn fill_bands(
                 last = next;
             }
         }
+        Ok(())
+    };
+    for (points, _) in corners(path) {
+        contour(&points)?;
+    }
+    for (points, _) in grouped_contours(path) {
+        contour(points)?;
     }
     if work <= CROSSINGS {
         return Ok(Vec::new());
@@ -92,9 +109,6 @@ pub(super) fn scan(
     limit: usize,
     rows: &mut [Crossings],
 ) -> Result<std::ops::Range<usize>> {
-    if !path.boxes.is_empty() {
-        return Err(Limit);
-    }
     let s = samples as f64;
     let ceiling = samples * height;
     let (lo, hi) = if samples == original {
@@ -103,27 +117,43 @@ pub(super) fn scan(
         (0, ceiling)
     };
     let sample = |p: Point| first_sample(p[1] * s).clamp(lo, hi);
+    // Si todos los puntos caen en la subfila `line`, o fuera de la banda por
+    // ese mismo lado, ninguno de sus lados la cruza.
+    let idle = |points: &[Point], line: usize| {
+        const N: usize = 8;
+        let (blocks, tail) = points.as_chunks::<N>();
+        let (mut low, mut high) = ([f64::MAX; N], [f64::MIN; N]);
+        for block in blocks {
+            for i in 0..N {
+                let y = block[i][1];
+                low[i] = if y < low[i] { y } else { low[i] };
+                high[i] = if y > high[i] { y } else { high[i] };
+            }
+        }
+        let low = low.into_iter().fold(f64::MAX, f64::min);
+        let high = high.into_iter().fold(f64::MIN, f64::max);
+        (blocks.is_empty() || [low, high].map(|y| sample([0., y])) == [line; 2])
+            && tail.iter().all(|&p| sample(p) == line)
+    };
     let mut active = std::ops::Range {
         start: ceiling,
         end: 0,
     };
     let mut total = 0usize;
-    for (points, copies) in grouped_contours(path) {
-        let mut last = points[points.len() - 1];
+    let mut contour = |points: &[Point], copies: i32| -> Result<()> {
+        let last = points[points.len() - 1];
         // Dos aristas consecutivas comparten una muestra extrema. Cuantizar
         // cada vértice una sola vez y omitir aristas sin ninguna subfila.
-        let mut previous = sample(last);
-        let mut edge = |p: Point, current: usize| -> Result<()> {
+        let mut last = (last, sample(last));
+        let mut edge = |last: &mut (Point, usize), p: Point, current: usize| -> Result<()> {
+            let (from, previous) = std::mem::replace(last, (p, current));
             let (a, b, sign, start, end) = if current > previous {
-                (last, p, 1, previous, current)
+                (from, p, 1, previous, current)
             } else if current < previous {
-                (p, last, -1, current, previous)
+                (p, from, -1, current, previous)
             } else {
-                last = p;
                 return Ok(());
             };
-            last = p;
-            previous = current;
             active.start = active.start.min(start);
             active.end = active.end.max(end);
             total += end - start;
@@ -147,14 +177,27 @@ pub(super) fn scan(
         // subfilas. El recorrido conserva el orden incluso al cerrar.
         let (blocks, tail) = points.as_chunks::<64>();
         for block in blocks {
+            if idle(block, last.1) {
+                last.0 = block[63];
+                continue;
+            }
             let indices = block.map(sample);
             for (&p, i) in block.iter().zip(indices) {
-                edge(p, i)?;
+                edge(&mut last, p, i)?;
             }
         }
-        for &p in tail {
-            edge(p, sample(p))?;
+        if !idle(tail, last.1) {
+            for &p in tail {
+                edge(&mut last, p, sample(p))?;
+            }
         }
+        Ok(())
+    };
+    for (points, sign) in corners(path) {
+        contour(&points, sign)?;
+    }
+    for (points, copies) in grouped_contours(path) {
+        contour(points, copies)?;
     }
     Ok(if total == 0 { 0..0 } else { active })
 }
@@ -186,7 +229,7 @@ impl Path {
         self.points.len()
     }
     /// Cruces con las subfilas si el trazado cupiera entero en la página.
-    fn crossings(&self, samples: usize) -> f64 {
+    pub(super) fn crossings(&self, samples: usize) -> f64 {
         // Las sumas independientes se pueden calcular a la vez.
         const N: usize = 8;
         let from = &self.points[..self.points.len().saturating_sub(1)];
@@ -275,11 +318,12 @@ impl GeometryBatch {
         self.full && self.clipped()
     }
     fn recycle(self) -> Scratch {
-        let mut clips = self.clips;
+        let (mut clips, mut marks) = (self.clips, self.marks);
         clips.clear(2 * self.budget);
+        marks.clear();
         Scratch {
             rows: self.rows,
-            marks: self.marks,
+            marks,
             clips,
         }
     }
@@ -424,28 +468,29 @@ impl Canvas {
         }) {
             return Err(Geometry);
         }
+        // El reparto con otros trabajos solo admite una vuelta.
+        self.mirror(|canvas| canvas.lay(&groups, None))
+            .unwrap_or(Ok(()))?;
+        self.lay(&groups, crew)?;
+        Ok(groups.into_iter().map(GeometryBatch::recycle).collect())
+    }
+    fn lay(&mut self, groups: &[GeometryBatch], crew: Option<&dyn Crew>) -> Result<()> {
         if groups[0].clipped() {
             let layers: Vec<_> = groups.iter().map(|g| &g.clips).collect();
-            self.intersect_layers(&layers, &groups[0].view.cuts, crew)?;
+            return self.intersect_layers(&layers, &groups[0].view.cuts, crew);
         }
-        let mut free = Vec::with_capacity(groups.len());
-        for mut group in groups {
-            if group.clipped() {
-                free.push(group.recycle());
-                continue;
-            }
+        for group in groups {
             if !self.simple() {
                 return Err(Geometry);
             }
             if self.pending.is_some() || self.runs.is_none() {
                 self.commit_background()
             }
-            for (span, i, ink) in group.marks.drain(..) {
+            for &(span, i, ink) in &group.marks {
                 self.paint_interval(i as usize, span, ink);
             }
-            free.push(group.recycle());
         }
-        Ok(free)
+        Ok(())
     }
 }
 

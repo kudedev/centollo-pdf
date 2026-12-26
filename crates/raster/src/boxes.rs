@@ -130,6 +130,41 @@ impl Path {
         Ok(())
     }
 
+    /// Marcos que deja un trazo sin guiones de sus rectángulos, para rellenarlos
+    /// de una vez. Cada interior descuenta la vuelta de su contorno exterior.
+    /// Nada si los lados no siguen los ejes de la pluma.
+    pub(super) fn frames(&self, s: &Stroke<'_>) -> Result<Option<Path>> {
+        let [a, b, c, d, ..] = s.matrix.0;
+        let aligned = (a == 0. && d == 0.) || (b == 0. && c == 0.);
+        if !aligned || !s.dash.is_empty() || self.box_axis.is_some() {
+            return Ok(None);
+        }
+        let (rx, ry) = match s.width {
+            0. => (0.5, 0.5),
+            width => (a.hypot(c) * width * 0.5, b.hypot(d) * width * 0.5),
+        };
+        let mut out = Self {
+            mixed: true,
+            ..Self::default()
+        };
+        let count = 2 * (self.boxes.len() + self.starts.len());
+        out.boxes.try_reserve_exact(count).map_err(|_| Limit)?;
+        out.box_turns.try_reserve_exact(count).map_err(|_| Limit)?;
+        let last = self.contours().map(bounds);
+        for rect in self.boxes.iter().map(|&rect| Some(rect)).chain(last) {
+            let Some([l, t, r, b]) = rect else {
+                return Ok(None);
+            };
+            out.boxes.push([l - rx, t - ry, r + rx, b + ry]);
+            out.box_turns.push(1);
+            if r - l > 2. * rx && b - t > 2. * ry {
+                out.boxes.push([l + rx, t + ry, r - rx, b - ry]);
+                out.box_turns.push(-1);
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// Quita el último contorno, que aún se puede prolongar, y lo devuelve.
     pub fn split_last(&mut self) -> Path {
         let start = self.starts.pop().unwrap_or(self.points.len());
@@ -241,15 +276,8 @@ impl Canvas {
         let col = rounded(ink);
         // Cada subfila recibe la misma cobertura si comparten recorte.
         // No aproximar el borde: las cuatro muestras deben coincidir.
-        let common = if self.samples == 4
-            && let Row::One(span) = self.clip.0[0]
-            && self
-                .clip
-                .0
-                .iter()
-                .all(|row| matches!(row, Row::One(s) if *s==span))
-        {
-            Some(span)
+        let common = if self.samples == 4 {
+            self.clip.common()
         } else {
             None
         };
@@ -459,7 +487,7 @@ fn shared_clip_matches_individual_subrows_over_existing_ink() {
         for (i, p) in canvas.pixels.iter_mut().enumerate().step_by(13) {
             *p = [i as u8, 17, 190];
         }
-        for row in Arc::make_mut(&mut canvas.clip.0) {
+        for row in Arc::make_mut(&mut canvas.clip.0).whole_mut() {
             let span = [0.35, 70.63];
             *row = if common {
                 Row::One(span)

@@ -105,6 +105,14 @@ struct Group {
     inverse: Matrix,
     bounds: [usize; 4],
 }
+/// Cuadrícula de una capa y su paso desde las coordenadas del grupo.
+struct Grid {
+    matrix: Matrix,
+    size: [usize; 2],
+    samples: usize,
+    /// Caja que no coincide con los bordes de la capa.
+    bbox: Option<[f64; 4]>,
+}
 pub(super) struct Layer {
     pub(super) size: [usize; 2],
     pub(super) data: Pixels,
@@ -124,6 +132,8 @@ impl Layer {
         Some(self.data[y as usize * w + x as usize])
     }
 }
+/// Mayor lado de una capa con cuadrícula propia.
+const MAX_LAYER: f64 = 2048.;
 #[derive(Default)]
 pub(super) struct Layers {
     cache: Vec<(Id, State, Arc<Layer>)>,
@@ -133,8 +143,11 @@ pub(super) struct Layers {
     cost: usize,
     pub(super) live: usize,
     pub(super) placements: std::collections::HashMap<Id, super::assembly::Placements>,
+    /// Dónde se dibujó cada grupo la primera vez que hizo falta.
+    placed: std::collections::HashMap<Id, (Matrix, [usize; 4])>,
     /// Patrones que no son una rejilla de rectángulos. Solo depende de su contenido.
     pub(super) irregular: std::collections::HashSet<Id>,
+    mixing: super::mixing::Mixing,
 }
 impl Layers {
     pub(super) fn find(&self, id: Id, state: &State, size: [usize; 2]) -> Option<Arc<Layer>> {
@@ -270,7 +283,7 @@ pub(super) fn blend(name: &[u8]) -> Result<Blend> {
     })
 }
 /// Modo de `BM`. De una lista vale el primero que se conoce.
-fn blending(v: &Value) -> Result<Blend> {
+pub(super) fn blending(v: &Value) -> Result<Blend> {
     let Value::Array(a) = v else {
         return blend(v.name()?);
     };
@@ -315,10 +328,9 @@ impl Draw<'_> {
         mask().unwrap_or(false)
     }
     pub(super) fn external(&mut self, resources: &Dict, name: &[u8]) -> Result<()> {
-        let dict = self.doc.resolve(resources.req("ExtGState")?)?;
-        let g = self
-            .doc
-            .resolve(dict.dict()?.get(name).ok_or(Error::Pdf("ExtGState"))?)?;
+        let dict = self.memory.resolve(self.doc, resources.req("ExtGState")?)?;
+        let g = dict.dict()?.get(name).ok_or(Error::Pdf("ExtGState"))?;
+        let g = self.memory.resolve(self.doc, g)?;
         self.parameters(g.dict()?, resources)
     }
     /// Aplica un diccionario de parámetros al estado gráfico.
@@ -355,7 +367,9 @@ impl Draw<'_> {
             b"D" => self.operator(b"d", v.array()?, resources)?,
             b"BM" => {
                 self.state.composite.blend = blending(&v)?;
-                if self.paper && !over_paper(self.state.composite.blend) {
+                // Sobre una página ya cubierta de tinta da igual aislarla.
+                if self.paper && !self.canvas.is_solid() && !over_paper(self.state.composite.blend)
+                {
                     self.memory.ask_isolation();
                     return Err(Error::Cancelled);
                 }
@@ -552,6 +566,21 @@ impl Draw<'_> {
                 return Ok(true);
             }
         }
+        let mut matrix = self.state.matrix;
+        if let Some(m) = d.opt("Matrix") {
+            matrix = matrix.concat(Matrix(m.numbers()?))
+        }
+        let bbox = d.req("BBox")?.rectangle()?;
+        if let Some(window) = self.on_page(id, matrix, bbox) {
+            for tile in self.strips(window) {
+                let grid = self.exact(matrix, bbox, tile);
+                let (layer, _) = self.layer_on(id, d, grid, Some(res), Some(matrix))?;
+                self.group_paint()?;
+                let _stage = stage(Stage::Compose);
+                self.canvas.place(tile, &layer.data);
+            }
+            return Ok(true);
+        }
         let Group {
             layer,
             inverse: inv,
@@ -560,13 +589,7 @@ impl Draw<'_> {
             Some(group) => group,
             None => return Ok(true),
         };
-        // Los objetos del grupo ya han aplicado la transferencia.
-        if self.state.composite.transfer.is_some() {
-            self.canvas.set_composite(Composite {
-                transfer: None,
-                ..self.state.composite.clone()
-            })?
-        }
+        self.group_paint()?;
         let _stage = stage(Stage::Compose);
         let [w, h] = layer.size;
         let index = |n: usize| move |v: f64| (0.0..n as f64).contains(&v).then_some(v as usize);
@@ -586,6 +609,65 @@ impl Draw<'_> {
                 .shade_nearest(bounds, inv, (&layer.data, w), index(w), index(h));
         }
         Ok(true)
+    }
+    /// Los objetos del grupo ya han aplicado la transferencia.
+    fn group_paint(&mut self) -> Result<()> {
+        if self.state.composite.transfer.is_some() {
+            self.canvas.set_composite(Composite {
+                transfer: None,
+                ..self.state.composite.clone()
+            })?
+        }
+        Ok(())
+    }
+    /// Píxeles de la superficie que ocupa un grupo si conviene dibujarlo en
+    /// ellos, sin volver a muestrearlo. Uno pequeño o repetido en otros sitios
+    /// se dibuja una sola vez en su propia cuadrícula.
+    fn on_page(&mut self, id: Id, matrix: Matrix, bbox: [f64; 4]) -> Option<[usize; 4]> {
+        const LARGE: usize = 1 << 16;
+        let [u, v, i, j, ..] = matrix.0;
+        let [x, y, a, b] = bbox;
+        let long = (u.hypot(v) * (a - x)).max(i.hypot(j) * (b - y)) > MAX_LAYER;
+        if self.pattern_depth > 0 || a <= x || b <= y || u * j == v * i {
+            return None;
+        }
+        let [l, t, r, k] = self.reach(matrix, bbox);
+        // Lo que tapa el recorte no hace falta.
+        let [left, top, right, bottom] = self.canvas.clip_bounds().unwrap_or_default();
+        let window = [l.max(left), t.max(top), r.min(right), k.min(bottom)];
+        let [l, t, r, k] = window;
+        if l >= r || t >= k {
+            return Some([0; 4]);
+        }
+        if long {
+            return Some(window);
+        }
+        if (r - l) * (k - t) < LARGE {
+            return None;
+        }
+        let place = (matrix, window);
+        (*self.layers.placed.entry(id).or_insert(place) == place).then_some(window)
+    }
+    /// Franjas en que se reparte un grupo que no cabe entero. Se deja la mitad
+    /// de la memoria para los que contenga.
+    fn strips(&self, [l, t, r, b]: [usize; 4]) -> Vec<[usize; 4]> {
+        let samples = self.layer_samples([r - l, b - t]);
+        let spare = self.doc.0.options.surface_bytes;
+        let spare = spare.saturating_sub(self.layers.live) / 2;
+        let rows = spare / ((r - l) * 4 * (samples + 2)).max(1);
+        let rows = rows.max(32);
+        let tops = (t..b).step_by(rows);
+        tops.map(|top| [l, top, r, b.min(top + rows)]).collect()
+    }
+    /// Cuadrícula de una capa que coincide con los píxeles de `window`.
+    fn exact(&self, matrix: Matrix, bbox: [f64; 4], [l, t, r, b]: [usize; 4]) -> Grid {
+        let size = [r - l, b - t];
+        Grid {
+            matrix: Matrix([1., 0., 0., 1., -(l as f64), -(t as f64)]).concat(matrix),
+            size,
+            samples: self.layer_samples(size),
+            bbox: Some(bbox),
+        }
     }
     /// Subfilas de una capa. Los patrones anidados se promedian enteros a partir
     /// del tercer nivel, y una celda grande ya tiene resolución de sobra.
@@ -626,14 +708,32 @@ impl Draw<'_> {
         let side = |n: f64| -> usize {
             // No sumar otro píxel por el redondeo de una medida entera.
             ((n - 1e-6).ceil() as usize)
-                .clamp(32, 2048)
+                .clamp(32, MAX_LAYER as usize)
                 .next_multiple_of(16)
         };
         // Una caja que no cabe en la capa perdería resolución. Basta con la
         // parte que se ve, con un margen para el muestreo de los bordes. El
         // lado de la ventana es el de la capa, para que casen sus píxeles.
-        if u.hypot(v) * (a - x) > 2048. || i.hypot(j) * (b - y) > 2048. {
+        if u.hypot(v) * (a - x) > MAX_LAYER || i.hypot(j) * (b - y) > MAX_LAYER {
             let (w, h) = self.canvas.dimensions();
+            // Una máscara así se dibuja en los píxeles de la superficie si cabe.
+            let [l, t, r, k] = self.reach(matrix, [x, y, a, b]);
+            let limit = self.doc.0.options.surface_bytes;
+            let spare = limit.saturating_sub(self.layers.live) / (4 * (r - l) * (k - t)).max(1);
+            if l < r && t < k && spare >= 2 {
+                let window = [l, t, r, k];
+                let mut grid = self.exact(matrix, [x, y, a, b], window);
+                grid.samples = match grid.samples.min(spare - 1) {
+                    3 => 2,
+                    n => n,
+                };
+                let (layer, _) = self.layer_on(id, d, grid, Some(res), None)?;
+                return Ok(Some(Group {
+                    layer,
+                    inverse: Matrix([1., 0., 0., 1., -(l as f64), -(t as f64)]),
+                    bounds: window,
+                }));
+            }
             let far = |n: usize| side(n as f64 + 4.) as f64 - 2.;
             let window = [-2., -2., far(w), far(h)];
             let [l, t, r, k] = crate::native::interactive::bounds(inv, window);
@@ -653,7 +753,7 @@ impl Draw<'_> {
                 .flatten()
                 .all(|v| v.fract() == 0.);
         let dim = |n: f64| {
-            if aligned && (32.0..=2048.).contains(&n) && n.fract() == 0. {
+            if aligned && (32.0..=MAX_LAYER).contains(&n) && n.fract() == 0. {
                 n as usize
             } else {
                 side(n)
@@ -686,12 +786,33 @@ impl Draw<'_> {
         d: &Dict,
         ([x, y, a, b], size): ([f64; 4], [usize; 2]),
         inherited: Option<&Dict>,
+        parent: Option<Matrix>,
+    ) -> Result<(Arc<Layer>, Matrix)> {
+        let sx = size[0] as f64 / (a - x);
+        let sy = size[1] as f64 / (b - y);
+        let grid = Grid {
+            matrix: Matrix([sx, 0., 0., -sy, -x * sx, b * sy]),
+            size,
+            samples: self.layer_samples(size),
+            bbox: None,
+        };
+        self.layer_on(id, d, grid, inherited, parent)
+    }
+    fn layer_on(
+        &mut self,
+        id: Id,
+        d: &Dict,
+        grid: Grid,
+        inherited: Option<&Dict>,
         mut parent: Option<Matrix>,
     ) -> Result<(Arc<Layer>, Matrix)> {
+        let Grid {
+            matrix,
+            size,
+            samples,
+            bbox,
+        } = grid;
         let [w, h] = size;
-        let sx = w as f64 / (a - x);
-        let sy = h as f64 / (b - y);
-        let matrix = Matrix([sx, 0., 0., -sy, -x * sx, b * sy]);
         let mut state = self.state.clone();
         state.composite = Composite {
             gray: self.state.composite.gray,
@@ -736,6 +857,24 @@ impl Draw<'_> {
                 });
             }
         }
+        let local = d
+            .opt("Resources")
+            .map(|v| self.memory.resolve(self.doc, v))
+            .transpose()?;
+        let resources = match &local {
+            Some(val) => val.dict()?,
+            None => inherited.ok_or(Error::Pdf("recursos de capa"))?,
+        };
+        // Sin mezclas dentro, lo que haya debajo no cambia la capa y sirve
+        // para otros usos. La que ocupa los píxeles de la página solo tiene uno.
+        let backed = parent.is_some()
+            && (self.plate.is_some()
+                || state.overprint != Default::default()
+                || local.is_none()
+                || self.layers.mixing.inside(self.doc, id, resources));
+        if !backed && bbox.is_none() {
+            parent = None;
+        }
         if self.plate.is_none()
             && parent.is_none()
             && let Some(layer) = self.layers.find(id, &state, size)
@@ -745,8 +884,7 @@ impl Draw<'_> {
         }
         let opts = &self.doc.0.options;
         let cost = w * h * 4;
-        let samples = self.layer_samples(size);
-        let need = cost * (samples + 1 + usize::from(parent.is_some()));
+        let need = cost * (samples + 1 + usize::from(backed));
         if self.layers.live + need > opts.surface_bytes {
             return Err(Error::Limit("capas"));
         }
@@ -755,22 +893,23 @@ impl Draw<'_> {
         }
         let charge = self.doc.reserve(need)?;
         self.layers.live += need;
-        if let Some(to_parent) = parent {
+        if let Some(to_parent) = parent.filter(|_| backed) {
             let _stage = stage(Stage::Compose);
             let inv = matrix.inverse().ok_or(Error::Pdf("matriz de capa"))?;
             state.composite.backdrop =
                 Some(self.canvas.group_backdrop(w, h, to_parent.concat(inv))?);
         }
-        let mut canvas = Canvas::isolated(w, h, samples, opts.surface_bytes)?;
+        // Lo que ocupan los grupos que la contienen no está disponible.
+        let spare = opts.surface_bytes + need - self.layers.live;
+        let mut canvas = Canvas::isolated(w, h, samples, spare)?;
         canvas.set_threads(self.stats.max_workers);
-        let local = d
-            .opt("Resources")
-            .map(|v| self.doc.resolve(v))
-            .transpose()?;
-        let resources = match &local {
-            Some(val) => val.dict()?,
-            None => inherited.ok_or(Error::Pdf("recursos de capa"))?,
-        };
+        if let Some([x, y, a, b]) = bbox {
+            let mut border = centollo_raster::Path::default();
+            border.rect(matrix, [x, y, a - x, b - y])?;
+            canvas.clip(&border, false)?;
+        }
+        canvas.set_layer_frame();
+        let covered = self.canvas.is_solid();
         let mut child = setup(
             self.doc,
             matrix,
@@ -780,7 +919,7 @@ impl Draw<'_> {
             self.memory,
         );
         child.state = state.clone();
-        child.paper = self.paper && parent.is_some();
+        child.paper = self.paper && !covered && parent.is_some();
         child.plate = self.plate.as_ref().map(|p| p.child());
         child.pattern_depth = self.pattern_depth;
         child.page_objects = self.page_objects;

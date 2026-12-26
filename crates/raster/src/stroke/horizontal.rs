@@ -1,12 +1,5 @@
 use super::*;
 
-// Integral de la semielipse unitaria entre dos alturas normalizadas.
-// Así, el remate de un trazo fino conserva su área al promediar cada franja.
-fn semicircle(y: f64) -> f64 {
-    let v = y.clamp(-1., 1.);
-    0.5 * (v * (1. - v * v).sqrt() + v.asin())
-}
-
 impl Canvas {
     // Un barrido por centros de muestra puede saltarse una línea horizontal
     // entera. Integrar su espesor en cada subfila y recortar en X como en fill.
@@ -53,44 +46,27 @@ impl Canvas {
         {
             return true;
         }
+        let rule = queue::Rule {
+            segments: segments
+                .iter()
+                .map(|[[a, _], [b, _]]| [a.min(*b), a.max(*b)])
+                .collect(),
+            edges: [lo, hi],
+            y,
+            radius: [rx, ry],
+            cap,
+            samples: n,
+        };
+        let color = rounded(ink);
+        let Some(rule) = self.postpone_rule(rule, start..end, color) else {
+            return true;
+        };
         self.flush();
-        let col = rounded(ink);
         for i in start..end {
-            let top = lo.max(i as f64);
-            let bottom = hi.min((i + 1) as f64);
-            let weight = bottom - top;
-            if weight <= 0. {
-                continue;
-            }
-            let extra = match cap {
-                1 => {
-                    let f = |v: f64| semicircle((v / n - y) / ry);
-                    rx * ((f(bottom) - f(top)) * ry * n / weight).clamp(0., 1.)
-                }
-                2 => rx,
-                _ => 0.,
-            };
-            let dst = &mut self.pixels[i * self.width..(i + 1) * self.width];
-            for [l, h] in self.clip.0[i].covered() {
-                for &[[left, _], [right, _]] in segments {
-                    let (left, right) = (left.min(right), left.max(right));
-                    let x = l.max(left - extra);
-                    let u = h.min(right + extra);
-                    if x >= u {
-                        continue;
-                    }
-                    if weight >= 1. {
-                        paint(dst, x, u, col);
-                        continue;
-                    }
-                    let first = x.floor() as usize;
-                    let last = u.ceil() as usize;
-                    for (offset, p) in dst[first..last].iter_mut().enumerate() {
-                        let px = (first + offset) as f64;
-                        mix(p, col, weight * (u.min(px + 1.) - x.max(px)));
-                    }
-                }
-            }
+            let row = &mut self.pixels[i * self.width..(i + 1) * self.width];
+            rule.draw(i, &self.clip.0[i], |span, weight| {
+                queue::shade(row, span, color, weight)
+            });
         }
         true
     }

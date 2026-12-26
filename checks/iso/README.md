@@ -1,6 +1,6 @@
-# Centollo PDF 1.6.0 frente a ISO 32000-2:2020
+# Centollo PDF 1.6.1 frente a ISO 32000-2:2020
 
-El 24 de diciembre de 2026 se ejecutaron las seis baterías de `evaluar_todo.py` en CPU. Las dos ejecuciones usaron la misma sonda, compilada con `codecs` y `verification`, sin GPU.
+El 25 de diciembre de 2026 se ejecutaron las seis baterías de `evaluar_todo.py` en CPU. Las dos ejecuciones usaron la misma sonda, compilada con `codecs` y `verification`, sin GPU.
 
 | Medida | Banco original | Con las pruebas complementarias |
 | --- | ---: | ---: |

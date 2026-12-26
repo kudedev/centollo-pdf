@@ -431,7 +431,8 @@ impl Canvas {
         let rows = BAND * samples;
         let mut covers = self.alpha.as_mut().map(|a| a.chunks_mut(width * rows));
         let bands = self.pixels.chunks_mut(width * rows);
-        let bands = bands.zip(self.clip.0.chunks(rows)).enumerate();
+        let clip = self.clip.0.whole();
+        let bands = bands.zip(clip.chunks(rows)).enumerate();
         let bands = bands.map(|band| (band, covers.as_mut().and_then(Iterator::next)));
         share(threads, bands, |next| {
             let mut mask = Mask::new(&grid);

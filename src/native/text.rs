@@ -42,6 +42,16 @@ impl Default for Outline {
 fn p(x: f32, y: f32) -> Point {
     [x.into(), y.into()]
 }
+/// Contornos sin ajustar a ninguna cuadrícula. Unas pocas fuentes chinas
+/// colocan sus trazos con instrucciones y sin ellas quedan sueltos. Se ejecutan
+/// a un tamaño en que el redondeo no se nota.
+fn outlines(face: skrifa::Font) -> ScalerFont {
+    const FINE: f32 = 1024.;
+    match face.is_hint_reliant() {
+        true => ScalerFont::unhinted(face, Some(FINE)),
+        false => ScalerFont::force_unhinted(face, None),
+    }
+}
 impl Outline {
     /// Estrecha los contornos sin tocar su altura.
     fn condense(&mut self, ratio: f64) {
@@ -357,7 +367,7 @@ impl Font {
             // Conservar los contornos en unidades de fuente hasta aplicar
             // la matriz de texto. A un píxel por em, el redondeo de 26.6
             // llega a desplazar varios píxeles un trazo al ampliar la página.
-            scaler: ScalerFont::force_unhinted(face, None),
+            scaler: outlines(face),
             spare,
             embedded,
             standard: name.is_some_and(substitute::is_standard),
@@ -475,7 +485,9 @@ impl Font {
         let font = self.scaler.font();
         let id = font.charmap().map_unicode(ch)?;
         let width = self.scaler.linear_glyph_metrics().h_advance(id);
-        let width = f64::from(width) / f64::from(font.units_per_em().max(1));
+        let em = self.scaler.ppem();
+        let em = em.map_or_else(|| f64::from(font.units_per_em().max(1)), f64::from);
+        let width = f64::from(width) / em;
         ((self.width(cid)? - width).abs() < 0.01).then_some(ch)
     }
     /// Carácter con el que se busca el glifo en una fuente de sustitución.

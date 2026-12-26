@@ -181,6 +181,10 @@ impl Composite {
     pub(super) fn simple(&self) -> bool {
         !self.gray && self.direct()
     }
+    /// Si mezclar dos fondos y combinarlos después da lo mismo que al revés.
+    pub(super) fn linear(&self) -> bool {
+        self.blend == Blend::Normal && !self.knockout
+    }
     /// Lo opaco sustituye a lo que hubiera, salvo por el paso a grises.
     pub(super) fn direct(&self) -> bool {
         !self.knockout
@@ -313,36 +317,35 @@ impl Canvas {
         h: usize,
         to_parent: super::Matrix,
     ) -> Result<Arc<Vec<[u8; 4]>>> {
-        self.flush();
-        self.materialize();
+        self.settle_samples();
+        let count = w.checked_mul(h).ok_or(Limit)?;
         let mut data = Vec::new();
-        data.try_reserve_exact(w.checked_mul(h).ok_or(Limit)?)
-            .map_err(|_| Limit)?;
-        for y in 0..h {
-            for x in 0..w {
-                let [u, v] = to_parent.map([x as f64 + 0.5, y as f64 + 0.5]);
-                if !(0. ..self.width as f64).contains(&u) || !(0. ..self.height as f64).contains(&v)
-                {
-                    data.push([0; 4]);
-                    continue;
+        data.try_reserve_exact(count).map_err(|_| Limit)?;
+        data.resize(count, [0; 4]);
+        let inside = |v: f64, n: usize| (0. ..n as f64).contains(&v);
+        super::bands(self.threads, w, &mut data, |first, band| {
+            for (i, row) in band.chunks_exact_mut(w).enumerate() {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let [u, v] = to_parent.map([x as f64 + 0.5, (first + i) as f64 + 0.5]);
+                    if !inside(u, self.width) || !inside(v, self.height) {
+                        continue;
+                    }
+                    let index = v as usize * self.width + u as usize;
+                    let backdrop = self.composite.backdrop.as_ref();
+                    let initial = backdrop.map_or([0; 4], |bg| bg[index]);
+                    if self.composite.knockout {
+                        *pixel = initial;
+                        continue;
+                    }
+                    let line = (v * self.samples as f64) as usize;
+                    let line = line.min(self.height * self.samples - 1);
+                    *pixel = match self.sampled(line * self.width + u as usize) {
+                        ([r, g, b], 255) => [r, g, b, 255],
+                        (color, a) => over(initial, color, f32::from(a) / 255.),
+                    };
                 }
-                let index = v as usize * self.width + u as usize;
-                let initial = self
-                    .composite
-                    .backdrop
-                    .as_ref()
-                    .map_or([0; 4], |bg| bg[index]);
-                if self.composite.knockout {
-                    data.push(initial);
-                    continue;
-                }
-                let at = ((v * self.samples as f64) as usize).min(self.height * self.samples - 1)
-                    * self.width
-                    + u as usize;
-                let a = self.alpha.as_ref().map_or(1., |a| a[at] as f32 / 255.);
-                data.push(over(initial, self.pixels[at], a));
             }
-        }
+        });
         Ok(Arc::new(data))
     }
     pub fn set_composite(&mut self, c: Composite) -> Result<()> {
@@ -357,10 +360,12 @@ impl Canvas {
         {
             return Err(super::Geometry);
         }
-        if self.pending.is_some() && !c.simple() {
-            self.flush()
-        }
-        self.composite = c;
+        self.both(|canvas| {
+            if canvas.pending.is_some() && !c.simple() {
+                canvas.flush()
+            }
+            canvas.composite = c.clone();
+        });
         Ok(())
     }
     pub fn isolated(w: usize, h: usize, samples: usize, limit: usize) -> Result<Self> {
@@ -430,6 +435,13 @@ impl Canvas {
             && alpha.is_none_or(|a| repeated(&a[rows], self.width))
     }
     pub fn rgba(mut self) -> Vec<[u8; 4]> {
+        if self.twin.is_some() {
+            return self.merge();
+        }
+        if self.alpha.is_none() {
+            let colors = self.finish().into_iter();
+            return colors.map(|[r, g, b]| [r, g, b, 255]).collect();
+        }
         let mut out = vec![[0; 4]; self.width * self.height];
         if self.flat
             && let Some(alpha) = &self.alpha

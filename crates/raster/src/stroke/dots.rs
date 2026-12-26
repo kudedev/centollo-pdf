@@ -110,6 +110,9 @@ impl Canvas {
     /// Pinta una secuencia de trazos de longitud cero ya proyectados.
     /// Devuelve false sin pintar si hace falta el rasterizador general.
     pub fn stroke_dots(&mut self, points: &[Point], ink: Ink, s: &Stroke<'_>) -> bool {
+        self.both(|canvas| canvas.lay_dots(points, ink, s))
+    }
+    fn lay_dots(&mut self, points: &[Point], ink: Ink, s: &Stroke<'_>) -> bool {
         let (m, width) = (s.matrix, s.width);
         if !self.can_stroke_dots(m, width, s.cap)
             || points
@@ -178,6 +181,9 @@ impl Canvas {
     /// conservan la integración de grosor. Los verticales de igual altura
     /// comparten los cruces del rectángulo y los dos remates.
     pub fn stroke_marks(&mut self, marks: &[[Point; 2]], ink: Ink, s: &Stroke<'_>) -> bool {
+        self.both(|canvas| canvas.lay_marks(marks, ink, s))
+    }
+    fn lay_marks(&mut self, marks: &[[Point; 2]], ink: Ink, s: &Stroke<'_>) -> bool {
         let m = s.matrix;
         if !self.can_stroke_dots(m, s.width, s.cap)
             || !s.dash.is_empty()

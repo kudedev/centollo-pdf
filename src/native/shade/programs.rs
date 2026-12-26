@@ -4,7 +4,9 @@
 //! son las constantes y el final del programa.
 use super::{Batch, Curve, Function};
 use crate::native::offload::Link;
-use centollo_syntax::Id;
+use crate::native::{Document, Result};
+use centollo_syntax::{Id, Object, Value};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -50,6 +52,37 @@ impl Ready {
     }
 }
 
+/// Memoria aproximada de un valor.
+fn size(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::Array(a) => a.iter().map(size).sum(),
+            Value::Dict(d) => d.iter().map(|(key, v)| 32 + key.len() + size(v)).sum(),
+            Value::Name(s) | Value::Bytes(s) => s.len(),
+            _ => 0,
+        }
+}
+/// Un objeto tal como está o el valor al que lleva su referencia.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Whole(Id),
+    Resolved(Id),
+}
+/// Un valor de los recursos, propio o de un objeto que comparten otros usos.
+pub(in crate::native) enum Held<'a> {
+    Direct(&'a Value),
+    Shared(Arc<Object>),
+}
+impl std::ops::Deref for Held<'_> {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        match self {
+            Held::Direct(value) => value,
+            Held::Shared(object) => &object.value,
+        }
+    }
+}
+
 /// Función, entradas y componentes de color.
 pub(super) type Key = (Id, usize, usize);
 /// Lo que un renderizador recuerda entre dos dibujos con funciones. El
@@ -63,6 +96,8 @@ pub(in crate::native) struct Memory {
     /// Objetos que una vista tolerante no pudo dibujar. No se reintentan.
     broken: Mutex<std::collections::BTreeSet<Id>>,
     damaged: AtomicBool,
+    /// Del más reciente al más antiguo, con su tamaño. Se vacía al terminar.
+    objects: Mutex<VecDeque<(Source, Arc<Object>, usize)>>,
     /// Una mezcla de la página distingue el papel de lo pintado.
     isolate: AtomicBool,
 }
@@ -73,6 +108,57 @@ impl Memory {
     }
     pub(super) fn hit(&self) {
         self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Un formulario o unos recursos se usan muchas veces en una página, y cada
+    /// lectura vuelve a interpretar su texto.
+    pub(in crate::native) fn object(&self, doc: &Document, id: Id) -> Result<Arc<Object>> {
+        self.recall(Source::Whole(id), || doc.object(id))
+    }
+    pub(in crate::native) fn resolve<'a>(
+        &self,
+        doc: &Document,
+        value: &'a Value,
+    ) -> Result<Held<'a>> {
+        let Value::Ref(id) = value else {
+            return Ok(Held::Direct(value));
+        };
+        let object = self.recall(Source::Resolved(*id), || {
+            Ok(Object {
+                value: doc.resolve(value)?,
+                stream: None,
+                source: None,
+            })
+        })?;
+        Ok(Held::Shared(object))
+    }
+    fn recall(&self, key: Source, read: impl FnOnce() -> Result<Object>) -> Result<Arc<Object>> {
+        const COUNT: usize = 64;
+        const BYTES: usize = 4 << 20;
+        let list = || self.objects.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut list = list();
+            if let Some(i) = list.iter().position(|entry| entry.0 == key) {
+                list.make_contiguous()[..=i].rotate_right(1);
+                return Ok(list[0].1.clone());
+            }
+        }
+        let object = Arc::new(read()?);
+        let bytes = size(&object.value);
+        if bytes <= BYTES {
+            let mut list = list();
+            let mut used = bytes + list.iter().map(|entry| entry.2).sum::<usize>();
+            while (used > BYTES || list.len() >= COUNT)
+                && let Some(last) = list.pop_back()
+            {
+                used -= last.2;
+            }
+            list.push_front((key, object.clone(), bytes));
+        }
+        Ok(object)
+    }
+    /// Suelta los objetos al terminar una página.
+    pub(in crate::native) fn release(&self) {
+        *self.objects.lock().unwrap_or_else(|e| e.into_inner()) = VecDeque::new();
     }
     pub(in crate::native) fn is_broken(&self, id: Id) -> bool {
         self.damaged.load(Ordering::Relaxed)
@@ -98,6 +184,7 @@ impl Memory {
     }
     pub(in crate::native) fn clear(&self) {
         self.programs().clear();
+        self.release();
         if let Ok(mut list) = self.broken.lock() {
             list.clear();
             self.damaged.store(false, Ordering::Relaxed);

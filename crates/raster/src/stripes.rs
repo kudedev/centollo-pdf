@@ -994,7 +994,9 @@ impl Canvas {
         // termina.
         let height = cuts.lanes / samples;
         let band = self.clip.1.clone();
-        let rows = Arc::make_mut(&mut self.clip.0).chunks_mut(height * samples);
+        let rows = Arc::make_mut(&mut self.clip.0)
+            .whole_mut()
+            .chunks_mut(height * samples);
         let sums = self.integrated.chunks_mut(height * width);
         let pixels = self.pixels.chunks(height * samples * width);
         let stripes = rows.zip(sums).zip(pixels).enumerate().filter(|(i, _)| {
@@ -1027,7 +1029,7 @@ impl Canvas {
             }
         });
         self.pending = Some(last.ink);
-        let rows = &self.clip.0;
+        let rows = self.clip.0.whole();
         let live = |row: &Row| row.spans().iter().any(|s| s[0] < s[1]);
         let start = rows[band.clone()].iter().position(live);
         let start = start.map_or(band.end, |i| band.start + i);

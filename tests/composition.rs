@@ -223,3 +223,57 @@ fn the_first_mark_of_a_page_has_no_backdrop_to_blend_with() {
         .render(1, 16);
     assert_eq!(image.unwrap()[(8, 4)].0, [0, 255, 255]);
 }
+
+// Un grupo que no está aislado mezcla con lo que tiene debajo (ISO 32000-2,
+// 11.4.5), esté donde esté el modo de fusión.
+#[test]
+fn a_group_blends_with_its_backdrop_from_any_depth() {
+    const GROUP: &str = "/Type /XObject /Subtype /Form /BBox [0 0 16 8] /Group << /S /Transparency";
+    const MULTIPLY: &str = "/ExtGState << /M 7 0 R >>";
+    let paint = b"/M gs 0.5 g 0 0 16 8 re f";
+    let render = |group: Vec<u8>, inner: Vec<u8>| {
+        let doc = Document::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /G 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            stream("", b"0.5 g 0 0 16 8 re f /G Do"),
+            group,
+            inner,
+            b"<< /BM /Multiply >>".to_vec(),
+        ]))
+        .unwrap();
+        doc.renderer().render(1, 16).unwrap()[(8, 4)].0[0]
+    };
+    let direct = |extra: &str| {
+        let dict = format!("{GROUP} {extra} >> /Resources << {MULTIPLY} >>");
+        render(stream(&dict, paint), b"null".to_vec())
+    };
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 16 8]";
+    let nested = |outer: &str, inner: &str| {
+        let dict = format!("{GROUP} >> /Resources << /XObject << /F 6 0 R >> {outer} >>");
+        render(
+            stream(&dict, b"/F Do"),
+            stream(&format!("{form} {inner}"), paint),
+        )
+    };
+    let own = format!("/Resources << {MULTIPLY} >>");
+    let cell = format!(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 16 8] /XStep 16 /YStep 8 {own}"
+    );
+    let pattern = render(
+        stream(
+            &format!("{GROUP} >> /Resources << /Pattern << /P 6 0 R >> >>"),
+            b"/Pattern cs /P scn 0 0 16 8 re f",
+        ),
+        stream(&cell, paint),
+    );
+    // Aislado, no ve el fondo.
+    assert_eq!(direct("/I true"), 128);
+    assert_eq!(direct(""), 64);
+    assert_eq!(nested("", &own), 64);
+    // Un formulario sin recursos usa los del grupo.
+    assert_eq!(nested(MULTIPLY, ""), 64);
+    // Una celda empieza sin nada debajo y se coloca con mezcla normal.
+    assert_eq!(pattern, 128);
+}

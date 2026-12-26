@@ -1,0 +1,659 @@
+//! Reduce una imagen por áreas y convierte su color, por bandas de filas y en
+//! varios hilos. Cada píxel de salida es la media exacta de las muestras que
+//! cubre, redondeada una sola vez.
+use super::*;
+
+/// Muestras que justifican otro hilo.
+const GRAIN: usize = 1 << 17;
+/// Bytes que se juntan antes de repartirlos.
+const BLOCK: usize = 4 << 20;
+/// Filas que caben en una suma de 16 bits.
+const LINES: usize = 257;
+
+/// De las muestras medias al color que representan.
+pub(super) struct Reading<'a> {
+    /// Ancho y alto de la imagen y de la salida.
+    pub size: [usize; 4],
+    pub channels: usize,
+    /// Bits de cada muestra en las filas que llegan.
+    pub bits: usize,
+    pub palette: Option<&'a [[u8; 3]]>,
+    pub space: Option<&'a Space>,
+    #[cfg(feature = "icc")]
+    pub profile: Option<&'a icc::Conversion>,
+    pub ranges: &'a [[f64; 2]; INKS],
+    /// Rango de cada componente que no se pinta.
+    pub transparent: Option<&'a [[usize; 2]; INKS]>,
+}
+/// Lo que hace `Decode` con cada muestra.
+#[derive(Clone, Copy, PartialEq)]
+enum Scale {
+    Same,
+    Inverse,
+    Other,
+}
+struct Lane {
+    /// Suma de cada columna en las últimas `lines` filas.
+    columns: Vec<u16>,
+    lines: usize,
+    totals: Vec<u64>,
+    /// Muestras visibles de cada celda, si algún color es transparente.
+    kept: Vec<u64>,
+    /// Filas que lleva la celda abierta.
+    rows: usize,
+    samples: Vec<u8>,
+    colors: Vec<u8>,
+    hidden: Vec<bool>,
+    values: Vec<u8>,
+    tones: Option<Tones>,
+    #[cfg(feature = "icc")]
+    profile: Option<icc::Conversion>,
+}
+pub(super) struct Cells<'a> {
+    reading: Reading<'a>,
+    scale: Scale,
+    /// Componentes que se suman por muestra: los de la imagen o los de su paleta.
+    depth: usize,
+    /// Bytes de cada fila que llega.
+    stride: usize,
+    /// Columna donde acaba cada celda.
+    ends: Vec<usize>,
+    lanes: Vec<Lane>,
+    block: Vec<u8>,
+    /// Filas leídas y primera fila de salida sin cerrar.
+    rows: usize,
+    next: usize,
+    pixels: Vec<[u8; 4]>,
+    cancelled: &'a super::super::Cancel,
+}
+
+fn boundary(x: usize, n: usize, total: usize) -> usize {
+    (x as u64 * n as u64 / total as u64) as usize
+}
+/// Los ocho píxeles de cada byte de una imagen de un bit.
+static BITS: [[u8; 8]; 256] = {
+    let mut table = [[0; 8]; 256];
+    let mut i = 0;
+    while i < 2048 {
+        table[i / 8][i % 8] = if ((i / 8) >> (7 - i % 8)) & 1 == 1 {
+            255
+        } else {
+            0
+        };
+        i += 1;
+    }
+    table
+};
+
+impl<'a> Cells<'a> {
+    pub fn new(
+        reading: Reading<'a>,
+        (workers, limit): (usize, usize),
+        cancelled: &'a super::super::Cancel,
+    ) -> Result<Self> {
+        let [w, _, tw, th] = reading.size;
+        let depth = match reading.palette {
+            Some(_) => 3,
+            None => reading.channels,
+        };
+        let scale = |k: usize| match reading.ranges[k] {
+            [0., 1.] => Scale::Same,
+            [1., 0.] => Scale::Inverse,
+            _ => Scale::Other,
+        };
+        let first = scale(0);
+        let even = (1..depth).all(|k| scale(k) == first);
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(tw * th)
+            .map_err(|_| Error::Limit("imagen"))?;
+        pixels.resize(tw * th, [0; 4]);
+        let lane = Lane {
+            columns: vec![0; w * depth],
+            lines: 0,
+            totals: vec![0; tw * depth],
+            kept: vec![0; reading.transparent.map_or(0, |_| tw)],
+            rows: 0,
+            samples: Vec::new(),
+            colors: Vec::new(),
+            hidden: Vec::new(),
+            values: Vec::new(),
+            tones: reading.space.map(Tones::new),
+            #[cfg(feature = "icc")]
+            profile: reading.profile.cloned(),
+        };
+        // Cada hilo guarda unas pocas filas. Que no se note en las muy largas.
+        let cost = w * (3 * depth + reading.channels) + tw * depth * 12;
+        let count = workers.clamp(1, 16).min((limit / 8 / cost).max(1));
+        let mut lanes = Vec::with_capacity(count);
+        lanes.push(lane);
+        Ok(Self {
+            scale: if even { first } else { Scale::Other },
+            depth,
+            stride: (w * reading.channels * reading.bits).div_ceil(8),
+            ends: (1..=tw).map(|x| boundary(x, w, tw)).collect(),
+            lanes,
+            block: Vec::new(),
+            rows: 0,
+            next: 0,
+            pixels,
+            cancelled,
+            reading,
+        })
+    }
+    /// Recibe un trozo cualquiera de las muestras.
+    pub fn push(&mut self, mut part: &[u8]) -> centollo_syntax::Result<()> {
+        let target = (BLOCK / self.stride).max(1) * self.stride;
+        while !part.is_empty() {
+            if self.block.is_empty() && part.len() >= target {
+                let whole = part.len() / self.stride * self.stride;
+                self.run(&part[..whole])?;
+                part = &part[whole..];
+                continue;
+            }
+            let n = (target - self.block.len()).min(part.len());
+            self.block.extend_from_slice(&part[..n]);
+            part = &part[n..];
+            if self.block.len() == target {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> centollo_syntax::Result<()> {
+        let mut block = std::mem::take(&mut self.block);
+        let whole = block.len() / self.stride * self.stride;
+        self.run(&block[..whole])?;
+        block.drain(..whole);
+        self.block = block;
+        Ok(())
+    }
+    /// La imagen, si han llegado justo sus filas.
+    pub fn finish(mut self) -> Result<Vec<[u8; 4]>> {
+        self.flush()?;
+        if self.rows != self.reading.size[1] || !self.block.is_empty() {
+            return Err(Error::Pdf("datos de imagen incompletos"));
+        }
+        Ok(self.pixels)
+    }
+    /// Suma filas enteras y cierra las de salida que completan.
+    fn run(&mut self, data: &[u8]) -> centollo_syntax::Result<()> {
+        let [w, h, tw, th] = self.reading.size;
+        if (self.cancelled)() {
+            return Err(Syntax::Limit("cancelación"));
+        }
+        let (start, end) = (self.rows, self.rows + data.len() / self.stride);
+        if start == end {
+            return Ok(());
+        }
+        if end > h {
+            return Err(Syntax::Invalid("exceso de filas"));
+        }
+        let top = |y: usize| boundary(y, h, th);
+        let first = self.next;
+        // Primera fila de salida que empieza donde acaban estos datos o después.
+        let mut stop = boundary(end, th, h);
+        while top(stop) < end {
+            stop += 1;
+        }
+        let partial = top(stop) > end;
+        let work = (end - start) * w * self.reading.channels;
+        let tasks = (work / GRAIN)
+            .min(self.lanes.capacity())
+            .min(stop - first)
+            .max(1);
+        while self.lanes.len() < tasks {
+            let lane = self.lanes[0].fresh();
+            self.lanes.push(lane);
+        }
+        let mut lanes = std::mem::take(&mut self.lanes);
+        let mut pixels = std::mem::take(&mut self.pixels);
+        let grain = (stop - first).div_ceil(tasks);
+        let band = |first: usize, lane: &mut Lane, dst: &mut [[u8; 4]]| {
+            let mut row = top(first).max(start);
+            for (i, line) in dst.chunks_exact_mut(tw).enumerate() {
+                if (self.cancelled)() {
+                    return Err(Syntax::Limit("cancelación"));
+                }
+                let bottom = top(first + i + 1);
+                while row < bottom.min(end) {
+                    let at = (row - start) * self.stride;
+                    self.add(lane, &data[at..at + self.stride], bottom - row == 1);
+                    row += 1;
+                }
+                if bottom <= end {
+                    self.close(lane, line)?;
+                }
+            }
+            Ok(())
+        };
+        let mut work = lanes
+            .iter_mut()
+            .zip(pixels[first * tw..stop * tw].chunks_mut(grain * tw))
+            .enumerate();
+        let used = (stop - first).div_ceil(grain);
+        let head = work.next();
+        let result = std::thread::scope(|scope| {
+            let band = &band;
+            let mut jobs = Vec::with_capacity(used - 1);
+            for (i, (lane, dst)) in work {
+                jobs.push(scope.spawn(move || band(first + i * grain, lane, dst)));
+            }
+            let mut result = head.map_or(Ok(()), |(_, (lane, dst))| band(first, lane, dst));
+            for job in jobs {
+                match job.join() {
+                    Ok(done) => result = result.and(done),
+                    Err(e) => std::panic::resume_unwind(e),
+                }
+            }
+            result
+        });
+        // Solo la última banda acaba en mitad de una celda. La primera la
+        // continúa con las siguientes filas.
+        if partial {
+            lanes.swap(0, used - 1);
+        }
+        self.lanes = lanes;
+        self.pixels = pixels;
+        self.rows = end;
+        self.next = stop - usize::from(partial);
+        result
+    }
+    fn add(&self, lane: &mut Lane, row: &[u8], last: bool) {
+        lane.rows += 1;
+        let Lane {
+            samples, colors, ..
+        } = lane;
+        let mut source = row;
+        if self.reading.bits != 8 {
+            expand(row, self.reading.bits, samples, self.stride_samples());
+            source = samples;
+        }
+        if let Some(bounds) = self.reading.transparent {
+            if self.reading.bits == 16 {
+                let n = self.reading.channels;
+                lane.hidden.clear();
+                lane.hidden.extend(row.chunks_exact(2 * n).map(|p| {
+                    let mut p = p.as_chunks::<2>().0.iter().zip(bounds);
+                    p.all(|(v, [lo, hi])| {
+                        (*lo..=*hi).contains(&usize::from(u16::from_be_bytes(*v)))
+                    })
+                }));
+            }
+            let hidden = (self.reading.bits == 16).then_some(&lane.hidden[..]);
+            self.add_visible(source, hidden, bounds, &mut lane.totals, &mut lane.kept);
+            return;
+        }
+        if let Some(palette) = self.reading.palette {
+            colors.clear();
+            colors.extend(source.iter().flat_map(|&v| palette[usize::from(v)]));
+            source = colors;
+        }
+        // Una fila sola no necesita pasar por las sumas de columnas.
+        if last && lane.rows == 1 {
+            let [w, _, tw, _] = self.reading.size;
+            if w == tw {
+                lane.values.clear();
+                lane.values.extend_from_slice(source);
+            } else {
+                self.fold(source, &mut lane.totals);
+            }
+            return;
+        }
+        for (sum, &v) in lane.columns.iter_mut().zip(source) {
+            *sum += u16::from(v);
+        }
+        lane.lines += 1;
+        if lane.lines == LINES {
+            self.gather(lane);
+        }
+    }
+    fn stride_samples(&self) -> usize {
+        self.reading.size[0] * self.reading.channels
+    }
+    /// Pasa las sumas de las columnas a sus celdas.
+    fn gather(&self, lane: &mut Lane) {
+        if lane.lines > 0 {
+            self.fold(&lane.columns, &mut lane.totals);
+            lane.columns.fill(0);
+            lane.lines = 0;
+        }
+    }
+    fn fold<T: Copy + Into<u32>>(&self, source: &[T], totals: &mut [u64]) {
+        match self.depth {
+            1 => fold::<1, T>(source, &self.ends, totals),
+            3 => fold::<3, T>(source, &self.ends, totals),
+            4 => fold::<4, T>(source, &self.ends, totals),
+            n => {
+                let mut start = 0;
+                for (sums, &end) in totals.chunks_exact_mut(n).zip(&self.ends) {
+                    for sample in source[start * n..end * n].chunks_exact(n) {
+                        for (sum, &v) in sums.iter_mut().zip(sample) {
+                            *sum += u64::from(v.into());
+                        }
+                    }
+                    start = end;
+                }
+            }
+        }
+    }
+    /// Solo cuentan las muestras que no son transparentes.
+    fn add_visible(
+        &self,
+        source: &[u8],
+        hidden: Option<&[bool]>,
+        bounds: &[[usize; 2]; INKS],
+        totals: &mut [u64],
+        kept: &mut [u64],
+    ) {
+        let n = self.reading.channels;
+        let mut start = 0;
+        let cells = totals.chunks_exact_mut(self.depth).zip(kept);
+        for ((sums, kept), &end) in cells.zip(&self.ends) {
+            for (i, p) in source[start * n..end * n].chunks_exact(n).enumerate() {
+                let skip = match hidden {
+                    Some(hidden) => hidden[start + i],
+                    None => {
+                        let mut p = p.iter().zip(bounds);
+                        p.all(|(&v, [lo, hi])| (*lo..=*hi).contains(&usize::from(v)))
+                    }
+                };
+                if skip {
+                    continue;
+                }
+                *kept += 1;
+                let color = self.reading.palette.map(|map| &map[usize::from(p[0])][..]);
+                for (sum, &v) in sums.iter_mut().zip(color.unwrap_or(p)) {
+                    *sum += u64::from(v);
+                }
+            }
+            start = end;
+        }
+    }
+    /// Escribe una fila de salida con lo sumado y deja la banda lista para otra.
+    fn close(&self, lane: &mut Lane, dst: &mut [[u8; 4]]) -> centollo_syntax::Result<()> {
+        let [w, _, tw, _] = self.reading.size;
+        let rows = std::mem::take(&mut lane.rows);
+        if self.reading.transparent.is_some() {
+            self.close_visible(lane, rows, dst);
+        } else {
+            for pixel in dst.iter_mut() {
+                pixel[3] = 255;
+            }
+            if rows == 1 && w == tw {
+                self.decode(&mut lane.values);
+            } else {
+                self.gather(lane);
+                self.average(rows, &mut lane.totals, &mut lane.values);
+            }
+        }
+        self.paint(lane, dst)
+    }
+    fn general(&self, channel: usize, mean: f64) -> u8 {
+        let [a, b] = self.reading.ranges[channel];
+        byte64(a * 255. + (b - a) * mean)
+    }
+    /// `Decode` sobre muestras sin promediar.
+    fn decode(&self, values: &mut [u8]) {
+        match self.scale {
+            Scale::Same => {}
+            Scale::Inverse => values.iter_mut().for_each(|v| *v = 255 - *v),
+            Scale::Other => {
+                for sample in values.chunks_exact_mut(self.depth) {
+                    for (k, v) in sample.iter_mut().enumerate() {
+                        *v = self.general(k, f64::from(*v));
+                    }
+                }
+            }
+        }
+    }
+    fn average(&self, rows: usize, totals: &mut [u64], values: &mut Vec<u8>) {
+        values.clear();
+        // Todas las celdas tienen uno de dos anchos. El cuarto de unidad evita
+        // que el producto por el inverso caiga por debajo de un cociente exacto.
+        let least = self.reading.size[0] / self.reading.size[2];
+        let sizes = [least, least + 1].map(|n| (n * rows) as u64);
+        let halves = match self.scale {
+            Scale::Inverse => sizes.map(|n| (n.max(1) - 1) / 2),
+            _ => sizes.map(|n| n / 2),
+        };
+        let inverses = sizes.map(|n| 1. / n.max(1) as f64);
+        let mut start = 0;
+        for (sums, &end) in totals.chunks_exact(self.depth).zip(&self.ends) {
+            let k = end - start - least;
+            start = end;
+            let mean = |&sum: &u64| (((sum + halves[k]) as f64 + 0.25) * inverses[k]) as u8;
+            match self.scale {
+                Scale::Same => values.extend(sums.iter().map(mean)),
+                Scale::Inverse => values.extend(sums.iter().map(|sum| 255 - mean(sum))),
+                Scale::Other => {
+                    let sums = sums.iter().enumerate();
+                    values.extend(
+                        sums.map(|(c, &sum)| self.general(c, sum as f64 / sizes[k] as f64)),
+                    );
+                }
+            }
+        }
+        totals.fill(0);
+    }
+    fn close_visible(&self, lane: &mut Lane, rows: usize, dst: &mut [[u8; 4]]) {
+        lane.values.clear();
+        let mut start = 0;
+        let cells = lane.totals.chunks_exact_mut(self.depth);
+        let cells = cells.zip(&mut lane.kept).zip(&self.ends).zip(dst);
+        for (((sums, kept), &end), pixel) in cells {
+            let all = (rows * (end - start)) as u64;
+            start = end;
+            let seen = std::mem::take(kept);
+            let count = seen.max(1) as f64;
+            let means = sums.iter().enumerate();
+            let means = means.map(|(k, &sum)| self.general(k, sum as f64 / count));
+            lane.values.extend(means);
+            pixel[3] = ((255 * seen + all / 2) / all) as u8;
+            sums.fill(0);
+        }
+    }
+    fn paint(&self, lane: &mut Lane, dst: &mut [[u8; 4]]) -> centollo_syntax::Result<()> {
+        let values = &lane.values[..];
+        #[cfg(feature = "icc")]
+        if let Some(profile) = &mut lane.profile {
+            return profile.convert(values, dst);
+        }
+        if let Some(tones) = &mut lane.tones {
+            for (pixel, sample) in dst.iter_mut().zip(values.chunks_exact(self.depth)) {
+                pixel[..3].copy_from_slice(&tones.color(sample)?);
+            }
+            return Ok(());
+        }
+        match self.depth {
+            1 => {
+                for (pixel, &v) in dst.iter_mut().zip(values) {
+                    [pixel[0], pixel[1], pixel[2]] = [v; 3];
+                }
+            }
+            3 => {
+                for (pixel, color) in dst.iter_mut().zip(values.as_chunks::<3>().0) {
+                    [pixel[0], pixel[1], pixel[2]] = *color;
+                }
+            }
+            n => {
+                for (pixel, ink) in dst.iter_mut().zip(values.chunks_exact(n)) {
+                    for (c, &v) in pixel[..3].iter_mut().zip(ink) {
+                        *c = 255 - v.saturating_add(ink[3]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl Lane {
+    /// Otra banda igual, sin nada sumado.
+    fn fresh(&self) -> Self {
+        Self {
+            columns: vec![0; self.columns.len()],
+            lines: 0,
+            totals: vec![0; self.totals.len()],
+            kept: vec![0; self.kept.len()],
+            rows: 0,
+            samples: Vec::new(),
+            colors: Vec::new(),
+            hidden: Vec::new(),
+            values: Vec::new(),
+            tones: self.tones.as_ref().map(|t| Tones::new(&t.space)),
+            #[cfg(feature = "icc")]
+            profile: self.profile.clone(),
+        }
+    }
+}
+fn fold<const N: usize, T: Copy + Into<u32>>(source: &[T], ends: &[usize], totals: &mut [u64]) {
+    let source = source.as_chunks::<N>().0;
+    let mut start = 0;
+    for (sums, &end) in totals.as_chunks_mut::<N>().0.iter_mut().zip(ends) {
+        // Un tramo así no desborda 32 bits aunque cada columna sume 257 filas.
+        for part in source[start..end].chunks(1 << 16) {
+            let mut near = [0u32; N];
+            for sample in part {
+                for k in 0..N {
+                    near[k] += sample[k].into();
+                }
+            }
+            for k in 0..N {
+                sums[k] += u64::from(near[k]);
+            }
+        }
+        start = end;
+    }
+}
+/// Muestras de una fila en bytes. De las de 16 bits queda el byte alto.
+fn expand(row: &[u8], bits: usize, samples: &mut Vec<u8>, count: usize) {
+    samples.clear();
+    match bits {
+        1 => samples.extend(row.iter().flat_map(|&v| BITS[usize::from(v)])),
+        2 => samples.extend(
+            row.iter()
+                .flat_map(|&v| [v >> 6, v >> 4 & 3, v >> 2 & 3, v & 3].map(|v| v * 85)),
+        ),
+        4 => samples.extend(row.iter().flat_map(|&v| [v >> 4, v & 15].map(|v| v * 17))),
+        _ => samples.extend(row.as_chunks::<2>().0.iter().map(|v| v[0])),
+    }
+    samples.truncate(count);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::Cancel;
+    use super::*;
+    use std::sync::Arc;
+
+    /// Media de cada celda con las cuentas hechas de una en una.
+    fn check(size: [usize; 4], channels: usize, bits: usize, range: [f64; 2], piece: usize) {
+        let [w, h, tw, th] = size;
+        let stride = (w * channels * bits).div_ceil(8);
+        let data: Vec<_> = (0..stride * h).map(|i| (i * 7 + i / 31) as u8).collect();
+        let sample = |x: usize, y: usize, k: usize| {
+            let i = x * channels + k;
+            let row = &data[y * stride..][..stride];
+            match bits {
+                8 => u64::from(row[i]),
+                16 => u64::from(row[2 * i]),
+                _ => {
+                    let mask = (1u8 << bits) - 1;
+                    let v = row[i * bits / 8] >> (8 - bits - i * bits % 8) & mask;
+                    u64::from(v * (255 / mask))
+                }
+            }
+        };
+        let mut expected = Vec::new();
+        for y in 0..th {
+            for x in 0..tw {
+                let mean = |k: usize| {
+                    let (mut sum, mut count) = (0, 0);
+                    for j in y * h / th..(y + 1) * h / th {
+                        for i in x * w / tw..(x + 1) * w / tw {
+                            sum += sample(i, j, k);
+                            count += 1;
+                        }
+                    }
+                    let [a, b] = range;
+                    byte64(a * 255. + (b - a) * sum as f64 / f64::from(count))
+                };
+                expected.push(match channels {
+                    1 => [mean(0), mean(0), mean(0), 255],
+                    3 => [mean(0), mean(1), mean(2), 255],
+                    _ => {
+                        let key = mean(3);
+                        let [r, g, b] = [0, 1, 2].map(|k| 255 - mean(k).saturating_add(key));
+                        [r, g, b, 255]
+                    }
+                });
+            }
+        }
+        let keep: Cancel = Arc::new(|| false);
+        for workers in [1, 5] {
+            let reading = Reading {
+                size,
+                channels,
+                bits,
+                palette: None,
+                space: None,
+                #[cfg(feature = "icc")]
+                profile: None,
+                ranges: &[range; INKS],
+                transparent: None,
+            };
+            let mut cells = Cells::new(reading, (workers, 256 << 20), &keep).unwrap();
+            for part in data.chunks(piece) {
+                cells.push(part).unwrap();
+            }
+            assert!(cells.finish().unwrap() == expected, "{size:?} {bits}");
+        }
+    }
+
+    #[test]
+    fn means_are_exact_for_every_depth_range_and_piece() {
+        for size in [
+            [7, 9, 7, 9],
+            [10, 4, 5, 4],
+            [3, 11, 3, 7],
+            [1073, 991, 301, 245],
+            [1031, 1589, 1, 1],
+            [901, 700, 900, 700],
+        ] {
+            for bits in [1, 4, 8, 16] {
+                check(size, 1, bits, [0., 1.], 1 << 30);
+                check(size, 3, bits, [1., 0.], 4099);
+            }
+            check(size, 1, 2, [1., 0.], 77_777);
+            check(size, 4, 8, [0.25, 0.75], 1 << 30);
+            check(size, 4, 8, [0., 1.], 1 << 20);
+        }
+    }
+
+    #[test]
+    fn wrong_lengths_and_cancellation_are_errors() {
+        let ranges = [[0., 1.]; INKS];
+        let read = |bytes: usize, cancelled: bool| {
+            let reading = Reading {
+                size: [10, 10, 5, 5],
+                channels: 3,
+                bits: 8,
+                palette: None,
+                space: None,
+                #[cfg(feature = "icc")]
+                profile: None,
+                ranges: &ranges,
+                transparent: None,
+            };
+            let stop: Cancel = Arc::new(move || cancelled);
+            let mut cells = Cells::new(reading, (4, 1 << 20), &stop)?;
+            cells.push(&vec![9; bytes])?;
+            cells.finish()
+        };
+        assert_eq!(read(300, false).unwrap(), [[9, 9, 9, 255]; 25]);
+        for bytes in [0, 29, 270, 299, 301, 330] {
+            assert!(read(bytes, false).is_err(), "{bytes}");
+        }
+        assert!(read(300, true).is_err());
+    }
+}
