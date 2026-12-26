@@ -64,11 +64,17 @@ fn encoded<'a>(
 pub(super) struct Jpx {
     pub size: [usize; 2],
     pub samples: Vec<u8>,
-    pub alpha: Option<Vec<u8>>,
+    pub alpha: Option<JpxAlpha>,
     pub channels: usize,
     pub depth: usize,
     #[cfg_attr(not(feature = "icc"), allow(dead_code))]
     pub profile: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "jpeg2000")]
+pub(super) struct JpxAlpha {
+    pub samples: Vec<u8>,
+    pub premultiplied: bool,
 }
 
 /// `wanted` son los componentes del ColorSpace de la imagen, que tiene
@@ -83,7 +89,7 @@ pub(super) fn jpx(
     stats: &mut super::Stats,
     stop: &super::Cancel,
 ) -> Result<Jpx> {
-    use hayro_jpeg2000::{CancelHandle, ColorSpace, DecodeSettings, DecoderContext, Image};
+    use centollo_jpeg2000::{CancelHandle, ColorSpace, DecodeSettings, DecoderContext, Image};
     let limit = doc.0.options.surface_bytes;
     let (source, _) = encoded(doc, d, source, limit, stats)?;
     let check = stop.clone();
@@ -155,19 +161,36 @@ pub(super) fn jpx(
         return Err(Error::Cancelled);
     }
     let decoded = decoded.map_err(|_| Error::Pdf("JPEG 2000"))?;
-    let mut samples = decoded.data_u8().map_err(|_| Error::Cancelled)?;
-    if samples.len() != len {
+    if decoded.components().len() != total
+        || decoded
+            .components()
+            .iter()
+            .any(|c| c.samples().len() != len / total)
+    {
         return Err(Error::Pdf("muestras de imagen"));
     }
-    let alpha = (total > channels).then(|| samples.iter().skip(channels).step_by(total).copied());
-    let alpha = alpha.map(Iterator::collect);
-    if alpha.is_some() {
-        let mut i = 0;
-        samples.retain(|_| {
-            i += 1;
-            i % total != 0
-        });
-    }
+    // Conservar la opacidad en su propio plano sin intercalarla para retirarla después.
+    let (samples, alpha) = if total > channels {
+        let mode = d
+            .opt("SMaskInData")
+            .map(Value::uint)
+            .transpose()?
+            .unwrap_or(0);
+        let colors = decoded
+            .data_u8_without_last()
+            .map_err(|_| Error::Cancelled)?;
+        let alpha = if mode == 0 {
+            None
+        } else {
+            Some(JpxAlpha {
+                samples: decoded.last_u8().map_err(|_| Error::Cancelled)?,
+                premultiplied: mode == 2,
+            })
+        };
+        (colors, alpha)
+    } else {
+        (decoded.data_u8().map_err(|_| Error::Cancelled)?, None)
+    };
     Ok(Jpx {
         size,
         samples,
@@ -179,6 +202,93 @@ pub(super) fn jpx(
             _ => None,
         },
     })
+}
+
+/// Entrega franjas de un JPEG secuencial directamente al reductor. Si la
+/// sesión no se puede completar, el llamante descarta las filas provisionales
+/// y utiliza el decodificador de imagen completa con su tolerancia habitual.
+#[cfg(feature = "jpeg")]
+pub(super) fn jpeg_rows(
+    source: &[u8],
+    [w, h, channels]: [usize; 3],
+    stop: &super::Cancel,
+    mut accept: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<bool> {
+    use zune_jpeg::{
+        JpegDecoder, ScanlineReadStatus, ScanlineStatus,
+        zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+    };
+    let cs = match channels {
+        1 => ColorSpace::Luma,
+        3 => ColorSpace::RGB,
+        _ => return Ok(false),
+    };
+    let options = DecoderOptions::default()
+        .set_max_width(w)
+        .set_max_height(h)
+        .jpeg_set_out_colorspace(cs);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(source), options);
+    let check = stop.clone();
+    decoder.set_cancel(move || check());
+    if decoder.decode_headers().is_err()
+        || !decoder.info().is_some_and(|info| {
+            info.sof.is_sequential_dct()
+                && (usize::from(info.width), usize::from(info.height)) == (w, h)
+        })
+    {
+        return Ok(false);
+    }
+    let stride = w * channels;
+    let mut scan = decoder.scanline_output();
+    if !matches!(scan.start(), Ok(ScanlineStatus::Ready)) || scan.output_row_bytes() != Some(stride)
+    {
+        return Ok(false);
+    }
+    // Varias filas de MCU por franja para repartir la conversión de color
+    // entre hilos sin volver a copiar las muestras.
+    let rows = ((2 << 20) / stride / 16 * 16).max(16).min(h);
+    let mut block = vec![0; rows * stride];
+    let mut next = 0;
+    while next < h {
+        let count = rows.min(h - next);
+        let mut filled = 0;
+        while filled < count {
+            if stop() {
+                return Err(Error::Cancelled);
+            }
+            let dst = &mut block[filled * stride..count * stride];
+            match scan.read_scanlines(dst, stride) {
+                Ok(ScanlineReadStatus::RowsProcessed { rows }) if rows > 0 => filled += rows,
+                _ => return Ok(false),
+            }
+        }
+        accept(&block[..count * stride])?;
+        next += count;
+    }
+    Ok(matches!(scan.finish(), Ok(ScanlineStatus::Complete)))
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn jpeg_stripes_match_whole_output_and_propagate_consumer_errors() {
+    use zune_jpeg::{JpegDecoder, zune_core::bytestream::ZCursor};
+    let data = &include_bytes!("../../tests/data/rgb.jpg")[..];
+    let expected = JpegDecoder::new(ZCursor::new(data)).decode().unwrap();
+    let stop: super::Cancel = std::sync::Arc::new(|| false);
+    let mut actual = Vec::new();
+    assert!(
+        jpeg_rows(data, [4, 3, 3], &stop, |rows| {
+            actual.extend_from_slice(rows);
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(actual, expected);
+    assert!(!jpeg_rows(data, [4, 5, 3], &stop, |_| panic!()).unwrap());
+    assert!(matches!(
+        jpeg_rows(data, [4, 3, 3], &stop, |_| Err(Error::Cancelled)),
+        Err(Error::Cancelled)
+    ));
 }
 
 #[cfg(any(feature = "jpeg", feature = "ccitt", feature = "jbig2"))]
@@ -239,6 +349,8 @@ pub(super) fn expand(
                 .set_max_height(h)
                 .jpeg_set_out_colorspace(cs);
             let mut decoder = JpegDecoder::new_with_options(ZCursor::new(source), options);
+            let check = stop.clone();
+            decoder.set_cancel(move || check());
             decoder
                 .decode_headers()
                 .map_err(|_| Error::Pdf("cabecera JPEG"))?;
@@ -267,10 +379,10 @@ pub(super) fn expand(
         }
         #[cfg(feature = "jbig2")]
         b"JBIG2Decode" if bits == 1 && channels == 1 => {
-            use hayro_jbig2::{DecodeSettings, Globals, Page};
+            use centollo_jbig2::{DecodeSettings, Globals, Page};
             let check = stop.clone();
             let settings = DecodeSettings {
-                cancel: Some(hayro_jbig2::CancelHandle::new(move || check())),
+                cancel: Some(centollo_jbig2::CancelHandle::new(move || check())),
                 memory_limit: Some(limit),
                 ..Default::default()
             };
@@ -289,8 +401,8 @@ pub(super) fn expand(
             // contenedor debe describir una sola página, sin globals externos.
             let file;
             let page = if globals.is_none() && source.starts_with(b"\x97JB2\r\n\x1a\n") {
-                file =
-                    hayro_jbig2::File::new(source, &settings).map_err(|_| Error::Pdf("JBIG2"))?;
+                file = centollo_jbig2::File::new(source, &settings)
+                    .map_err(|_| Error::Pdf("JBIG2"))?;
                 if file.page_count() != 1 {
                     return Err(Error::Pdf("páginas JBIG2"));
                 }
@@ -302,10 +414,18 @@ pub(super) fn expand(
             if page.width() as usize != w || page.height() as usize != h {
                 return Err(Error::Pdf("dimensiones JBIG2"));
             }
-            page.decode()
-                .map_err(|_| Error::Pdf("JBIG2"))?
-                .data_u8()
-                .map_err(|_| Error::Cancelled)?
+            let bitmap = page.decode().map_err(|e| match e {
+                centollo_jbig2::DecodeError::Cancelled => Error::Cancelled,
+                _ => Error::Pdf("JBIG2"),
+            })?;
+            if bitmap.width() as usize != w || bitmap.height() as usize != h {
+                return Err(Error::Pdf("dimensiones JBIG2"));
+            }
+            let mut output = monochrome(w, h)?;
+            bitmap
+                .store_packed_into(&mut output)
+                .map_err(|_| Error::Cancelled)?;
+            output
         }
         #[cfg(feature = "ccitt")]
         b"CCITTFaxDecode" | b"CCF" if bits == 1 && channels == 1 => {
@@ -316,7 +436,8 @@ pub(super) fn expand(
     if stop() {
         return Err(Error::Cancelled);
     }
-    if output.len() != len {
+    let expected = if bits == 1 { w.div_ceil(8) * h } else { len };
+    if output.len() != expected {
         return Err(Error::Pdf("muestras de imagen"));
     }
     Ok(Some(output))
@@ -358,29 +479,22 @@ fn untransform(samples: &mut [u8], channels: usize) {
         }
     }
 }
+/// Muestras de un bit alineadas por filas. Se sigue limitando la imagen
+/// por su tamaño expandido antes de llamar al decodificador.
+#[cfg(any(feature = "ccitt", feature = "jbig2"))]
+fn monochrome(w: usize, h: usize) -> Result<Vec<u8>> {
+    let len = w.div_ceil(8).checked_mul(h).ok_or(Error::TooLarge)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(len)
+        .map_err(|_| Error::Limit("códec de imagen"))?;
+    output.resize(len, 0);
+    Ok(output)
+}
+
 #[cfg(feature = "ccitt")]
 fn fax(bytes: &[u8], p: &Dict, w: usize, h: usize, stop: super::Cancel) -> Result<Vec<u8>> {
-    use hayro_ccitt::{DecodeSettings, Decoder, EncodingMode::*};
-    struct Rows {
-        width: usize,
-        limit: usize,
-        white: u8,
-        pixels: Vec<u8>,
-    }
-    impl Decoder for Rows {
-        fn push_row(&mut self, changes: &[u32]) {
-            let start = self.pixels.len();
-            if start >= self.limit {
-                return;
-            }
-            let mut v = self.white;
-            for &x in changes {
-                self.pixels.resize(start + (x as usize).min(self.width), v);
-                v = !v
-            }
-            self.pixels.resize(start + self.width, v)
-        }
-    }
+    use centollo_ccitt::{DecodeSettings, EncodingMode::*};
     let flag = |name: &str, default: bool| match p.opt(name) {
         Some(Value::Bool(b)) => Ok(*b),
         None => Ok(default),
@@ -409,14 +523,15 @@ fn fax(bytes: &[u8], p: &Dict, w: usize, h: usize, stop: super::Cancel) -> Resul
             Group3_1D
         },
         strict: true,
-        cancel: Some(hayro_ccitt::CancelHandle::new(move || stop())),
+        cancel: Some(centollo_ccitt::CancelHandle::new(move || stop())),
     };
-    let mut rows = Rows {
-        width: w,
-        limit: w * h,
-        white: if flag("BlackIs1", false)? { 0 } else { 255 },
-        pixels: Vec::new(),
-    };
-    hayro_ccitt::decode(bytes, &mut rows, &config).map_err(|_| Error::Pdf("CCITT"))?;
-    Ok(rows.pixels)
+    let black_is_one = flag("BlackIs1", false)?;
+    let mut output = monochrome(w, h)?;
+    centollo_ccitt::decode_packed_into(bytes, &config, black_is_one, &mut output).map_err(|e| {
+        match e {
+            centollo_ccitt::DecodeError::Cancelled => Error::Cancelled,
+            _ => Error::Pdf("CCITT"),
+        }
+    })?;
+    Ok(output)
 }

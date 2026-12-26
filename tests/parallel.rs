@@ -415,6 +415,31 @@ fn steady(text: &str, resources: &str, side: u32) -> RgbImage {
 
 #[cfg(feature = "fonts")]
 #[test]
+fn tiny_label_runs_keep_visible_changes_of_scale() {
+    let fonts = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    // Cargar los glifos antes de repartir las etiquetas entre los hilos.
+    let mut text = String::from("BT /F .001 Tf (W i) Tj ET q Q\n");
+    for i in 0..18_000 {
+        let x = i % 90;
+        if i % 101 == 0 {
+            writeln!(text, "BT /F .001 Tf 0 300 -300 0 {x} 20 Tm (W i) Tj ET").unwrap();
+        } else if i % 137 == 0 {
+            writeln!(text, "BT /F .3 Tf {x} 30 Td (W i) Tj ET").unwrap();
+        } else {
+            writeln!(text, "BT /F .001 Tf {x} 10 Td (W i) Tj ET").unwrap();
+        }
+    }
+    let show = |s: &str, threads| {
+        let bytes = page([100, 100], fonts, stream("", s.as_bytes()), vec![]);
+        render_with(threads, &bytes, 200)
+    };
+    let reference = show(&text.replace("/F ", "/#46 "), 1);
+    assert!(reference.as_raw().iter().any(|&v| v < 255));
+    assert!(show(&text, 8) == reference);
+}
+
+#[cfg(feature = "fonts")]
+#[test]
 fn labels_shared_among_threads_keep_their_order() {
     let mut random = Random(23);
     let mut text = String::new();

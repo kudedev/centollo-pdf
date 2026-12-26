@@ -1,6 +1,6 @@
 [package]
 name = "centollo-pdf"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Motor de lectura, escritura y rasterización de PDF"
@@ -29,13 +29,13 @@ cjk = ["fonts", "flate"]
 arabic = ["fonts", "dep:harfrust"]
 font-styles = ["fonts"]
 jpeg = ["dep:zune-jpeg"]
-jpeg2000 = ["dep:hayro-jpeg2000"]
-ccitt = ["dep:hayro-ccitt"]
-jbig2 = ["dep:hayro-jbig2"]
+jpeg2000 = ["dep:centollo-jpeg2000"]
+ccitt = ["dep:centollo-ccitt"]
+jbig2 = ["dep:centollo-jbig2"]
 icc = ["dep:moxcms"]
 brotli = ["dep:brotli-decompressor"]
 habitual = ["icc", "mapped", "fonts", "flate", "jpeg"]
-simd = ["dep:fearless_simd", "hayro-jpeg2000?/simd", "hayro-jbig2?/simd", "zune-jpeg?/x86", "zune-jpeg?/neon"]
+simd = ["dep:fearless_simd", "centollo-jpeg2000?/simd", "centollo-jbig2?/simd", "zune-jpeg?/x86", "zune-jpeg?/neon"]
 codecs = ["habitual", "write", "signatures", "cjk", "arabic", "passwords", "font-styles", "simd", "jpeg2000", "ccitt", "jbig2", "brotli"]
 
 [[bin]]
@@ -103,9 +103,9 @@ moxcms = {version = "0.8.2", default-features = false, features = ["lut"], optio
 fearless_simd = { version = "1.3", optional = true }
 skrifa = { version = "0.50", default-features = false, optional = true, features = ["std", "type1"] }
 zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"], optional = true }
-hayro-jpeg2000 = { path = "vendor/hayro-jpeg2000", default-features = false, features = ["std"], optional = true }
-hayro-ccitt = { version = "0.6", optional = true }
-hayro-jbig2 = { version = "0.5", default-features = false, features = ["std"], optional = true }
+centollo-jpeg2000 = { path = "crates/jpeg2000", default-features = false, features = ["std"], optional = true }
+centollo-ccitt = { path = "crates/ccitt", optional = true }
+centollo-jbig2 = { path = "crates/jbig2", default-features = false, features = ["std"], optional = true }
 centollo-syntax = { path = "crates/syntax" }
 centollo-raster = { path = "crates/raster" }
 centollo-gpu = { path = "crates/gpu", optional = true }
@@ -123,7 +123,7 @@ sha2 = { version = "0.11", default-features = false }
 tempfile = "3.27"
 
 [workspace]
-members = ["crates/syntax", "crates/raster", "crates/gpu", "vendor/scan-inflate", "vendor/hayro-jpeg2000"]
+members = ["crates/syntax", "crates/raster", "crates/gpu", "vendor/scan-inflate", "crates/ccitt", "crates/jbig2", "crates/jpeg2000"]
 default-members = ["."]
 resolver = "3"
 

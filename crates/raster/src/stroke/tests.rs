@@ -1,6 +1,80 @@
 use super::*;
 
 #[test]
+fn prepared_faint_edges_match_the_scan_across_bands() {
+    // Bordes invertidos, inclinados, fuera de página y en centros de muestra.
+    for matrix in [
+        Matrix([1., 0., 0., 1., 0., 0.]),
+        Matrix([0.3, -1.2, 0.5, 0.3, -3., 19.]),
+        Matrix([-1., 0.3, 0.25, 1., 17., -2.]),
+        Matrix([1., 0., 1., 0., 0., 0.]),
+    ] {
+        let mut path = Path::default();
+        path.rect(matrix, [1.125, -2.875, 14.25, 29.]).unwrap();
+        let prepared = FaintQuad::new(&path, 4, 19 * 4).unwrap();
+        for start in (0..19 * 4).step_by(8) {
+            let band = start..(start + 8).min(19 * 4);
+            let fresh = || Vec::from_iter((0..band.len()).map(|_| Crossings::default()));
+            let (mut direct, mut cached) = (fresh(), fresh());
+            batch::scan(
+                &path,
+                4,
+                4,
+                band.end / 4,
+                &band,
+                start,
+                batch::CROSSINGS,
+                &mut direct,
+            )
+            .unwrap();
+            let active = prepared.scan(&band, &mut cached);
+            for (y, (mut a, mut b)) in band.zip(direct.into_iter().zip(cached)) {
+                if a.len > 0 {
+                    assert!(active.contains(&y));
+                }
+                let clip = Row::Many(vec![[0.25, 5.75], [6.25, 19.]]);
+                assert!(a.intersect(&clip, false) == b.intersect(&clip, false));
+            }
+        }
+        path.rect(matrix, [1., 1., 5., 12.]).unwrap();
+        assert!(FaintQuad::new(&path, 4, 19 * 4).is_none());
+    }
+}
+
+#[test]
+fn adjacent_faint_stripes_share_a_pixel_without_leaking_paper() {
+    let run = |workers| {
+        let mut canvas = Canvas::new(20, 67, 4, 1 << 20).unwrap();
+        canvas.set_threads(workers);
+        let stripes = (0..20)
+            .map(|i| {
+                let mut outline = Path::default();
+                outline
+                    .rect(Matrix::default(), [i as f64 + 0.25, 0., 1., 67.])
+                    .unwrap();
+                Faint {
+                    outline,
+                    ink: if i % 2 == 0 {
+                        [0., 0., 0.]
+                    } else {
+                        [200., 0., 0.]
+                    },
+                    alpha: 1.,
+                }
+            })
+            .collect::<Vec<_>>();
+        canvas.paint_faint(&stripes).unwrap();
+        canvas.finish()
+    };
+    let pixels = run(1);
+    for row in pixels.chunks_exact(20) {
+        assert_eq!(row[1], [150, 0, 0]);
+        assert_eq!(row[2], [50, 0, 0]);
+    }
+    assert_eq!(pixels, run(4));
+}
+
+#[test]
 fn closed_miters_match_the_union_of_segments_and_joins() {
     let m = Matrix([1.12, -0.07, 0.13, 1.24, 4.1, 7.3]);
     let inverse = m.inverse().unwrap();

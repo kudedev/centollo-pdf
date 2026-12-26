@@ -27,6 +27,29 @@ fn shown(extra: &[Vec<u8>]) -> RgbImage {
 }
 
 #[test]
+#[cfg(feature = "ccitt")]
+fn fax_preserves_row_padding_and_decode_polarity() {
+    // Grupo 3, filas de nueve muestras. Dos negras y siete blancas,
+    // luego dos blancas y siete negras. El segundo byte tiene un solo píxel.
+    let fax = [0x35, 0xfc, 0x71, 0x80];
+    let params = "/Filter /CCITTFaxDecode /DecodeParms << /Columns 9 /Rows 2 /EncodedByteAlign true /EndOfBlock false";
+    for black in [false, true] {
+        let mut raw = [0x3f, 0x80, 0xc0, 0];
+        if black {
+            raw = raw.map(|v| !v);
+        }
+        for decode in ["", "/Decode [1 0]", "/Mask [1 1]"] {
+            let entries =
+                format!("/Width 9 /Height 2 /BitsPerComponent 1 /ColorSpace /DeviceGray {decode}");
+            let filtered = format!("{entries} {params} /BlackIs1 {black} >>");
+            let expected = shown(&[image(&entries, &raw)]);
+            assert_ne!(expected[(0, 1)], expected[(15, 1)]);
+            assert_eq!(shown(&[image(&filtered, &fax)]), expected);
+        }
+    }
+}
+
+#[test]
 fn masks_keep_their_own_resolution() {
     // Una imagen de 2 × 1 y máscaras de 3 y de 16 columnas.
     let base = "/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray";
@@ -147,6 +170,23 @@ fn jpeg_color_transform_applies_without_the_adobe_marker() {
     let marker = b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x01";
     let marked = [&jpeg[..2], marker, &jpeg[2..]].concat();
     assert_eq!(usual, draw("/DecodeParms << /ColorTransform 0 >>", &marked));
+}
+
+#[test]
+#[cfg(feature = "jpeg2000")]
+fn jpeg2000_separate_opacity_matches_interleaved_pixels() {
+    use centollo_jpeg2000::{DecoderContext, Image};
+    let image = Image::new(include_bytes!("data/rgba.jp2"), &Default::default()).unwrap();
+    let mut context = DecoderContext::default();
+    let decoded = image.decode(&mut context).unwrap();
+    let pixels = decoded.data_u8().unwrap();
+    let rgb = decoded.data_u8_without_last().unwrap();
+    let alpha = decoded.last_u8().unwrap();
+    assert_eq!((rgb.len(), alpha.len()), (8 * 4 * 3, 8 * 4));
+    for (i, rgba) in pixels.chunks_exact(4).enumerate() {
+        assert_eq!(&rgb[3 * i..3 * i + 3], &rgba[..3]);
+        assert_eq!(alpha[i], rgba[3]);
+    }
 }
 
 #[test]

@@ -18,8 +18,11 @@ bumpalo,3.20.4,MIT OR Apache-2.0,87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba85
 bytemuck,1.25.2,Zlib OR Apache-2.0 OR MIT,95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797,https://github.com/Lokathor/bytemuck
 bytemuck_derive,1.12.1,Zlib OR Apache-2.0 OR MIT,6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c,https://github.com/Lokathor/bytemuck
 cbc,0.2.1,MIT OR Apache-2.0,ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896,https://github.com/RustCrypto/block-modes
+centollo-ccitt,0.1.0,Apache-2.0 OR MIT,,https://github.com/kudedev/centollo-pdf
 centollo-gpu,0.1.0,Apache-2.0,,
-centollo-pdf,1.6.0,Apache-2.0,,https://github.com/kudedev/centollo-pdf
+centollo-jbig2,0.1.0,Apache-2.0 OR MIT,,https://github.com/kudedev/centollo-pdf
+centollo-jpeg2000,0.1.0,Apache-2.0 OR MIT,,https://github.com/kudedev/centollo-pdf
+centollo-pdf,1.8.0,Apache-2.0,,https://github.com/kudedev/centollo-pdf
 centollo-raster,0.1.0,Apache-2.0,,
 centollo-syntax,0.1.0,Apache-2.0,,
 cfg-if,1.0.5,MIT OR Apache-2.0,4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600,https://github.com/rust-lang/cfg-if
@@ -59,9 +62,6 @@ half,2.7.1,MIT OR Apache-2.0,6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834
 harfrust,0.15.0,MIT,865dcc4105d51c323d8fedbb2d75b5e9c8ecddf5613f74c82f851d0afbc97114,https://github.com/harfbuzz/harfrust
 hashbrown,0.16.1,MIT OR Apache-2.0,841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100,https://github.com/rust-lang/hashbrown
 hashbrown,0.17.2,MIT OR Apache-2.0,735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc,https://github.com/rust-lang/hashbrown
-hayro-ccitt,0.6.0,Apache-2.0 OR MIT,7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833,https://github.com/LaurenzV/hayro
-hayro-jbig2,0.5.0,Apache-2.0 OR MIT,6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6,https://github.com/LaurenzV/hayro
-hayro-jpeg2000,0.6.0,Apache-2.0 OR MIT,,https://github.com/LaurenzV/hayro
 hmac,0.13.0,MIT OR Apache-2.0,6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f,https://github.com/RustCrypto/MACs
 hybrid-array,0.4.16,MIT OR Apache-2.0,bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89,https://github.com/RustCrypto/hybrid-array
 indexmap,2.15.0,Apache-2.0 OR MIT,79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78,https://github.com/indexmap-rs/indexmap

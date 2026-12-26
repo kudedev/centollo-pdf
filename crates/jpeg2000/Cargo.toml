@@ -1,33 +1,23 @@
 # Centollo ships the standalone decoder without the optional image adapter.
 [package]
 edition = "2024"
-rust-version = "1.92"
-name = "hayro-jpeg2000"
-version = "0.6.0"
+rust-version = "1.95"
+name = "centollo-jpeg2000"
+version = "0.1.0"
 authors = ["Laurenz Stampfl <laurenz.stampfl@gmail.com>"]
 publish = false
-exclude = ["/tests/"]
-autolib = false
-autobins = false
-autoexamples = false
-autotests = false
-autobenches = false
 description = "A memory-safe, pure-Rust JPEG 2000 decoder."
 readme = "README.md"
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/LaurenzV/hayro"
+repository = "https://github.com/kudedev/centollo-pdf"
 
 [features]
 default = ["std", "simd"]
 std = []
 simd = ["dep:fearless_simd", "std"]
 
-[lib]
-name = "hayro_jpeg2000"
-path = "src/lib.rs"
-
 [dependencies.fearless_simd]
-version = "1.0.0"
+version = "1.3"
 optional = true
 
 [lints.clippy]

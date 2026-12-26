@@ -128,6 +128,11 @@ pub(super) fn page(
     }
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
+    #[cfg(feature = "fonts")]
+    {
+        draw.fonts.previous = std::mem::take(&mut draw.forms.fonts);
+        draw.forms.bytes -= draw.fonts.previous.bytes;
+    }
     parsers.trim(draw.canvas.workers().saturating_sub(1));
     let result = if let Some(cached) = list.as_ref().filter(|l| l.matches(&page.contents)) {
         cached.replay(&mut draw, &page.resources, parsers)
@@ -148,6 +153,14 @@ pub(super) fn page(
     #[cfg(feature = "fonts")]
     {
         draw.stats.recovered += draw.fonts.replaced;
+        draw.stats.font_hits += draw.fonts.hits;
+        // Los formularios tienen prioridad en su cuota. No guardar datos
+        // de una página cancelada o con sustituciones por daños.
+        if result.is_ok() && draw.fonts.replaced == 0 {
+            let spare = doc.0.options.form_capacity().saturating_sub(forms.bytes);
+            forms.fonts = draw.fonts.keep_fonts(spare);
+            forms.bytes += forms.fonts.bytes;
+        }
     }
     // Una cancelación puede interrumpir el flujo antes de reducir el grupo.
     // Las anotaciones pueden necesitar todos los puestos de la superficie.
@@ -1267,7 +1280,19 @@ impl Draw<'_> {
                         self.pattern(&pattern, op.ends_with(b"*"))?
                     } else {
                         let _stage = stage(Stage::Fill);
-                        self.canvas.fill_ink_with_cancel(
+                        // Al llegar al relleno de una trama larga pueden haber
+                        // terminado los productores. Tomar solo los puestos libres
+                        // y devolverlos incluso si se cancela el dibujo.
+                        let workers = self.canvas.workers();
+                        let seat = self
+                            .share
+                            .as_ref()
+                            .filter(|share| share.shared() && self.path.bytes() >= 1 << 20)
+                            .map(|share| share.claim());
+                        if let Some(seat) = &seat {
+                            self.canvas.set_threads(1 + seat.1);
+                        }
+                        let painted = self.canvas.fill_ink_with_cancel(
                             &self.path,
                             self.state.overprint.ink(
                                 self.state.fill,
@@ -1276,7 +1301,11 @@ impl Draw<'_> {
                             ),
                             op.ends_with(b"*"),
                             self.cancelled.as_ref(),
-                        )?
+                        );
+                        if seat.is_some() {
+                            self.canvas.set_threads(workers);
+                        }
+                        painted?
                     }
                 }
                 if stroke && !combined {
@@ -1855,7 +1884,7 @@ impl Draw<'_> {
                 input,
                 (matrix, self.state.fill, self.state.intent),
                 self.cancelled,
-                (self.stats, &mut self.images),
+                (self.stats, &mut self.images, &mut self.last_profile),
             );
             if replace_mask {
                 self.canvas.set_composite(self.state.composite.clone())?;
@@ -1874,7 +1903,7 @@ impl Draw<'_> {
             input,
             (matrix, [0.; 3], self.state.intent),
             self.cancelled,
-            (self.stats, &mut self.images),
+            (self.stats, &mut self.images, &mut self.last_profile),
         )?;
         let mold = mold.rgba().iter().map(|p| p[3]).collect();
         let saved = self.state.composite.mask.clone();

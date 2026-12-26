@@ -1,205 +1,85 @@
+// Modified for Centollo. Reconstruct into a caller-provided plane.
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::build::{Decomposition, SubBand};
+use super::build::Decomposition;
 use super::codestream::WaveletTransform;
-use super::decode::{DecompositionStorage, TileDecodeContext};
+use super::decode::DecompositionStorage;
 use super::rect::IntRect;
-use crate::cancel::Cancel;
+use crate::cancel::{CHUNK, Cancel};
 use crate::error::Result;
-use crate::j2c::Header;
 use crate::math::{self, Level, SIMD_WIDTH, Simd, dispatch, f32x8};
 
-pub(crate) struct IDWTOutput {
-    pub(crate) coefficients: Vec<f32>,
+/// The retained resolution levels of one tile component, from coarse to fine.
+pub(crate) struct Inverse<'a> {
     pub(crate) rect: IntRect,
+    low: &'a [f32],
+    levels: &'a [Decomposition],
+    storage: &'a DecompositionStorage<'a>,
 }
 
-impl Default for IDWTOutput {
-    fn default() -> Self {
+impl<'a> Inverse<'a> {
+    pub(crate) fn new(
+        storage: &'a DecompositionStorage<'a>,
+        component_idx: usize,
+        skipped: u8,
+    ) -> Self {
+        let bands = &storage.tile_decompositions[component_idx];
+        let levels = &storage.decompositions[bands.decompositions.clone()];
+        let levels = &levels[..levels.len().saturating_sub(skipped as usize)];
+        let low = &storage.sub_bands[bands.first_ll_sub_band];
         Self {
-            coefficients: vec![],
-            rect: IntRect::from_ltrb(0, 0, u32::MAX, u32::MAX),
-        }
-    }
-}
-
-struct IDWTTempOutput {
-    rect: IntRect,
-}
-
-pub(crate) fn apply(
-    storage: &DecompositionStorage<'_>,
-    tile_ctx: &mut TileDecodeContext,
-    component_idx: usize,
-    header: &Header,
-    transform: WaveletTransform,
-    cancel: Cancel<'_>,
-) -> Result<()> {
-    let tile_decompositions = &storage.tile_decompositions[component_idx];
-
-    let mut decompositions = &storage.decompositions[tile_decompositions.decompositions.clone()];
-    decompositions = &decompositions[..decompositions
-        .len()
-        .saturating_sub(header.skipped_resolution_levels as usize)];
-    let ll_sub_band = &storage.sub_bands[tile_decompositions.first_ll_sub_band];
-
-    let (scratch_buf, output) = (&mut tile_ctx.idwt_scratch_buffer, &mut tile_ctx.idwt_output);
-
-    let estimate_buffer_size = |decomposition: &Decomposition| {
-        let total_width = decomposition.rect.width() as usize;
-        let total_height = decomposition.rect.height() as usize;
-
-        let min = total_width * total_height;
-        // Sub-bands can be offset by one sample.
-        let max = (total_width + 1) * (total_height + 1);
-
-        (min, max)
-    };
-
-    if decompositions.is_empty() {
-        output.coefficients.clear();
-        output
-            .coefficients
-            .extend_from_slice(&storage.coefficients[ll_sub_band.coefficients.clone()]);
-
-        output.rect = ll_sub_band.rect;
-
-        return Ok(());
-    }
-
-    let (s_min, s_max) = estimate_buffer_size(decompositions.last().unwrap());
-    if output.coefficients.len() < s_min {
-        output
-            .coefficients
-            .reserve_exact(s_max - output.coefficients.len());
-    }
-
-    if decompositions.len() > 1 {
-        // The scratch buffer never holds more than the second-to-last decomposition.
-        let (s_min, s_max) = estimate_buffer_size(&decompositions[decompositions.len() - 2]);
-
-        if scratch_buf.len() < s_min {
-            scratch_buf.reserve_exact(s_max - scratch_buf.len());
+            rect: levels.last().map_or(low.rect, |level| level.rect),
+            low: &storage.coefficients[low.coefficients.clone()],
+            levels,
+            storage,
         }
     }
 
-    // Start with the buffer that makes the last decomposition land in `coefficients`.
-    let mut use_scratch = decompositions.len().is_multiple_of(2);
-
-    let mut temp_output = filter_2d(
-        IDWTInput::from_sub_band(ll_sub_band, storage),
-        if use_scratch {
-            scratch_buf
+    pub(crate) fn write(
+        &self,
+        output: &mut [f32],
+        scratch: &mut Vec<f32>,
+        transform: WaveletTransform,
+        cancel: Cancel<'_>,
+    ) -> Result<()> {
+        debug_assert_eq!(output.len() as u64, self.rect.area());
+        if self.levels.is_empty() {
+            for (dst, src) in output.chunks_mut(CHUNK).zip(self.low.chunks(CHUNK)) {
+                cancel.check()?;
+                dst.copy_from_slice(src);
+            }
+            return Ok(());
+        }
+        // Alternate between the final plane and a buffer no larger than the
+        // penultimate level. Each level reads only the prefix just written.
+        if self.levels.len() > 1 {
+            let previous = &self.levels[self.levels.len() - 2];
+            cancel.resize(scratch, previous.rect.area() as usize)?;
+        }
+        let (mut dst, mut prev) = if self.levels.len().is_multiple_of(2) {
+            (scratch.as_mut_slice(), output)
         } else {
-            &mut output.coefficients
-        },
-        &decompositions[0],
-        transform,
-        storage,
-        cancel,
-    )?;
-
-    for decomposition in decompositions.iter().skip(1) {
-        use_scratch = !use_scratch;
-
-        temp_output = if use_scratch {
-            filter_2d(
-                IDWTInput::from_output(&output.coefficients),
-                scratch_buf,
-                decomposition,
-                transform,
-                storage,
-                cancel,
-            )?
-        } else {
-            filter_2d(
-                IDWTInput::from_output(scratch_buf),
-                &mut output.coefficients,
-                decomposition,
-                transform,
-                storage,
-                cancel,
-            )?
+            (output, scratch.as_mut_slice())
         };
-    }
-
-    output.rect = temp_output.rect;
-
-    Ok(())
-}
-
-struct IDWTInput<'a> {
-    coefficients: &'a [f32],
-}
-
-impl<'a> IDWTInput<'a> {
-    fn from_sub_band(sub_band: &'a SubBand, storage: &'a DecompositionStorage<'_>) -> Self {
-        IDWTInput {
-            coefficients: &storage.coefficients[sub_band.coefficients.clone()],
+        for (i, level) in self.levels.iter().enumerate() {
+            let input = if i == 0 { self.low } else { &*prev };
+            let current = &mut dst[..level.rect.area() as usize];
+            if !current.is_empty() {
+                dispatch!(Level::new(), simd => {
+                    filter_2d(simd, input, current, level, transform, self.storage, cancel)
+                })?;
+            }
+            core::mem::swap(&mut dst, &mut prev);
         }
+        Ok(())
     }
-
-    fn from_output(coefficients: &'a [f32]) -> Self {
-        IDWTInput { coefficients }
-    }
-}
-
-fn filter_2d(
-    input: IDWTInput<'_>,
-    coefficients: &mut Vec<f32>,
-    decomposition: &Decomposition,
-    transform: WaveletTransform,
-    storage: &DecompositionStorage<'_>,
-    cancel: Cancel<'_>,
-) -> Result<IDWTTempOutput> {
-    dispatch!(Level::new(), simd => {
-        filter_2d_inner(simd, input, coefficients, decomposition, transform, storage, cancel)
-    })?;
-
-    Ok(IDWTTempOutput {
-        rect: decomposition.rect,
-    })
 }
 
 #[inline(always)]
-fn filter_2d_inner<S: Simd>(
+fn filter_2d<S: Simd>(
     simd: S,
-    input: IDWTInput<'_>,
-    coefficients: &mut Vec<f32>,
-    decomposition: &Decomposition,
-    transform: WaveletTransform,
-    storage: &DecompositionStorage<'_>,
-    cancel: Cancel<'_>,
-) -> Result<()> {
-    let width = decomposition.rect.width() as usize;
-    let height = decomposition.rect.height() as usize;
-
-    assert!(coefficients.capacity() >= width * height);
-
-    // No clearing needed: interleaving overwrites every sample.
-    cancel.resize(coefficients, width * height)?;
-
-    if width == 0 || height == 0 {
-        return Ok(());
-    }
-
-    interleave_and_filter_horizontal(
-        simd,
-        input,
-        coefficients,
-        decomposition,
-        transform,
-        storage,
-        cancel,
-    )?;
-    filter_vertical(simd, coefficients, decomposition.rect, transform, cancel)
-}
-
-#[inline(always)]
-fn interleave_and_filter_horizontal<S: Simd>(
-    simd: S,
-    input: IDWTInput<'_>,
+    ll: &[f32],
     coefficients: &mut [f32],
     decomposition: &Decomposition,
     transform: WaveletTransform,
@@ -214,7 +94,6 @@ fn interleave_and_filter_horizontal<S: Simd>(
     } = decomposition.rect;
     let width = decomposition.rect.width() as usize;
 
-    let ll = input.coefficients;
     let [hl, lh, hh] = decomposition
         .sub_bands
         .map(|idx| &storage.coefficients[storage.sub_bands[idx].coefficients.clone()]);
@@ -223,27 +102,50 @@ fn interleave_and_filter_horizontal<S: Simd>(
     let num_high = (u1 / 2 - u0 / 2) as usize;
     let mut filter = HorizontalFilter::new(transform, u0.is_multiple_of(2), num_low, num_high);
 
-    let (first_low_row, first_high_row) = if v0.is_multiple_of(2) { (0, 1) } else { (1, 0) };
-    filter.filter_rows(
-        simd,
-        ll,
-        hl,
-        coefficients
-            .chunks_exact_mut(width)
-            .skip(first_low_row)
-            .step_by(2),
-        cancel,
-    )?;
-    filter.filter_rows(
-        simd,
-        lh,
-        hh,
-        coefficients
-            .chunks_exact_mut(width)
-            .skip(first_high_row)
-            .step_by(2),
-        cancel,
-    )
+    let height = decomposition.rect.height() as usize;
+    let first_high = usize::from(v0.is_multiple_of(2));
+    // Each vertical lifting step needs the two neighboring rows from the
+    // preceding step. Once high row h is available, we can update low h-1,
+    // high h-2 and (for 9/7) low h-3 and high h-4 while still in cache.
+    // Drain the pending steps at the bottom, mirroring the real edge.
+    let delay = match transform {
+        WaveletTransform::Reversible53 => 2,
+        WaveletTransform::Irreversible97 => 4,
+    };
+    for high in (first_high..height + delay).step_by(2) {
+        if high > 0 && high - 1 < height {
+            cancel.check()?;
+            let start = (high - 1) * width;
+            filter.row(
+                simd,
+                ll,
+                hl,
+                (high - 1) / 2,
+                &mut coefficients[start..start + width],
+            )?;
+        }
+        if high < height {
+            cancel.check()?;
+            let start = high * width;
+            filter.row(
+                simd,
+                lh,
+                hh,
+                high / 2,
+                &mut coefficients[start..start + width],
+            )?;
+        }
+        let mut vertical = VerticalFilter {
+            cancel,
+            coefficients,
+            width,
+            height,
+            high,
+            stage: 0,
+        };
+        filter_1d(simd, transform, &mut vertical)?;
+    }
+    Ok(())
 }
 
 struct HorizontalFilter {
@@ -268,34 +170,28 @@ impl HorizontalFilter {
     }
 
     #[inline(always)]
-    fn filter_rows<'a, S: Simd>(
+    fn row<S: Simd>(
         &mut self,
         simd: S,
         low_band: &[f32],
         high_band: &[f32],
-        rows: impl Iterator<Item = &'a mut [f32]>,
-        cancel: Cancel<'_>,
+        v: usize,
+        row: &mut [f32],
     ) -> Result<()> {
-        for (v, row) in rows.enumerate() {
-            cancel.check()?;
+        self.low[1..=self.num_low].copy_from_slice(&low_band[v * self.num_low..][..self.num_low]);
+        self.high[1..=self.num_high]
+            .copy_from_slice(&high_band[v * self.num_high..][..self.num_high]);
 
-            self.low[1..=self.num_low]
-                .copy_from_slice(&low_band[v * self.num_low..][..self.num_low]);
-            self.high[1..=self.num_high]
-                .copy_from_slice(&high_band[v * self.num_high..][..self.num_high]);
+        filter_1d(simd, self.transform, self)?;
 
-            filter_1d(simd, self.transform, self)?;
+        let low = &self.low[1..=self.num_low];
+        let high = &self.high[1..=self.num_high];
 
-            let low = &self.low[1..=self.num_low];
-            let high = &self.high[1..=self.num_high];
-
-            if self.low_first {
-                interleave_row(simd, low, high, row);
-            } else {
-                interleave_row(simd, high, low, row);
-            }
+        if self.low_first {
+            interleave_row(simd, low, high, row);
+        } else {
+            interleave_row(simd, high, low, row);
         }
-
         Ok(())
     }
 }
@@ -409,62 +305,42 @@ fn interleave_row<S: Simd>(simd: S, first: &[f32], second: &[f32], output: &mut 
     }
 }
 
-#[inline(always)]
-fn filter_vertical<S: Simd>(
-    simd: S,
-    coefficients: &mut [f32],
-    rect: IntRect,
-    transform: WaveletTransform,
-    cancel: Cancel<'_>,
-) -> Result<()> {
-    let mut filter = VerticalFilter {
-        cancel,
-        coefficients,
-        width: rect.width() as usize,
-        height: rect.height() as usize,
-        low_first: rect.y0.is_multiple_of(2),
-    };
-
-    filter_1d(simd, transform, &mut filter)
-}
-
 struct VerticalFilter<'a> {
     cancel: Cancel<'a>,
     coefficients: &'a mut [f32],
     width: usize,
     height: usize,
-    low_first: bool,
+    high: usize,
+    stage: usize,
 }
 
 impl VerticalFilter<'_> {
     #[inline(always)]
-    fn scale_rows<S: Simd>(&mut self, simd: S, first_row: usize, factor: f32) -> Result<()> {
-        for row in self
-            .coefficients
-            .chunks_exact_mut(self.width)
-            .skip(first_row)
-            .step_by(2)
-        {
+    fn scale_row<S: Simd>(&mut self, simd: S, delay: usize, factor: f32) -> Result<()> {
+        if let Some(row) = self.high.checked_sub(delay).filter(|&r| r < self.height) {
             self.cancel.check()?;
-
-            scale(simd, row, factor);
+            let start = row * self.width;
+            scale(
+                simd,
+                &mut self.coefficients[start..start + self.width],
+                factor,
+            );
         }
-
         Ok(())
     }
 
     #[inline(always)]
-    fn lift_rows<S: Simd>(
+    fn lift_row<S: Simd>(
         &mut self,
         simd: S,
-        first_row: usize,
         f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
         f_scalar: impl Fn(f32, f32, f32) -> f32,
     ) -> Result<()> {
         let width = self.width;
         let height = self.height;
 
-        for row in (first_row..height).step_by(2) {
+        self.stage += 1;
+        if let Some(row) = self.high.checked_sub(self.stage).filter(|&r| r < height) {
             self.cancel.check()?;
 
             let above = if row == 0 { 1 } else { row - 1 };
@@ -506,12 +382,12 @@ impl<S: Simd> Lifting<S> for VerticalFilter<'_> {
 
     #[inline(always)]
     fn scale_low(&mut self, simd: S, factor: f32) -> Result<()> {
-        self.scale_rows(simd, usize::from(!self.low_first), factor)
+        self.scale_row(simd, 1, factor)
     }
 
     #[inline(always)]
     fn scale_high(&mut self, simd: S, factor: f32) -> Result<()> {
-        self.scale_rows(simd, usize::from(self.low_first), factor)
+        self.scale_row(simd, 0, factor)
     }
 
     #[inline(always)]
@@ -521,7 +397,7 @@ impl<S: Simd> Lifting<S> for VerticalFilter<'_> {
         f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
         f_scalar: impl Fn(f32, f32, f32) -> f32,
     ) -> Result<()> {
-        self.lift_rows(simd, usize::from(!self.low_first), f_simd, f_scalar)
+        self.lift_row(simd, f_simd, f_scalar)
     }
 
     #[inline(always)]
@@ -531,7 +407,7 @@ impl<S: Simd> Lifting<S> for VerticalFilter<'_> {
         f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
         f_scalar: impl Fn(f32, f32, f32) -> f32,
     ) -> Result<()> {
-        self.lift_rows(simd, usize::from(self.low_first), f_simd, f_scalar)
+        self.lift_row(simd, f_simd, f_scalar)
     }
 }
 
@@ -682,5 +558,66 @@ fn scale<S: Simd>(simd: S, samples: &mut [f32], factor: f32) {
 
     for sample in rest {
         *sample *= factor;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_steps_match_complete_columns_at_both_boundaries() {
+        dispatch!(Level::new(), simd => check_columns(simd));
+    }
+
+    fn check_columns<S: Simd>(simd: S) {
+        use WaveletTransform::{Irreversible97, Reversible53};
+        for transform in [Reversible53, Irreversible97] {
+            for first_high in 0..=1 {
+                for height in 1..=35 {
+                    // Include both a SIMD block and a scalar tail.
+                    let width = 11;
+                    let original: Vec<_> = (0..width * height)
+                        .map(|i| ((i * 19 + i / 7) % 97) as f32 - 48.0)
+                        .collect();
+                    let mut data = original.clone();
+                    for high in (first_high..height + 4).step_by(2) {
+                        let mut vertical = VerticalFilter {
+                            cancel: Cancel(None),
+                            coefficients: &mut data,
+                            width,
+                            height,
+                            high,
+                            stage: 0,
+                        };
+                        filter_1d(simd, transform, &mut vertical).unwrap();
+                    }
+                    // Use the independent horizontal implementation on the
+                    // transposed data, without any interleaving of steps.
+                    for x in 0..width {
+                        let column = original.iter().skip(x).step_by(width).copied();
+                        let low: Vec<_> = column.clone().skip(1 - first_high).step_by(2).collect();
+                        let high: Vec<_> = column.skip(first_high).step_by(2).collect();
+                        let mut filter = HorizontalFilter::new(
+                            transform,
+                            first_high == 1,
+                            low.len(),
+                            high.len(),
+                        );
+                        let mut expected = vec![0.0; height];
+                        filter.row(simd, &low, &high, 0, &mut expected).unwrap();
+                        for (y, &value) in expected.iter().enumerate() {
+                            let actual = data[y * width + x];
+                            // Fused and scalar multiply-add may round differently.
+                            if transform == Reversible53 {
+                                assert_eq!(actual, value);
+                            } else {
+                                assert!((actual - value).abs() < 0.0001);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

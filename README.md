@@ -1,6 +1,6 @@
 # CENTOLLO PDF
 
-**1.7.0** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Interactividad en PDF Arena](docs/interactividad.md#segunda-ronda)
+**1.8.0 experimental** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Interactividad en PDF Arena](docs/interactividad.md#segunda-ronda)
 
 Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos. De forma opcional, reparte con la GPU los sombreados con miles de operaciones por píxel, con el mismo resultado byte a byte.
 
@@ -11,6 +11,12 @@ Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página 
 ## Motor nativo
 
 El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
+
+## Novedades de 1.8.0 experimental
+
+- CCITT, JBIG2 y JPEG 2000 se mantienen en el repositorio a partir del [código de Hayro y sus licencias originales](vendor/README.md). Cargo resuelve los tres códecs por ruta local. Se conservan las opciones `ccitt`, `jbig2`, `jpeg2000` y `simd`.
+- Las imágenes CCITT y JBIG2 mantienen un bit por píxel hasta procesar cada fila. JPEG 2000 reconstruye las imágenes por filas, evita copias de canales completos y convierte la opacidad solo cuando el PDF la usa.
+- [Comparación con 1.7.0 y pruebas de compatibilidad](docs/codecs-1.8.md).
 
 ## Novedades de 1.7.0
 

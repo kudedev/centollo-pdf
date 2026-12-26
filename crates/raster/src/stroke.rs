@@ -345,6 +345,56 @@ pub struct Faint {
     alpha: f32,
 }
 
+// Contorno de un trazo recto. Preparar una sola vez sus cuatro aristas
+// evita volver a proyectarlas y dividir en cada banda de dos píxeles.
+struct FaintQuad {
+    rows: std::ops::Range<usize>,
+    edges: [Option<(stripes::Side, i32)>; 4],
+}
+impl FaintQuad {
+    fn new(path: &Path, scale: usize, end: usize) -> Option<Self> {
+        let [a, b, c, d, e] = path.points.as_slice() else {
+            return None;
+        };
+        if a != e || !path.boxes.is_empty() || !path.deferred.is_empty() || path.starts != [0] {
+            return None;
+        }
+        let s = scale as f64;
+        let mut rows = std::ops::Range { start: end, end: 0 };
+        let edges = [[*a, *b], [*b, *c], [*c, *d], [*d, *e]].map(|[a, b]| {
+            let [from, to] = [a, b].map(|p| first_sample(p[1] * s).min(end));
+            if from == to {
+                return None;
+            }
+            let (ends, first, last, sign) = if from < to {
+                ([a, b], from, to, 1)
+            } else {
+                ([b, a], to, from, -1)
+            };
+            rows.start = rows.start.min(first);
+            rows.end = rows.end.max(last);
+            Some((stripes::Side::new(ends, [first, last], s), sign))
+        });
+        Some(Self { rows, edges })
+    }
+    fn scan(
+        &self,
+        band: &std::ops::Range<usize>,
+        rows: &mut [Crossings],
+    ) -> std::ops::Range<usize> {
+        let active = band.start.max(self.rows.start)..band.end.min(self.rows.end);
+        if !active.is_empty() {
+            for &(side, sign) in self.edges.iter().flatten() {
+                let from = band.start.max(side.first as usize);
+                let to = band.end.min(side.end as usize);
+                for y in from..to {
+                    rows[y - band.start].push(side.at(y), sign);
+                }
+            }
+        }
+        active
+    }
+}
 impl Faint {
     /// Si no deja marca en la superficie.
     pub fn is_empty(&self) -> bool {
@@ -525,7 +575,7 @@ impl Canvas {
         self.both(|canvas| canvas.lay_faint(list))
     }
     fn lay_faint(&mut self, list: &[Faint]) -> Result<()> {
-        const BAND: usize = 32;
+        const BAND: usize = 8;
         if self.pending.is_some() {
             self.flush()
         }
@@ -533,24 +583,87 @@ impl Canvas {
         let (width, samples) = (self.width, self.samples);
         let threads = 1 + list.len() * self.height / (1 << 14);
         let threads = threads.min(self.threads).min(self.height.div_ceil(BAND));
+        // Mantener separadas las muestras hasta dibujar la última raya.
+        // Si dos trazos se tocan, mezclar sus opacidades ya promediadas
+        // dejaría ver el fondo en la unión. Limitar la reserva a una banda.
+        let available = self
+            .limit
+            .saturating_sub(self.pixels.len() * size_of::<Color>())
+            .saturating_sub(self.integrated.len() * size_of::<Ink>());
+        let band_bytes = width * BAND * 4 * size_of::<Ink>();
+        let slots = available / band_bytes;
+        let scale = if samples >= 4 && list.len() >= 16 && slots > 0 {
+            4
+        } else {
+            1
+        };
+        let threads = if scale == 4 {
+            threads.min(slots)
+        } else {
+            threads
+        };
+        let height = BAND / scale;
+        let stride = width * scale;
+        // Priorizar la memoria de las bandas. Si no sobra para las aristas
+        // o el trazo es más complejo, se sigue usando el barrido general.
+        let mut quads = Vec::new();
+        if scale == 4
+            && list.len() <= (available - threads * band_bytes) / size_of::<Option<FaintQuad>>()
+            && quads.try_reserve_exact(list.len()).is_ok()
+        {
+            quads.extend(
+                list.iter()
+                    .map(|line| FaintQuad::new(&line.outline, scale, self.height * scale)),
+            );
+        }
         let clip = &self.clip.0;
         let failed = std::sync::Mutex::new(None);
-        let bands = self.integrated.chunks_mut(BAND * width).enumerate();
+        let bands = self.integrated.chunks_mut(height * width).enumerate();
         share(threads, bands, |next| {
             let mut rows = Vec::from_iter((0..BAND).map(|_| Crossings::default()));
             let mut spans = Vec::new();
-            while let Some((i, target)) = next() {
-                let band = i * BAND..i * BAND + target.len() / width;
-                for Faint {
-                    outline,
-                    ink,
-                    alpha,
-                } in list
-                {
-                    let height = band.end;
-                    let base = band.start;
-                    let limit = batch::CROSSINGS;
-                    let found = batch::scan(outline, 1, 1, height, &band, base, limit, &mut rows);
+            let mut fine = Vec::new();
+            while let Some((i, pixels)) = next() {
+                let base = i * BAND;
+                let band = base..base + pixels.len() / width * scale;
+                let target = if scale == 1 {
+                    &mut *pixels
+                } else {
+                    fine.resize(band.len() * stride, [0.; 3]);
+                    for (dst, src) in fine
+                        .chunks_exact_mut(stride * scale)
+                        .zip(pixels.chunks_exact(width))
+                    {
+                        let (first, rest) = dst.split_at_mut(stride);
+                        for (group, pixel) in first.chunks_exact_mut(scale).zip(src) {
+                            group.fill(*pixel);
+                        }
+                        for line in rest.chunks_exact_mut(stride) {
+                            line.copy_from_slice(first);
+                        }
+                    }
+                    fine.as_mut_slice()
+                };
+                for (i, line) in list.iter().enumerate() {
+                    let Faint {
+                        outline,
+                        ink,
+                        alpha,
+                    } = line;
+                    let found = if let Some(Some(quad)) = quads.get(i) {
+                        Ok(quad.scan(&band, &mut rows))
+                    } else {
+                        batch::scan(
+                            outline,
+                            scale,
+                            scale,
+                            band.end / scale,
+                            &band,
+                            base,
+                            batch::CROSSINGS,
+                            &mut rows,
+                        )
+                    };
                     let active = match found {
                         Ok(active) => active,
                         Err(e) => {
@@ -561,11 +674,14 @@ impl Canvas {
                         }
                     };
                     for y in active {
-                        let clip = &clip[y * samples + samples / 2];
-                        let target = &mut target[(y - base) * width..][..width];
+                        let clip = &clip[(y * samples + samples / 2) / scale];
+                        let target = &mut target[(y - base) * stride..][..stride];
                         let row = rows[y - base].intersect_in(clip, false, &mut spans);
                         for &[l, r] in row.spans() {
-                            let (start, end) = (first_sample(l), first_sample(r).min(width));
+                            let (start, end) = (
+                                first_sample(l * scale as f64),
+                                first_sample(r * scale as f64).min(stride),
+                            );
                             if start < end {
                                 for p in &mut target[start..end] {
                                     for i in 0..3 {
@@ -573,6 +689,24 @@ impl Canvas {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                if scale == 4 {
+                    for (dst, chunk) in pixels
+                        .chunks_exact_mut(width)
+                        .zip(fine.chunks_exact(stride * scale))
+                    {
+                        for (x, pixel) in dst.iter_mut().enumerate() {
+                            let mut total = [0.; 3];
+                            for line in chunk.chunks_exact(stride) {
+                                for sample in &line[x * 4..x * 4 + 4] {
+                                    for k in 0..3 {
+                                        total[k] += sample[k];
+                                    }
+                                }
+                            }
+                            *pixel = total.map(|v| v / 16.);
                         }
                     }
                 }

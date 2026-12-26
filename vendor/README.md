@@ -5,9 +5,11 @@ El repositorio incluye los siguientes componentes locales para procesar imágene
 | Componente | Modificaciones o función en el motor | Licencia |
 | --- | --- | --- |
 | [scan-inflate 0.1.0](scan-inflate/) | Lectura propia de bloques dinámicos, descompresión reanudable de Flate mediante `libz-rs-sys` y reducción RGB con AVX2 en x86-64 y NEON en ARM64 | [Apache-2.0](scan-inflate/LICENSE-APACHE) |
-| [hayro-jpeg2000 0.6.0](hayro-jpeg2000/) | Procesamiento paralelo por filas de bloques con reutilización de hilos entre subbandas | [MIT](hayro-jpeg2000/LICENSE-MIT) o [Apache-2.0](hayro-jpeg2000/LICENSE-APACHE) |
+| [centollo-ccitt](../crates/ccitt/) | Grupos 3 y 4, salida de un bit por píxel y polaridad de PDF | [MIT](../crates/ccitt/LICENSE-MIT) o [Apache-2.0](../crates/ccitt/LICENSE-APACHE) |
+| [centollo-jbig2](../crates/jbig2/) | JBIG2 con salida compacta y CCITT local para las regiones MMR | [MIT](../crates/jbig2/LICENSE-MIT) o [Apache-2.0](../crates/jbig2/LICENSE-APACHE) |
+| [centollo-jpeg2000](../crates/jpeg2000/) | Paralelismo por filas de bloques y conversión independiente del canal de opacidad | [MIT](../crates/jpeg2000/LICENSE-MIT) o [Apache-2.0](../crates/jpeg2000/LICENSE-APACHE) |
 
-El paquete base de [hayro-jpeg2000 0.6.0](https://crates.io/crates/hayro-jpeg2000/0.6.0) tiene SHA-256 `a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776` y corresponde a la revisión `3edadef18b22fa36c9e836306beac99282fa1ff7`. Se conservan las licencias y los dos [perfiles de color utilizados](hayro-jpeg2000/assets/README.md) con su [aviso CC0](hayro-jpeg2000/assets/LICENSE.txt). Se ha adaptado el manifiesto para incluir el decodificador sin el adaptador opcional para `image`, el ejemplo ni el perfil CMYK exclusivo del adaptador. Las modificaciones en `src/lib.rs`, `src/j2c/bitplane.rs` y `src/j2c/decode.rs` están marcadas en sus cabeceras.
+Los tres decodificadores proceden de [Hayro, revisión `3edadef`](https://github.com/LaurenzV/hayro/tree/3edadef18b22fa36c9e836306beac99282fa1ff7). Copyright (c) The Hayro Authors. Cada directorio conserva las dos licencias, documenta las modificaciones y registra la versión y el SHA-256 del paquete de origen. Los [perfiles de JPEG 2000](../crates/jpeg2000/assets/README.md) conservan su [aviso CC0](../crates/jpeg2000/assets/LICENSE.txt).
 
 ## Recursos
 
@@ -40,8 +42,6 @@ Los paquetes locales `centollo-syntax`, `centollo-raster` y `centollo-gpu` se di
 | harfrust 0.15.0 | Formas contextuales y ligaduras de la fuente árabe de sustitución | [MIT](LICENSE-HARFRUST) |
 | skrifa 0.50.0 | Métricas y contornos, incluida la opción Type 1 | MIT o Apache-2.0 |
 | zune-jpeg 0.5.17 | JPEG | MIT, Apache-2.0 o Zlib |
-| hayro-ccitt 0.6.0 | CCITT | Apache-2.0 o MIT |
-| hayro-jbig2 0.5.0 | JBIG2 | Apache-2.0 o MIT |
 | brotli-decompressor 5.0.3, con alloc-no-stdlib 2.0.4 y alloc-stdlib 0.2.4 | Flujos comprimidos con Brotli | BSD-3-Clause o MIT |
 | fearless_simd 1.3.0 | Evaluación por lotes de funciones | Apache-2.0 o MIT |
 | [roxmltree 0.21.3](LICENSE-ROXMLTREE) | Lectura estructural de paquetes XMP durante la escritura | MIT o Apache-2.0 |
@@ -52,7 +52,7 @@ Los paquetes locales `centollo-syntax`, `centollo-raster` y `centollo-gpu` se di
 | wgpu 30.0.2, con naga 30.0.2 | Acceso a Vulkan, Metal o DirectX 12 con `gpu` | MIT o Apache-2.0 |
 | bytemuck 1.25 | Copia de enteros a los búferes de la GPU con `gpu` | Zlib, Apache-2.0 o MIT |
 
-Los tres códecs de la familia Hayro se usan por separado. El árbol de cada perfil se comprueba desde un [consumidor externo](../checks/consumer.py). Los documentos que genera [la comparación de texto](../checks/compare.py) usan fuentes locales de la máquina de pruebas. Poppler y Ghostscript se ejecutan como procesos de referencia independientes.
+Desde 1.8.0, [el inventario de dependencias](../checks/dependencies.py) comprueba que ningún perfil incorpora paquetes externos `hayro` o `hayro-*`. El árbol de cada perfil se comprueba desde un [consumidor externo](../checks/consumer.py). Los documentos que genera [la comparación de texto](../checks/compare.py) usan fuentes locales de la máquina de pruebas. Poppler y Ghostscript se ejecutan como procesos de referencia independientes.
 
 La opción `icc`, incluida en `habitual`, usa `moxcms` 0.8.2 con la característica `lut` (BSD-3-Clause o Apache-2.0) para transformar muestras de imágenes, trazos y rellenos. La conversión predeterminada de DeviceCMYK usa una copia de [CGATS001Compat-v2-micro.icc](../assets/icc/CGATS001Compat-v2-micro.icc) de Compact ICC Profiles, [CC0-1.0](../assets/icc/CGATS_LICENSE.txt). Las pruebas RGB y de gris generan sus perfiles en memoria.
 

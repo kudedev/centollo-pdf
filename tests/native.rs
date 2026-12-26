@@ -2950,7 +2950,7 @@ fn jpeg2000_preview_uses_a_bounded_level_and_checks_original_dimensions() {
 #[cfg(feature = "jpeg2000")]
 #[test]
 fn jpeg2000_parallel_block_rows_match_the_lossless_samples() {
-    use hayro_jpeg2000::{DecoderContext, Image};
+    use centollo_jpeg2000::{DecoderContext, Image};
     // Píxeles propios, Pillow 12.1.1 en gris sin pérdidas, num_resolutions=5.
     // Los tamaños impares recortan los últimos bloques de ambas dimensiones.
     let bytes = include_bytes!("data/bands.jp2");
@@ -2968,8 +2968,35 @@ fn jpeg2000_parallel_block_rows_match_the_lossless_samples() {
 
 #[cfg(feature = "jpeg2000")]
 #[test]
+fn jpeg2000_odd_tiles_keep_blank_blocks_clear() {
+    use centollo_jpeg2000::{DecoderContext, Image};
+    // Gris sin pérdidas, Pillow 12.1.1. Origen de imagen y mosaico (1, 3),
+    // teselas 51 × 37, cuatro niveles, regiones 32 × 32 y bloques 16 × 16.
+    // Solo la primera tesela tiene detalle. Las siguientes reutilizan el búfer.
+    let bytes = include_bytes!("data/odd-tiles.jp2");
+    let image = Image::new(bytes, &Default::default()).unwrap();
+    let mut context = DecoderContext::default();
+    let expected: Vec<u8> = (0..77)
+        .flat_map(|y| {
+            (0..103).map(move |x| {
+                if x < 51 && y < 37 {
+                    ((3 * x + 7 * y + 5 * (x ^ y)) % 256) as u8
+                } else {
+                    128
+                }
+            })
+        })
+        .collect();
+    for _ in 0..2 {
+        let pixels = image.decode(&mut context).unwrap().data_u8().unwrap();
+        assert_eq!(pixels, expected);
+    }
+}
+
+#[cfg(feature = "jpeg2000")]
+#[test]
 fn jpeg2000_reuses_workers_across_sub_bands_of_one_component() {
-    use hayro_jpeg2000::{CancelHandle, DecodeSettings, DecoderContext, Image};
+    use centollo_jpeg2000::{CancelHandle, DecodeSettings, DecoderContext, Image};
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
@@ -2996,7 +3023,7 @@ fn jpeg2000_reuses_workers_across_sub_bands_of_one_component() {
 #[cfg(feature = "jpeg2000")]
 #[test]
 fn jpeg2000_can_cancel_in_a_worker_and_resume_with_a_clean_context() {
-    use hayro_jpeg2000::{CancelHandle, DecodeError, DecodeSettings, DecoderContext, Image};
+    use centollo_jpeg2000::{CancelHandle, DecodeError, DecodeSettings, DecoderContext, Image};
     let bytes = include_bytes!("data/bands.jp2");
     let caller = std::thread::current().id();
     let settings = DecodeSettings {
@@ -3038,6 +3065,178 @@ fn vector_print_colors_match_icc_samples_and_keep_overprint_local() {
 }
 
 #[test]
+fn streamed_rgb_matches_raw_including_the_last_partial_block() {
+    let doc = Document::from_bytes(scene(&[PAINT], false)).unwrap();
+    let image = doc.renderer().render(1, 257).unwrap();
+    let mut bytes = Vec::new();
+    image.write_rgb(&mut bytes).unwrap();
+    assert_eq!(
+        bytes.len(),
+        image.width() as usize * image.height() as usize * 3
+    );
+    assert_eq!(bytes, image.as_raw());
+    assert!(image.write_rgb(&mut [0u8; 100][..]).is_err());
+}
+
+#[test]
+fn a_shared_soft_mask_is_reused_without_sharing_the_colors() {
+    let image = |gray| {
+        stream(
+            "/Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /SMask 7 0 R",
+            &[gray, gray],
+        )
+    };
+    let doc = resources(
+        "/XObject << /A 5 0 R /B 6 0 R >>",
+        b"q 8 0 0 8 0 0 cm /A Do Q q 8 0 0 8 8 0 cm /B Do Q",
+        &[
+            image(20),
+            image(80),
+            stream(
+                "/Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+                &[255, 0],
+            ),
+        ],
+    );
+    let mut renderer = doc.renderer();
+    let pixels = renderer.render(1, 16).unwrap();
+    assert_eq!(renderer.stats().image_hits, 1);
+    for (x, gray) in [(1, 20), (6, 255), (9, 80), (14, 255)] {
+        assert_eq!(pixels[(x, 4)].0, [gray; 3]);
+    }
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn consecutive_pages_reuse_font_objects_not_resource_names() {
+    // En la segunda página cambia la fuente llamada F. La fuente incrustada
+    // de la primera página reaparece como G, con otro tamaño y otro color.
+    let bytes = pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]/MediaBox[0 0 80 40]>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Resources<</Font<</F 7 0 R/C 10 0 R>>>>/Contents 5 0 R>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Resources<</Font<</G 7 0 R/F 13 0 R/C 10 0 R>>>>/Contents 6 0 R>>".to_vec(),
+        stream("", b"BT /F 6 Tf 5 10 Td (Ada) Tj /C 8 Tf <0001> Tj ET"),
+        stream("", b"1 0 0 rg BT /F 10 Tf 3 19 Td (Ada) Tj /G 9 Tf (Ada) Tj /C 12 Tf <00010002> Tj ET"),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Example/Encoding/WinAnsiEncoding/FontDescriptor 8 0 R>>".to_vec(),
+        b"<</Type/FontDescriptor/FontName/Example/FontFile3 9 0 R>>".to_vec(),
+        stream("/Subtype /Type1C", include_bytes!("../assets/chromserif/ChromSerif.cff")),
+        b"<</Subtype/Type0/Encoding/Identity-H/DescendantFonts[11 0 R]/ToUnicode 12 0 R>>".to_vec(),
+        b"<</Subtype/CIDFontType2/BaseFont/Helvetica/W[1 [500 700]]>>".to_vec(),
+        stream("", b"1 beginbfrange <0001> <0002> <0041> endbfrange"),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Courier>>".to_vec(),
+    ]);
+    let renderer = |cache_bytes| {
+        Document::from_bytes_with(
+            bytes.clone(),
+            Options {
+                cache_bytes,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .renderer()
+    };
+    let mut warm = renderer(Options::default().cache_bytes);
+    let mut cold = renderer(0);
+    let mut small = renderer(16 << 10);
+    for (n, side) in [(1, 320), (2, 240), (1, 8), (2, 320)] {
+        let expected = cold.render(n, side).unwrap();
+        assert!(warm.render(n, side).unwrap() == expected);
+        assert!(small.render(n, side).unwrap() == expected);
+        assert!(
+            small.cached_list_bytes() + small.cached_pixel_bytes() + small.cached_image_bytes()
+                <= 16 << 10
+        );
+    }
+    assert_eq!(cold.stats().font_hits, 0);
+    assert_eq!(small.stats().font_hits, 0);
+    assert_eq!(warm.stats().font_hits, 6);
+    warm.trim_cache(0);
+    assert_eq!(warm.cached_list_bytes(), 0);
+    assert!(warm.render(1, 241).unwrap() == cold.render(1, 241).unwrap());
+    assert_eq!(warm.stats().font_hits, 6);
+    warm.clear();
+    assert_eq!(warm.cached_list_bytes(), 0);
+    warm.render(2, 242).unwrap();
+    assert_eq!(warm.stats().font_hits, 6);
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn direct_fonts_do_not_share_state_across_pages() {
+    let page = |name: &str| {
+        format!("<</Type/Page/Parent 2 0 R/Resources<</Font<</F <</Subtype/Type1/BaseFont/{name}>>>>>>/Contents 5 0 R>>").into_bytes()
+    };
+    let bytes = pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]/MediaBox[0 0 80 40]>>".to_vec(),
+        page("Helvetica"),
+        page("Courier"),
+        stream("", b"BT /F 12 Tf 3 15 Td (WWii) Tj ET"),
+    ]);
+    let mut reader = Document::from_bytes(bytes.clone()).unwrap().renderer();
+    let first = reader.render(1, 320).unwrap();
+    let second = reader.render(2, 320).unwrap();
+    assert!(first != second);
+    assert!(
+        second
+            == Document::from_bytes(bytes)
+                .unwrap()
+                .renderer()
+                .render(2, 320)
+                .unwrap()
+    );
+    assert_eq!(reader.stats().font_hits, 0);
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn shared_glyphs_keep_their_own_matrix_and_font_between_pages() {
+    let page = |id| format!("<< /Type /Page /Parent 2 0 R /Contents {id} 0 R >>").into_bytes();
+    let doc = Document::from_bytes(pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 16 8] /Resources << /Font << /F 7 0 R /G 8 0 R >> >> >>".to_vec(),
+        page(5), page(6),
+        stream("", b"BT /F 3 Tf 1 4 Td (Ada) Tj ET"),
+        stream("", b"BT /F 5 Tf 1 1 Td (Ada) Tj /G 2 Tf (Ada) Tj ET"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_vec(),
+    ])).unwrap();
+    let mut render = doc.renderer();
+    render.render(1, 64).unwrap();
+    let reused = render.render(2, 257).unwrap();
+    assert!(render.cached_list_bytes() > 0);
+    render.trim_cache(0);
+    assert_eq!(render.cached_list_bytes(), 0);
+    assert_eq!(reused, render.render(2, 257).unwrap());
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn winansi_unassigned_zero_uses_space_metrics_only_without_explicit_widths() {
+    let paint = |encoding: &str, metrics: &str, hex: &str| {
+        let res = format!(
+            "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding {encoding} {metrics} >> >>"
+        );
+        let body = format!("BT /F 4 Tf 1 2 Td <{hex}> Tj ET");
+        resources(&res, body.as_bytes(), &[])
+            .renderer()
+            .render(1, 200)
+            .unwrap()
+    };
+    let win = "/WinAnsiEncoding";
+    let expected = paint(win, "", "20412042");
+    assert_eq!(paint(win, "", "00410042"), expected);
+    assert_ne!(
+        paint(win, "/FirstChar 0 /LastChar 0 /Widths [700]", "00410042"),
+        expected
+    );
+    let diff = "<< /BaseEncoding /WinAnsiEncoding /Differences [0 /A] >>";
+    assert_eq!(paint(diff, "", "0042"), paint(win, "", "4142"));
+}
+
+#[test]
 #[cfg(feature = "fonts")]
 fn direct_font_resources_match_indirect_references() {
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
@@ -3048,6 +3247,47 @@ fn direct_font_resources_match_indirect_references() {
     let out = direct.renderer().render(1, 64).unwrap();
     assert!(out.enumerate_pixels().any(|(_, _, p)| p.0 != [255; 3]));
     assert_eq!(out, indirect.renderer().render(1, 64).unwrap());
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn shared_truetype_program_keeps_each_encoding_and_width() {
+    let bytes = include_bytes!("../assets/liberation/LiberationSans-Regular.ttf");
+    let draw = |second: u8| {
+        let font = |file, width, encoding| {
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /LiberationSans
+                /FontDescriptor << /Type /FontDescriptor /FontFile2 {file} 0 R >>
+                /FirstChar 65 /LastChar 65 /Widths [{width}] /Encoding {encoding} >>"
+            )
+            .into_bytes()
+        };
+        let doc = resources(
+            "/Font << /A 5 0 R /B 6 0 R >>",
+            b"BT /A 4 Tf 0 2 Td (AA) Tj /B 4 Tf 8 0 Td (AA) Tj ET",
+            &[
+                font(7, 620, "/WinAnsiEncoding"),
+                font(
+                    second,
+                    950,
+                    "<< /BaseEncoding /WinAnsiEncoding /Differences [65 /W] >>",
+                ),
+                stream("", bytes),
+                stream("", bytes),
+            ],
+        );
+        let out = doc.renderer().render(1, 128).unwrap();
+        let half = |offset: u32| {
+            out.enumerate_pixels()
+                .filter(|(x, _, p)| *x / 64 == offset && p.0 != [255; 3])
+                .map(|(x, y, _)| (x % 64, y))
+                .collect::<Vec<_>>()
+        };
+        assert!(!half(0).is_empty() && !half(1).is_empty());
+        assert_ne!(half(0), half(1));
+        out
+    };
+    assert_eq!(draw(7), draw(8));
 }
 
 #[test]
@@ -3088,6 +3328,22 @@ fn cmyk_vectors_images_palettes_and_decode_agree() {
         .unwrap();
     assert_eq!(im[(2, 4)].0, [255; 3]);
     assert_eq!(im[(14, 4)], expected[(14, 4)]);
+}
+
+#[test]
+#[cfg(feature = "icc")]
+fn indexed_spaces_share_the_icc_profile_but_keep_their_own_palette() {
+    let profile = moxcms::ColorProfile::new_gray_with_gamma(1.)
+        .encode()
+        .unwrap();
+    let res = "/ColorSpace << /A [/Indexed [/ICCBased 5 0 R] 1 <8000>]
+                            /B [/Indexed [/ICCBased 5 0 R] 1 <0080>] >>";
+    let body = b"/A cs 0 sc 0 0 8 8 re f /B cs 0 sc 8 0 8 8 re f";
+    let mut r = resources(res, body, &[stream("/N 1", &profile)]).renderer();
+    let im = r.render(1, 16).unwrap();
+    assert!((180..=195).contains(&im[(3, 3)].0[0]));
+    assert_eq!(im[(12, 3)].0, [0; 3]);
+    assert_eq!(r.stats().bytes_decoded, (body.len() + profile.len()) as u64);
 }
 
 #[test]
@@ -3619,6 +3875,30 @@ fn layout_inherits_boxes_and_defers_unrelated_streams() {
     assert_eq!(doc.page_size(2).unwrap(), [42., 21.]);
     assert!(doc.page_info(0).is_err());
     assert!(doc.page_info(3).is_err());
+}
+
+#[test]
+fn rendered_size_includes_inherited_crop_rotation_and_user_unit() {
+    let doc = Document::from_bytes(pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/MediaBox[0 0 100 80]/CropBox[10 10 90 60]/Rotate 90/Count 1/Kids[3 0 R]>>"
+            .to_vec(),
+        b"<</Type/Page/Parent 2 0 R/UserUnit 2/Contents 4 0 R>>".to_vec(),
+        stream("", b"1 0 0 rg 10 10 30 24 re f"),
+    ]))
+    .unwrap();
+    let mut renderer = doc.renderer();
+    let expected = doc
+        .renderer()
+        .render_region(1, 1.5, [0, 0, 150, 240])
+        .unwrap();
+    for _ in 0..2 {
+        let (size, image) = renderer.render_with_size(1, 240).unwrap();
+        assert_eq!(size, [100., 160.]);
+        assert_eq!(size, doc.page_size(1).unwrap());
+        assert_eq!(image.dimensions(), (150, 240));
+        assert!(image.as_raw() == expected.as_raw());
+    }
 }
 
 #[test]

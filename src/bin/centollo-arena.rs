@@ -24,7 +24,7 @@ fn write_ppm(prefix: &OsStr, page: usize, pixels: &RgbImage) -> io::Result<()> {
     let mut out = File::create(name)?;
     let (w, h) = pixels.dimensions();
     write!(out, "P6\n{w} {h}\n255\n")?;
-    out.write_all(pixels.as_raw().as_ref())
+    pixels.write_rgb(out)
 }
 
 /// Añade una línea por página al archivo de CENTOLLO_REPORT. La salida que lee
@@ -37,7 +37,7 @@ fn report(page: usize, seconds: f64, renderer: &Renderer) -> io::Result<()> {
     #[allow(unused_mut)]
     let mut line = json!({"page":page, "draw_s":seconds, "workers":stats.max_workers,
         "operations":stats.operations, "calculations":stats.calculations,
-        "geometry_batches":stats.geometry_batches});
+        "geometry_batches":stats.geometry_batches, "font_hits":stats.font_hits});
     // La primera página incluye la apertura.
     #[cfg(feature = "trace")]
     {
@@ -217,8 +217,7 @@ fn run(
     let mut status = ExitCode::SUCCESS;
     for &n in pages {
         let start = Instant::now();
-        let result = document.page_size(n).and_then(|pt| {
-            let image = renderer.render(n, side)?;
+        let result = renderer.render_with_size(n, side).and_then(|(pt, image)| {
             let seconds = start.elapsed().as_secs_f64();
             report(n, seconds, &renderer)?;
             write_ppm(prefix, n, &image)?;

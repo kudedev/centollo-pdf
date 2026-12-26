@@ -185,6 +185,14 @@ impl Composite {
     pub(super) fn linear(&self) -> bool {
         self.blend == Blend::Normal && !self.knockout
     }
+    /// En modo normal sin máscara, toda la fila comparte la opacidad.
+    pub(super) fn uniform_opacity(&self) -> bool {
+        self.linear()
+            && self.mask.is_none()
+            && self.transfer.is_none()
+            && !self.gray
+            && self.opacity >= f32::MIN_POSITIVE
+    }
     /// Lo opaco sustituye a lo que hubiera, salvo por el paso a grises.
     pub(super) fn direct(&self) -> bool {
         !self.knockout
@@ -291,6 +299,15 @@ impl Composite {
         }
     }
 }
+pub(super) fn uniform(row: &mut [Color], color: Color, opacity: f32) {
+    for pixel in row {
+        for (d, s) in pixel.iter_mut().zip(color) {
+            let v = f32::from(*d);
+            *d = byte(v + (f32::from(s) - v) * opacity);
+        }
+    }
+}
+
 pub(super) fn luminance(rgb: Color) -> u8 {
     let [r, g, b] = rgb.map(u16::from);
     ((30 * r + 59 * g + 11 * b + 50) / 100) as u8
@@ -313,6 +330,12 @@ fn over(base: [u8; 4], src: Color, alpha: f32) -> [u8; 4] {
     }
     output[3] = byte(a * 255.);
     output
+}
+
+fn rgba_row(out: &mut [[u8; 4]], colors: &[Color], alpha: &[u8]) {
+    for (pixel, (&[r, g, b], &a)) in out.iter_mut().zip(colors.iter().zip(alpha)) {
+        *pixel = if a == 0 { [0; 4] } else { [r, g, b, a] };
+    }
 }
 
 // Con la misma opacidad en las cuatro subfilas, el factor común se
@@ -355,28 +378,89 @@ impl Canvas {
         h: usize,
         to_parent: super::Matrix,
     ) -> Result<Arc<Vec<[u8; 4]>>> {
-        self.settle_samples();
+        // Una capa plana conserva una sola muestra por píxel. Consultar el
+        // fondo de un grupo hijo no obliga a multiplicar esa memoria.
+        let flat = self.flat && self.twin.is_none() && self.alpha.is_some();
         let count = w.checked_mul(h).ok_or(Limit)?;
         let mut data = Vec::new();
         data.try_reserve_exact(count).map_err(|_| Limit)?;
         data.resize(count, [0; 4]);
+        if count == 0 {
+            return Ok(Arc::new(data));
+        }
+        if self.runs.is_some()
+            && self.twin.is_none()
+            && self.alpha.is_none()
+            && self.is_settled()
+            && !self.composite.knockout
+        {
+            self.drain();
+            if let Some(runs) = &mut self.runs
+                && runs.backdrop(self.width, w, to_parent, &mut data, self.threads)
+            {
+                return Ok(Arc::new(data));
+            }
+        }
+        if !flat {
+            self.settle_samples();
+        }
         let inside = |v: f64, n: usize| (0. ..n as f64).contains(&v);
+        let initial_only = self.composite.knockout || (flat && self.pixels.is_empty());
+        let backdrop = self.composite.backdrop.as_deref();
+        if initial_only && backdrop.is_none() {
+            return Ok(Arc::new(data));
+        }
+        let samples = if flat { 1 } else { self.samples };
+        // Cuando ambas cuadrículas coinciden, comprobar una sola vez que
+        // las columnas son consecutivas. La matriz inversa puede introducir
+        // redondeo, sobre todo al elegir la subfila del padre.
+        let left = to_parent.map([0.5, 0.5])[0] as usize;
+        let aligned = (initial_only || (self.twin.is_none() && backdrop.is_none()))
+            && to_parent.0[1] == 0.
+            && to_parent.0[2] == 0.
+            && w <= self.width
+            && left <= self.width - w
+            && (0..w).all(|x| {
+                let u = to_parent.map([x as f64 + 0.5, 0.5])[0];
+                inside(u, self.width) && u as usize == left + x
+            });
         super::bands(self.threads, w, &mut data, |first, band| {
             for (i, row) in band.chunks_exact_mut(w).enumerate() {
+                if aligned {
+                    let v = to_parent.map([0.5, (first + i) as f64 + 0.5])[1];
+                    if !inside(v, self.height) {
+                        continue;
+                    }
+                    if initial_only && let Some(base) = backdrop {
+                        let at = v as usize * self.width + left;
+                        row.copy_from_slice(&base[at..at + w]);
+                    } else {
+                        let line = ((v * samples as f64) as usize).min(self.height * samples - 1);
+                        let at = line * self.width + left;
+                        let colors = &self.pixels[at..at + w];
+                        if let Some(alpha) = &self.alpha {
+                            rgba_row(row, colors, &alpha[at..at + w]);
+                        } else {
+                            for (dst, &[r, g, b]) in row.iter_mut().zip(colors) {
+                                *dst = [r, g, b, 255];
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for (x, pixel) in row.iter_mut().enumerate() {
                     let [u, v] = to_parent.map([x as f64 + 0.5, (first + i) as f64 + 0.5]);
                     if !inside(u, self.width) || !inside(v, self.height) {
                         continue;
                     }
                     let index = v as usize * self.width + u as usize;
-                    let backdrop = self.composite.backdrop.as_ref();
                     let initial = backdrop.map_or([0; 4], |bg| bg[index]);
-                    if self.composite.knockout {
+                    if initial_only {
                         *pixel = initial;
                         continue;
                     }
-                    let line = (v * self.samples as f64) as usize;
-                    let line = line.min(self.height * self.samples - 1);
+                    let line = (v * samples as f64) as usize;
+                    let line = line.min(self.height * samples - 1);
                     *pixel = match self.sampled(line * self.width + u as usize) {
                         ([r, g, b], 255) => [r, g, b, 255],
                         (color, a) => over(initial, color, f32::from(a) / 255.),
@@ -419,10 +503,25 @@ impl Canvas {
         if self.alpha.is_none() {
             return;
         }
-        self.flush();
+        if !self.flat {
+            self.flush();
+        } else if self.pixels.is_empty() {
+            self.alpha = None;
+            self.pixels = vec![[255; 3]; self.width * self.height];
+            return;
+        }
         let alpha = self.alpha.take().unwrap_or_default();
         super::bands(self.threads, self.width, &mut self.pixels, |first, band| {
-            for (pixel, &a) in band.iter_mut().zip(&alpha[first * self.width..]) {
+            let start = first * self.width;
+            let coverage = &alpha[start..start + band.len()];
+            if coverage.iter().all(|&a| a == 255) {
+                return;
+            }
+            if coverage.iter().all(|&a| a == 0) {
+                band.as_flattened_mut().fill(255);
+                return;
+            }
+            for (pixel, &a) in band.iter_mut().zip(coverage) {
                 let (a, rest) = (u32::from(a), 255 * (255 - u32::from(a)));
                 *pixel = pixel.map(|v| ((u32::from(v) * a + rest + 127) / 255) as u8);
             }
@@ -463,60 +562,51 @@ impl Canvas {
         self.alpha.is_none() && self.composite.simple()
     }
     /// Las subfilas de un píxel son iguales, así que su media también lo es.
-    fn even(&self, y: usize) -> bool {
+    fn even(&self, y: usize, alpha: &[u8]) -> bool {
         fn repeated<T: PartialEq>(rows: &[T], width: usize) -> bool {
             rows[width..] == rows[..rows.len() - width]
         }
         let rows = y * self.samples * self.width..(y + 1) * self.samples * self.width;
-        let alpha = self.alpha.as_ref();
-        repeated(&self.pixels[rows.clone()], self.width)
-            && alpha.is_none_or(|a| repeated(&a[rows], self.width))
+        repeated(&self.pixels[rows.clone()], self.width) && repeated(&alpha[rows], self.width)
     }
     pub fn rgba(mut self) -> Vec<[u8; 4]> {
         if self.twin.is_some() {
             return self.merge();
         }
-        if self.alpha.is_none() {
+        if !self.flat && self.alpha.is_some() {
+            self.flush();
+        }
+        let Some(alpha) = &self.alpha else {
             let colors = self.finish().into_iter();
             return colors.map(|[r, g, b]| [r, g, b, 255]).collect();
-        }
+        };
         let mut out = vec![[0; 4]; self.width * self.height];
-        if self.flat
-            && let Some(alpha) = &self.alpha
-        {
+        if self.flat || self.samples == 1 {
             if alpha.is_empty() {
                 return out;
             }
             super::bands(self.threads, self.width, &mut out, |first, block| {
                 let from = first * self.width;
-                let marks = self.pixels[from..].iter().zip(&alpha[from..]);
-                for (pixel, (&[r, g, b], &a)) in block.iter_mut().zip(marks) {
-                    *pixel = if a == 0 { [0; 4] } else { [r, g, b, a] };
-                }
+                rgba_row(block, &self.pixels[from..], &alpha[from..]);
             });
             return out;
         }
-        self.flush();
         let resolve = |base: usize, block: &mut [[u8; 4]]| {
             for (row, line) in block.chunks_exact_mut(self.width).enumerate() {
                 let y = base + row;
-                if self.even(y) {
-                    let from = y * self.samples * self.width;
-                    let alpha = self.alpha.as_ref().map(|a| &a[from..from + self.width]);
-                    let colors = &self.pixels[from..from + self.width];
-                    for (x, (pixel, &[r, g, b])) in line.iter_mut().zip(colors).enumerate() {
-                        *pixel = match alpha.map_or(255, |a| a[x]) {
-                            0 => [0; 4],
-                            a => [r, g, b, a],
-                        }
-                    }
+                let start = y * self.samples * self.width;
+                if alpha[start..start + self.samples * self.width]
+                    .iter()
+                    .all(|&v| v == 0)
+                {
                     continue;
                 }
-                if self.samples == 4
-                    && let Some(alpha) = &self.alpha
-                {
-                    let from = y * 4 * self.width;
-                    resolve_four(line, &self.pixels[from..], &alpha[from..]);
+                if self.even(y, alpha) {
+                    rgba_row(line, &self.pixels[start..], &alpha[start..]);
+                    continue;
+                }
+                if self.samples == 4 {
+                    resolve_four(line, &self.pixels[start..], &alpha[start..]);
                     continue;
                 }
                 for (x, pixel) in line.iter_mut().enumerate() {
@@ -524,7 +614,7 @@ impl Canvas {
                     let mut sum = 0;
                     for j in 0..self.samples {
                         let i = (y * self.samples + j) * self.width + x;
-                        let a = self.alpha.as_ref().map_or(255, |alpha| alpha[i] as u32);
+                        let a = u32::from(alpha[i]);
                         for (t, c) in total.iter_mut().zip(self.pixels[i]) {
                             *t += a * c as u32
                         }
@@ -549,6 +639,73 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_group_matches_individual_samples() {
+        use crate::Matrix;
+        for flat in [false, true] {
+            let mut canvas = Canvas::isolated(33, 17, 4, 1 << 20).unwrap();
+            let samples = if flat { 1 } else { 4 };
+            canvas.start_layer(samples);
+            for (i, p) in canvas.pixels.iter_mut().enumerate() {
+                *p = [i as u8, 77, 201];
+                canvas.alpha.as_mut().unwrap()[i] = (i * 23) as u8;
+            }
+            for scale in [1_f64.next_down(), 1., 1_f64.next_up()] {
+                let map = Matrix([scale, 0., 0., scale, 3., -1.]);
+                let layer = canvas.group_backdrop(30, 18, map).unwrap();
+                for (i, &pixel) in layer.iter().enumerate() {
+                    let [u, v] = map.map([(i % 30) as f64 + 0.5, (i / 30) as f64 + 0.5]);
+                    let expected = if (0.0..17.).contains(&v) {
+                        let line = (v * samples as f64) as usize;
+                        let (c, a) = canvas.sampled(line * 33 + u as usize);
+                        over([0; 4], c, f32::from(a) / 255.)
+                    } else {
+                        [0; 4]
+                    };
+                    assert_eq!(pixel, expected);
+                }
+            }
+        }
+        let mut child = Canvas::isolated(9, 8, 4, 1 << 20).unwrap();
+        let base: Arc<Vec<_>> = Arc::new((0..72).map(|i| [i, 1, 2, 3]).collect());
+        child
+            .set_composite(Composite {
+                backdrop: Some(base.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let area = child
+            .group_backdrop(5, 2, Matrix([1., 0., 0., 1., 2., 3.]))
+            .unwrap();
+        assert_eq!(&area[..5], &base[29..34]);
+        assert_eq!(&area[5..], &base[38..43]);
+    }
+
+    #[test]
+    fn flat_backdrops_and_paper_match_expanded_layers() {
+        use crate::Matrix;
+        let run = |expand: bool, painted: bool| {
+            let mut canvas = Canvas::isolated(33, 17, 4, 1 << 20).unwrap();
+            if painted {
+                canvas.start_layer(1);
+                for (i, p) in canvas.pixels.iter_mut().enumerate() {
+                    *p = [40, i as u8, 201];
+                    canvas.alpha.as_mut().unwrap()[i] = (i * 13) as u8;
+                }
+            }
+            if expand {
+                canvas.expand();
+            }
+            let map = Matrix([0.7, 0.15, 0.1, 0.9, -1.5, 0.25]);
+            let backdrop = canvas.group_backdrop(50, 23, map).unwrap();
+            assert_eq!(canvas.flat, !expand);
+            (backdrop, canvas.finish())
+        };
+        for painted in [false, true] {
+            assert_eq!(run(false, painted), run(true, painted));
+        }
+    }
+
     #[test]
     fn four_samples_match_the_weighted_mean_including_transparent_pixels() {
         let w = 1024;

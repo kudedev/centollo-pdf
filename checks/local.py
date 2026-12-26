@@ -6,7 +6,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ["-p", "centollo-syntax", "-p", "centollo-raster", "-p", "centollo-gpu", "-p", "centollo-pdf"]
+CODECS = ["-p", "centollo-ccitt", "-p", "centollo-jbig2", "-p", "centollo-jpeg2000"]
+PACKAGES = [*CODECS, "-p", "centollo-syntax", "-p", "centollo-raster", "-p", "centollo-gpu", "-p", "centollo-pdf"]
 # Los perfiles con `gpu` no necesitan una GPU. Las pruebas que la usan se omiten
 # sin ella, salvo que CENTOLLO_GPU_TEST exija un adaptador por su nombre.
 PROFILES = ("default", "minimal", "flate", "write", "habitual", "codecs", "codecs,arena",
@@ -21,7 +22,7 @@ def run(*cmd):
 def main():
     run("cargo", "fmt", "--check", *PACKAGES, "-p", "scan-inflate")
     run("cargo", "test", "--release", "--locked", "-p", "centollo-syntax",
-        "-p", "centollo-raster", "-p", "scan-inflate", "-p", "centollo-gpu")
+        "-p", "centollo-raster", "-p", "scan-inflate", "-p", "centollo-gpu", *CODECS)
     run("cargo", "test", "--release", "--locked", "-p", "centollo-gpu", "--features", "noop")
     for profile in PROFILES:
         extra = [] if profile == "default" else ["--no-default-features"]

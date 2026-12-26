@@ -2,7 +2,9 @@ use super::super::shade::Pixels;
 use super::tiling::Tiling;
 use super::*;
 use centollo_raster::{Blend, Composite, Point, byte};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "icc")]
+use std::sync::OnceLock;
 // Las separaciones de proceso y el negro puro se simulan sobre el fondo en modo 1.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Overprint {
@@ -1265,12 +1267,26 @@ impl Draw<'_> {
                 painted?;
             } else {
                 let nested = self.pattern_depth > 0;
-                // Muestras por píxel a lo ancho. Los niveles interiores usan la
-                // misma densidad: su error se suma en todos los exteriores.
+                // La cuadrícula de una celda oblicua no coincide con la de la
+                // página. Afinar solo la exterior, dejando espacio a las hijas.
                 const TAPS: u32 = 4;
-                let scale = f64::from(TAPS);
-                let side = |n: f64| -> usize { ((n * scale).round() as usize).clamp(64, 1600) };
-                let size = [side(pw * (a - x) / dx), side(ph * (b - y) / dy)];
+                let grid = |scale: f64| {
+                    [pw * (a - x) / dx, ph * (b - y) / dy]
+                        .map(|n| ((n * scale).round() as usize).clamp(64, 1600))
+                };
+                let mut size = grid(f64::from(TAPS));
+                if !nested && (u * v != 0. || r * s != 0.) {
+                    let [w, h] = grid(6.);
+                    let available = self
+                        .doc
+                        .0
+                        .options
+                        .surface_bytes
+                        .saturating_sub(self.layers.live);
+                    if w * h * 4 * (self.layer_samples([w, h]) + 2) <= available / 2 {
+                        size = [w, h];
+                    }
+                }
                 self.pattern_depth += 1;
                 let (layer, local) = self.layer(id, d, ([x, y, a, b], size), None, None)?;
                 self.pattern_depth -= 1;
@@ -1305,14 +1321,16 @@ impl Draw<'_> {
                             self.repeat(&layer, TAPS, |[px, py]| cell(inv.map([px, py])));
                         } else if let Some(tiling) = {
                             // El giro cruza las muestras con los píxeles de la capa.
-                            let taps = if nested { TAPS } else { 2 * TAPS };
+                            let taps = if nested { 2 * TAPS } else { 4 * TAPS };
                             let reach = 0.25 / self.canvas.samples() as f64;
                             let period = [dx * local.0[0], dy * local.0[3].abs()];
                             Tiling::new(&layer, local.concat(inv), period, (taps, reach))
                         } {
-                            self.canvas.shade_rows(
-                                |y| tiling.row(y),
-                                |row, x| Some(tiling.color(row, x as usize)),
+                            let (w, h) = self.canvas.dimensions();
+                            self.canvas.shade_spans(
+                                [0, 0, w, h],
+                                |y| Some(tiling.row(y)),
+                                |row, x, dst| tiling.span(row, x, dst),
                             );
                         } else {
                             self.canvas.shade(|[px, py]| {
@@ -1325,13 +1343,6 @@ impl Draw<'_> {
         }
         self.canvas.restore_clip(prior)?;
         Ok(())
-    }
-}
-/// Fila de una celda ya promediada a lo ancho de cada píxel.
-struct Strip<'a>(usize, &'a [[u8; 4]]);
-impl PartialEq for Strip<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
     }
 }
 impl Draw<'_> {
@@ -1348,7 +1359,6 @@ impl Draw<'_> {
             .flat_map(|x| (0..taps).map(move |i| x as f64 + (f64::from(i) + 0.5) / f64::from(taps)))
             .map(|x| index(cell([x, 0.])[0], w))
             .collect();
-        let rows: Vec<OnceLock<Vec<[u8; 4]>>> = (0..h).map(|_| OnceLock::new()).collect();
         let strip = |row: usize| {
             let source = &layer.data[row * w..][..w];
             let mean = |places: &[Option<usize>]| {
@@ -1362,16 +1372,11 @@ impl Draw<'_> {
             };
             columns.chunks_exact(taps as usize).map(mean).collect()
         };
-        self.canvas.shade_lines(
+        self.canvas.repeat_rows(
             [left, top, right, bottom],
-            |y| {
-                let row = index(cell([0., y])[1], h)?;
-                Some(Strip(row, rows[row].get_or_init(|| strip(row))))
-            },
-            |strip, x| match strip {
-                Some(Strip(_, row)) => Some(row[x as usize - left]),
-                None => Some([0; 4]),
-            },
+            h,
+            |y| index(cell([0., y])[1], h),
+            strip,
         );
     }
 }

@@ -297,7 +297,8 @@ fn blend([wa, wb, wc]: [f64; 3], [a, b, c]: [f64; 3]) -> f64 {
 struct Target<'a, P> {
     out: &'a mut [P],
     width: usize,
-    height: usize,
+    // Intervalo absoluto de las filas de salida de este hilo.
+    rows: std::ops::Range<usize>,
     budget: &'a AtomicU64,
     work: u64,
     touched: std::ops::Range<usize>,
@@ -306,7 +307,7 @@ impl<'a, P> Target<'a, P> {
     fn new(out: &'a mut [P], width: usize, budget: &'a AtomicU64) -> Self {
         Self {
             touched: out.len()..0,
-            height: out.len() / width,
+            rows: 0..out.len() / width,
             width,
             out,
             budget,
@@ -328,9 +329,13 @@ impl<'a, P> Target<'a, P> {
         P: Sample<N>,
     {
         let points = [a.p, b.p, c.p];
-        match covered(points, [self.width, self.height]) {
-            Some(area) => self.paint(points, area, || [a.c, b.c, c.c]),
-            None => Ok(()),
+        match covered(points, [self.width, self.rows.end]) {
+            Some([l, r, t, bottom]) if bottom > self.rows.start => {
+                self.paint(points, [l, r, t.max(self.rows.start), bottom], || {
+                    [a.c, b.c, c.c]
+                })
+            }
+            _ => Ok(()),
         }
     }
     #[inline]
@@ -348,7 +353,7 @@ impl<'a, P> Target<'a, P> {
             return Ok(());
         }
         let t = a.low[1].min(b.low[1]).min(c.low[1]) as usize;
-        let bottom = (a.high[1].max(b.high[1]).max(c.high[1]) as usize).min(self.height);
+        let bottom = (a.high[1].max(b.high[1]).max(c.high[1]) as usize).min(self.rows.end);
         if t >= bottom {
             return Ok(());
         }
@@ -368,8 +373,8 @@ impl<'a, P> Target<'a, P> {
         P: Sample<N>,
     {
         let w = self.width;
-        self.touched.start = self.touched.start.min(t * w);
-        self.touched.end = self.touched.end.max(bottom * w);
+        self.touched.start = self.touched.start.min((t - self.rows.start) * w);
+        self.touched.end = self.touched.end.max((bottom - self.rows.start) * w);
         self.work += ((r - l) * (bottom - t)) as u64;
         if self.work >= 65536 {
             self.account()?
@@ -377,7 +382,7 @@ impl<'a, P> Target<'a, P> {
         let mut known = None;
         inside(points, [l, r, t, bottom], |x, y, weights| {
             let [a, b, c] = *known.get_or_insert_with(&colors);
-            self.out[y * w + x] =
+            self.out[(y - self.rows.start) * w + x] =
                 P::new(std::array::from_fn(|k| blend(weights, [a[k], b[k], c[k]])));
         });
         Ok(())
@@ -571,7 +576,7 @@ pub(super) fn values<const N: usize, P: Sample<N>>(
         5 => lattice(out, w, d, &map, bytes, limits, stop),
         kind => {
             let mut target = Target::new(out, w, &budget);
-            patches::draw(&mut target, &map, bytes, kind == 7, stop)
+            patches::draw(&mut target, &map, bytes, kind == 7, limits, stop)
         }
     }
 }

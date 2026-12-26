@@ -4,6 +4,31 @@ use super::*;
 use std::borrow::Cow;
 use std::ops::{Index, Range};
 
+#[test]
+fn clipping_paper_keeps_deferred_rows_only_when_the_backdrop_is_clear() {
+    let scene = |mark: bool| {
+        let mut canvas = Canvas::new(300, 240, 4, 8 << 20).unwrap();
+        let mut path = Path::default();
+        if mark {
+            path.rect(Matrix::default(), [10., 10., 45., 45.]).unwrap();
+            canvas.fill(&path, [0; 3], false).unwrap();
+            path.clear();
+        }
+        path.rect(Matrix::default(), [0., 0., 300., 240.]).unwrap();
+        canvas.fill(&path, [255; 3], false).unwrap();
+        path.clear();
+        path.rect(Matrix::default(), [90.25, 45., 100., 110.])
+            .unwrap();
+        canvas.clip(&path, true).unwrap();
+        assert_eq!(canvas.clip_bounds(), Some([90, 45, 191, 155]));
+        if !mark {
+            assert!(canvas.runs.is_some() && canvas.integrated.is_empty());
+        }
+        canvas.finish()
+    };
+    assert!(scene(false) == scene(true));
+}
+
 static EMPTY: Row = Row::One([0.; 2]);
 
 /// Intervalos visibles de cada subfila. Fuera de `lines` están vacías.
@@ -83,6 +108,11 @@ impl Clip {
     pub(super) fn visible(&self) -> impl Iterator<Item = &Row> + Clone {
         self.0.range(self.1.clone())
     }
+    /// Para calcular una envolvente basta consultar una vez la fila común.
+    pub(super) fn distinct_rows(&self) -> impl Iterator<Item = &Row> {
+        self.visible()
+            .take(if self.0.even { 1 } else { self.1.len() })
+    }
     /// Intervalo de todas las filas de la banda visible, si es el mismo.
     pub(super) fn span(&self) -> Option<Span> {
         let mut rows = self.visible();
@@ -97,7 +127,7 @@ impl Clip {
         self.span().filter(|_| self.1 == (0..self.0.count))
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.visible()
+        self.distinct_rows()
             .all(|row| row.spans().iter().all(|&[l, r]| l >= r))
     }
     pub(super) fn same(&self, other: &Self) -> bool {
@@ -207,6 +237,16 @@ impl Canvas {
             // Muchos programas repiten el recorte de la página en cada objeto.
             if self.clip.inside(span, &lines) {
                 return Ok(());
+            }
+            // Un fondo idéntico al papel todavía virgen no cambia ninguna
+            // muestra. Recortar ese fondo no requiere materializar todas las
+            // subfilas ni reservar un acumulador de coma flotante por píxel.
+            if self
+                .pending
+                .is_some_and(|ink| ink == self.paper.map(f32::from))
+                && self.runs.as_ref().is_some_and(Runs::is_empty)
+            {
+                self.pending = None;
             }
             if self.pending.is_none() {
                 self.settle_clip();

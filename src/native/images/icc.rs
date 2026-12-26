@@ -215,6 +215,37 @@ impl Conversion {
                     .extend(sample.map(|(&v, &[lo, hi])| v.clamp(lo, hi)));
             }
             source = &self.input;
+        } else if self.channels == 4 && row.len() >= 128 && values.len() == row.len() * 4 {
+            // En documentos CMYK con zonas de tinta plana, transformar una
+            // sola vez cada tramo constante. Muestrear primero para dejar
+            // las fotografías en el recorrido continuo del perfil.
+            let (ink, _) = values.as_chunks::<4>();
+            let repeated = ink
+                .windows(2)
+                .step_by(ink.len() / 32)
+                .filter(|p| p[0] == p[1])
+                .take(8)
+                .count();
+            if repeated == 8 {
+                self.input.clear();
+                self.input.reserve_exact(values.len());
+                for run in ink.chunk_by(|a, b| a == b) {
+                    self.input.extend_from_slice(&run[0]);
+                }
+                let output = &mut self.output[..self.input.len() / 4 * 3];
+                self.transform
+                    .transform(&self.input, output)
+                    .map_err(|_| Syntax::Unsupported("transformación ICC"))?;
+                let mut dst = row;
+                for (run, rgb) in ink.chunk_by(|a, b| a == b).zip(output.as_chunks::<3>().0) {
+                    let (part, rest) = dst.split_at_mut(run.len());
+                    for pixel in part {
+                        [pixel[0], pixel[1], pixel[2]] = *rgb;
+                    }
+                    dst = rest;
+                }
+                return Ok(());
+            }
         }
         self.transform
             .transform(source, &mut self.output)
@@ -223,5 +254,42 @@ impl Conversion {
             [pixel[0], pixel[1], pixel[2]] = *color;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmyk_runs_match_direct_transforms_and_preserve_alpha() {
+        let profile = Profile::print().unwrap();
+        let width = 521;
+        let mut conversion = Conversion {
+            transform: profile.transform(Intent::Relative).clone(),
+            input: Vec::new(),
+            output: vec![0; width * 3],
+            channels: 4,
+            limits: [[0, 255]; 4],
+        };
+        for length in [width, 8, 1, 23] {
+            let input: Vec<_> = (0..width)
+                .map(|i| {
+                    let v = i / length;
+                    [v as u8, (v * 17) as u8, (v * 23) as u8, (v * 37) as u8]
+                })
+                .collect();
+            let mut reference = vec![0u8; width * 3];
+            conversion
+                .transform
+                .transform(input.as_flattened(), &mut reference)
+                .unwrap();
+            let mut out: Vec<_> = (0..width).map(|i| [0, 0, 0, i as u8]).collect();
+            conversion.convert(input.as_flattened(), &mut out).unwrap();
+            for (i, pixel) in out.iter().enumerate() {
+                assert_eq!(pixel[..3], reference[i * 3..i * 3 + 3]);
+                assert_eq!(pixel[3], i as u8);
+            }
+        }
     }
 }

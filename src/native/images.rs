@@ -35,11 +35,16 @@ impl Input<'_> {
     }
 }
 #[derive(PartialEq)]
+enum Usage {
+    Image([u8; 3]),
+    Mask { inverted: bool },
+}
+#[derive(PartialEq)]
 struct Key {
     intent: colors::Intent,
     offset: usize,
     size: [usize; 2],
-    tint: [u8; 3],
+    usage: Usage,
 }
 #[derive(Default)]
 pub(super) struct Cache {
@@ -265,7 +270,7 @@ pub(super) fn draw(
     raw: Input,
     (matrix, fill, inherited): (Matrix, centollo_raster::Ink, colors::Intent),
     cancelled: &super::Cancel,
-    (stats, cache): (&mut Stats, &mut Cache),
+    (stats, cache, last): (&mut Stats, &mut Cache, &mut colors::LastProfile),
 ) -> Result<()> {
     let _stage = stage(Stage::Image);
     if target.outside(matrix, [0., 0., 1., 1.]) {
@@ -287,6 +292,7 @@ pub(super) fn draw(
         Some(v) => colors::Intent::parse(doc.resolve(v)?.name()?),
         None => inherited,
     };
+    let masked = d.opt("Mask").is_some() || d.opt("SMask").is_some();
     let key = if let Input::Object(_, range) = &raw {
         let w = doc.resolve(d.req("Width")?)?.uint()?;
         let h = doc.resolve(d.req("Height")?)?.uint()?;
@@ -298,13 +304,17 @@ pub(super) fn draw(
         Some(Key {
             intent,
             offset: range.start,
-            size: [size[0].min(w), size[1].min(h)],
-            tint,
+            // Una máscara puede tener más resolución que la imagen.
+            size: if masked {
+                size
+            } else {
+                [size[0].min(w), size[1].min(h)]
+            },
+            usage: Usage::Image(tint),
         })
     } else {
         None
     };
-    let masked = d.opt("Mask").is_some() || d.opt("SMask").is_some();
     let aligned = Frame::new(matrix).filter(|_| !masked);
     let frame = aligned.as_ref().map(|(frame, _)| frame);
     let image = if let Some(hit) = key.as_ref().and_then(|k| cache.take(k, frame)) {
@@ -330,7 +340,15 @@ pub(super) fn draw(
         {
             return Ok(());
         }
-        let mut image = read(doc, d, raw, (size, frame, intent), cancelled, stats, cache)?;
+        let mut image = read(
+            doc,
+            d,
+            raw,
+            (size, frame, intent),
+            cancelled,
+            stats,
+            (cache, last),
+        )?;
         if stencil {
             let [r, g, b] = fill.map(|v| v.round() as u8);
             for p in &mut image.data {
@@ -354,26 +372,43 @@ pub(super) fn draw(
             } else {
                 None
             };
-            let mut alpha = read(
-                doc,
-                dict,
-                Input::Object(mask_id, mask.stream.ok_or(Error::Pdf("SMask"))?),
-                (size, None, intent),
-                cancelled,
-                stats,
-                cache,
-            )?;
             // Algunos generadores guardan un canal gris en Mask en lugar
             // de SMask. Solo una máscara de esténcil invierte la cobertura.
             let gray = doc.0.preview
                 && dict.opt("ImageMask").is_none()
                 && dict.opt("ColorSpace").and_then(|v| v.name().ok()) == Some(b"DeviceGray")
                 && dict.opt("BitsPerComponent") == Some(&Value::Num(1.));
-            if soft.is_none() && !gray {
-                for p in &mut alpha.data {
-                    p[0] = 255 - p[0]
+            let inverted = soft.is_none() && !gray;
+            let range = mask.stream.ok_or(Error::Pdf("SMask"))?;
+            let mask_key = Key {
+                offset: range.start,
+                size: [
+                    size[0].min(doc.resolve(dict.req("Width")?)?.uint()?),
+                    size[1].min(doc.resolve(dict.req("Height")?)?.uint()?),
+                ],
+                intent,
+                usage: Usage::Mask { inverted },
+            };
+            let mut alpha = if let Some(hit) = cache.take(&mask_key, None) {
+                stats.image_hits += 1;
+                hit
+            } else {
+                let mut alpha = read(
+                    doc,
+                    dict,
+                    Input::Object(mask_id, range),
+                    (size, None, intent),
+                    cancelled,
+                    stats,
+                    (cache, last),
+                )?;
+                if inverted {
+                    for p in &mut alpha.data {
+                        p[0] = 255 - p[0]
+                    }
                 }
-            }
+                alpha
+            };
             alpha.smooth = dict.opt("Interpolate") == Some(&Value::Bool(true))
                 && (size[0] > alpha.w || size[1] > alpha.h);
             // Con Matte ambas tienen las mismas muestras (11.6.5.2).
@@ -381,6 +416,7 @@ pub(super) fn draw(
             let Some(matte) = matte else {
                 if !aligned || alpha.smooth {
                     image.mask = Some(Box::new(alpha));
+                    break 'mask;
                 } else if (image.w, image.h) == (alpha.w, alpha.h) {
                     for (p, mask) in image.data.iter_mut().zip(&alpha.data) {
                         p[3] = mask[0];
@@ -396,6 +432,7 @@ pub(super) fn draw(
                         }
                     }
                 }
+                cache.put(mask_key, alpha, doc.0.options.cache_bytes / 3);
                 break 'mask;
             };
             for (i, p) in image.data.iter_mut().enumerate() {
@@ -409,6 +446,7 @@ pub(super) fn draw(
                     }
                 }
             }
+            cache.put(mask_key, alpha, doc.0.options.cache_bytes / 3);
         }
         image
     };
@@ -450,7 +488,7 @@ fn read(
     (size, _frame, _intent): ([usize; 2], Option<&Frame>, colors::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    _cache: &mut Cache,
+    (_cache, last): (&mut Cache, &mut colors::LastProfile),
 ) -> Result<Image> {
     // Tras autenticar el flujo, las rutas de lectura posicional sobre el
     // archivo todavía cifrado no son aplicables.
@@ -555,10 +593,10 @@ fn read(
                     return Err(Error::Unsupported("ICC"));
                 }
             } else if kind.name()? == b"Indexed" {
-                palette = Some(palette::indexed(doc, d, values, bits, stats)?);
+                palette = Some(palette::indexed(doc, d, values, bits, stats, last)?);
                 1
             } else {
-                let (channels, space) = colors::sampled(doc, &space, stats)?;
+                let (channels, space) = colors::sampled(doc, &space, stats, last)?;
                 tones = space;
                 channels
             }
@@ -638,7 +676,7 @@ fn read(
     if d.opt("Filter").is_none() && raw.data(doc).len() != packed {
         if doc.0.preview {
             let view = (size, _frame, _intent);
-            return trimmed(doc, d, &raw, packed, view, cancelled, stats, _cache);
+            return trimmed(doc, d, &raw, packed, view, cancelled, stats, (_cache, last));
         }
         return Err(Error::Pdf("longitud de imagen"));
     }
@@ -692,6 +730,44 @@ fn read(
     if cancelled() {
         return Err(Error::Cancelled);
     }
+    let reading = cells::Reading {
+        size: [w, h, tw, th],
+        channels,
+        // Solo JPX normaliza a ocho bits muestras de otra profundidad.
+        bits: if depth.is_some() { 8 } else { bits },
+        palette: palette.as_deref(),
+        space: tones.as_ref(),
+        #[cfg(feature = "icc")]
+        profile: conversion.as_ref(),
+        ranges: &ranges,
+        transparent: transparent.as_ref(),
+    };
+    let limits = (stats.max_workers, opts.surface_bytes);
+    #[cfg(feature = "jpeg")]
+    if len >= 4 << 20
+        && len <= opts.surface_bytes
+        && matches!(channels, 1 | 3)
+        && bits == 8
+        && matches!(
+            d.opt("Filter").and_then(|v| v.name().ok()),
+            Some(b"DCTDecode" | b"DCT")
+        )
+        && ["F", "DecodeParms", "DP"]
+            .iter()
+            .all(|key| d.opt(key).is_none())
+        && raw.data(doc).ends_with(b"\xff\xd9")
+    {
+        let mut cells = cells::Cells::new(reading, limits, cancelled)?;
+        let result = super::codecs::jpeg_rows(raw.data(doc), [w, h, channels], cancelled, |rows| {
+            cells.run(rows).map_err(Error::from)
+        });
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if result? {
+            return Ok(Image::new(tw, th, cells.finish()?));
+        }
+    }
     #[cfg(any(
         feature = "jpeg",
         feature = "jpeg2000",
@@ -730,18 +806,6 @@ fn read(
         feature = "jbig2"
     )))]
     let decoded: Option<Vec<u8>> = None;
-    let reading = cells::Reading {
-        size: [w, h, tw, th],
-        channels,
-        bits: if decoded.is_some() { 8 } else { bits },
-        palette: palette.as_deref(),
-        space: tones.as_ref(),
-        #[cfg(feature = "icc")]
-        profile: conversion.as_ref(),
-        ranges: &ranges,
-        transparent: transparent.as_ref(),
-    };
-    let limits = (stats.max_workers, opts.surface_bytes);
     let mut cells = cells::Cells::new(reading, limits, cancelled)?;
     let result = if let Some(buf) = &decoded {
         cells.push(buf).map_err(Error::from)
@@ -756,15 +820,18 @@ fn read(
     let exact = d.opt("Filter").is_none() && raw.data(doc).len() == packed;
     if result.is_err() && doc.0.preview && !exact && filters::is_plain(d) {
         let view = (size, _frame, _intent);
-        return trimmed(doc, d, &raw, packed, view, cancelled, stats, _cache);
+        return trimmed(doc, d, &raw, packed, view, cancelled, stats, (_cache, last));
     }
     #[cfg_attr(not(feature = "jpeg2000"), allow(unused_mut))]
     let mut data = result?;
     #[cfg(feature = "jpeg2000")]
-    if let Some(alpha) = jpx.as_ref().and_then(|j| j.alpha.as_deref())
-        && let Some(mode @ 1..) = d.opt("SMaskInData").map(Value::uint).transpose()?
-    {
-        opacity(&mut data, alpha, [w, h, tw, th], mode == 2);
+    if let Some(alpha) = jpx.as_ref().and_then(|j| j.alpha.as_ref()) {
+        opacity(
+            &mut data,
+            &alpha.samples,
+            [w, h, tw, th],
+            alpha.premultiplied,
+        );
     }
     Ok(Image::new(tw, th, data))
 }
@@ -780,7 +847,7 @@ fn trimmed(
     view: ([usize; 2], Option<&Frame>, colors::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    cache: &mut Cache,
+    cache: (&mut Cache, &mut colors::LastProfile),
 ) -> Result<Image> {
     if packed > doc.0.options.surface_bytes {
         return Err(Error::Limit("imagen decodificada"));
