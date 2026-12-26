@@ -56,6 +56,10 @@ pub(super) struct Cache {
     pub(super) lent: usize,
 }
 impl Cache {
+    #[cfg(feature = "jpeg")]
+    pub(super) fn contains_offset(&self, offset: usize) -> bool {
+        self.images.iter().any(|(k, _)| k.offset == offset)
+    }
     fn take(&mut self, key: &Key, frame: Option<&Frame>) -> Option<Image> {
         // Una reducción alineada solo sirve en la misma posición.
         let fits = |img: &Image| img.frame.is_none() || img.frame.as_ref() == frame;
@@ -454,9 +458,16 @@ pub(super) fn draw(
         Some((_, cells)) if image.frame.is_some() => cells.inverse().unwrap_or(inverse),
         _ => inverse,
     };
+    paint(target, &image, inverse, d, size);
+    if let Some(k) = key {
+        cache.put(k, image, doc.0.options.cache_bytes / 3)
+    }
+    Ok(())
+}
+fn paint(target: &mut Canvas, image: &Image, inverse: Matrix, d: &Dict, size: [usize; 2]) {
     let filter = d.opt("Interpolate") == Some(&Value::Bool(true)) && image.enlarged(size);
     if filter || image.mask.is_some() {
-        if !smooth::draw(target, &image, inverse, filter) {
+        if !smooth::draw(target, image, inverse, filter) {
             target.shade(|p| {
                 let [u, v] = inverse.map(p);
                 if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
@@ -476,11 +487,83 @@ pub(super) fn draw(
             |v| row(v, image.h),
         );
     }
-    if let Some(k) = key {
-        cache.put(k, image, doc.0.options.cache_bytes / 3)
-    }
-    Ok(())
 }
+
+#[cfg(feature = "jpeg")]
+pub(super) struct Prepared {
+    image: Image,
+    key: Key,
+    size: [usize; 2],
+    inverse: Matrix,
+    bytes: u64,
+}
+
+#[cfg(feature = "jpeg")]
+pub(super) fn prepare(
+    doc: &Document,
+    id: centollo_syntax::Id,
+    object: &centollo_syntax::Object,
+    matrix: Matrix,
+    intent: colors::Intent,
+    cancelled: &super::Cancel,
+) -> Option<Prepared> {
+    let d = object.value.dict().ok()?;
+    let range = object.stream.clone()?;
+    let [a, b, c, e, ..] = matrix.0;
+    let size = [a.hypot(b).ceil() as usize, c.hypot(e).ceil() as usize];
+    let key = Key {
+        intent,
+        offset: range.start,
+        size: [
+            size[0].min(d.opt("Width")?.uint().ok()?),
+            size[1].min(d.opt("Height")?.uint().ok()?),
+        ],
+        usage: Usage::Image([0; 3]),
+    };
+    let mut stats = Stats {
+        max_workers: 1,
+        ..Default::default()
+    };
+    let image = read(
+        doc,
+        d,
+        Input::Object(id, range),
+        (size, None, intent),
+        cancelled,
+        &mut stats,
+        (&mut Cache::default(), &mut None),
+    )
+    .ok()?;
+    Some(Prepared {
+        image,
+        key,
+        size,
+        inverse: matrix.inverse()?,
+        bytes: stats.bytes_decoded,
+    })
+}
+
+#[cfg(feature = "jpeg")]
+impl Prepared {
+    pub(super) fn paint(
+        self,
+        doc: &Document,
+        target: &mut Canvas,
+        d: &Dict,
+        stats: &mut Stats,
+        cache: &mut Cache,
+    ) -> Result<()> {
+        stats.bytes_decoded = stats
+            .bytes_decoded
+            .checked_add(self.bytes)
+            .filter(|n| *n <= doc.0.options.decoded_bytes)
+            .ok_or(Error::Limit("imagen decodificada"))?;
+        paint(target, &self.image, self.inverse, d, self.size);
+        cache.put(self.key, self.image, doc.0.options.cache_bytes / 3);
+        Ok(())
+    }
+}
+
 fn read(
     doc: &Document,
     d: &Dict,

@@ -255,7 +255,11 @@ impl Path {
         self.points.len() <= 4096 && self.starts.len() <= 1 && self.boxes.is_empty()
     }
     /// Subfilas de una banda que puede tocar el trazado.
-    fn window(&self, samples: usize, band: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+    pub(super) fn window(
+        &self,
+        samples: usize,
+        band: &std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
         let (mut top, mut bottom) = (f64::MAX, f64::MIN);
         for p in &self.points {
             top = top.min(p[1]);

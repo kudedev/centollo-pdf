@@ -659,6 +659,16 @@ impl Draw<'_> {
         }
         let knockout = g.opt("K") == Some(&Value::Bool(true));
         let isolated = g.opt("I") == Some(&Value::Bool(true));
+        // La opacidad exterior se aplica una sola vez al resultado del
+        // grupo. Con calado, incluso una forma sin tinta puede borrar el fondo.
+        if self.state.composite.opacity == 0.
+            && !self.state.composite.knockout
+            && !self.extracting()
+            && self.recorded.is_none()
+            && self.doc.0.preview
+        {
+            return Ok(true);
+        }
         // Con composición normal y opaca, un grupo no aislado sin calado
         // puede dibujarse directamente sobre el fondo del formulario padre.
         if !isolated
@@ -666,6 +676,28 @@ impl Draw<'_> {
             && !knockout
             && self.state.composite == Composite::default()
             && self.state.stroke_opacity == 1.
+        {
+            return Ok(false);
+        }
+        // Un grupo RGB en modo Normal se puede componer en el propio destino
+        // si ninguno de sus recursos observa el fondo. No deducirlo de recursos
+        // heredados, que pueden ser distintos en cada invocación.
+        if !knockout
+            && self.state.composite == Composite::default()
+            && self.state.stroke_opacity == 1.
+            && self.state.overprint == Overprint::default()
+            && self.state.pattern.is_none()
+            && self.state.stroke_pattern.is_none()
+            && self.pattern_depth == 0
+            && self.plate.is_none()
+            && self.recorded.is_none()
+            && self.active.len() < 32
+            && g.opt("CS")
+                .is_none_or(|space| space.name().ok() == Some(b"DeviceRGB"))
+            && let Some(local) = d.opt("Resources")
+            && let Ok(local) = self.memory.resolve(self.doc, local)
+            && let Ok(resources) = local.dict()
+            && !self.layers.mixing.inside(self.doc, id, resources)
         {
             return Ok(false);
         }

@@ -13,7 +13,7 @@ mod substitute;
 mod symbols;
 pub(super) mod type3;
 use super::{Document, Error, Result, filters};
-use centollo_raster::{Canvas, Dab, Ink, Matrix, Path, Point};
+use centollo_raster::{Canvas, Dab, Ink, Matrix, Outline as Contour, Path, Point};
 use centollo_syntax::{Dict, Id, Keys, Value};
 use skrifa::{DrawMemory, GlyphId, PathSink, ScalerFont};
 use std::collections::HashMap;
@@ -91,6 +91,9 @@ impl PathSink for Outline {
 }
 impl Outline {
     fn append(&self, path: &mut Path, m: Matrix) -> Result<()> {
+        self.draw::<false>(path, m)
+    }
+    fn draw<const FILL: bool>(&self, path: &mut Path, m: Matrix) -> Result<()> {
         let m = if self.unit == 1. {
             m
         } else {
@@ -100,6 +103,13 @@ impl Outline {
             match *op {
                 Op::Move(a) => path.begin(m.map(a))?,
                 Op::Line(a) => path.line(m.map(a))?,
+                Op::Quad(a, b) if FILL => {
+                    let [u, v] = m.map(a);
+                    let end = m.map(b);
+                    let control = |[x, y]: Point| [(x + 2. * u) / 3., (y + 2. * v) / 3.];
+                    path.glyph_curve(control(path.current()?), control(end), end)?;
+                }
+                Op::Cubic(a, b, c) if FILL => path.glyph_curve(m.map(a), m.map(b), m.map(c))?,
                 Op::Quad(a, b) => path.quad(m.map(a), m.map(b))?,
                 Op::Cubic(a, b, c) => path.cubic(m.map(a), m.map(b), m.map(c))?,
                 Op::Close => path.close()?,
@@ -899,7 +909,7 @@ enum SavedFont {
 }
 #[derive(Default)]
 pub(super) struct FontCache {
-    fonts: Vec<(Id, SavedFont)>,
+    fonts: Vec<(Id, SavedFont, usize)>,
     pub bytes: usize,
 }
 
@@ -996,10 +1006,51 @@ impl TextReader {
         Ok((page.size.map(|x| x as f32), text))
     }
 }
+/// Contornos de uso frecuente, a la escala de la página y sin la traslación.
+/// La clave incluye la fuente resuelta y el carácter de sustitución de un CID.
+/// La memoria se libera al terminar este dibujo, también si se cancela.
+#[derive(Default)]
+struct Shapes {
+    items: HashMap<GlyphKey, ([f64; 4], Contour)>,
+    bytes: usize,
+}
+
+type GlyphKey = (FontKey, u16, Option<char>);
+impl Shapes {
+    fn append(&mut self, path: &mut Path, glyph: &Glyph, key: GlyphKey, m: Matrix) -> Result<()> {
+        let [a, b, c, d, x, y] = m.0;
+        let linear = [a, b, c, d];
+        if let Some((scale, shape)) = self.items.get(&key) {
+            if linear == *scale && shape.append(path, [x, y]) {
+                return Ok(());
+            }
+        } else if self.items.len() < 512
+            && self.bytes < 1 << 20
+            && glyph.outline.ops.len() <= 256
+            && linear.iter().all(|v| v.abs() <= 256.)
+        {
+            let mut shape = Path::default();
+            glyph
+                .outline
+                .draw::<true>(&mut shape, Matrix([a, b, c, d, 0., 0.]))?;
+            if let Some(shape) = Contour::new(shape) {
+                let cost = shape.bytes() + 4 * size_of::<(Contour, [f64; 4], GlyphKey)>();
+                if self.bytes + cost <= 1 << 20 && shape.append(path, [x, y]) {
+                    self.bytes += cost;
+                    self.items.insert(key, (linear, shape));
+                    return Ok(());
+                }
+            }
+        }
+        glyph.outline.draw::<true>(path, m)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Fonts {
     pub reuse: Reuse,
     pub previous: FontCache,
+    shapes: Shapes,
     pub hits: u64,
     /// Nombres ya resueltos dentro de los recursos del flujo en curso.
     pub local: Option<HashMap<Vec<u8>, FontKey>>,
@@ -1056,8 +1107,8 @@ fn plain(desc: &Dict) -> Dict {
 impl Fonts {
     pub fn keep_fonts(&mut self, available: usize) -> FontCache {
         let mut cache = FontCache::default();
-        const FONTS: usize = 12;
-        let overhead = FONTS * size_of::<(Id, SavedFont)>();
+        const FONTS: usize = 24;
+        let overhead = FONTS * size_of::<(Id, SavedFont, usize)>();
         if available < overhead {
             return cache;
         }
@@ -1090,10 +1141,25 @@ impl Fonts {
                 cache.fonts.reserve_exact(FONTS);
                 cache.bytes = overhead;
             }
-            cache.fonts.push((id, entry));
+            cache.fonts.push((id, entry, bytes));
             cache.bytes += bytes;
             if cache.fonts.len() == FONTS {
                 break;
+            }
+        }
+        // Una portada o una lámina sin texto no debería expulsar las
+        // fuentes de las páginas contiguas. Primero las de la página actual.
+        for (id, entry, bytes) in self.previous.fonts.drain(..) {
+            if cache.fonts.len() == FONTS {
+                break;
+            }
+            if bytes <= available - cache.bytes.max(overhead) {
+                if cache.fonts.is_empty() {
+                    cache.fonts.reserve_exact(FONTS);
+                    cache.bytes = overhead;
+                }
+                cache.fonts.push((id, entry, bytes));
+                cache.bytes += bytes;
             }
         }
         cache
@@ -1207,7 +1273,7 @@ impl Fonts {
             .previous
             .fonts
             .iter()
-            .filter_map(|(_, saved)| match saved {
+            .filter_map(|(_, saved, _)| match saved {
                 SavedFont::Font(font) => Some(font.as_ref()),
                 SavedFont::Outlines(_) => None,
             });
@@ -1255,7 +1321,7 @@ impl Fonts {
         }
         let mut outlines = None;
         if let FontKey::Indirect(key) = id
-            && let Some(i) = self.previous.fonts.iter().position(|(id, _)| *id == key)
+            && let Some(i) = self.previous.fonts.iter().position(|(id, _, _)| *id == key)
         {
             match self.previous.fonts.swap_remove(i).1 {
                 SavedFont::Font(font) => {
@@ -1331,10 +1397,8 @@ impl Fonts {
         canvas: &mut Canvas,
         visible: bool,
     ) -> Result<()> {
-        let glyphs = self
-            .fonts
-            .get_mut(&t.font.ok_or(Error::Pdf("Tf ausente"))?)
-            .ok_or(Error::Pdf("fuente"))?;
+        let font = t.font.ok_or(Error::Pdf("Tf ausente"))?;
+        let glyphs = self.fonts.get_mut(&font).ok_or(Error::Pdf("fuente"))?;
         if t.mode > 7 {
             return Err(Error::Unsupported("modo de texto"));
         }
@@ -1484,7 +1548,16 @@ impl Fonts {
                                 canvas.speck(transform.map(center), area, color);
                             }
                         } else {
-                            g.outline.append(&mut self.path, transform)?;
+                            if t.mode == 0 && !tiny && canvas.samples() <= 4 {
+                                self.shapes.append(
+                                    &mut self.path,
+                                    g,
+                                    (font, code, scalar),
+                                    transform,
+                                )?;
+                            } else {
+                                g.outline.append(&mut self.path, transform)?;
+                            }
                             if t.separate && t.mode.is_multiple_of(4) && canvas.blends() {
                                 canvas.fill_ink(&self.path, color, false)?;
                                 self.path.clear();

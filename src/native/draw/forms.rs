@@ -92,7 +92,7 @@ impl Draw<'_> {
                 fills,
             };
             let cost = entry.cost();
-            while self.forms.items.len() >= 32 || self.forms.bytes + cost > max {
+            while self.forms.items.len() >= 64 || self.forms.bytes + cost > max {
                 self.forms.bytes -= self.forms.items.pop_back().unwrap().cost();
             }
             self.forms.bytes += cost;

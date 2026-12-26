@@ -269,6 +269,32 @@ impl<'a> Cells<'a> {
                     return Err(Syntax::Limit("cancelación"));
                 }
                 let bottom = top(first + i + 1);
+                // Una foto CMYK o ICC al tamaño original ya contiene los
+                // valores de entrada del perfil. Evitar la suma por celda.
+                #[cfg(feature = "icc")]
+                if w == tw
+                    && h == th
+                    && self.reading.bits == 8
+                    && self.reading.transparent.is_none()
+                    && self.scale != Scale::Other
+                    && let Some(profile) = &mut lane.profile
+                {
+                    let at = (row - start) * self.stride;
+                    let values = &data[at..at + self.stride];
+                    let input = if self.scale == Scale::Inverse {
+                        lane.values.clear();
+                        lane.values.extend(values.iter().map(|v| !v));
+                        lane.values.as_slice()
+                    } else {
+                        values
+                    };
+                    profile.convert(input, line)?;
+                    for p in line {
+                        p[3] = 255;
+                    }
+                    row = bottom;
+                    continue;
+                }
                 if direct
                     && lane.rows == 0
                     && bottom <= end

@@ -134,7 +134,7 @@ El motor conserva las últimas funciones de tipo 4 ya analizadas, de modo que ot
 
 Un renderizador puede reutilizar los rellenos opacos de un formulario vectorial en páginas distintas del mismo documento. La clave incluye la referencia PDF, la transformación, el color inicial, el tamaño de superficie y el recorte rectangular. Se reproducen las marcas en orden sobre el fondo actual. El texto, los trazos, las máscaras, las tintas externas y los formularios anidados se interpretan normalmente. La caché necesita cuatro muestras verticales y una superficie apta para el dibujo diferido.
 
-Los formularios y las fuentes comparten una dieciseisava parte de `cache_bytes`, con un máximo de 2 MiB por renderizador. Los formularios tienen prioridad y admiten hasta 32 entradas. Con el espacio libre, el motor puede conservar hasta doce fuentes indirectas del último dibujo. Para aprovecharlas al pasar página, usa el mismo `Renderer` durante la lectura.
+Los formularios y las fuentes comparten una octava parte de `cache_bytes`, con un máximo de 8 MiB por renderizador. Los formularios tienen prioridad y admiten hasta 64 entradas. Con el espacio libre, el motor puede conservar hasta 24 fuentes indirectas. Primero guarda las utilizadas en la página actual y después las que todavía caben de páginas anteriores. Para aprovecharlas al pasar página, usa el mismo `Renderer` durante la lectura.
 
 Las fuentes TrueType que apuntan al mismo objeto `FontFile2` pueden compartir los bytes descomprimidos mientras el programa siga disponible. Cada diccionario conserva su codificación, sus anchuras y su correspondencia de glifos. El cálculo de la cuota sigue contando el tamaño completo de cada fuente.
 
@@ -144,7 +144,19 @@ La clave de cada fuente es su referencia PDF completa dentro de la misma revisi�
 
 La reducción de imágenes RGB grandes reparte las filas de salida entre los trabajadores disponibles. Las sumas de celdas incompletas continúan en el siguiente lote. En la ruta con lecturas por posición, los intervalos comprimidos se pueden leer en paralelo y se comprueba que las fronteras de los bloques coincidan bit a bit antes de aceptar el resultado.
 
+## Lectura interactiva en 1.9
+
+Al terminar una página opaca de cuatro muestras, el rasterizador puede dibujar los contornos pendientes en la misma franja en la que calcula el RGB. Limita la altura y el número de franjas simultáneas según el espacio disponible. Si los contornos son muy altos y habría que recorrerlos demasiadas veces, primero resuelve la cola completa. En lectura secuencial se puede reutilizar el almacenamiento de una página que sale de la caché cuando tiene el mismo número de píxeles y ningún consumidor conserva la imagen.
+
+El intérprete puede preparar hasta 16 imágenes JPEG de dispositivo sin máscaras en un mismo lote. Cada imagen ocupa entre 32.768 y 2.097.152 píxeles. La estimación de memoria del lote se limita al menor de 192 MiB y `surface_bytes`. Si falta cuota compartida o solo hay un puesto, las lee en serie. Los trabajadores solo decodifican. El hilo que interpreta la página aplica el recorte, pinta las imágenes en orden y contabiliza los bytes descomprimidos.
+
+Los grupos de transparencia sin calado, con composición exterior normal y opaca y recursos propios, pueden prescindir de la capa temporal cuando sus colores y modos de mezcla lo permiten. En los demás casos se conserva la composición del grupo.
+
+El texto de relleno ordinario admite una tabla temporal de hasta 512 contornos y un coste estimado de 1 MiB por dibujo. La clave distingue la fuente, el código, el carácter de sustitución y la parte lineal de la matriz. Cada uso aplica su desplazamiento. Con hasta cuatro muestras verticales se admite una desviación de la curva inferior a 0,0181 píxeles por eje. Los trazos y el texto usado como recorte mantienen la tolerancia geométrica habitual.
+
 ## Medir la lectura y el zoom
+
+La [comparación de 1.9.0 con 1.8.0](interactividad-1.9.md) incluye las latencias de apertura, navegación y ampliación, así como los controles de fidelidad.
 
 La [comparativa de interactividad con 1.6.1](interactividad.md) detalla las páginas de mayor coste, el método de medición y los controles visuales.
 

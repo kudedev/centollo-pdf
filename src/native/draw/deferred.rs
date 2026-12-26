@@ -82,6 +82,15 @@ impl Draw<'_> {
         args: &[Value],
         res: &Dict,
     ) -> Result<()> {
+        #[cfg(feature = "jpeg")]
+        if !self.pictures.is_empty()
+            && !matches!(
+                op,
+                b"Do" | b"q" | b"Q" | b"cm" | b"re" | b"W" | b"W*" | b"n"
+            )
+        {
+            self.paint_pictures()?;
+        }
         if !self.pieces.is_empty() && !construction(op) {
             self.end_row(pool)?;
             self.release(pool);
@@ -119,6 +128,16 @@ impl Draw<'_> {
         };
         if demanding {
             self.release(pool);
+        }
+        #[cfg(feature = "jpeg")]
+        if op == b"Do" {
+            if !self.deferred.long
+                && self.deferred.queue.is_empty()
+                && self.queue_picture(args, res).is_some()
+            {
+                return Ok(());
+            }
+            self.paint_pictures()?;
         }
         let busy = pool.reserved(self.canvas.workers());
         let done = self.with_spare_workers(busy, |draw| draw.operator(op, args, res));
@@ -318,6 +337,8 @@ impl Draw<'_> {
     }
     /// Aplica los rellenos pendientes en orden.
     pub(super) fn settle(&mut self) -> Result<()> {
+        #[cfg(feature = "jpeg")]
+        self.paint_pictures()?;
         self.fade()?;
         while !self.deferred.queue.is_empty() {
             if (self.cancelled)() {

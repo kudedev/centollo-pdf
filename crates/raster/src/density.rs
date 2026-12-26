@@ -10,14 +10,14 @@ pub(super) const BITS: usize = u64::BITS as usize;
 const WORDS: usize = 4;
 pub(super) const COLUMNS: usize = BITS * WORDS;
 // Filas de la rejilla en cada píxel. Se reparten entre sus subfilas.
-const ROWS: usize = 8;
+const ROWS: usize = 12;
 // Los bordes avanzan en coma fija. Las sumas de enteros son exactas, así que
 // una fila no depende de la banda en la que se calcula.
 const FRACTION: u32 = 32;
 const UNIT: f64 = (1u64 << FRACTION) as f64;
 // En páginas estrechas recorrer menos veces la lista de piezas. En una
 // ampliación, limitar a unos 1,5 MiB la máscara de cada trabajador.
-const BAND_BYTES: usize = 1536 << 10;
+const BAND_BYTES: usize = 2304 << 10;
 // Límites de una trama. Fuera de ellos se usa el barrido normal.
 const WORK: f64 = 1e9;
 const BOXES: usize = 65536;

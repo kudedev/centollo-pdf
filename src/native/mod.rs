@@ -142,7 +142,7 @@ pub struct Options {
 }
 impl Options {
     fn form_capacity(&self) -> usize {
-        (self.cache_bytes / 16).min(2 << 20)
+        (self.cache_bytes / 8).min(8 << 20)
     }
     /// Funciones analizadas. Se descuenta de los píxeles solo lo que se usa.
     fn program_capacity(&self) -> usize {
@@ -1006,8 +1006,27 @@ impl Renderer {
         }
         canvas.set_threads(workers.0.saturating_sub(self.parsers.len()));
         let export = stage(Stage::Export);
+        let capacity = limit.saturating_sub(self.memory.bytes());
+        let pixels = width as usize * height as usize;
+        let mut recycled = Vec::new();
+        // En lectura secuencial se expulsaría la imagen más antigua al guardar
+        // la nueva. Solo tomarla si cabe el resultado y nadie más la utiliza.
+        if !zoom
+            && pixels * 3 <= capacity
+            && self.used + pixels * 3 > capacity
+            && self
+                .cache
+                .back()
+                .is_some_and(|(_, image)| image.data.len() == pixels)
+            && let Some((_, image)) = self.cache.pop_back()
+        {
+            self.used -= pixels * 3;
+            if let Ok(data) = Arc::try_unwrap(image.data) {
+                recycled = data.into_vec().into_iter().map(|p| p.0).collect();
+            }
+        }
         let data = canvas
-            .finish()
+            .finish_into(recycled)
             .into_iter()
             .map(Rgb)
             .collect::<Vec<_>>()
@@ -1038,7 +1057,6 @@ impl Renderer {
         if let Some(ticket) = ticket {
             ticket.publish(&image);
         }
-        let capacity = limit.saturating_sub(self.memory.bytes());
         self.remember(key, &image, capacity, zoom);
         Ok(image)
     }

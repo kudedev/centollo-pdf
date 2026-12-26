@@ -215,7 +215,9 @@ struct Run<'a> {
     near: f64,
 }
 impl Run<'_> {
-    #[inline(always)]
+    // Sin optimización, incrustar las ocho variantes en el selector SIMD
+    // suma sus variables locales en el mismo marco de pila.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn all<S: Simd, const PRODUCT: u8, const ABS: bool>(
         &self,
         level: S,

@@ -275,6 +275,58 @@ fn sample_image(dict: &str, bytes: &[u8]) -> Document {
         )],
     )
 }
+#[cfg(feature = "jpeg")]
+#[test]
+fn jpeg_tiles_keep_their_clip_order_and_decoding_budget() {
+    // JPEG gris de 256 × 128. Un DC inicial y 511 bloques sin cambios.
+    let mut jpg = vec![255, 216, 255, 219, 0, 67, 0];
+    jpg.extend([192; 64]);
+    jpg.extend([255, 192, 0, 11, 8, 0, 128, 1, 0, 1, 1, 17, 0]);
+    jpg.extend([255, 196, 0, 21, 0, 1, 1]);
+    jpg.extend([0; 14]);
+    jpg.extend([0, 3]);
+    jpg.extend([255, 196, 0, 20, 16, 1]);
+    jpg.extend([0; 15]);
+    jpg.extend([0, 255, 218, 0, 8, 1, 1, 0, 0, 63, 0, 160]);
+    jpg.extend([0; 127]);
+    jpg.extend([15, 255, 217]);
+    let header = "/Type/XObject/Subtype/Image/Filter/DCTDecode/ColorSpace/DeviceGray/Width 256/Height 128/BitsPerComponent 8";
+    let content =
+        b"q 16 0 0 8 0 0 cm /A Do Q q 4 0 8 8 re W n 16 0 0 8 0 0 cm /B Do Q 1 0 0 rg 7 0 2 8 re f";
+    let bytes = pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 16 8]>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Resources<</XObject<</A 5 0 R/B 6 0 R>>>>/Contents 4 0 R>>"
+            .to_vec(),
+        stream("", content),
+        stream(header, &jpg),
+        stream(&format!("{header}/Decode[1 0]"), &jpg),
+    ]);
+    let render = |threads, decoded_bytes| {
+        let doc = Document::from_bytes_with(
+            bytes.clone(),
+            Options {
+                threads,
+                decoded_bytes,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut r = doc.renderer();
+        let pixels = r.render(1, 512)?;
+        Ok::<_, Error>((pixels, r.stats().bytes_decoded))
+    };
+    let (a, bytes) = render(1, 1 << 20).unwrap();
+    let (b, charged) = render(4, bytes).unwrap();
+    assert!(a == b);
+    assert_eq!(charged, bytes);
+    assert!(b[(10, 30)].0[0] > 200);
+    assert!(b[(160, 30)].0[0] < 50);
+    assert_eq!(b[(250, 30)].0, [255, 0, 0]);
+    assert_eq!(b[(510, 30)], b[(10, 30)]);
+    assert!(matches!(render(4, bytes - 1), Err(Error::Limit(_))));
+}
+
 #[cfg(feature = "flate")]
 #[test]
 fn predicted_images_stream_within_surface_and_decoding_budgets() {
@@ -3140,9 +3192,11 @@ fn consecutive_pages_reuse_font_objects_not_resource_names() {
     let mut warm = renderer(Options::default().cache_bytes);
     let mut cold = renderer(0);
     let mut small = renderer(16 << 10);
-    for (n, side) in [(1, 320), (2, 240), (1, 8), (2, 320)] {
+    // Courier se conserva aunque no aparezca en la página intermedia.
+    for (n, side, hits) in [(1, 320, 0), (2, 240, 2), (1, 8, 4), (2, 320, 7)] {
         let expected = cold.render(n, side).unwrap();
         assert!(warm.render(n, side).unwrap() == expected);
+        assert_eq!(warm.stats().font_hits, hits);
         assert!(small.render(n, side).unwrap() == expected);
         assert!(
             small.cached_list_bytes() + small.cached_pixel_bytes() + small.cached_image_bytes()
@@ -3151,15 +3205,15 @@ fn consecutive_pages_reuse_font_objects_not_resource_names() {
     }
     assert_eq!(cold.stats().font_hits, 0);
     assert_eq!(small.stats().font_hits, 0);
-    assert_eq!(warm.stats().font_hits, 6);
+    assert_eq!(warm.stats().font_hits, 7);
     warm.trim_cache(0);
     assert_eq!(warm.cached_list_bytes(), 0);
     assert!(warm.render(1, 241).unwrap() == cold.render(1, 241).unwrap());
-    assert_eq!(warm.stats().font_hits, 6);
+    assert_eq!(warm.stats().font_hits, 7);
     warm.clear();
     assert_eq!(warm.cached_list_bytes(), 0);
     warm.render(2, 242).unwrap();
-    assert_eq!(warm.stats().font_hits, 6);
+    assert_eq!(warm.stats().font_hits, 7);
 }
 
 #[test]
