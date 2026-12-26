@@ -4,6 +4,14 @@ Copyright (c) 2026 Mark
 Third-party software and assets retain their respective licenses.
 See vendor/README.md for the notices and credits.
 
+CCITT, JBIG2 and JPEG 2000 decoders
+Copyright (c) The Hayro Authors
+Adapted for Centollo PDF from hayro-ccitt 0.6.0, hayro-jbig2 0.5.0
+and hayro-jpeg2000 0.6.0. Licensed under Apache-2.0 OR MIT.
+See LICENSE-APACHE and LICENSE-MIT in crates/ccitt, crates/jbig2
+and crates/jpeg2000. JPEG 2000 color profiles are covered by
+crates/jpeg2000/assets/LICENSE.txt (CC0).
+
 Droid Sans Fallback
 Copyright © 2006, 2007, 2008, 2009, 2010 Google Corp.
 Droid is a trademark of Google Corp.

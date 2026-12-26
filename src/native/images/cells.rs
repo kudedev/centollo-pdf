@@ -143,6 +143,14 @@ impl<'a> Cells<'a> {
     }
     /// Recibe un trozo cualquiera de las muestras.
     pub fn push(&mut self, mut part: &[u8]) -> centollo_syntax::Result<()> {
+        // Un códec puede entregar toda la imagen de una vez. Procesar
+        // esas filas directamente evita duplicar el bloque en memoria.
+        if self.rows == 0
+            && self.block.is_empty()
+            && self.stride.checked_mul(self.reading.size[1]) == Some(part.len())
+        {
+            return self.run(part);
+        }
         let target = (BLOCK / self.stride).max(1) * self.stride;
         while !part.is_empty() {
             if self.block.is_empty() && part.len() >= target {
@@ -211,7 +219,7 @@ impl<'a> Cells<'a> {
         let grain = (stop - first).div_ceil(tasks);
         // Cerca del tamaño original muchas celdas ocupan una sola fila.
         // Si ya vienen en gris o RGB, escribirlas sin búferes intermedios.
-        let direct = self.reading.bits == 8
+        let direct = (self.reading.bits == 8 || (self.reading.bits == 1 && self.depth == 1))
             && self.reading.transparent.is_none()
             && self.reading.palette.is_none()
             && self.reading.space.is_none()
@@ -232,7 +240,13 @@ impl<'a> Cells<'a> {
                 let bottom = top(first + i + 1);
                 if direct && lane.rows == 0 && bottom == row + 1 && bottom <= end {
                     let at = (row - start) * self.stride;
-                    self.direct_row(&data[at..at + self.stride], line);
+                    let src = &data[at..at + self.stride];
+                    if self.reading.bits == 1 {
+                        expand(src, 1, &mut lane.samples, w);
+                        self.direct_row(&lane.samples, line);
+                    } else {
+                        self.direct_row(src, line);
+                    }
                     row += 1;
                     continue;
                 }
@@ -571,9 +585,21 @@ fn fold<const N: usize, T: Copy + Into<u32>>(source: &[T], ends: &[usize], total
 }
 /// Muestras de una fila en bytes. De las de 16 bits queda el byte alto.
 fn expand(row: &[u8], bits: usize, samples: &mut Vec<u8>, count: usize) {
+    if bits == 1 {
+        // Reutilizar la fila del hilo. Cada consulta escribe ocho muestras,
+        // salvo el último byte cuando el ancho no es múltiplo de ocho.
+        samples.resize(count, 0);
+        let (groups, tail) = samples.as_chunks_mut::<8>();
+        for (group, &v) in groups.iter_mut().zip(row) {
+            *group = BITS[usize::from(v)];
+        }
+        if !tail.is_empty() {
+            tail.copy_from_slice(&BITS[usize::from(row[groups.len()])][..tail.len()]);
+        }
+        return;
+    }
     samples.clear();
     match bits {
-        1 => samples.extend(row.iter().flat_map(|&v| BITS[usize::from(v)])),
         2 => samples.extend(
             row.iter()
                 .flat_map(|&v| [v >> 6, v >> 4 & 3, v >> 2 & 3, v & 3].map(|v| v * 85)),
@@ -679,6 +705,8 @@ mod tests {
         for range in [[0., 1.], [1., 0.]] {
             for w in [13, 14, 25, 26] {
                 check([w, 17, 13, 12], 1, 8, range, 17);
+                check([w, 17, 13, 12], 1, 1, range, 17);
+                check([w, 17, 13, 12], 1, 1, range, 1024);
             }
             check([13, 17, 13, 12], 3, 8, range, 37);
         }

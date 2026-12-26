@@ -733,7 +733,8 @@ fn read(
     let reading = cells::Reading {
         size: [w, h, tw, th],
         channels,
-        bits: if decoded.is_some() { 8 } else { bits },
+        // Solo JPX normaliza a ocho bits muestras de otra profundidad.
+        bits: if depth.is_some() { 8 } else { bits },
         palette: palette.as_deref(),
         space: tones.as_ref(),
         #[cfg(feature = "icc")]
@@ -761,10 +762,13 @@ fn read(
     #[cfg_attr(not(feature = "jpeg2000"), allow(unused_mut))]
     let mut data = result?;
     #[cfg(feature = "jpeg2000")]
-    if let Some(alpha) = jpx.as_ref().and_then(|j| j.alpha.as_deref())
-        && let Some(mode @ 1..) = d.opt("SMaskInData").map(Value::uint).transpose()?
-    {
-        opacity(&mut data, alpha, [w, h, tw, th], mode == 2);
+    if let Some(alpha) = jpx.as_ref().and_then(|j| j.alpha.as_ref()) {
+        opacity(
+            &mut data,
+            &alpha.samples,
+            [w, h, tw, th],
+            alpha.premultiplied,
+        );
     }
     Ok(Image::new(tw, th, data))
 }

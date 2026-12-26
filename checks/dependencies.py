@@ -12,7 +12,7 @@ TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-
 PROFILES = ("minimal", "flate", "jpeg", "fonts", "font-styles", "cjk", "arabic", "write", "signatures", "verification", "passwords", "mapped", "ccitt", "jbig2", "jpeg2000", "icc",
             "brotli", "habitual", "codecs", "codecs,verification", "codecs,arena", "default", "offload", "gpu", "codecs,gpu",
             "codecs,arena,gpu")
-OLD = {"hayro", "hayro-font", "hayro-syntax", "hayro-interpret", "vello", "image",
+OLD = {"hayro", "vello", "image",
        "pdfium-render", "mupdf", "poppler"}
 
 
@@ -51,7 +51,7 @@ def inventory():
             build, _ = packages(profile, target, "normal,build")
             tests, _ = packages(profile, target, "normal,build,dev")
             names = {name for name, _ in tests}
-            if (names & OLD or any(s.startswith("vello_") for s in names)):
+            if (names & OLD or any(s.startswith(("vello_", "hayro-")) for s in names)):
                 raise SystemExit(f"Componente inesperado en {target} para {profile}")
             kinds = {"default"} if profile == "default" else set(profile.split(","))
             if "gpu" not in kinds and any(name.startswith(("wgpu", "naga")) for name in names):

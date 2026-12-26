@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix="centollo-client-") as temp:
     tree = subprocess.check_output(["cargo", "tree", "-e", "normal", "--prefix", "none"],
                                    cwd=client, text=True)
     for line in tree.splitlines():
-        if line.startswith(("hayro ", "hayro-syntax ", "hayro-interpret ", "vello_", "vello ", "image ", "hayro-font ", "pdfium-render ", "mupdf ", "poppler ")):
+        if line.startswith(("hayro ", "hayro-", "vello_", "vello ", "image ", "pdfium-render ", "mupdf ", "poppler ")):
             raise SystemExit("Dependencia inesperada: " + line)
         # Solo quien pide la GPU enlaza su controlador.
         if line.startswith("wgpu") and "gpu" not in features:

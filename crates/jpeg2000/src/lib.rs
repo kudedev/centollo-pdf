@@ -2,7 +2,7 @@
 /*!
 A memory-safe, pure-Rust JPEG 2000 decoder.
 
-`hayro-jpeg2000` can decode both raw JPEG 2000 codestreams (`.j2c`) and images wrapped
+`centollo-jpeg2000` can decode both raw JPEG 2000 codestreams (`.j2c`) and images wrapped
 inside the JP2 container format. The decoder supports the vast majority of features
 defined in the JPEG2000 core coding system (ISO/IEC 15444-1) as well as some color
 spaces from the extensions (ISO/IEC 15444-2). There are still some missing pieces
@@ -16,7 +16,7 @@ space.
 
 # Example
 ```rust,no_run
-use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
+use centollo_jpeg2000::{DecodeSettings, DecoderContext, Image};
 
 let data = std::fs::read("image.jp2").unwrap();
 let image = Image::new(&data, &DecodeSettings::default()).unwrap();
@@ -34,24 +34,10 @@ let decoded = image.decode(&mut ctx).unwrap();
 let bitmap = decoded.data_u8().unwrap();
 ```
 
-If you want to see a more comprehensive example, please take a look
-at the example in [GitHub](https://github.com/LaurenzV/hayro/blob/main/hayro-jpeg2000/examples/png.rs),
-which shows you the main steps needed to convert a JPEG2000 image into PNG for example.
-
-# Testing
-The decoder has been tested against 20.000+ images scraped from random PDFs
-on the internet and also passes a large part of the `OpenJPEG` test suite. So you
-can expect the crate to perform decently in terms of decoding correctness.
-
-# Performance
-A decent amount of effort has already been put into optimizing this crate
-(both in terms of raw performance but also memory allocations). However, there
-are some more important optimizations that have not been implemented yet, so
-there is definitely still room for improvement (and I am planning on implementing
-them eventually).
-
-Overall, you should expect this crate to have worse performance than `OpenJPEG`,
-but the difference gap should not be too large.
+# PDF images
+When the document treats the last component as a separate opacity mask,
+use [`DecodedImage::data_u8_without_last`] for color. Only convert the
+remaining plane with [`DecodedImage::last_u8`] when the mask is needed.
 
 # Safety
 By default, the crate has the `simd` feature enabled, which uses the
@@ -362,26 +348,46 @@ impl DecodedImage<'_> {
 
     /// Return the decoded image as interleaved unsigned 8-bit sample data.
     pub fn data_u8(&self) -> core::result::Result<Vec<u8>, Cancelled> {
-        let components = self.components();
-        let buffer_size = components[0].samples().len() * components.len();
-        let mut buf = vec![0; buffer_size];
-        self.store_u8_into(&mut buf)?;
+        converted(self.components(), self.cancel)
+    }
 
-        Ok(buf)
+    /// Interleave all components except the last, e.g. for RGB with an
+    /// optional opacity mask. A single-component image has an empty prefix.
+    pub fn data_u8_without_last(&self) -> core::result::Result<Vec<u8>, Cancelled> {
+        let planes = self.components();
+        converted(&planes[..planes.len().saturating_sub(1)], self.cancel)
+    }
+
+    /// Convert only the last component. PDF images may use it as an opacity mask.
+    pub fn last_u8(&self) -> core::result::Result<Vec<u8>, Cancelled> {
+        let planes = self.components();
+        converted(&planes[planes.len().saturating_sub(1)..], self.cancel)
     }
 
     /// Store the decoded image as interleaved 8-bit samples into `buf`, which must fit exactly.
     pub fn store_u8_into(&self, buf: &mut [u8]) -> core::result::Result<(), Cancelled> {
-        interleave_and_convert(self, buf)
+        interleave_and_convert(self.components(), self.cancel, buf)
     }
 }
 
+fn converted(
+    components: &[ComponentData],
+    cancel: Cancel<'_>,
+) -> core::result::Result<Vec<u8>, Cancelled> {
+    let Some(first) = components.first() else {
+        return Ok(Vec::new());
+    };
+    cancel.check()?;
+    let mut buf = vec![0; first.samples().len() * components.len()];
+    interleave_and_convert(components, cancel, &mut buf)?;
+    Ok(buf)
+}
+
 fn interleave_and_convert(
-    image: &DecodedImage<'_>,
+    components: &[ComponentData],
+    cancel: Cancel<'_>,
     buf: &mut [u8],
 ) -> core::result::Result<(), Cancelled> {
-    let cancel = image.cancel;
-    let components = &*image.decoded_components;
     let num_components = components.len();
 
     let mut all_same_bit_depth = Some(components[0].bit_depth);

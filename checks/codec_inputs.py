@@ -1,21 +1,22 @@
-"""Genera diez PDF sintéticos y guarda los flujos para probar también el códec aislado."""
+"""Genera PDF sintéticos y guarda los flujos para probar también el códec aislado."""
+import argparse
 import io
 from pathlib import Path
-import sys
 
 import numpy as np
 from PIL import Image, features
 
 
-def pdf(data, w, h, kind, color):
+def pdf(data, w, h, kind, color, *, opacity=False):
     ops = f"q {w} 0 0 {h} 0 0 cm /Scan Do Q".encode()
+    mask = "/SMaskInData 1 " if opacity else ""
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
         (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] "
          "/Resources << /XObject << /Scan 4 0 R >> >> /Contents 5 0 R >>").encode(),
         (f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /Device{color} "
-         f"/BitsPerComponent 8 /Filter /{kind}Decode /Length {len(data)} >>\nstream\n").encode() + data + b"\nendstream",
+         f"{mask}/BitsPerComponent 8 /Filter /{kind}Decode /Length {len(data)} >>\nstream\n").encode() + data + b"\nendstream",
         f"<< /Length {len(ops)} >>\nstream\n".encode() + ops + b"\nendstream",
     ]
     doc = bytearray(b"%PDF-1.7\n%\xe0\xe1\xe2\xe3\n")
@@ -29,6 +30,20 @@ def pdf(data, w, h, kind, color):
         doc.extend(f"{start:010} 00000 n \n".encode())
     doc.extend(f"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
     return doc
+
+
+def opacity_pair(dest):
+    """Un único flujo RGBA con dos formas de interpretar la opacidad en PDF."""
+    w, h = 2049, 1537
+    y, x = np.ogrid[:h, :w]
+    samples = np.stack(np.broadcast_arrays(x // 8, y // 6, (x + y) // 12, (x ^ y) // 4), axis=2)
+    buf = io.BytesIO()
+    Image.fromarray(samples.astype("uint8")).save(buf, format="JPEG2000")
+    data = buf.getvalue()
+    (dest / "jpx_rgba.bin").write_bytes(data)
+    for mode in (0, 1):
+        image = pdf(data, w, h, "JPX", "RGB", opacity=bool(mode))
+        (dest / f"jpx_rgba_{mode}.pdf").write_bytes(image)
 
 
 def build(dest):
@@ -63,4 +78,12 @@ def build(dest):
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dest", type=Path)
+    parser.add_argument("--opacity", action="store_true", help="Genera solo el par JPEG 2000 con canal alfa")
+    args = parser.parse_args()
+    if args.opacity:
+        args.dest.mkdir()
+        opacity_pair(args.dest)
+    else:
+        build(args.dest)

@@ -2950,7 +2950,7 @@ fn jpeg2000_preview_uses_a_bounded_level_and_checks_original_dimensions() {
 #[cfg(feature = "jpeg2000")]
 #[test]
 fn jpeg2000_parallel_block_rows_match_the_lossless_samples() {
-    use hayro_jpeg2000::{DecoderContext, Image};
+    use centollo_jpeg2000::{DecoderContext, Image};
     // Píxeles propios, Pillow 12.1.1 en gris sin pérdidas, num_resolutions=5.
     // Los tamaños impares recortan los últimos bloques de ambas dimensiones.
     let bytes = include_bytes!("data/bands.jp2");
@@ -2969,7 +2969,7 @@ fn jpeg2000_parallel_block_rows_match_the_lossless_samples() {
 #[cfg(feature = "jpeg2000")]
 #[test]
 fn jpeg2000_reuses_workers_across_sub_bands_of_one_component() {
-    use hayro_jpeg2000::{CancelHandle, DecodeSettings, DecoderContext, Image};
+    use centollo_jpeg2000::{CancelHandle, DecodeSettings, DecoderContext, Image};
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
@@ -2996,7 +2996,7 @@ fn jpeg2000_reuses_workers_across_sub_bands_of_one_component() {
 #[cfg(feature = "jpeg2000")]
 #[test]
 fn jpeg2000_can_cancel_in_a_worker_and_resume_with_a_clean_context() {
-    use hayro_jpeg2000::{CancelHandle, DecodeError, DecodeSettings, DecoderContext, Image};
+    use centollo_jpeg2000::{CancelHandle, DecodeError, DecodeSettings, DecoderContext, Image};
     let bytes = include_bytes!("data/bands.jp2");
     let caller = std::thread::current().id();
     let settings = DecodeSettings {
