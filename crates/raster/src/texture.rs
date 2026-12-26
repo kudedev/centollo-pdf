@@ -3,12 +3,50 @@
 use super::*;
 use std::ops::Range;
 
+type Samples = Arc<[[u8; 4]]>;
+
+/// Colores ya muestreados, todavía sin mezclar con el fondo. Varias
+/// subfilas pueden compartirlos aun cuando sus fondos sean distintos.
+pub(super) struct Strip {
+    pub(super) after: usize,
+    pub(super) left: usize,
+    clip: Span,
+    rows: Range<u8>,
+    colors: Samples,
+}
+
+impl Strip {
+    pub(super) fn work(&self) -> usize {
+        self.colors.len() * self.rows.len()
+    }
+    pub(super) fn end(&self) -> usize {
+        self.left + self.colors.len()
+    }
+
+    pub(super) fn paint(&self, line: &mut [Color], width: usize) {
+        for k in self.rows.clone() {
+            let start = usize::from(k) * width + self.left;
+            Composite::default().lay(
+                self.clip,
+                (0, self.left),
+                &mut line[start..start + self.colors.len()],
+                None,
+                &self.colors,
+            );
+        }
+    }
+}
+
 /// Fila de colores según la altura de una subfila.
 trait Source: Sync {
     type Row;
     fn row(&self, y: f64) -> Self::Row;
     /// Si dos subfilas tienen los mismos colores.
     fn same(&self, a: &Self::Row, b: &Self::Row) -> bool;
+    /// Cota de tramos distintos. Cada banda empieza sin muestras anteriores.
+    fn strips(&self, rows: Range<usize>, _: &Clip, _: usize) -> usize {
+        rows.len() * 4
+    }
     /// Colores de las columnas de `span`, o nada si esa fila no pinta. Puede
     /// prestarlos o escribirlos en `buffer`.
     fn colors<'a>(
@@ -123,6 +161,8 @@ struct Nearest<'a, R> {
     columns: Vec<u32>,
     /// Si las columnas son consecutivas.
     exact: bool,
+    /// Para imágenes grandes, las alturas que realmente se van a leer.
+    mapped: Option<(usize, Vec<Option<usize>>)>,
     row: R,
 }
 /// Columna donde la textura no llega.
@@ -130,7 +170,23 @@ const OUTSIDE: u32 = u32::MAX;
 impl<R: Fn(f64) -> Option<usize> + Sync> Source for Nearest<'_, R> {
     type Row = Option<usize>;
     fn row(&self, y: f64) -> Option<usize> {
-        (self.row)(y).map(|row| row * self.stride)
+        let row = match &self.mapped {
+            Some((first, indices)) => indices[(y * 4.) as usize - first],
+            None => (self.row)(y),
+        };
+        row.map(|row| row * self.stride)
+    }
+    fn strips(&self, rows: Range<usize>, clip: &Clip, chunk: usize) -> usize {
+        let Some((first, indices)) = &self.mapped else {
+            return rows.len() * 4;
+        };
+        (rows.start * 4..rows.end * 4)
+            .filter(|&j| {
+                (j - rows.start * 4).is_multiple_of(chunk * 4)
+                    || indices[j - first] != indices[j - first - 1]
+                    || clip.0[j] != clip.0[j - 1]
+            })
+            .count()
     }
     fn same(&self, a: &Option<usize>, b: &Option<usize>) -> bool {
         a == b
@@ -273,6 +329,24 @@ impl Canvas {
             return;
         }
         let inside = columns[reach.clone()].windows(2);
+        let top = top.max(self.clip.1.start / self.samples);
+        let bottom = bottom
+            .min(self.height)
+            .min(self.clip.1.end.div_ceil(self.samples));
+        if bottom <= top {
+            return;
+        }
+        let lookup = |y| row(d * y + f);
+        let mapped = (self.runs.is_some()
+            && self.simple()
+            && self.clip.2
+            && reach.len() * (bottom - top) >= 65536)
+            .then(|| {
+                let indices = (top * 4..bottom * 4)
+                    .map(|j| lookup((j as f64 + 0.5) * 0.25))
+                    .collect();
+                (top * 4, indices)
+            });
         let texture = Nearest {
             data,
             stride,
@@ -280,7 +354,8 @@ impl Canvas {
                 .into_iter()
                 .all(|v| v[0].checked_add(1) == Some(v[1])),
             columns,
-            row: |y| row(d * y + f),
+            mapped,
+            row: lookup,
         };
         self.sample([reach.start, top, reach.end, bottom], &texture);
     }
@@ -300,6 +375,92 @@ impl Canvas {
             |canvas| canvas.sample_on(region, texture),
         );
     }
+    /// Una imagen pequeña no debería obligar a escribir las cuatro
+    /// subfilas de toda la página. Guardamos solo el tramo que se ve,
+    /// en orden de pintura y dentro del presupuesto de los rellenos.
+    fn defer_texture<X: Source>(
+        &mut self,
+        [left, top, right, bottom]: [usize; 4],
+        texture: &X,
+    ) -> bool {
+        if self.runs.is_none() || !self.simple() || !self.clip.2 {
+            return false;
+        }
+        self.drain();
+        if self.pending.is_some() {
+            self.commit_background();
+        }
+        let Some(runs) = &mut self.runs else {
+            return false;
+        };
+        let clip = &self.clip.0;
+        let height = bottom - top;
+        let width = right - left;
+        // Incluso si todas las alturas eligen muestras distintas deben
+        // caber antes de empezar. No se repite el muestreo si falta sitio.
+        let jobs = self.threads.min(width * height / 32768).max(1);
+        let chunk = height.div_ceil(jobs);
+        let strips = texture.strips(top..bottom, &self.clip, chunk);
+        let bytes = strips
+            .saturating_mul(width * 4 + 2 * size_of::<usize>())
+            .saturating_add(height * 4 * size_of::<Strip>());
+        runs.insert_strips(top..bottom, bytes, |marks, rows| {
+            let parts = rows.chunks_mut(chunk).enumerate();
+            share(jobs, parts, |next| {
+                let mut buffer = Vec::new();
+                while let Some((n, lines)) = next() {
+                    let mut previous: Option<(X::Row, Span, Samples)> = None;
+                    for (i, dst) in lines.iter_mut().enumerate() {
+                        let at = n * chunk + i;
+                        let first = (top + at) * 4;
+                        if !(first..first + 4).any(|j| {
+                            matches!(clip[j], Row::One([l, r]) if l < r && l < right as f64 && r > left as f64)
+                        }) {
+                            continue;
+                        }
+                        dst.reserve_exact(4);
+                        for k in 0..4 {
+                            let state = texture.row((first + k) as f64 * 0.25 + 0.125);
+                            let Row::One(span @ [l, r]) = clip[first + k] else { unreachable!() };
+                            let a = left.max(l as usize);
+                            let b = right.min(r.ceil() as usize);
+                            if l >= r || a >= b {
+                                continue;
+                            }
+                            // Una muestra puede cruzar el límite entre píxeles.
+                            // Solo se comparte su color, cada fondo se mezcla aparte.
+                            let colors = if let Some((prev, bounds, cached)) = &previous
+                                && *bounds == span && texture.same(prev, &state)
+                            {
+                                if k != 0 && let Some(strip) = dst.last_mut()
+                                    && strip.rows.end == k as u8 && Arc::ptr_eq(&strip.colors, cached)
+                                {
+                                    strip.rows.end += 1;
+                                    continue;
+                                }
+                                cached.clone()
+                            } else {
+                                let colors = texture.colors(&state, a..b, &mut buffer);
+                                if colors.is_empty() {
+                                    continue;
+                                }
+                                let colors: Arc<[_]> = colors.into();
+                                previous = Some((state, span, colors.clone()));
+                                colors
+                            };
+                            dst.push(Strip {
+                                after: marks[at].len(),
+                                left: a,
+                                clip: span,
+                                rows: k as u8..k as u8 + 1,
+                                colors,
+                            });
+                        }
+                    }
+                }
+            });
+        })
+    }
     fn sample_on<X: Source>(&mut self, [left, top, right, bottom]: [usize; 4], texture: &X) {
         // Las filas que el recorte deja fuera no se visitan. Una página puede
         // tener miles de imágenes pequeñas, cada una con el suyo.
@@ -309,6 +470,9 @@ impl Canvas {
             .min(self.clip.1.end.div_ceil(self.samples));
         let right = right.min(self.width);
         if left >= right || top >= bottom {
+            return;
+        }
+        if self.defer_texture([left, top, right, bottom], texture) {
             return;
         }
         // Una capa sigue plana si nada distingue las subfilas de un píxel.
@@ -365,6 +529,15 @@ impl Canvas {
                 if from >= to {
                     continue;
                 }
+                // Una máscara vacía no toca el fondo, salvo en un grupo con
+                // calado. Comprobarla antes de interpolar la textura.
+                let base = first / samples * width;
+                if !composite.knockout
+                    && let Some(mask) = &composite.mask
+                    && mask[base + from..base + to].iter().all(|&a| a == 0)
+                {
+                    continue;
+                }
                 states.clear();
                 states.extend((first..first + samples).map(|j| texture.row(height(j * sub))));
                 let even = states[1..].iter().all(|s| texture.same(&states[0], s));
@@ -400,7 +573,6 @@ impl Canvas {
                     }
                     let row = &mut pixels[place..place + width];
                     let mut alpha = opacity.as_deref_mut().map(|a| &mut a[place..place + width]);
-                    let base = (first + k) / samples * width;
                     for [l, r] in clip.0[(first + k) * sub].covered() {
                         let a = (l as usize).max(visible.start);
                         let b = (r.ceil() as usize).min(visible.end);
@@ -502,6 +674,23 @@ impl Composite {
         }
         // Lo mismo que `write` en el modo normal, sin sus casos raros.
         let mask = self.mask.as_ref().map(|m| &m[place..place + row.len()]);
+        // Con papel opaco, la opacidad de salida es siempre uno. Evitamos
+        // dividir los tres canales y consultar el alfa en cada píxel.
+        if alpha.is_none() {
+            for (i, (dst, &[r, g, b, a])) in row.iter_mut().zip(colors).enumerate() {
+                let cover = mask.map_or(1., |m| WEIGHTS[usize::from(m[i])]);
+                let sa = WEIGHTS[usize::from(a)] * self.opacity * cover;
+                if sa == 1. {
+                    *dst = [r, g, b];
+                } else if sa > 0. {
+                    for (d, s) in dst.iter_mut().zip([r, g, b]) {
+                        let v = f32::from(*d);
+                        *d = byte(v + (f32::from(s) - v) * sa);
+                    }
+                }
+            }
+            return;
+        }
         for (i, (dst, &[r, g, b, a])) in row.iter_mut().zip(colors).enumerate() {
             let cover = mask.map_or(1., |m| f32::from(m[i]) / 255.);
             let sa = WEIGHTS[usize::from(a)] * self.opacity * cover;

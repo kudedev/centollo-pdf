@@ -29,6 +29,7 @@ struct Lane {
 }
 struct Piece {
     shape: Shape,
+    multiply: bool,
     clip: Clip,
     /// Subfilas que puede tocar.
     lines: Range<usize>,
@@ -149,6 +150,21 @@ impl Canvas {
     fn waits(&self) -> bool {
         self.simple() && self.is_settled()
     }
+    /// Una tinta multiplicativa sobre papel opaco solo depende del
+    /// píxel de debajo. Se puede resolver con los demás intervalos.
+    pub(super) fn can_multiply(&self) -> bool {
+        let c = &self.composite;
+        self.runs.is_some()
+            && self.is_settled()
+            && self.alpha.is_none()
+            && c.blend == Blend::Multiply
+            && c.opacity == 1.
+            && !c.gray
+            && !c.knockout
+            && c.mask.is_none()
+            && c.transfer.is_none()
+            && c.backdrop.is_none()
+    }
     /// Si no hay ningún fondo a medio componer.
     pub(super) fn is_settled(&self) -> bool {
         self.pending.is_none() && !self.flat && self.integrated.is_empty()
@@ -157,7 +173,7 @@ impl Canvas {
     pub(super) fn postpone(&mut self, path: &Path, color: Color, odd: bool) -> bool {
         let sides = path.points.len() + 4 * path.boxes.len();
         let band = &self.clip.1;
-        if !self.waits() || path.covers(self.width, self.height) {
+        if !(self.waits() || self.can_multiply()) || path.covers(self.width, self.height) {
             return false;
         }
         // Un fondo que cruza toda la página tiene su propio sitio.
@@ -218,6 +234,7 @@ impl Canvas {
         queue.points += points;
         queue.pieces.push(Piece {
             shape,
+            multiply: self.composite.blend == Blend::Multiply,
             clip: self.clip.clone(),
             lines,
             color,
@@ -285,7 +302,9 @@ impl Canvas {
                     for piece in &pieces[done.get(k).copied().unwrap_or(0)..] {
                         piece.draw(size, &band, &mut lane, |line, span, weight| {
                             let row = &mut pixels[(line - start) * width..][..width];
-                            shade(row, span, piece.color, weight);
+                            runs::Mark::new(line, span, piece.color, weight)
+                                .with_multiply(piece.multiply)
+                                .paint(row);
                         });
                     }
                 }
@@ -343,7 +362,8 @@ impl Canvas {
                         if touched.last().is_none_or(|last| last.0 != i) {
                             touched.push((i, row.len()));
                         }
-                        let mark = runs::Mark::new(line, span, piece.color, weight);
+                        let mark = runs::Mark::new(line, span, piece.color, weight)
+                            .with_multiply(piece.multiply);
                         fits = fits && room.push(row, mark, &left);
                     });
                     if !fits {

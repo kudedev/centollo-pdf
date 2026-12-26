@@ -42,7 +42,9 @@ La primera reducción de una imagen RGB de 8 bits con Flate puede conservar un �
 
 ## Cobertura y composición
 
-Los rellenos opacos y las rayas horizontales seguidos esperan en una cola y se pintan juntos. Cada hilo recorre la cola entera en su orden, pero solo pinta su banda de filas, así que la imagen es la misma que al pintarlos de uno en uno. La cola se vacía cuando se junta trabajo suficiente o cuando otra operación necesita leer la superficie, como una imagen o una mezcla.
+Los rellenos opacos y las rayas horizontales seguidos esperan en una cola y se pintan juntos. Cada hilo recorre la cola en orden y solo pinta su banda de filas. También admite rellenos en modo `Multiply` sobre papel opaco, sin máscara, transferencia, calado ni fondo de grupo. La cola se vacía cuando se junta trabajo suficiente o cuando otra operación necesita leer la superficie.
+
+Para contornos cerrados continuos con uniones en inglete, el rasterizador puede construir los dos bordes del trazo en sentidos opuestos. Así evita generar un rectángulo y una unión por segmento en letras y curvas largas. En segmentos muy cortos conserva el vértice interior. Si el trazado invierte el sentido o tiene un patrón de guiones, utiliza la construcción general.
 
 En los rellenos opacos de trazados densos, el rasterizador puede combinar piezas finas con curvas, polígonos y huecos. Primero calcula las vueltas de los contornos que quedan al extraer las piezas. Solo une sus máscaras si ha comprobado que esas vueltas no pueden anular las de las piezas. Los rectángulos compactados conservan su sentido de giro.
 
@@ -56,7 +58,9 @@ La página se compone como un grupo aislado. Si un relleno opaco ya cubre toda l
 
 Un grupo de transparencia solo copia lo que tiene debajo si su contenido usa algún modo de fusión distinto de Normal o la sobreimpresión en modo 1. Los grupos grandes o ampliados se dibujan en los píxeles de la página, por franjas si no caben enteros. Los pequeños o repetidos se dibujan una vez en una capa propia.
 
-Una imagen o una capa sin giro aporta el mismo color a varias subfilas del píxel. El motor calcula la primera y copia las demás cuando también coinciden el recorte y la opacidad. Con giro, cada subfila parte de un punto distinto y se calcula por separado.
+Una imagen o una capa sin giro puede aportar la misma muestra a varias filas. El motor calcula qué filas de la página alcanza la imagen a partir de los centros de las subfilas. Si coinciden la muestra y el recorte, puede compartir los colores antes de componerlos sobre cada fondo. Las máscaras sin giro también reutilizan los índices de columnas. Con giro se conserva la transformación completa.
+
+En superficies opacas de cuatro muestras, cada tramo de imagen puede intercalarse entre los rellenos de su fila. Se guarda la posición en el orden de pintura y se descuenta el almacenamiento del presupuesto de intervalos. Si el muestreo no cabe o el recorte tiene varios intervalos por subfila, el motor compone sobre la superficie completa. Un formulario con tramos de imagen queda fuera de la caché de rellenos planos.
 
 En mallas de triángulos, cada vértice conserva los límites de muestreo. Las máscaras alineadas con los píxeles pueden mantener el tamaño exacto de la rejilla. Se puede reutilizar la última superficie de una malla antes de recortarla o mezclarla cuando coinciden la referencia, la matriz y las dimensiones. La caché se limita al dibujo en curso.
 
@@ -127,6 +131,8 @@ El máximo por renderizador es de 32 entradas y una dieciseisava parte de `cache
 La reducción de imágenes RGB grandes reparte las filas de salida entre los trabajadores disponibles. Las sumas de celdas incompletas continúan en el siguiente lote. En la ruta con lecturas por posición, los intervalos comprimidos se pueden leer en paralelo y se comprueba que las fronteras de los bloques coincidan bit a bit antes de aceptar el resultado.
 
 ## Medir la lectura y el zoom
+
+La [comparativa de interactividad con 1.6.1](interactividad.md) detalla las páginas de mayor coste, el método de medición y los controles visuales.
 
 Con Rust y Python 3.11 o posterior, ejecuta desde la raíz del proyecto los siguientes comandos. El ensayo genera un documento sintético de 1.000 páginas y guarda los resultados de cada recorrido en una carpeta nueva.
 

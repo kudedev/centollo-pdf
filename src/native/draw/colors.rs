@@ -314,6 +314,33 @@ fn device_initial(key: &[u8]) -> Result<(Option<Space>, Color, bool)> {
 // nombres locales distintos, tanto en el trazo como en el relleno.
 pub(in crate::native) type LastProfile = Option<(Id, Space, Color)>;
 
+/// Solo se conserva la respuesta de la tinta negra. Un destino opcional,
+/// ausente o ilegible deja disponible la simulación habitual de DeviceCMYK.
+#[cfg(feature = "icc")]
+pub(super) fn print_black(doc: &Document, stats: &mut Stats) -> Option<Box<[[u8; 3]; 256]>> {
+    let root = doc.object(doc.0.index.root).ok()?;
+    let intents = doc
+        .resolve(root.value.dict().ok()?.opt("OutputIntents")?)
+        .ok()?;
+    for item in intents.array().ok()?.iter().take(16) {
+        let intent = doc.resolve(item).ok()?;
+        let d = intent.dict().ok()?;
+        if d.opt("S").and_then(|v| v.name().ok()) != Some(b"GTS_PDFX") {
+            continue;
+        }
+        let profile = images::icc::Profile::load(doc, d.opt("DestOutputProfile")?, stats).ok()?;
+        if profile.channels() != 4 {
+            return None;
+        }
+        let mut curve = Box::new([[255; 3]; 256]);
+        for (k, rgb) in curve.iter_mut().enumerate().skip(1) {
+            *rgb = profile.single(&[0, 0, 0, k as u8]).ok()?;
+        }
+        return Some(curve);
+    }
+    None
+}
+
 pub(super) fn select(
     doc: &Document,
     res: &Dict,

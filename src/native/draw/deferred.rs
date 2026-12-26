@@ -120,7 +120,8 @@ impl Draw<'_> {
         if demanding {
             self.release(pool);
         }
-        let done = self.with_spare_workers(pool.len(), |draw| draw.operator(op, args, res));
+        let busy = pool.reserved(self.canvas.workers());
+        let done = self.with_spare_workers(busy, |draw| draw.operator(op, args, res));
         self.forgive_operator(op, done)
     }
     /// Aplica los rellenos pendientes y da por terminada la serie.

@@ -873,6 +873,9 @@ impl Canvas {
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         if !self.simple() {
+            if self.can_multiply() && self.postpone(path, rounded(color), odd) {
+                return Ok(());
+            }
             return self.fill_blended(path, color, odd, stop);
         }
         // Una trama densa tiene su propia ruta, si le sirve.

@@ -49,6 +49,15 @@ impl Pool {
     pub fn len(&self) -> usize {
         self.lanes.len()
     }
+    /// Con descompresión compartida puede haber más hilos que puestos.
+    /// Los que esperan turno no ocupan el puesto del intérprete.
+    pub(super) fn reserved(&self, workers: usize) -> usize {
+        if self.share.is_some() {
+            self.len().min(workers.saturating_sub(1))
+        } else {
+            self.len()
+        }
+    }
     pub fn clear(&mut self) {
         self.trim(0);
     }
@@ -239,6 +248,16 @@ impl<T> Work<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_and_pool_leave_the_interpreter_one_worker() {
+        let mut pool = Pool::default();
+        pool.grow(3).unwrap();
+        pool.share = Some(Arc::new(Share::new(2, 4)));
+        assert_eq!(pool.reserved(2), 1);
+        assert_eq!(pool.reserved(4), 3);
+        assert_eq!(pool.len(), 3);
+    }
 
     #[test]
     fn results_keep_their_order_and_input_is_released_on_failure() {

@@ -135,7 +135,11 @@ pub(super) fn draw(target: &mut Canvas, image: &Image, inverse: Matrix, smooth: 
     if b != 0. || c != 0. {
         return false;
     }
-    let (width, height) = target.dimensions();
+    let width = target.dimensions().0;
+    let (top, bottom) = image_rows(target, inverse);
+    if top >= bottom {
+        return true;
+    }
     let inside = |v: &f64| (0.0..1.0).contains(v);
     let place = |x: usize| a * (x as f64 + 0.5) + e;
     // La posición crece o decrece con la columna, así que son consecutivas.
@@ -147,7 +151,7 @@ pub(super) fn draw(target: &mut Canvas, image: &Image, inverse: Matrix, smooth: 
     let mask = image.mask.as_deref();
     let mask = mask.map(|mask| Layer::new(mask, mask.smooth, &places));
     target.shade_spans(
-        [left, 0, left + places.len(), height],
+        [left, top, left + places.len(), bottom],
         |y| {
             let v = d * y + f;
             let part = |k: usize| (k as f64 + 0.5) / HEIGHTS as f64;
