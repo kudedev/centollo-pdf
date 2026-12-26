@@ -3,13 +3,40 @@
 //! mismo contenido y distintos diccionarios no comparten pinturas.
 use super::*;
 
+/// Los operadores PDF normales caben en tres bytes. Los nombres de
+/// extensiones conservan su longitud y contenido al repetir la página.
+#[cfg_attr(test, derive(PartialEq, Debug))]
+enum Word {
+    Short([u8; 3], u8),
+    Long(Box<[u8]>),
+}
+impl From<&[u8]> for Word {
+    fn from(word: &[u8]) -> Self {
+        if word.len() > 3 {
+            return Self::Long(word.into());
+        }
+        let mut bytes = [0; 3];
+        bytes[..word.len()].copy_from_slice(word);
+        Self::Short(bytes, word.len() as u8)
+    }
+}
+impl std::ops::Deref for Word {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Short(word, n) => &word[..*n as usize],
+            Self::Long(word) => word,
+        }
+    }
+}
+
 #[cfg_attr(test, derive(PartialEq, Debug))]
 enum Command {
     Move([f64; 2]),
     Line([f64; 2]),
     Rect([f64; 4]),
     Cubic([f64; 6]),
-    Op(Box<[u8]>, Box<[Value]>),
+    Op(Word, Box<[Value]>),
 }
 
 struct Mark {

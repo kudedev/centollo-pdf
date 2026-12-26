@@ -11,10 +11,7 @@ use centollo_raster::{Blend, Composite, Texture, Veil, Window, byte, mosaic};
 use std::sync::Arc;
 
 /// Muestras por píxel de la página en cada eje.
-const DENSITY: usize = 3;
-/// Celdas de las texturas que se ven en ella por cada muestra. Una textura más
-/// fina cuesta menos que más muestras y conserva mejor los contornos.
-const CELLS: f64 = 4. / 3.;
+const DENSITY: usize = 4;
 /// Lado máximo de una textura.
 const SIDE: f64 = 2048.;
 /// Lado mínimo. Con menos celdas, la figura de la que parte la cadena pierde su
@@ -254,7 +251,7 @@ impl Draw<'_> {
         }
         let (width, height) = (right - left, bottom - top);
         let density = (1..=DENSITY).rev().find(|&n| {
-            largest * n as f64 * CELLS <= SIDE && width * height * n * n * list.len() <= 2 * SAMPLES
+            largest * n as f64 <= SIDE && width * height * n * n * list.len() <= 2 * SAMPLES
         });
         let Some(density) = density else {
             return Ok(None);
@@ -300,7 +297,6 @@ impl Draw<'_> {
         scale: f64,
         window: Option<&Window>,
     ) -> Result<Vec<[u8; 4]>> {
-        let cells = if window.is_some() { CELLS } else { 1. };
         // Las copias de un grupo suelen compartir la textura.
         let mut textures: Vec<(Id, [usize; 2], Arc<Layer>)> = Vec::new();
         let mut parts = Vec::with_capacity(list.len());
@@ -309,7 +305,7 @@ impl Draw<'_> {
             let to = matrix.concat(piece.matrix);
             let object = self.doc.object(piece.id)?;
             let bbox = object.value.dict()?.req("BBox")?.rectangle()?;
-            let size = sides(to, bbox).map(|n| ladder(n * cells, SIDE).max(LEAST));
+            let size = sides(to, bbox).map(|n| ladder(n, SIDE).max(LEAST));
             // Sin área, no deja marca.
             let Some(inverse) = to
                 .inverse()
@@ -321,8 +317,7 @@ impl Draw<'_> {
             let texture = match known {
                 Some((_, _, layer)) => layer.clone(),
                 None => {
-                    let inner = scale * cells;
-                    let layer = self.texture(piece.id, object.value.dict()?, bbox, size, inner)?;
+                    let layer = self.texture(piece.id, object.value.dict()?, bbox, size, scale)?;
                     total += layer.size[0] * layer.size[1] * 4;
                     if total > self.doc.0.options.surface_bytes {
                         return Err(Error::Limit("capas"));

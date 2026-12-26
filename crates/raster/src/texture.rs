@@ -18,6 +18,10 @@ pub(super) struct Strip {
 }
 
 impl Strip {
+    /// Las cuatro muestras de altura comparten el mismo color y la misma máscara.
+    pub(super) fn full_height(&self) -> bool {
+        self.rows == (0..4)
+    }
     pub(super) fn work(&self) -> usize {
         self.colors.len() * self.rows.len()
     }

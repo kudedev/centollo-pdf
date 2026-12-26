@@ -14,6 +14,8 @@ mod markup;
 mod mixing;
 pub(super) mod parallel;
 mod patterns;
+#[cfg(feature = "jpeg")]
+mod pictures;
 mod plate;
 mod recovery;
 mod segments;
@@ -66,6 +68,8 @@ struct Draw<'a> {
     state: State,
     layers: layers::Layers,
     last_profile: colors::LastProfile,
+    #[cfg(feature = "jpeg")]
+    pictures: Vec<pictures::Picture>,
     images: images::Cache,
     recording: Option<list::List>,
     forms: forms::Forms,
@@ -201,6 +205,8 @@ fn setup<'a>(
         memory,
         layers: Default::default(),
         last_profile: None,
+        #[cfg(feature = "jpeg")]
+        pictures: Vec::new(),
         images: Default::default(),
         recording: None,
         forms: Default::default(),

@@ -145,6 +145,58 @@ impl Piece {
     }
 }
 
+impl Queue {
+    /// Si el dibujo termina aquí, se pueden resolver los últimos contornos en
+    /// la propia banda de salida. Limitar los barridos repetidos de piezas altas.
+    pub(super) fn final_band(&self, width: usize, height: usize) -> Option<(usize, usize)> {
+        if self.pieces.is_empty() || self.work < 4096 {
+            return None;
+        }
+        let rows = (32768 / width).clamp(12, 48);
+        let budget = 6 * self.points + 8192;
+        let mut cost = self.pieces.len() * height.div_ceil(rows);
+        for p in &self.pieces {
+            let n = match &p.shape {
+                Shape::Fill(path, _) => path.points.len() + 4 * path.boxes.len(),
+                Shape::Rule(rule) => rule.segments.len(),
+            };
+            cost += n * (1 + p.lines.len().div_ceil(4 * rows));
+            if cost > budget {
+                return None;
+            }
+        }
+        Some((rows, self.work))
+    }
+
+    pub(super) fn touches(&self, rows: Range<usize>) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| piece.lines.start < 4 * rows.end && piece.lines.end > 4 * rows.start)
+    }
+
+    pub(super) fn painter(
+        &self,
+        rows: usize,
+        width: usize,
+        height: usize,
+    ) -> impl FnMut(usize, &mut [Color]) + '_ {
+        let mut lane = Lane::default();
+        lane.rows.resize_with(4 * rows, Crossings::default);
+        move |first, pixels| {
+            let start = 4 * first;
+            let band = start..start + pixels.len() / width;
+            for piece in &self.pieces {
+                piece.draw((4, height), &band, &mut lane, |y, span, weight| {
+                    let row = &mut pixels[(y - start) * width..][..width];
+                    runs::Mark::new(y, span, piece.color, weight)
+                        .with_multiply(piece.multiply)
+                        .paint(row);
+                });
+            }
+        }
+    }
+}
+
 impl Canvas {
     /// Si un relleno opaco puede esperar sin que nada dependa todavía de él.
     fn waits(&self) -> bool {
@@ -169,6 +221,58 @@ impl Canvas {
     pub(super) fn is_settled(&self) -> bool {
         self.pending.is_none() && !self.flat && self.integrated.is_empty()
     }
+    /// Dos rectángulos opacos consecutivos que comparten un borde cubren
+    /// el píxel entero. Mezclar cada cobertura sobre la anterior dejaría ver
+    /// el papel. Solo en esa columna, la primera tinta es el fondo completo
+    /// sobre el que se aplica la fracción exacta de la segunda.
+    fn shared_edge(&mut self, next: &Path, lines: &Range<usize>) {
+        let Some(([l, r], _)) = next.rectangle() else {
+            return;
+        };
+        if !self.simple() || !next.deferred.is_empty() {
+            return;
+        }
+        let Some(previous) = self.queue.pieces.last_mut() else {
+            return;
+        };
+        if previous.multiply
+            || previous.lines != *lines
+            || !previous.clip.same(&self.clip)
+            || !self.clip.compact()
+        {
+            return;
+        }
+        let Shape::Fill(path, _) = &mut previous.shape else {
+            return;
+        };
+        if !path.boxes.is_empty() || !path.deferred.is_empty() {
+            return;
+        }
+        let Some(([a, b], _)) = path.rectangle() else {
+            return;
+        };
+        let (edge, end) = if b == l && a <= l.floor() && r >= l.ceil() {
+            (l, l.ceil())
+        } else if a == r && l <= r.floor() && b >= r.ceil() {
+            (r, r.floor())
+        } else {
+            return;
+        };
+        if edge == end
+            || !self
+                .clip
+                .span()
+                .is_some_and(|[x, y]| x <= edge.floor() && y >= edge.ceil())
+        {
+            return;
+        }
+        for point in &mut path.points {
+            if point[0] == edge {
+                point[0] = end;
+            }
+        }
+    }
+
     /// Apunta un relleno para más tarde. Devuelve `false` si necesita otra ruta.
     pub(super) fn postpone(&mut self, path: &Path, color: Color, odd: bool) -> bool {
         let sides = path.points.len() + 4 * path.boxes.len();
@@ -185,11 +289,15 @@ impl Canvas {
         {
             return false;
         }
-        let Some([_, top, _, bottom]) = path.reach() else {
-            return true;
+        let lines = if path.boxes.is_empty() && path.deferred.is_empty() {
+            path.window(self.samples, band)
+        } else {
+            let Some([_, top, _, bottom]) = path.reach() else {
+                return true;
+            };
+            let line = |y: f64| first_sample(y * self.samples as f64).clamp(band.start, band.end);
+            line(top)..line(bottom)
         };
-        let line = |y: f64| first_sample(y * self.samples as f64).clamp(band.start, band.end);
-        let lines = line(top)..line(bottom);
         if lines.is_empty() {
             return true;
         }
@@ -200,6 +308,9 @@ impl Canvas {
         let most = work.saturating_mul(2).saturating_add(2 * sides);
         if most.min(sides.saturating_mul(lines.len())) > batch::CROSSINGS {
             return false;
+        }
+        if path.points.len() <= 5 && path.boxes.is_empty() {
+            self.shared_edge(path, &lines);
         }
         let mut copy = self.queue.spare.pop().unwrap_or_default();
         copy.clone_from(path);
@@ -386,6 +497,58 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_rectangles_share_the_fractional_column() {
+        let draw = |reverse: bool, gap: f64| {
+            let mut canvas = Canvas::new(300, 240, 4, 8 << 20).unwrap();
+            let mut parts = [(10., 90.25, [255, 0, 0]), (100.25 + gap, 43., [0, 0, 255])];
+            if reverse {
+                parts.reverse();
+            }
+            for (x, w, color) in parts {
+                let mut p = Path::default();
+                p.rect(Matrix::default(), [x, 5., w, 100.]).unwrap();
+                canvas.fill(&p, color, false).unwrap();
+            }
+            canvas.finish()[10 * 300 + 100]
+        };
+        assert_eq!(draw(false, 0.), [64, 0, 191]);
+        assert_eq!(draw(true, 0.), [64, 0, 191]);
+        assert!(draw(false, 0.25)[1] > 0);
+    }
+
+    #[test]
+    fn final_queue_overwrites_every_recycled_pixel() {
+        let render = |threads, fused| {
+            let (w, h) = (601, 483);
+            let mut canvas = Canvas::new(w, h, 4, 32 << 20).unwrap();
+            canvas.set_threads(threads);
+            for k in 0..220 {
+                let x = (k * 23 % 590) as f64 + 0.3;
+                let y = (k * 67 % 474) as f64;
+                let mut p = Path::default();
+                p.begin([x, y]).unwrap();
+                p.line([x + 15., y + 17.2]).unwrap();
+                p.line([x - 7., y + 12.]).unwrap();
+                canvas.fill(&p, [0, k as u8, 171], false).unwrap();
+                if k == 28 {
+                    canvas.drain();
+                }
+            }
+            if fused {
+                assert!(canvas.final_band().is_some());
+                canvas.finish_into(vec![[77; 3]; w * h])
+            } else {
+                canvas.drain();
+                canvas.finish()
+            }
+        };
+        let expected = render(1, false);
+        for threads in [1, 3, 8] {
+            assert!(render(threads, true) == expected);
+        }
+    }
 
     /// Letras, rayas, recortes y un trazado que gira, en un orden que importa.
     fn draw(threads: usize, room: Option<usize>, eager: bool) -> Vec<Color> {

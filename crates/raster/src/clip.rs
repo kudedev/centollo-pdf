@@ -87,6 +87,10 @@ pub struct Clip(
     pub(super) bool,
 );
 impl Clip {
+    /// El recorte se guarda en una sola fila, sin listas de intervalos.
+    pub fn compact(&self) -> bool {
+        self.0.even
+    }
     pub(super) fn full(width: usize, count: usize) -> Self {
         Self::even([0., width as f64], 0..count, count)
     }

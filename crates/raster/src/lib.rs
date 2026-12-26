@@ -203,6 +203,44 @@ pub enum Failure {
 pub type Result<T> = std::result::Result<T, Failure>;
 use Failure::*;
 
+/// Contorno aplanado que se repite a la misma escala. Se comprueba una
+/// sola vez el margen de coordenadas para trasladarlo sin desbordamientos.
+pub struct Outline {
+    points: Box<[Point]>,
+    starts: Box<[usize]>,
+}
+impl Outline {
+    pub fn new(path: Path) -> Option<Self> {
+        if !path.boxes.is_empty()
+            || !path.deferred.is_empty()
+            || !path.points.iter().flatten().all(|v| v.abs() <= 1e12)
+        {
+            return None;
+        }
+        Some(Self {
+            points: path.points.into_boxed_slice(),
+            starts: path.starts.into_boxed_slice(),
+        })
+    }
+    pub fn bytes(&self) -> usize {
+        size_of_val(&self.points[..]) + size_of_val(&self.starts[..])
+    }
+    /// Un fallo deja el trazado de destino intacto.
+    pub fn append(&self, path: &mut Path, [x, y]: Point) -> bool {
+        if !(x.abs() <= 1e12 && y.abs() <= 1e12)
+            || path.starts.len() + self.starts.len() >= 4096
+            || path.points.len() + self.points.len() >= 4_000_000
+        {
+            return false;
+        }
+        let offset = path.points.len();
+        path.starts.extend(self.starts.iter().map(|&i| i + offset));
+        path.points
+            .extend(self.points.iter().map(|&[a, b]| [a + x, b + y]));
+        true
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Path {
     points: Vec<Point>,
@@ -313,6 +351,29 @@ impl Path {
         }
         self.flatten(a, b, c, d, 0)
     }
+    /// Solo para letras rellenas. La distancia a la cuerda en cada eje
+    /// se acota por 3/4 de la segunda diferencia, menos de 0,0181 píxeles.
+    /// Trazos y recortes conservan la tolerancia geométrica habitual.
+    pub fn glyph_curve(&mut self, b: Point, c: Point, d: Point) -> Result<()> {
+        let a = self.current()?;
+        let points = [a, b, c, d];
+        if points.iter().flatten().all(|v| v.abs() < 1e6) {
+            let error = |i: usize| {
+                (a[i] - 2. * b[i] + c[i])
+                    .abs()
+                    .max((b[i] - 2. * c[i] + d[i]).abs())
+            };
+            let bound = error(0).max(error(1));
+            if bound < 256. {
+                if bound <= 0.024 {
+                    return self.push(d);
+                }
+                return self.divide(points, (bound / 0.024).sqrt().ceil() as usize);
+            }
+        }
+        self.cubic(b, c, d)
+    }
+
     /// Variante para un trazado que solo se usará en esta vista. La curva y su
     /// cuerda están en la envolvente convexa de los cuatro puntos. Si todos
     /// quedan más allá del mismo borde, el relleno y el recorte conservan
@@ -1293,8 +1354,27 @@ impl Canvas {
             self.integrated.clear()
         }
     }
+    fn final_band(&self) -> Option<(usize, usize)> {
+        let runs = self.runs.as_ref()?;
+        if self.pending.is_some() || self.twin.is_some() || self.alpha.is_some() {
+            return None;
+        }
+        let (rows, work) = self.queue.final_band(self.width, self.height)?;
+        // El espacio de las cuatro subfilas por banda sale del reservado
+        // para las muestras completas, descontando la salida RGB.
+        let jobs = runs
+            .split(self.width, self.height)
+            .1
+            .max(work / 16384)
+            .min(self.height * 3 / (4 * rows))
+            .min(16);
+        (jobs > 0).then_some((rows, jobs))
+    }
     /// Hilos que puede aprovechar `finish`.
     pub fn finish_lanes(&mut self) -> usize {
+        if let Some((_, jobs)) = self.final_band() {
+            return jobs;
+        }
         self.drain();
         match &self.runs {
             Some(runs) if self.pending.is_none() => runs.split(self.width, self.height).1,
@@ -1304,7 +1384,31 @@ impl Canvas {
             _ => 1,
         }
     }
-    pub fn finish(mut self) -> Vec<Color> {
+    pub fn finish(self) -> Vec<Color> {
+        self.finish_into(Vec::new())
+    }
+    /// Puede reutilizar el almacenamiento de una imagen RGB ya expulsada.
+    /// El contenido anterior se sustituye por completo.
+    pub fn finish_into(mut self, recycled: Vec<Color>) -> Vec<Color> {
+        if recycled.len() == self.width * self.height
+            && self.pending.is_none()
+            && self.runs.is_some()
+        {
+            self.pixels = recycled;
+        } else {
+            drop(recycled);
+        }
+        if let Some((rows, jobs)) = self.final_band() {
+            let runs = self.runs.take().unwrap();
+            return runs.finish_queue(
+                self.pixels,
+                &self.queue,
+                self.width,
+                self.height,
+                rows,
+                jobs.min(self.threads),
+            );
+        }
         self.drain();
         // Sobre papel blanco ya está lo que se ve.
         self.twin = None;

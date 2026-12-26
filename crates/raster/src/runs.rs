@@ -226,6 +226,66 @@ impl Runs {
         (total, (total / MIN_WORK).clamp(1, lanes).min(h))
     }
 
+    /// Mezcla los intervalos y las últimas figuras sin guardar los cruces
+    /// de toda la página. Las cuatro subfilas viven solo hasta emitir la banda.
+    pub(super) fn finish_queue(
+        self,
+        pixels: Vec<Color>,
+        queue: &queue::Queue,
+        w: usize,
+        h: usize,
+        rows: usize,
+        threads: usize,
+    ) -> Vec<Color> {
+        let mut out = if pixels.len() == w * h {
+            pixels
+        } else {
+            drop(pixels);
+            vec![[0; 3]; w * h]
+        };
+        let mut paper = vec![self.paper; w];
+        if let Some(run) = &self.background {
+            paint(&mut paper, run.span[0], run.span[1], run.color);
+        }
+        let work = out.chunks_mut(w * rows).enumerate();
+        share(threads, work, |next| {
+            let mut paint = queue.painter(rows, w, h);
+            let mut scratch = vec![[0; 3]; rows * 4 * w];
+            while let Some((batch, target)) = next() {
+                let first = batch * rows;
+                let lines = first..first + target.len() / w;
+                if !queue.touches(lines.clone())
+                    && lines.clone().all(|i| {
+                        self.rows[i].is_empty()
+                            && self.prefix(i).is_empty()
+                            && self.strips(i).iter().all(texture::Strip::full_height)
+                    })
+                {
+                    for (dst, i) in target.chunks_exact_mut(w).zip(lines) {
+                        dst.copy_from_slice(&paper);
+                        for strip in self.strips(i) {
+                            strip.paint_sample(0, dst);
+                        }
+                    }
+                    continue;
+                }
+                let band = &mut scratch[..4 * target.len()];
+                for (i, dst) in band.chunks_exact_mut(4 * w).enumerate() {
+                    for sub in dst.chunks_exact_mut(w) {
+                        sub.copy_from_slice(&paper);
+                    }
+                    self.paint_marks(first + i, dst, w, None);
+                }
+                paint(first, band);
+                for (dst, src) in target.chunks_exact_mut(w).zip(band.chunks_exact(w * 4)) {
+                    let line = |k| src[k * w..][..w].as_flattened();
+                    reduce(dst.as_flattened_mut(), line(0), line(1), line(2), line(3));
+                }
+            }
+        });
+        out
+    }
+
     pub(super) fn finish(
         self,
         mut pixels: Vec<Color>,
@@ -233,7 +293,7 @@ impl Runs {
         h: usize,
         threads: usize,
     ) -> Vec<Color> {
-        if threads >= 2 {
+        if threads >= 2 && pixels.len() != w * h {
             drop(pixels);
             pixels = vec![[0; 3]; w * h];
         } else {
@@ -250,6 +310,17 @@ impl Runs {
             let mut line = vec![self.paper; 4 * w];
             for (i, dst) in out.chunks_exact_mut(w).enumerate() {
                 let marks = &self.rows[y0 + i];
+                let strips = self.strips(y0 + i);
+                if marks.is_empty()
+                    && self.prefix(y0 + i).is_empty()
+                    && strips.iter().all(texture::Strip::full_height)
+                {
+                    dst.copy_from_slice(&background);
+                    for strip in strips {
+                        strip.paint_sample(0, dst);
+                    }
+                    continue;
+                }
                 // Fuera de las marcas las cuatro subfilas son idénticas.
                 let (mut left, mut right) = (w as f64, 0.0_f64);
                 for run in self.prefix(y0 + i).iter().chain(marks) {
