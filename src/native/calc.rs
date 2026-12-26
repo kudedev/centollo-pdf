@@ -59,6 +59,17 @@ impl Op {
         )
     }
 }
+/// Sustituye un resultado que no es finito por el más parecido que lo es.
+#[inline(always)]
+fn bounded(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else if v.is_nan() {
+        0.
+    } else {
+        f64::from(f32::MAX).copysign(v)
+    }
+}
 fn invalid() -> Error {
     Error::Pdf("pila de función")
 }
@@ -111,8 +122,9 @@ fn value(op: Op, a: f64, b: f64) -> f64 {
     }
 }
 /// Operaciones que se conservan y cuántas se han descartado antes de ellas. Los
-/// saltos y las posiciones de reanudación cuentan también las descartadas.
-pub(super) struct Program(Vec<Op>, usize);
+/// saltos y las posiciones de reanudación cuentan también las descartadas. Al
+/// final, si se toleran los resultados que no son finitos.
+pub(super) struct Program(Vec<Op>, usize, bool);
 fn word(w: &[u8]) -> Result<Op> {
     Ok(match w {
         b"neg" => Neg,
@@ -266,7 +278,7 @@ impl Program {
     /// Lee un programa, si es largo entre varios hilos.
     pub fn read(bytes: &[u8], workers: usize) -> Result<Self> {
         match pieces::read(bytes, workers) {
-            Some(ops) => Ok(Self(ops, 0)),
+            Some(ops) => Ok(Self(ops, 0, false)),
             None => Self::parse(bytes),
         }
     }
@@ -283,7 +295,12 @@ impl Program {
         if !c.rest().is_empty() {
             return Err(Error::Pdf("final de función"));
         }
-        Ok(Self(ops, 0))
+        Ok(Self(ops, 0, false))
+    }
+    /// Para mostrar, un resultado sin límite queda en el mayor valor y uno
+    /// indefinido en cero, y `Range` los recorta como a los demás.
+    pub fn tolerate(&mut self) {
+        self.2 = true
     }
     pub fn len(&self) -> usize {
         self.1 + self.0.len()
@@ -381,6 +398,7 @@ impl Program {
                 }
                 _ => value(op, a, b),
             };
+            let v = if self.2 { bounded(v) } else { v };
             n -= arity;
             if n == STACK || !v.is_finite() {
                 return Err(invalid());

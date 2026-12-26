@@ -38,6 +38,9 @@ pub(super) struct Function {
     range: Vec<[f64; 2]>,
     curve: Curve,
 }
+/// Funciones que puede reunir otra. Un degradado exportado con una tabla de
+/// colores lleva una por tramo.
+const MAX_FUNCTIONS: usize = 1 << 16;
 /// Lo que comparte la carga de una función con las que contiene.
 struct Loading<'a> {
     /// Funciones que aún se admiten.
@@ -80,7 +83,7 @@ impl Function {
         program: &dyn Fn(&[u8]),
     ) -> Result<Self> {
         let mut loading = Loading {
-            remaining: 256,
+            remaining: MAX_FUNCTIONS,
             program,
         };
         Self::load_at(doc, v, inputs, outputs, stats, 0, &mut loading)
@@ -154,7 +157,10 @@ impl Function {
             4 => {
                 let data = stream(doc, v, d, stats, &|| false)?;
                 (loading.program)(&data);
-                let p = Program::read(&data, stats.max_workers)?;
+                let mut p = Program::read(&data, stats.max_workers)?;
+                if doc.0.preview {
+                    p.tolerate();
+                }
                 let repeated = if inputs <= 2 {
                     super::calc::repeat::Repeated::compile(&p, inputs)
                 } else {

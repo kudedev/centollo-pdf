@@ -296,6 +296,12 @@ impl Canvas {
         if !self.accepts(specks) {
             return Err(Geometry);
         }
+        self.mirror(|canvas| canvas.lay_specks(specks, ink, false));
+        self.lay_specks(specks, ink, true);
+        Ok(())
+    }
+    /// `last` vacía la máscara.
+    fn lay_specks(&mut self, specks: &Specks, ink: Ink, last: bool) {
         self.materialize();
         self.flush();
         const BAND: usize = 8;
@@ -323,7 +329,10 @@ impl Canvas {
                         if cell.load(Relaxed) == 0 {
                             continue;
                         }
-                        let word = cell.swap(0, Relaxed);
+                        let word = match last {
+                            true => cell.swap(0, Relaxed),
+                            false => cell.load(Relaxed),
+                        };
                         for k in 0..samples {
                             let seen = EACH * u64::from(open[k * width + x]);
                             let n = (word >> (k as u32 * full) & seen & lane).count_ones();
@@ -338,7 +347,6 @@ impl Canvas {
                 }
             }
         });
-        Ok(())
     }
 }
 

@@ -8,15 +8,20 @@ pub use batch::{GeometryBatch, Projection, Scratch};
 pub use specks::{Speck, Specks};
 mod blit;
 pub use blend::{Blend, Composite};
+pub use clip::Clip;
 mod boxes;
+mod clip;
 mod density;
 mod monotone;
 mod mosaic;
+mod queue;
 mod runs;
 pub use mosaic::{Piece, Texture, Veil, Window, mosaic};
 pub use runs::{Fills, RunStart};
 use runs::{Runs, mean};
 mod stroke;
+mod texture;
+mod twin;
 mod winding;
 use std::sync::Arc;
 pub use stroke::{Faint, Stroke};
@@ -226,6 +231,27 @@ impl Path {
     }
     pub fn current(&self) -> Result<Point> {
         self.points.last().copied().ok_or(Geometry)
+    }
+    /// Caja que lo contiene, o nada si está vacío.
+    fn reach(&self) -> Option<[f64; 4]> {
+        let mut out = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut add = |[x, y]: Point| {
+            out = [out[0].min(x), out[1].min(y), out[2].max(x), out[3].max(y)];
+        };
+        self.points.iter().copied().for_each(&mut add);
+        // Una curva pendiente queda dentro de sus puntos de control.
+        let controls = self.deferred.iter().flat_map(|(_, controls)| controls);
+        controls.copied().for_each(&mut add);
+        for &[l, t, r, b] in &self.boxes {
+            match self.box_axis {
+                Some([c, s]) => [[l, t], [r, t], [r, b], [l, b]]
+                    .map(|[x, y]| [c * x - s * y, s * x + c * y])
+                    .into_iter()
+                    .for_each(&mut add),
+                None => [[l, t], [r, b]].into_iter().for_each(&mut add),
+            }
+        }
+        (out[0] <= out[2]).then_some(out)
     }
     pub fn contours(&self) -> impl Iterator<Item = &[Point]> {
         self.contours_in(0..self.starts.len())
@@ -462,9 +488,6 @@ impl Row {
         }
     }
 }
-#[derive(Clone)]
-pub struct Clip(Arc<Vec<Row>>, std::ops::Range<usize>, bool);
-
 #[derive(Default)]
 struct Crossings {
     first: [(f64, i32); 2],
@@ -511,7 +534,7 @@ impl Crossings {
         } else {
             &mut self.extra[..]
         };
-        edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        order(edges);
         edges
     }
     fn intersect_many(&mut self, row: &Row, odd: bool, spans: &mut Vec<Span>, len: usize) -> Row {
@@ -546,6 +569,25 @@ impl Crossings {
             [] => Row::One([0.; 2]),
             [s] => Row::One(*s),
             _ => Row::Many(std::mem::take(spans)),
+        }
+    }
+}
+
+/// Ordena los cruces de una fila. Los de un texto o un trazo llegan casi en
+/// orden y a cada uno le bastan unos pocos pasos. Los demás, como siempre.
+fn order(edges: &mut [(f64, i32)]) {
+    let mut left = 64 + 2 * edges.len();
+    for i in 1..edges.len() {
+        let edge = edges[i];
+        let mut place = i;
+        while place > 0 && edges[place - 1].0 > edge.0 {
+            edges[place] = edges[place - 1];
+            place -= 1;
+        }
+        edges[place] = edge;
+        match left.checked_sub(i - place) {
+            Some(rest) => left = rest,
+            None => return edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0)),
         }
     }
 }
@@ -590,8 +632,20 @@ pub struct Canvas {
     edges: Vec<Span>,
     pending: Option<Ink>,
     active: std::ops::Range<usize>,
+    /// Rellenos opacos que todavía no se han pintado.
+    queue: queue::Queue,
     integrated: Vec<Ink>,
     limit: usize,
+    /// Color inicial de una superficie opaca.
+    paper: Color,
+    /// El mismo dibujo sobre papel negro, para saber qué parte es opaca.
+    twin: Option<Box<twin::Twin>>,
+    /// Trabajo acumulado con opacidades por muestra.
+    strain: usize,
+    /// Recorte inicial, si fuera de él no se pinta nada.
+    frame: Option<Clip>,
+    /// Un relleno opaco ha cubierto ya todo `frame`.
+    solid: bool,
 }
 impl Canvas {
     /// Muestras de una superficie de tamaño admitido.
@@ -633,23 +687,25 @@ impl Canvas {
             runs: None,
             alpha: None,
             composite: Default::default(),
-            clip: Clip(
-                Arc::new(vec![Row::One([0., width as f64]); height * samples]),
-                0..height * samples,
-                true,
-            ),
+            clip: Clip::full(width, height * samples),
             edges: vec![],
             rows: (0..height * samples)
                 .map(|_| Crossings::default())
                 .collect(),
             pending: None,
             active: 0..0,
+            queue: Default::default(),
             integrated: Vec::new(),
             limit,
+            paper: [255; 3],
+            twin: None,
+            strain: 0,
+            frame: None,
+            solid: false,
         }
     }
     pub fn set_threads(&mut self, n: usize) {
-        self.threads = n.clamp(1, 32)
+        self.both(|canvas| canvas.threads = n.clamp(1, 32));
     }
     pub fn dimensions(&self) -> (usize, usize) {
         (self.width, self.height)
@@ -682,17 +738,14 @@ impl Canvas {
             || corners.iter().all(|p| p[1] > h + 1. + dy)
     }
     pub fn clip_is_empty(&self) -> bool {
-        self.clip
-            .0
-            .iter()
-            .all(|row| row.spans().iter().all(|&[l, r]| l >= r))
+        self.clip.is_empty()
     }
     /// Caja de píxeles que toca el recorte, con los extremos derecho e inferior
     /// excluidos. Se incluyen las columnas y filas con cobertura parcial.
     pub fn clip_bounds(&self) -> Option<[usize; 4]> {
-        let Clip(rows, band, _) = &self.clip;
+        let band = &self.clip.1;
         let (mut left, mut right) = (self.width, 0);
-        for row in &rows[band.clone()] {
+        for row in self.clip.visible() {
             for &[l, r] in row.spans() {
                 if l < r {
                     left = left.min(l as usize);
@@ -713,9 +766,11 @@ impl Canvas {
     }
     pub fn save_clip(&mut self) -> Clip {
         // Materializar antes de capturar los intervalos de un formulario.
-        if self.pending.is_some() {
-            self.commit_background();
-        }
+        self.both(|canvas| {
+            if canvas.pending.is_some() {
+                canvas.commit_background();
+            }
+        });
         self.snapshot_clip()
     }
     /// Copia lógica para guardar el estado gráfico sin cerrar el relleno en curso.
@@ -725,7 +780,10 @@ impl Canvas {
         self.clip.clone()
     }
     pub fn restore_clip(&mut self, clip: Clip) -> Result<()> {
-        if Arc::ptr_eq(&clip.0, &self.clip.0) && clip.1 == self.clip.1 && clip.2 == self.clip.2 {
+        self.both(|canvas| canvas.reopen(clip.clone()))
+    }
+    fn reopen(&mut self, clip: Clip) -> Result<()> {
+        if clip.same(&self.clip) {
             return Ok(());
         }
         if clip.0.len() != self.rows.len() {
@@ -753,81 +811,12 @@ impl Canvas {
         )?;
         Ok(())
     }
-    pub fn clip(&mut self, path: &Path, odd: bool) -> Result<()> {
-        // Un recorte rectangular de altura completa es frecuente en los
-        // límites de página y de formularios. Evitar el barrido y la copia
-        // del recorte guardado si se conserva el intervalo visible.
-        if self.pending.is_none()
-            && self.runs.is_some()
-            && self.clip.2
-            && path.boxes.is_empty()
-            && let Some(([x, r], [y, b])) = path.rectangle()
-            && first_sample(y * self.samples as f64) <= self.clip.1.start
-            && first_sample(b * self.samples as f64) >= self.clip.1.end
-            && let Some(Row::One(span)) = self.clip.0[self.clip.1.clone()].first()
-            && self.clip.0[self.clip.1.clone()]
-                .iter()
-                .all(|row| matches!(row,Row::One(v) if v==span))
-        {
-            let new = [x.max(span[0]), r.min(span[1])];
-            if new[0] < new[1] {
-                if new != *span {
-                    Arc::make_mut(&mut self.clip.0)[self.clip.1.clone()].fill(Row::One(new));
-                }
-                return Ok(());
-            }
-        }
-        if let Some(color) = self.pending
-            && self.clip_band(path, color)?
-        {
-            return Ok(());
-        }
-        self.crossings(path)?;
-        if self.pending.is_some() {
-            self.integrate()?
-        } else if self.runs.is_none() && self.alpha.is_none() {
-            self.flush()
-        }
-        let rows = Arc::make_mut(&mut self.clip.0);
-        // Cada recorte solo reduce la banda de filas visibles. Guardar la
-        // banda con el clip permite recuperarla también al restaurar Q.
-        let mut band = self.clip.1.clone();
-        let indices = band.clone();
-        for (i, (old, events)) in rows[indices.clone()]
-            .iter_mut()
-            .zip(&mut self.rows[indices])
-            .enumerate()
-        {
-            let i = i + self.clip.1.start;
-            let new = events.intersect(old, odd);
-            self.clip.2 &= matches!(new, Row::One(_));
-            if matches!(new,Row::One([a,b]) if a>=b) {
-                if i == band.start {
-                    band.start += 1
-                }
-            } else {
-                band.end = i + 1;
-            }
-            if *old == new {
-                continue;
-            }
-            if let Some(col) = self.pending {
-                // El siguiente relleno opaco solo puede sustituir el interior.
-                // Consolidar los intervalos que salen del recorte acumulado.
-                let pixels = &self.pixels[i * self.width..(i + 1) * self.width];
-                let start = i / self.samples * self.width;
-                let sums = &mut self.integrated[start..start + self.width];
-                stripes::uncover(sums, pixels, old, &new, col, self.samples);
-            }
-            *old = new;
-        }
-        band.end = band.end.max(band.start);
-        self.clip.1 = band;
-        Ok(())
-    }
     /// Relleno opaco de piezas pequeñas sin construir un trayecto. El
     /// llamador conserva la ruta general para recortes no rectangulares.
-    pub fn fill_small_rect(&mut self, [x, y, u, v]: [f64; 4], ink: Ink) -> bool {
+    pub fn fill_small_rect(&mut self, sides: [f64; 4], ink: Ink) -> bool {
+        self.both(|canvas| canvas.fill_piece(sides, ink))
+    }
+    fn fill_piece(&mut self, [x, y, u, v]: [f64; 4], ink: Ink) -> bool {
         let small = (x - u).abs() <= 8. && (y - v).abs() <= 8.;
         if !self.simple()
             || !self.clip.2
@@ -869,28 +858,45 @@ impl Canvas {
         odd: bool,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
+        self.settle(path);
+        self.strain(1 + path.points.len() / 32 + path.boxes.len() / 8);
+        self.compose(
+            |canvas| canvas.touched(path),
+            |canvas| canvas.fill_with(path, color, odd, stop),
+        )
+    }
+    fn fill_with(
+        &mut self,
+        path: &Path,
+        color: Ink,
+        odd: bool,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
         if !self.simple() {
-            let clip = self.save_clip();
-            self.clip(path, odd)?;
-            let [r, g, b] = rounded(color);
-            self.shade(|_| Some([r, g, b, 255]));
-            return self.restore_clip(clip);
+            return self.fill_blended(path, color, odd, stop);
         }
-        if !path.boxes.is_empty() {
-            self.commit_background();
-            return self.fill_winding(path, color, odd, stop);
+        // Una trama densa tiene su propia ruta, si le sirve.
+        let dense = path.points.len() >= density::DENSE;
+        if !dense && self.postpone(path, rounded(color), odd) {
+            return Ok(());
         }
-        if path.covers(self.width, self.height) {
+        let plain = path.boxes.is_empty();
+        if plain && path.covers(self.width, self.height) {
+            self.drain();
             self.background(color);
             return Ok(());
         }
         if self.runs.is_none() || self.pending.is_some() {
             self.commit_background();
         }
-        if !odd && self.density(path, color, stop)? {
+        if plain && !odd && self.density(path, color, stop)? {
             return Ok(());
         }
-        if self.runs.is_some() && self.initial_strip(path, rounded(color)) {
+        if dense && self.postpone(path, rounded(color), odd) {
+            return Ok(());
+        }
+        self.drain();
+        if plain && self.runs.is_some() && self.initial_strip(path, rounded(color)) {
             return Ok(());
         }
         let bands = match batch::fill_bands(path, self.samples, self.clip.1.clone()) {
@@ -916,6 +922,113 @@ impl Canvas {
             }
         }
         Ok(())
+    }
+    /// Relleno que se mezcla con lo que hay, sin tocar el recorte ni las filas
+    /// que el trazado no alcanza. Cada muestra se compone una sola vez.
+    fn fill_blended(
+        &mut self,
+        path: &Path,
+        ink: Ink,
+        odd: bool,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let color = rounded(ink);
+        // Un rectángulo puede conservar una capa con una fila por píxel.
+        if self.flat && path.boxes.is_empty() && path.rectangle().is_some() {
+            let clip = self.save_clip();
+            self.clip(path, odd)?;
+            let [r, g, b] = color;
+            self.shade(|_| Some([r, g, b, 255]));
+            return self.restore_clip(clip);
+        }
+        let mut bands = match batch::fill_bands(path, self.samples, self.clip.1.clone()) {
+            Ok(bands) => bands,
+            Err(Limit) => return self.fill_winding(path, ink, odd, stop),
+            Err(e) => return Err(e),
+        };
+        self.flush();
+        let [left, _, right, _] = self.touched(path);
+        let single = bands.is_empty();
+        if single {
+            bands.push(self.clip.1.clone());
+        }
+        for band in bands {
+            if stop() {
+                return Err(Cancelled);
+            }
+            self.crossings_in(path, band)?;
+            self.blend_crossings(color, odd, right - left);
+            if !single {
+                for row in &mut self.rows[self.active.clone()] {
+                    *row = Crossings::default();
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Compone los cruces reunidos, en un trazado de `span` columnas.
+    fn blend_crossings(&mut self, color: Color, odd: bool, span: usize) {
+        const LINES: usize = 64;
+        let active = self.active.clone();
+        let (width, samples) = (self.width, self.samples);
+        let threads = self.threads.min(active.len() * span / 131072).max(1);
+        let area = active.start * width..active.end * width;
+        let (clips, composite) = (&self.clip.0, &self.composite);
+        let plain = composite.direct().then(|| match composite.gray {
+            true => [blend::luminance(color); 3],
+            false => color,
+        });
+        let mut covers = self
+            .alpha
+            .as_mut()
+            .map(|alpha| alpha[area.clone()].chunks_mut(LINES * width));
+        let parts = self.rows[active.clone()]
+            .chunks_mut(LINES)
+            .zip(self.pixels[area].chunks_mut(LINES * width))
+            .map(|part| (part, covers.as_mut().and_then(Iterator::next)))
+            .enumerate();
+        share(threads, parts, |next| {
+            let mut spans = Vec::new();
+            while let Some((k, ((rows, pixels), mut cover))) = next() {
+                let lines = rows.iter_mut().enumerate();
+                for ((j, row), pixels) in lines.zip(pixels.chunks_exact_mut(width)) {
+                    if row.len == 0 {
+                        continue;
+                    }
+                    let line = active.start + k * LINES + j;
+                    let (place, clip) = (line / samples * width, &clips[line]);
+                    let mut cover = cover
+                        .as_deref_mut()
+                        .map(|cover| &mut cover[j * width..(j + 1) * width]);
+                    let row = row.intersect_in(clip, odd, &mut spans);
+                    for [l, r] in row.covered() {
+                        let a = l as usize;
+                        let b = (r.ceil() as usize).min(width);
+                        // Lo opaco sustituye a lo que hubiera.
+                        let inner = match plain {
+                            Some(_) => (l.ceil() as usize).min(b)..(r as usize).min(b),
+                            None => b..b,
+                        };
+                        let inner = inner.start..inner.end.max(inner.start);
+                        if let Some(color) = plain {
+                            pixels[inner.clone()].fill(color);
+                            if let Some(cover) = cover.as_deref_mut() {
+                                cover[inner.clone()].fill(255);
+                            }
+                        }
+                        for i in (a..inner.start).chain(inner.end..b) {
+                            let x = i as f64;
+                            let weight = ((x + 1.).min(r) - x.max(l)) as f32;
+                            let cover = cover.as_deref_mut().map(|cover| &mut cover[i]);
+                            composite.write(&mut pixels[i], cover, place + i, color, weight);
+                        }
+                    }
+                    if let Row::Many(buffer) = row {
+                        spans = buffer
+                    }
+                }
+            }
+        });
     }
     fn paint_crossings(&mut self, color: Color, odd: bool) {
         let mut spans = Vec::new();
@@ -954,6 +1067,14 @@ impl Canvas {
         if x < 0. || y < 0. || x >= self.width as f64 || y >= self.height as f64 || area <= 0. {
             return;
         }
+        let (u, v) = (x as usize, y as usize);
+        self.strain(1);
+        self.compose(
+            |_| [u, v, u + 1, v + 1],
+            |canvas| canvas.drop_ink([x, y], area, ink),
+        );
+    }
+    fn drop_ink(&mut self, [x, y]: Point, area: f64, ink: Ink) {
         // En una superficie opaca ningún canal puede variar media unidad.
         // Mantener flush para conservar las transiciones de recorte diferido.
         self.flush();
@@ -977,6 +1098,9 @@ impl Canvas {
     /// Deposita en orden muchas formas menores que un píxel del mismo color.
     /// Devuelve `false` si la superficie no es opaca.
     pub fn dabs(&mut self, lists: &[Vec<Dab>], ink: Ink) -> bool {
+        self.both(|canvas| canvas.drop_dabs(lists, ink))
+    }
+    fn drop_dabs(&mut self, lists: &[Vec<Dab>], ink: Ink) -> bool {
         // Con menos marcas cuesta más despertar a los hilos.
         const FEW: usize = 1 << 14;
         if !self.simple() {
@@ -1013,282 +1137,11 @@ impl Canvas {
         });
         true
     }
-    pub fn shade(&mut self, color: impl Fn(Point) -> Option<[u8; 4]> + Sync) {
-        self.shade_rows(|y| y, |&y, x| color([x, y]));
-    }
-
-    /// Calcula una vez por subfila las coordenadas independientes de X.
-    /// Cada trabajador conserva solo los datos de la fila en curso.
-    pub fn shade_rows<T>(
-        &mut self,
-        prepare: impl Fn(f64) -> T + Sync,
-        color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
-    ) {
-        self.shade_region([0, 0, self.width, self.height], prepare, color);
-    }
-
-    /// Limita el muestreo a una caja en coordenadas de la superficie.
-    /// El recorte siempre se conserva con la precisión de las subfilas.
-    pub fn shade_region<T>(
-        &mut self,
-        region: [usize; 4],
-        prepare: impl Fn(f64) -> T + Sync,
-        color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
-    ) {
-        self.sample(region, prepare, color, |_, _| false, |_| None);
-    }
-
-    /// Como `shade_region`, para un color que solo depende de X y de lo que
-    /// devuelve `prepare`. Las subfilas de un píxel que parten del mismo valor,
-    /// recorte y fondo se calculan una vez y se copian.
-    pub fn shade_lines<T: PartialEq>(
-        &mut self,
-        region: [usize; 4],
-        prepare: impl Fn(f64) -> T + Sync,
-        color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
-    ) {
-        self.sample(region, prepare, color, T::eq, |_| None);
-    }
-
-    /// Pinta píxeles ya calculados para los de `region`, fila a fila.
-    pub fn place(&mut self, region: [usize; 4], data: &[[u8; 4]]) {
-        let [left, top, right, _] = region;
-        let width = right.saturating_sub(left);
-        let row = |start: usize| &data[start..start + width];
-        self.sample(
-            region,
-            |y| (y as usize - top) * width,
-            |&start, x| Some(row(start)[x as usize - left]).filter(|p| p[3] > 0),
-            usize::eq,
-            |&start| Some(row(start)),
-        );
-    }
-
-    /// Pinta sin interpolar una textura con filas de `stride` píxeles.
-    /// `column` y `row` convierten cada coordenada, ya transformada por
-    /// `inverse`, en un índice. Devuelven `None` donde la textura no llega.
-    pub fn shade_nearest(
-        &mut self,
-        region: [usize; 4],
-        inverse: Matrix,
-        (data, stride): (&[[u8; 4]], usize),
-        column: impl Fn(f64) -> Option<usize> + Sync,
-        row: impl Fn(f64) -> Option<usize> + Sync,
-    ) {
-        let [a, b, c, d, e, f] = inverse.0;
-        if b != 0. || c != 0. {
-            return self.shade_region(
-                region,
-                |y| y,
-                |&y, x| {
-                    let [u, v] = inverse.map([x, y]);
-                    Some(data[row(v)? * stride + column(u)?])
-                },
-            );
-        }
-        // Sin giro, cada fila y cada columna eligen la misma muestra en toda
-        // la superficie.
-        let columns: Vec<_> = (0..self.width)
-            .map(|x| column(a * (x as f64 + 0.5) + e))
-            .collect();
-        self.shade_lines(
-            region,
-            |y| row(d * y + f).map(|row| row * stride),
-            |&start, x| Some(data[start? + columns[x as usize]?]),
-        );
-    }
-
-    /// `ready` da la fila entera de `region` si ya está calculada.
-    fn sample<'a, T>(
-        &mut self,
-        [left, top, right, bottom]: [usize; 4],
-        prepare: impl Fn(f64) -> T + Sync,
-        color: impl Fn(&T, f64) -> Option<[u8; 4]> + Sync,
-        same: impl Fn(&T, &T) -> bool + Sync,
-        ready: impl Fn(&T) -> Option<&'a [[u8; 4]]> + Sync,
-    ) {
-        // Las filas que el recorte deja fuera no se visitan. Una página puede
-        // tener miles de imágenes pequeñas, cada una con el suyo.
-        let top = top.max(self.clip.1.start / self.samples);
-        let bottom = bottom
-            .min(self.height)
-            .min(self.clip.1.end.div_ceil(self.samples));
-        let right = right.min(self.width);
-        if left >= right || top >= bottom {
-            return;
-        }
-        // Una capa sigue plana si nada distingue las subfilas de un píxel.
-        let fine = self.samples;
-        let height = |j: usize| (j as f64 + 0.5) / fine as f64;
-        let flat = self.flat
-            && self.alpha.is_some()
-            && (top..bottom).all(|y| {
-                let first = y * fine;
-                let state = prepare(height(first));
-                (first + 1..first + fine).all(|j| {
-                    self.clip.0[j] == self.clip.0[first] && same(&prepare(height(j)), &state)
-                })
-            });
-        if flat {
-            self.start_layer(1);
-        } else {
-            self.flush();
-        }
-        let Self {
-            pixels,
-            alpha,
-            clip,
-            width,
-            composite,
-            ..
-        } = self;
-        // Subfilas guardadas de cada píxel, y las que separan dos de ellas.
-        let (samples, sub) = if flat { (1, fine) } else { (fine, 1) };
-        let width = *width;
-        let start = top * samples;
-        let region = start * width..bottom * samples * width;
-        let pixels = &mut pixels[region.clone()];
-        let alpha = alpha.as_deref_mut().map(|a| &mut a[region]);
-        let bands = self
-            .threads
-            .min((((bottom - top) * samples * (right - left)) / 131072).max(1));
-        let stride = (bottom - top).div_ceil(bands) * samples * width;
-        let (simple, direct) = (composite.simple(), composite.direct());
-        let line = |j: usize, state: &T, row: &mut [Color], mut opacity: Option<&mut [u8]>| {
-            for [l, r] in clip.0[j * sub].covered() {
-                if l >= r {
-                    continue;
-                }
-                let a = (l as usize).max(left);
-                let b = (r.ceil() as usize).min(right).min(row.len());
-                if a >= b {
-                    continue;
-                }
-                let dab = |i: usize, d: &mut Color, opacity: Option<&mut u8>| {
-                    let x = i as f64;
-                    let Some([red, g, b, alpha]) = color(state, x + 0.5) else {
-                        return;
-                    };
-                    let weight = ((x + 1.).min(r) - x.max(l)) * alpha as f64 / 255.;
-                    if opacity.is_none() && simple {
-                        mix(d, [red, g, b], weight)
-                    } else {
-                        let place = j / samples * width + i;
-                        composite.write(d, opacity, place, [red, g, b], weight as f32)
-                    }
-                };
-                // Lo opaco sustituye a lo que hubiera, también en una capa.
-                let inner = (l.ceil() as usize).max(a)..(r as usize).min(b);
-                let solid = ready(state)
-                    .filter(|_| direct && inner.start < inner.end)
-                    .map(|row| &row[inner.start - left..inner.end - left])
-                    .filter(|row| row.iter().all(|p| p[3] == 255));
-                if let Some(source) = solid {
-                    let marks = row[inner.clone()].iter_mut().zip(source);
-                    if composite.gray {
-                        marks.for_each(|(d, &[r, g, b, _])| *d = [blend::luminance([r, g, b]); 3]);
-                    } else {
-                        marks.for_each(|(d, &[r, g, b, _])| *d = [r, g, b]);
-                    }
-                    if let Some(opacity) = opacity.as_deref_mut() {
-                        opacity[inner.clone()].fill(255);
-                    }
-                }
-                let rest = match solid {
-                    Some(_) => [a..inner.start, inner.end..b],
-                    None => [a..b, b..b],
-                };
-                for part in rest {
-                    match opacity.as_deref_mut() {
-                        Some(opacity) => {
-                            let marks =
-                                row[part.clone()].iter_mut().zip(&mut opacity[part.clone()]);
-                            for (i, (d, a)) in part.zip(marks) {
-                                dab(i, d, Some(a));
-                            }
-                        }
-                        None => {
-                            for (i, d) in part.clone().zip(&mut row[part]) {
-                                dab(i, d, None);
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        let paint = |base: usize, pixels: &mut [Color], mut opacity: Option<&mut [u8]>| {
-            let mut states = Vec::with_capacity(samples);
-            for at in (0..pixels.len()).step_by(samples * width) {
-                let first = start + base + at / width;
-                // Solo se comparan y copian las columnas que cubre el recorte.
-                let (mut from, mut to) = (right, left);
-                for row in clip.0[first * sub..].iter().take(samples) {
-                    for [l, r] in row.covered() {
-                        from = from.min(l as usize);
-                        to = to.max(r.ceil() as usize);
-                    }
-                }
-                let (from, to) = (from.max(left), to.min(right));
-                if from >= to {
-                    continue;
-                }
-                states.clear();
-                states.extend((first..first + samples).map(|j| prepare(height(j * sub))));
-                let span = at + from..at + to;
-                let mut copies = 0u64;
-                for k in 1..samples {
-                    let other = span.start + k * width..span.end + k * width;
-                    if same(&states[0], &states[k])
-                        && clip.0[first] == clip.0[first + k]
-                        && pixels[span.clone()] == pixels[other.clone()]
-                        && opacity
-                            .as_deref()
-                            .is_none_or(|a| a[span.clone()] == a[other])
-                    {
-                        copies |= 1 << k
-                    }
-                }
-                for (k, state) in states.iter().enumerate() {
-                    let place = at + k * width;
-                    if copies >> k & 1 == 1 {
-                        pixels.copy_within(span.clone(), place + from);
-                        if let Some(alpha) = &mut opacity {
-                            alpha.copy_within(span.clone(), place + from);
-                        }
-                        continue;
-                    }
-                    let row = place..place + width;
-                    let alpha = opacity.as_deref_mut().map(|a| &mut a[row.clone()]);
-                    line(first + k, state, &mut pixels[row], alpha);
-                }
-            }
-        };
-        if bands == 1 {
-            paint(0, pixels, alpha);
-            return;
-        }
-        let paint = &paint;
-        std::thread::scope(|scope| {
-            let mut a = alpha.map(|v| v.chunks_mut(stride));
-            let mut it = pixels.chunks_mut(stride);
-            let first = it.next().unwrap();
-            let head = a.as_mut().and_then(Iterator::next);
-            let mut jobs = Vec::new();
-            for (index, chunk) in it.enumerate() {
-                let aux = a.as_mut().and_then(Iterator::next);
-                jobs.push(scope.spawn(move || paint((index + 1) * stride / width, chunk, aux)));
-            }
-            paint(0, first, head);
-            for job in jobs {
-                if let Err(e) = job.join() {
-                    std::panic::resume_unwind(e);
-                }
-            }
-        });
-    }
     fn integrate(&mut self) -> Result<()> {
+        self.drain();
         // Una lista de rellenos vacía conserva el fondo blanco inicial.
         let blank = self.runs.as_ref().is_some_and(Runs::is_empty);
+        let paper = self.paper.map(f32::from);
         self.materialize();
         // El fondo de una imagen opaca puede estar a una fila por píxel.
         self.expand();
@@ -1303,7 +1156,7 @@ impl Canvas {
         let (width, samples, pixels) = (self.width, self.samples, &self.pixels);
         bands(self.threads, width, &mut self.integrated, |first, band| {
             if blank {
-                return band.fill([255.; 3]);
+                return band.fill(paper);
             }
             let rows = pixels[first * samples * width..].chunks_exact(samples * width);
             for (target, rows) in band.chunks_exact_mut(width).zip(rows) {
@@ -1322,12 +1175,9 @@ impl Canvas {
         self.materialize();
         self.expand();
         if let Some(color) = self.pending.take() {
-            for (i, (p, r)) in self
-                .pixels
-                .chunks_exact_mut(self.width)
-                .zip(self.clip.0.iter())
-                .enumerate()
-            {
+            let (width, band) = (self.width, self.clip.1.clone());
+            let rows = self.pixels[band.start * width..band.end * width].chunks_exact_mut(width);
+            for (i, (p, r)) in band.zip(rows.zip(self.clip.visible())) {
                 if self.integrated.is_empty() {
                     for [a, b] in r.covered() {
                         paint(p, a, b, rounded(color))
@@ -1369,13 +1219,17 @@ impl Canvas {
         }
     }
     /// Hilos que puede aprovechar `finish`.
-    pub fn finish_lanes(&self) -> usize {
+    pub fn finish_lanes(&mut self) -> usize {
+        self.drain();
         match &self.runs {
             Some(runs) if self.pending.is_none() => runs.split(self.width, self.height).1,
             _ => 1,
         }
     }
     pub fn finish(mut self) -> Vec<Color> {
+        self.drain();
+        // Sobre papel blanco ya está lo que se ve.
+        self.twin = None;
         self.lay_on_paper();
         if self.pending.is_none()
             && let Some(runs) = self.runs.take()

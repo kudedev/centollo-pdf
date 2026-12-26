@@ -64,6 +64,20 @@ impl Canvas {
         opacity: f32,
         s: &Stroke<'_>,
     ) -> Result<()> {
+        self.compose(
+            |canvas| canvas.brushed(path, s),
+            |canvas| canvas.fill_stroke_with(path, fill, odd, line, opacity, s),
+        )
+    }
+    fn fill_stroke_with(
+        &mut self,
+        path: &Path,
+        fill: Ink,
+        odd: bool,
+        line: Ink,
+        opacity: f32,
+        s: &Stroke<'_>,
+    ) -> Result<()> {
         if !(0. ..=1.).contains(&opacity)
             || s.width < 0.
             || s.cap > 2
@@ -82,7 +96,12 @@ impl Canvas {
         if path.box_axis.is_some() {
             return Err(Limit);
         }
-        let Some((outline, dense)) = self.outline(path, s)? else {
+        // Los rectángulos ya reunidos no tienen contorno que recorrer.
+        let outline = match path.boxes.is_empty() {
+            true => self.outline(path, s)?,
+            false => Some((path.frames(s)?.ok_or(Limit)?, None)),
+        };
+        let Some((outline, dense)) = outline else {
             return self.fill_ink(path, fill, odd);
         };
         self.flush();

@@ -26,18 +26,56 @@ fn integer(value: &Value) -> Result<i64> {
     Ok(n as i64)
 }
 
-/// Copia del diccionario con sus valores indirectos resueltos, también los de
-/// los filtros de `CF` (ISO 32000-2, 7.3.10).
-fn direct(index: &Index, data: &[u8], d: &Dict, depth: usize) -> Result<Dict> {
-    let mut out = Dict::new();
-    for (key, value) in d {
-        let mut value = index.resolve(data, value.clone())?;
-        if depth > 0
-            && let Value::Dict(inner) = &value
-        {
-            value = Value::Dict(direct(index, data, inner, depth - 1)?);
+/// Las claves que hacen falta, con sus valores indirectos resueltos, también en
+/// los filtros de `CF` (ISO 32000-2, 7.3.10). Las demás no se copian.
+fn direct(index: &Index, data: &[u8], d: &Dict) -> Result<Dict> {
+    const KEYS: [&str; 15] = [
+        "Filter",
+        "V",
+        "R",
+        "Length",
+        "P",
+        "O",
+        "U",
+        "OE",
+        "UE",
+        "Perms",
+        "StmF",
+        "StrF",
+        "EFF",
+        "EncryptMetadata",
+        "CF",
+    ];
+    let value = |v: &Value| index.resolve(data, v.clone());
+    let method = |v: &Value| -> Result<Value> {
+        let filter = value(v)?;
+        let Value::Dict(d) = &filter else {
+            return Ok(filter);
+        };
+        let mut out = Dict::new();
+        if let Some(v) = d.opt("CFM") {
+            out.insert(b"CFM".to_vec(), value(v)?);
         }
-        out.insert(key.clone(), value);
+        Ok(Value::Dict(out))
+    };
+    let mut out = Dict::new();
+    for key in KEYS {
+        if let Some(v) = d.opt(key) {
+            out.insert(key.into(), value(v)?);
+        }
+    }
+    if let Some(Value::Dict(filters)) = out.get_mut(b"CF".as_slice()) {
+        // Varios nombres pueden referirse al mismo filtro.
+        let mut known = BTreeMap::new();
+        for v in filters.values_mut() {
+            *v = match &*v {
+                Value::Ref(id) => match known.get(id) {
+                    Some(found) => Value::clone(found),
+                    None => known.entry(*id).or_insert(method(v)?).clone(),
+                },
+                v => method(v)?,
+            };
+        }
     }
     Ok(out)
 }
@@ -109,7 +147,7 @@ impl Protection {
         }
         let dictionary = entry.id().ok();
         let value = index.resolve(data, entry.clone())?;
-        let value = direct(index, data, value.dict()?, 2)?;
+        let value = direct(index, data, value.dict()?)?;
         let fields = fields(&value)?;
         // El adjunto hereda StmF salvo que EFF indique otro filtro.
         let eff = value.opt("EFF").map(Value::name).transpose()?;

@@ -2,7 +2,7 @@
 use super::*;
 
 /// Partes ilegibles que se omiten como mucho en una página.
-const MAX_FAILURES: u64 = 100_000;
+const MAX_FAILURES: u64 = 1_000_000;
 /// Bytes del contenido que se pueden volver a leer por operandos sin cerrar.
 const MAX_REREAD: usize = 64 << 20;
 

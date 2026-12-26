@@ -338,6 +338,28 @@ impl Canvas {
     }
 
     pub fn stroke(&mut self, path: &Path, color: Ink, s: &Stroke<'_>) -> Result<()> {
+        self.strain(1 + path.points.len() / 8 + path.boxes.len() / 8);
+        self.compose(
+            |canvas| canvas.brushed(path, s),
+            |canvas| canvas.stroke_with(path, color, s),
+        )
+    }
+    /// Píxeles que puede tocar un trazo.
+    fn brushed(&self, path: &Path, s: &Stroke<'_>) -> [usize; 4] {
+        let Some([l, t, r, b]) = path.reach() else {
+            return [0; 4];
+        };
+        let (m, _, radius) = brush(s, Matrix::default());
+        let [dx, dy] = extent(m, radius, s);
+        let side = |v: f64, n: usize| (v.max(0.) as usize).min(n);
+        [
+            side(l - dx, self.width),
+            side(t - dy, self.height),
+            side((r + dx).ceil() + 1., self.width),
+            side((b + dy).ceil() + 1., self.height),
+        ]
+    }
+    fn stroke_with(&mut self, path: &Path, color: Ink, s: &Stroke<'_>) -> Result<()> {
         if s.width < 0. || s.cap > 2 || s.join > 2 || s.dash.iter().any(|&v| v < 0.) {
             return Err(Geometry);
         }
@@ -356,6 +378,13 @@ impl Canvas {
         }
         if path.box_axis.is_some() {
             return Err(Limit);
+        }
+        // Los rectángulos ya reunidos no tienen contorno que recorrer.
+        if !path.boxes.is_empty() {
+            return match path.frames(s)? {
+                Some(bars) => self.fill_ink(&bars, color, false),
+                None => Err(Limit),
+            };
         }
         let Some(inv) = s.matrix.inverse() else {
             return Ok(());
@@ -415,6 +444,9 @@ impl Canvas {
     /// Pinta una serie de trazos en su orden. Cada hilo mezcla todos en una
     /// banda de filas, con el mismo resultado que uno tras otro.
     pub fn paint_faint(&mut self, list: &[Faint]) -> Result<()> {
+        self.both(|canvas| canvas.lay_faint(list))
+    }
+    fn lay_faint(&mut self, list: &[Faint]) -> Result<()> {
         const BAND: usize = 32;
         if self.pending.is_some() {
             self.flush()

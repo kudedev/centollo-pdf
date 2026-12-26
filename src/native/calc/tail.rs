@@ -3,7 +3,7 @@
 //! Cada muestra pasa por las mismas operaciones y en el mismo orden que en el
 //! evaluador general, con el mismo resultado y los mismos errores.
 use super::lanes::LANES;
-use super::{Op, Op::*, Program, Result, STACK, invalid, value};
+use super::{Op, Op::*, Program, Result, STACK, bounded, invalid, value};
 
 /// Valores de un operando para un bloque de muestras.
 pub(super) type Column = [f64; LANES];
@@ -24,6 +24,8 @@ pub(super) struct Tail {
     steps: Vec<Step>,
     columns: usize,
     results: Vec<Operand>,
+    /// Los resultados que no son finitos se sustituyen.
+    loose: bool,
 }
 impl Tail {
     /// `stack` es la pila al llegar a `from`, con sus valores en las primeras
@@ -102,6 +104,7 @@ impl Tail {
             steps,
             columns,
             results: stack,
+            loose: p.2,
         })
     }
     pub fn bytes(&self) -> usize {
@@ -134,8 +137,12 @@ impl Tail {
         };
         for step in &self.steps {
             let [a, b] = step.operands.map(|v| read(&columns, v));
-            if !apply(step.op, &a, &b, &mut columns[step.dest]) {
-                return Err(invalid());
+            let dest = &mut columns[step.dest];
+            if !apply(step.op, &a, &b, dest) {
+                if !self.loose {
+                    return Err(invalid());
+                }
+                *dest = dest.map(bounded);
             }
         }
         for (k, &result) in self.results.iter().enumerate() {
@@ -251,7 +258,7 @@ mod tests {
                 ops.push(Pop);
             }
             let outputs = depth.clamp(0, 4) as usize;
-            let program = Program(ops, 0);
+            let program = Program(ops, 0, false);
             let n = [1, 7, LANES - 1, LANES][turn % 4];
             let rows: Vec<Vec<f64>> = (0..n)
                 .map(|_| (0..inputs).map(|_| dice.value()).collect())

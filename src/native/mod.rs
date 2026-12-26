@@ -588,7 +588,11 @@ impl RgbImage {
         (self.width, self.height)
     }
     pub fn as_raw(&self) -> Vec<u8> {
-        self.data.iter().flat_map(|pixel| pixel.0).collect()
+        let mut out = vec![0; self.data.len() * 3];
+        for (out, pixel) in out.as_chunks_mut().0.iter_mut().zip(&self.data[..]) {
+            *out = pixel.0;
+        }
+        out
     }
     pub fn enumerate_pixels(&self) -> impl Iterator<Item = (u32, u32, &Rgb)> {
         self.data
@@ -922,6 +926,8 @@ impl Renderer {
             };
             canvas.set_threads(workers.0);
             canvas.clip(&border, false)?;
+            canvas.set_frame();
+            canvas.expect_work();
             let mut stats = Stats {
                 max_workers: workers.0,
                 ..Stats::default()
@@ -945,6 +951,7 @@ impl Renderer {
             }
             self.isolated.insert(n, true);
         };
+        self.memory.release();
         // Los analizadores retenidos también cuentan para el límite de hilos.
         // Con pocos puestos dejarían la salida en uno solo, así que se sueltan
         // cuando hay trabajo para más. Crearlos de nuevo cuesta menos.

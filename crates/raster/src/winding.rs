@@ -23,8 +23,16 @@ fn resolution(pixels: usize) -> usize {
     scale
 }
 
-fn paint(row: &mut [Color], changes: &[i32], clip: &Row, ink: Ink, odd: bool) {
-    let scale = changes.len() / row.len();
+/// Recorre una fila de la rejilla, que empieza en la columna `left` de la
+/// superficie, y entrega cada píxel cubierto con su fracción de tinta.
+fn paint(
+    changes: &[i32],
+    left: usize,
+    scale: usize,
+    clip: &Row,
+    odd: bool,
+    mut put: impl FnMut(usize, f32),
+) {
     let mask = if odd { 1 } else { -1 };
     let mut spans = clip
         .spans()
@@ -32,7 +40,7 @@ fn paint(row: &mut [Color], changes: &[i32], clip: &Row, ink: Ink, odd: bool) {
         .map(|s| s.map(|x| density::sample(x, scale)));
     let mut visible = spans.next().unwrap_or_default();
     let mut winding = 0;
-    for (x, (p, steps)) in row.iter_mut().zip(changes.chunks_exact(scale)).enumerate() {
+    for (x, steps) in (left..).zip(changes.chunks_exact(scale)) {
         let start = x * scale;
         let mut covered = 0;
         if visible[0] <= start && visible[1] >= start + scale {
@@ -46,7 +54,7 @@ fn paint(row: &mut [Color], changes: &[i32], clip: &Row, ink: Ink, odd: bool) {
                 while start + i >= visible[1] {
                     let Some(next) = spans.next() else {
                         if covered != 0 {
-                            density::mix(p, ink, covered as f32 / scale as f32);
+                            put(x, covered as f32 / scale as f32);
                         }
                         return;
                     };
@@ -56,7 +64,7 @@ fn paint(row: &mut [Color], changes: &[i32], clip: &Row, ink: Ink, odd: bool) {
             }
         }
         if covered != 0 {
-            density::mix(p, ink, covered as f32 / scale as f32);
+            put(x, covered as f32 / scale as f32);
         }
     }
 }
@@ -70,16 +78,20 @@ impl Canvas {
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         let clip = self.clip.1.clone();
-        if clip.is_empty() {
+        let w = self.width;
+        // La precisión no depende del tamaño del trazado, el trabajo sí.
+        let scale = resolution(w * clip.len());
+        let [left, top, right, bottom] = self.touched(path);
+        let clip = clip.start.max(top * self.samples)..clip.end.min(bottom * self.samples);
+        if clip.is_empty() || left >= right {
             return Ok(());
         }
-        let w = self.width;
-        let scale = resolution(w * clip.len());
-        let columns = w * scale;
+        let columns = (right - left) * scale;
         let mut work = columns as u64 * clip.len() as u64;
+        let depth = size_of::<Color>() + usize::from(self.alpha.is_some());
         let available = self
             .limit
-            .saturating_sub(w * self.height * self.samples * 3);
+            .saturating_sub(w * self.height * self.samples * depth);
         let sides =
             path.points.len() + path.boxes.len() * if path.box_axis.is_some() { 4 } else { 2 };
         let storage = sides * size_of::<Edge>();
@@ -91,7 +103,6 @@ impl Canvas {
         // El trabajo admitido no depende del número de hilos disponibles.
         let height = lines.min(8);
         let passes = clip.len().div_ceil(height) as u64;
-        let jobs = self.threads.min(lines / height).min(passes as usize);
         let mut edges = Vec::new();
         edges.try_reserve_exact(sides).map_err(|_| Limit)?;
         let s = self.samples as f64;
@@ -124,25 +135,33 @@ impl Canvas {
             }
             Ok(())
         };
-        for (&[l, t, r, b], &sign) in path.boxes.iter().zip(&path.box_turns) {
-            let mut corners = [[l, t], [r, t], [r, b], [l, b]];
-            if let Some([a, b]) = path.box_axis {
-                corners = corners.map(|[x, y]| [a * x - b * y, b * x + a * y]);
-            }
-            contour(&corners, i32::from(sign))?;
+        for (points, sign) in batch::corners(path) {
+            contour(&points, sign)?;
         }
         for (points, copies) in batch::grouped_contours(path) {
             contour(points, copies)?;
         }
+        let jobs = self.threads.min(lines / height).min(passes as usize);
+        let jobs = jobs.min(1 + (work >> 18) as usize);
         // El límite de puntos de Path acota también la suma absoluta de
         // las vueltas de una muestra. Todos los contadores caben en i32.
+        self.flush();
         self.materialize();
-        let rows = &mut self.pixels[clip.start * w..clip.end * w];
+        let simple = self.simple();
+        let (color, composite, samples) = (rounded(ink), &self.composite, self.samples);
+        let area = clip.start * w..clip.end * w;
+        let mut covers = self
+            .alpha
+            .as_mut()
+            .map(|alpha| alpha[area.clone()].chunks_mut(height * w));
         let clips = &self.clip.0;
-        let bands = rows.chunks_mut(height * w).enumerate();
+        let bands = self.pixels[area].chunks_mut(height * w);
+        let bands = bands
+            .map(|band| (band, covers.as_mut().and_then(Iterator::next)))
+            .enumerate();
         share_cancellable(jobs, bands, stop, |next| {
             let mut grid = vec![0i32; columns * height];
-            while let Some((i, pixels)) = next() {
+            while let Some((i, (pixels, mut covers))) = next() {
                 let first = clip.start + i * height;
                 let end = first + pixels.len() / w;
                 grid.fill(0);
@@ -150,19 +169,27 @@ impl Canvas {
                     let start = first.max(side.first as usize);
                     for y in start..end.min(side.end as usize) {
                         let col = density::sample(side.at(y), scale);
-                        // Los cruces a la izquierda cuentan desde la columna
-                        // cero. Los de la derecha ya no afectan a la imagen.
+                        // Los cruces a la izquierda cuentan desde la primera
+                        // columna. Los de la derecha ya no afectan a la imagen.
+                        let col = col.saturating_sub(left * scale);
                         if col < columns {
                             grid[(y - first) * columns + col] += turn;
                         }
                     }
                 }
-                for ((row, changes), mask) in pixels
-                    .chunks_exact_mut(w)
-                    .zip(grid.chunks_exact(columns))
-                    .zip(&clips[first..end])
-                {
-                    paint(row, changes, mask, ink, odd);
+                let rows = pixels.chunks_exact_mut(w).zip(grid.chunks_exact(columns));
+                for (j, ((row, changes), clip)) in rows.zip(clips.range(first..end)).enumerate() {
+                    if simple {
+                        paint(changes, left, scale, clip, odd, |x, weight| {
+                            density::mix(&mut row[x], ink, weight)
+                        });
+                        continue;
+                    }
+                    let place = (first + j) / samples * w;
+                    paint(changes, left, scale, clip, odd, |x, weight| {
+                        let cover = covers.as_deref_mut().map(|cover| &mut cover[j * w + x]);
+                        composite.write(&mut row[x], cover, place + x, color, weight);
+                    });
                 }
             }
         })

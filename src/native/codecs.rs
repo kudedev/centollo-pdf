@@ -219,6 +219,7 @@ pub(super) fn expand(
     let output = match key {
         #[cfg(feature = "jpeg")]
         b"DCTDecode" | b"DCT" => {
+            use std::num::NonZeroU32;
             use zune_jpeg::{
                 JpegDecoder,
                 zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
@@ -229,6 +230,8 @@ pub(super) fn expand(
                 // Conservar los cuatro canales. La inversión de muestras corresponde
                 // al Decode de la imagen, antes de la conversión del perfil de color.
                 (4, 8) => ColorSpace::CMYK,
+                // Dos tintas de un DeviceN, sin convertir.
+                (2, 8) => ColorSpace::MultiBand(NonZeroU32::new(2).ok_or(Error::Pdf("JPEG"))?),
                 _ => return Err(Error::Unsupported("color JPEG")),
             };
             let options = DecoderOptions::default()

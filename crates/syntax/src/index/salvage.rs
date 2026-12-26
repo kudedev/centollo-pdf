@@ -278,14 +278,35 @@ impl Cursor<'_> {
     }
 }
 
+/// Lo que ya se sabe de los cierres del archivo, para no volver a buscarlos
+/// desde cada objeto.
+#[derive(Default)]
+struct Closings {
+    /// Desde aquí no hay ninguno.
+    open: Option<usize>,
+    /// Aquí no hay ningún flujo cerrado seguido del final de su objeto.
+    loose: Range<usize>,
+}
+
+/// Si detrás del cierre de un flujo termina también su objeto, o empieza otro.
+fn ends_object(rest: &[u8]) -> bool {
+    let rest = &rest[..rest.len().min(4096)];
+    let number = |rest: &mut &[u8]| {
+        let text = rest.trim_ascii_start();
+        let len = text.iter().take_while(|b| b.is_ascii_digit()).count();
+        *rest = &text[len..];
+        (1..=10).contains(&len)
+    };
+    let mut next = rest;
+    let header = number(&mut next) && number(&mut next);
+    rest.trim_ascii_start().starts_with(b"endobj")
+        || header && next.trim_ascii_start().starts_with(b"obj")
+}
+
 /// Cuerpo del flujo cuya palabra `stream` termina en `at`. Si la longitud no
-/// lleva a su cierre se busca: el bueno es el que precede a `endobj`.
-fn body(
-    bytes: &[u8],
-    at: usize,
-    declared: Option<usize>,
-    open: &mut Option<usize>,
-) -> Range<usize> {
+/// lleva a su cierre se busca: el bueno es el que precede a `endobj` o, si
+/// falta, a otro objeto.
+fn body(bytes: &[u8], at: usize, declared: Option<usize>, closings: &mut Closings) -> Range<usize> {
     let line = bytes[at..]
         .iter()
         .position(|b| !matches!(b, b' ' | b'\t'))
@@ -301,9 +322,9 @@ fn body(
             buf: bytes,
             pos: end,
         };
-        while cur.rest().first().is_some_and(|&b| space(b)) {
-            cur.pos += 1;
-        }
+        // Muchos flujos pueden declarar el mismo final lejano.
+        let blank = cur.rest().iter().take(4096);
+        cur.pos += blank.take_while(|&&b| space(b)).count();
         cur.rest().starts_with(b"endstream") || cur.rest().starts_with(b"endobj")
     };
     if let Some(end) = declared
@@ -312,7 +333,7 @@ fn body(
     {
         return start..end;
     }
-    if open.is_some_and(|from| from <= start) {
+    if closings.open.is_some_and(|from| from <= start) {
         return start..bytes.len();
     }
     let mut first = None;
@@ -320,18 +341,22 @@ fn body(
     let end = loop {
         let Some(found) = bytes[pos..].windows(3).position(|w| w == b"end") else {
             if first.is_none() {
-                *open = Some(start);
+                closings.open = Some(start);
             }
+            closings.loose = start..bytes.len();
             break first.unwrap_or(bytes.len());
         };
         pos += found;
         if bytes[pos..].starts_with(b"endstream") {
-            let after = bytes[pos + 9..].trim_ascii_start();
-            if after.starts_with(b"endobj") {
+            if ends_object(&bytes[pos + 9..]) {
                 break pos;
             }
-            first.get_or_insert(pos);
+            let end = *first.get_or_insert(pos);
+            if closings.loose.contains(&start) && closings.loose.contains(&pos) {
+                break end;
+            }
         } else if bytes[pos..].starts_with(b"endobj") {
+            closings.loose = start..pos;
             break first.unwrap_or(pos);
         }
         pos += 3;
@@ -383,7 +408,7 @@ impl Scan {
             catalog: None,
         };
         let mut spare = bytes.len().saturating_mul(4).max(1 << 20);
-        let mut open = None;
+        let mut closings = Closings::default();
         let mut pos = 0;
         while let Some(found) = bytes[pos..]
             .iter()
@@ -405,7 +430,7 @@ impl Scan {
                     bytes,
                     pos,
                     (Id(n as u32, generation), start),
-                    (&mut spare, &mut open),
+                    (&mut spare, &mut closings),
                 )?;
             } else if rest.starts_with(b"trailer") {
                 let mut loose = Loose {
@@ -446,7 +471,7 @@ impl Scan {
         bytes: &[u8],
         from: usize,
         (id, start): (Id, usize),
-        (spare, open): (&mut usize, &mut Option<usize>),
+        (spare, closings): (&mut usize, &mut Closings),
     ) -> Result<usize> {
         let mut loose = Loose {
             cur: Cursor {
@@ -467,10 +492,12 @@ impl Scan {
             let ty = d.opt("Type").and_then(|v| v.name().ok());
             if cur.rest().starts_with(b"stream") {
                 let declared = d.opt("Length").and_then(|v| v.uint().ok());
-                let range = body(bytes, cur.pos + 6, declared, open);
+                let range = body(bytes, cur.pos + 6, declared, closings);
                 // Sin ningún cierre detrás el flujo llega al final del archivo,
                 // pero los objetos que siguen se buscan igualmente.
-                cur.pos = if range.end == bytes.len() && open.is_some_and(|o| o <= range.start) {
+                cur.pos = if range.end == bytes.len()
+                    && closings.open.is_some_and(|o| o <= range.start)
+                {
                     range.start
                 } else {
                     range.end

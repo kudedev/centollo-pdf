@@ -4,6 +4,9 @@ use super::*;
 
 impl Canvas {
     pub fn blit_nearest(&mut self, src: &[[u8; 4]], w: usize, inverse: Matrix) -> bool {
+        self.both(|canvas| canvas.blit(src, w, inverse))
+    }
+    fn blit(&mut self, src: &[[u8; 4]], w: usize, inverse: Matrix) -> bool {
         let [a, b, c, d, e, f] = inverse.0;
         if b != 0.
             || c != 0.
@@ -11,11 +14,7 @@ impl Canvas {
             || w == 0
             || src.is_empty()
             || !src.len().is_multiple_of(w)
-            || self
-                .clip
-                .0
-                .iter()
-                .any(|r| r.spans() != [[0., self.width as f64]])
+            || self.clip.common() != Some([0., self.width as f64])
         {
             return false;
         }

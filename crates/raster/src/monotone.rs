@@ -62,7 +62,7 @@ impl Canvas {
         self.integrate()?;
         self.edges[band.start..first].fill([0.; 2]);
         self.edges[end..band.end].fill([0.; 2]);
-        let rows = Arc::make_mut(&mut self.clip.0);
+        let rows = Arc::make_mut(&mut self.clip.0).whole_mut();
         let mut next = band.start..band.start;
         let width = self.width;
         for (i, (row, &[u, v])) in rows[band.clone()]

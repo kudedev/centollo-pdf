@@ -1,6 +1,6 @@
 # CENTOLLO PDF
 
-**1.6.0 experimental** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Conformidad y rendimiento de 1.1.0](arena/lectura-1.1.md)
+**1.6.1 experimental** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Conformidad y rendimiento de 1.1.0](arena/lectura-1.1.md)
 
 Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos. De forma opcional, reparte con la GPU los sombreados con miles de operaciones por píxel, con el mismo resultado byte a byte.
 
@@ -11,6 +11,14 @@ Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página 
 ## Motor nativo
 
 El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
+
+## Cambios de la rama experimental 1.6.1
+
+- **Documentos corrientes.** Los textos, trazos, imágenes y recortes se dibujan con [más reparto entre hilos y menos copias](docs/rendimiento.md#cobertura-y-composición). Con ocho CPU y PDF públicos, dibujar 576 páginas a 1.000 px pasa de 8,0 a 4,5 s en total, abrir 60 documentos de 1,3 a 0,8 s y ampliar 60 páginas a 4.000 px de 4,3 a 2,0 s.
+- **Páginas con modos de fusión.** Usan las mismas rutas rápidas que las demás. En 1.6.0, una página muy cargada que declaraba un modo como `Difference` podía superar los 25 segundos o agotar el presupuesto.
+- **Grupos de transparencia ampliados.** Conservan su resolución y ya no se cortan cuando miden más de 2.048 px. Un grupo solo copia lo que tiene debajo si su contenido lo necesita.
+- **Archivos dañados u hostiles.** La recuperación acota el trabajo con flujos sin cerrar y diccionarios de cifrado muy grandes. Un cálculo de color indefinido o un formulario ilegible ya no impide mostrar el resto de la página.
+- **Fuentes y JPEG.** Se dibujan completas las fuentes chinas que colocan sus trazos con instrucciones TrueType, y se leen los JPEG de dos tintas.
 
 ## Cambios de la rama experimental 1.6.0
 

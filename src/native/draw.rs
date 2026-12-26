@@ -11,6 +11,7 @@ mod labels;
 pub(super) mod layers;
 pub(super) mod list;
 mod markup;
+mod mixing;
 pub(super) mod parallel;
 mod patterns;
 mod plate;
@@ -1008,7 +1009,7 @@ impl Draw<'_> {
             b"scn" | b"SCN" if matches!(a.last(), Some(Value::Name(_))) => {
                 let stroke = op == b"SCN";
                 let (name, args) = a.split_last().ok_or(Error::Pdf("patrón"))?;
-                let patterns = self.doc.resolve(res.req("Pattern")?)?;
+                let patterns = self.memory.resolve(self.doc, res.req("Pattern")?)?;
                 let pattern = patterns
                     .dict()?
                     .get(name.name()?)
@@ -1282,13 +1283,13 @@ impl Draw<'_> {
                     .opt("XObject")
                     .or(self.page_objects)
                     .ok_or(Error::Pdf("XObject"))?;
-                let objects = self.doc.resolve(table)?;
+                let objects = self.memory.resolve(self.doc, table)?;
                 let id = objects
                     .dict()?
                     .get(only(a)?.name()?)
                     .ok_or(Error::Pdf("XObject"))?
                     .id()?;
-                let object = self.doc.object(id)?;
+                let object = self.memory.object(self.doc, id)?;
                 let d = object.value.dict()?;
                 if !self.doc.object_visible(d)? {
                     return Ok(());
@@ -1337,8 +1338,13 @@ impl Draw<'_> {
                                 return Ok(());
                             }
                             if let Some(bounds) = d.opt("BBox") {
-                                let [x, y, a, b] = bounds.rectangle()?;
-                                if x == a || y == b {
+                                let mut empty = false;
+                                self.once(Some(id), |_| {
+                                    let [x, y, a, b] = bounds.rectangle()?;
+                                    empty = x == a || y == b;
+                                    Ok(())
+                                })?;
+                                if empty {
                                     return Ok(());
                                 }
                             }
@@ -1361,7 +1367,7 @@ impl Draw<'_> {
                             return Err(Error::Limit("formularios"));
                         }
                         let nested = if let Some(v) = d.opt("Resources") {
-                            Some(self.doc.resolve(v)?)
+                            Some(self.memory.resolve(self.doc, v)?)
                         } else {
                             None
                         };
@@ -1602,7 +1608,7 @@ impl Draw<'_> {
                 }
             }
             b"sh" => {
-                let objects = self.doc.resolve(res.req("Shading")?)?;
+                let objects = self.memory.resolve(self.doc, res.req("Shading")?)?;
                 let v = objects
                     .dict()?
                     .get(only(a)?.name()?)

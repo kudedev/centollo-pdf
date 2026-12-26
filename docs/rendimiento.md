@@ -4,7 +4,7 @@ El perfil `release` de este espacio de trabajo usa ThinLTO y una unidad de gener
 
 ## JPEG y JPEG 2000
 
-Al activar `jpeg` y `simd`, `zune-jpeg` puede usar sus rutas x86 y NEON. El perfil `jpeg` aislado conserva la ruta escalar. Las imágenes RGB o grises de ocho bits con decodificación identidad y sin máscara de rango se reducen por área directamente desde la salida del códec. Las sumas se redondean una vez y las franjas se reparten entre un máximo de ocho hilos. Las paletas, los perfiles ICC y las transformaciones de color siguen el recorrido general.
+Al activar `jpeg` y `simd`, `zune-jpeg` puede usar sus rutas x86 y NEON. El perfil `jpeg` aislado conserva la ruta escalar. Las imágenes se reducen por área a medida que las entrega el códec, con cualquier número de bits, paleta, perfil ICC o transformación de color. Las sumas se redondean una vez y las franjas se reparten entre un máximo de dieciséis hilos, que también convierten el color de su parte.
 
 En JPEG 2000 el contexto de Centollo recibe el cupo de la vista, hasta doce hilos incluido el llamador. El contexto de la biblioteca por defecto usa un hilo. Cada componente de cada tesela utiliza un solo grupo de trabajadores para todas sus subbandas. Para repartir el trabajo hacen falta al menos dos tareas y 32.768 coeficientes por puesto. Las subbandas de un único recinto se dividen en filas completas y se procesan primero las franjas más grandes. Los recintos múltiples se decodifican en el hilo principal. Cada trabajador reutiliza su estado de decodificación y escribe en una zona exclusiva del búfer de salida. El control de cancelación se mantiene por bloque. La reconstrucción de la imagen sigue el orden original. Todas las fases comparten el cupo existente.
 
@@ -42,6 +42,8 @@ La primera reducción de una imagen RGB de 8 bits con Flate puede conservar un �
 
 ## Cobertura y composición
 
+Los rellenos opacos y las rayas horizontales seguidos esperan en una cola y se pintan juntos. Cada hilo recorre la cola entera en su orden, pero solo pinta su banda de filas, así que la imagen es la misma que al pintarlos de uno en uno. La cola se vacía cuando se junta trabajo suficiente o cuando otra operación necesita leer la superficie, como una imagen o una mezcla.
+
 En los rellenos opacos de trazados densos, el rasterizador puede combinar piezas finas con curvas, polígonos y huecos. Primero calcula las vueltas de los contornos que quedan al extraer las piezas. Solo une sus máscaras si ha comprobado que esas vueltas no pueden anular las de las piezas. Los rectángulos compactados conservan su sentido de giro.
 
 El barrido ordinario admite hasta cuatro millones de cruces simultáneos y dieciséis millones en total. Elige las franjas según los cruces con las subfilas visibles, incluso cuando hay pocos segmentos muy largos. Libera los cruces de cada franja antes de pasar a la siguiente.
@@ -49,6 +51,10 @@ El barrido ordinario admite hasta cuatro millones de cruces simultáneos y dieci
 Si se supera el presupuesto de ordenación, una vía alternativa suma el signo de las aristas en una rejilla por franjas. La suma acumulada permite aplicar las reglas de relleno no nula y par-impar. La cobertura horizontal es aproximada, con entre 32 y 256 muestras por píxel según la superficie visible. El espacio auxiliar para los contadores se limita a 64 MiB compartidos entre los hilos y se descuenta del espacio disponible tras reservar los píxeles y las aristas. Antes de pintar se comprueba que las visitas a aristas, cruces y muestras no superen en conjunto los 4.000 millones. El intérprete puede cancelar el relleno entre franjas.
 
 El rasterizador de trazos finos densos recorre las fronteras de píxel e integra el ancho sobre cada tramo. La acumulación de solapes continúa siendo aproximada. Cada hilo acumula una parte de los trazos en su propia superficie. Después las superficies se suman en un orden fijo y se mezclan por franjas, así que el número de hilos no cambia el resultado. Los trazos simples fuera de la vista se descartan con margen para el ancho transformado, las uniones y los extremos. Cuando los límites son inciertos se conserva el dibujo.
+
+La página se compone como un grupo aislado. Si un relleno opaco ya cubre toda la zona visible, cualquier mezcla da el mismo resultado con o sin aislamiento, y el motor sigue sin guardar opacidades. En los demás casos dibuja lo mismo sobre papel blanco y sobre papel negro. La diferencia entre los dos da la opacidad exacta, y ambos usan las rutas rápidas de una superficie opaca. Si no hay memoria para las dos superficies, se guarda la opacidad de cada muestra.
+
+Un grupo de transparencia solo copia lo que tiene debajo si su contenido usa algún modo de fusión distinto de Normal o la sobreimpresión en modo 1. Los grupos grandes o ampliados se dibujan en los píxeles de la página, por franjas si no caben enteros. Los pequeños o repetidos se dibujan una vez en una capa propia.
 
 Una imagen o una capa sin giro aporta el mismo color a varias subfilas del píxel. El motor calcula la primera y copia las demás cuando también coinciden el recorte y la opacidad. Con giro, cada subfila parte de un punto distinto y se calcula por separado.
 
@@ -90,7 +96,7 @@ Con predictor PNG, estas imágenes se reducen directamente sobre los píxeles de
 
 En el resto de las imágenes se mantienen los lotes de hasta 21 segmentos cuando el tamaño y los recursos permiten el paralelismo. Los índices de documentos con muchos objetos comprimidos pueden guardar pares de hijos y atributos directos de ramas dispersas. El recorrido sigue el orden de referencias del PDF y comprueba los ciclos.
 
-Los rellenos vectoriales opacos con cuatro muestras se pueden resolver por filas. La mezcla de subfilas emplea hasta ocho puestos y, a partir de 2.097.152 píxeles, hasta dieciséis dentro del cupo de la vista. La primera reserva de píxeles cubre una imagen final, con espacio temporal para las subfilas de cada trabajador. El presupuesto se comprueba para la superficie completa. Si la página necesita composición, el búfer se amplía al materializar las muestras. Se conserva el orden de las marcas y se vuelve a la superficie completa cuando hace falta componer, integrar recortes sucesivos o superar el presupuesto de intervalos. La reducción final usa la misma media entera en ambos casos.
+Los rellenos vectoriales opacos con cuatro muestras se pueden resolver por filas. La mezcla de subfilas emplea hasta ocho puestos y, a partir de 2.097.152 píxeles, hasta dieciséis dentro del cupo de la vista. La primera reserva de píxeles cubre una imagen final, con espacio temporal para las subfilas de cada trabajador. El presupuesto se comprueba para la superficie completa. Si la página necesita composición, el búfer se amplía al materializar las muestras. Se conserva el orden de las marcas y se vuelve a la superficie completa cuando hace falta componer, integrar recortes sucesivos o superar el presupuesto de intervalos. Este presupuesto es de 16 MiB, o de un byte por muestra de la superficie si suma más, siempre dentro del límite de la superficie. La reducción final usa la misma media entera en ambos casos.
 
 ## Flujos de dibujo e índices grandes
 
