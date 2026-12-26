@@ -13,6 +13,8 @@ pub(super) struct Strip {
     clip: Span,
     rows: Range<u8>,
     colors: Samples,
+    blend: Option<Arc<Composite>>,
+    mask_start: usize,
 }
 
 impl Strip {
@@ -23,16 +25,38 @@ impl Strip {
         self.left + self.colors.len()
     }
 
+    pub(super) fn paint_sample(&self, k: u8, line: &mut [Color]) {
+        if self.rows.contains(&k) {
+            self.lay(&mut line[self.left..self.end()]);
+        }
+    }
+    fn lay(&self, dst: &mut [Color]) {
+        self.blend.as_deref().unwrap_or(&Composite::default()).lay(
+            self.clip,
+            (self.mask_start, self.left),
+            dst,
+            None,
+            &self.colors,
+        );
+    }
+
     pub(super) fn paint(&self, line: &mut [Color], width: usize) {
-        for k in self.rows.clone() {
-            let start = usize::from(k) * width + self.left;
-            Composite::default().lay(
-                self.clip,
-                (0, self.left),
-                &mut line[start..start + self.colors.len()],
-                None,
-                &self.colors,
-            );
+        let first = usize::from(self.rows.start) * width + self.left;
+        let size = self.colors.len();
+        let same = self.rows.len() > 1
+            && self.blend.is_some()
+            && (1..self.rows.len()).all(|i| {
+                let at = first + i * width;
+                line[first..first + size].as_flattened() == line[at..at + size].as_flattened()
+            });
+        self.lay(&mut line[first..first + size]);
+        for i in 1..self.rows.len() {
+            let at = first + i * width;
+            if same {
+                line.copy_within(first..first + size, at);
+            } else {
+                self.lay(&mut line[at..at + size]);
+            }
         }
     }
 }
@@ -46,6 +70,16 @@ trait Source: Sync {
     /// Cota de tramos distintos. Cada banda empieza sin muestras anteriores.
     fn strips(&self, rows: Range<usize>, _: &Clip, _: usize) -> usize {
         rows.len() * 4
+    }
+    fn storage(
+        &self,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        clip: &Clip,
+        chunk: usize,
+    ) -> usize {
+        self.strips(rows, clip, chunk)
+            .saturating_mul(columns.len() * 4 + 2 * size_of::<usize>())
     }
     /// Colores de las columnas de `span`, o nada si esa fila no pinta. Puede
     /// prestarlos o escribirlos en `buffer`.
@@ -135,6 +169,37 @@ impl Source for Pixels<'_> {
     }
     fn same(&self, a: &usize, b: &usize) -> bool {
         a == b
+            || self.data[*a..*a + self.width].as_flattened()
+                == self.data[*b..*b + self.width].as_flattened()
+    }
+    fn storage(
+        &self,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        clip: &Clip,
+        chunk: usize,
+    ) -> usize {
+        // En una capa con márgenes transparentes solo se guardan las
+        // columnas con tinta. Las subfilas con el mismo recorte comparten
+        // tanto el color como su reserva.
+        let mut bytes = 0;
+        for (i, y) in rows.enumerate() {
+            let at = (y - self.top) * self.width;
+            let share = !i.is_multiple_of(chunk)
+                && clip.0[y * 4] == clip.0[y * 4 - 1]
+                && self.same(&at, &(at - self.width));
+            let copies = usize::from(!share)
+                + (y * 4 + 1..y * 4 + 4)
+                    .filter(|&j| clip.0[j] != clip.0[j - 1])
+                    .count();
+            if copies > 0 {
+                let visible = self.trim(&at, columns.clone());
+                if !visible.is_empty() {
+                    bytes += copies * (visible.len() * 4 + 2 * size_of::<usize>());
+                }
+            }
+        }
+        bytes
     }
     fn colors<'a>(
         &'a self,
@@ -383,7 +448,14 @@ impl Canvas {
         [left, top, right, bottom]: [usize; 4],
         texture: &X,
     ) -> bool {
-        if self.runs.is_none() || !self.simple() || !self.clip.2 {
+        if self.runs.is_none()
+            || !self.clip.2
+            || self.alpha.is_some()
+            || self.composite.knockout
+            || self.composite.backdrop.is_some()
+            || self.composite.transfer.is_some()
+            || self.composite.gray
+        {
             return false;
         }
         self.drain();
@@ -400,16 +472,34 @@ impl Canvas {
         // caber antes de empezar. No se repite el muestreo si falta sitio.
         let jobs = self.threads.min(width * height / 32768).max(1);
         let chunk = height.div_ceil(jobs);
-        let strips = texture.strips(top..bottom, &self.clip, chunk);
-        let bytes = strips
-            .saturating_mul(width * 4 + 2 * size_of::<usize>())
-            .saturating_add(height * 4 * size_of::<Strip>());
+        let stride = self.width;
+        let composite = &self.composite;
+        let blend_bytes = if composite.simple() {
+            0
+        } else {
+            let mask = composite.mask.as_ref().map_or(0, |_| {
+                height * stride + size_of::<Vec<u8>>() + 2 * size_of::<usize>()
+            });
+            mask + size_of::<Composite>() + 2 * size_of::<usize>()
+        };
+        let bytes = texture
+            .storage(top..bottom, left..right, &self.clip, chunk)
+            .saturating_add(height * 4 * size_of::<Strip>())
+            .saturating_add(blend_bytes);
         runs.insert_strips(top..bottom, bytes, |marks, rows| {
+            // No retener una máscara de página entera por una sola marca.
+            let blend = (!composite.simple()).then(|| {
+                let mut blend = composite.clone();
+                if let Some(mask) = &composite.mask && height < self.height {
+                    blend.mask = Some(Arc::new(mask[top * stride..bottom * stride].to_vec()));
+                }
+                Arc::new(blend)
+            });
             let parts = rows.chunks_mut(chunk).enumerate();
             share(jobs, parts, |next| {
                 let mut buffer = Vec::new();
                 while let Some((n, lines)) = next() {
-                    let mut previous: Option<(X::Row, Span, Samples)> = None;
+                    let mut previous: Option<(X::Row, Span, usize, Samples)> = None;
                     for (i, dst) in lines.iter_mut().enumerate() {
                         let at = n * chunk + i;
                         let first = (top + at) * 4;
@@ -429,7 +519,7 @@ impl Canvas {
                             }
                             // Una muestra puede cruzar el límite entre píxeles.
                             // Solo se comparte su color, cada fondo se mezcla aparte.
-                            let colors = if let Some((prev, bounds, cached)) = &previous
+                            let (a, colors) = if let Some((prev, bounds, start, cached)) = &previous
                                 && *bounds == span && texture.same(prev, &state)
                             {
                                 if k != 0 && let Some(strip) = dst.last_mut()
@@ -438,18 +528,25 @@ impl Canvas {
                                     strip.rows.end += 1;
                                     continue;
                                 }
-                                cached.clone()
+                                (*start, cached.clone())
                             } else {
+                                let visible = texture.trim(&state, a..b);
+                                if visible.is_empty() {
+                                    continue;
+                                }
+                                let (a, b) = (visible.start, visible.end);
                                 let colors = texture.colors(&state, a..b, &mut buffer);
                                 if colors.is_empty() {
                                     continue;
                                 }
                                 let colors: Arc<[_]> = colors.into();
-                                previous = Some((state, span, colors.clone()));
-                                colors
+                                previous = Some((state, span, a, colors.clone()));
+                                (a, colors)
                             };
                             dst.push(Strip {
                                 after: marks[at].len(),
+                                blend: blend.clone(),
+                                mask_start: at * stride,
                                 left: a,
                                 clip: span,
                                 rows: k as u8..k as u8 + 1,
@@ -688,6 +785,28 @@ impl Composite {
             }
             return;
         }
+        // Con papel y muestra opacos, Multiply se reduce a un producto
+        // por canal. En los bordes se conserva la cobertura fraccionaria.
+        if self.blend == Blend::Multiply
+            && alpha.is_none()
+            && !self.knockout
+            && !self.gray
+            && self.opacity == 1.
+            && self.mask.is_none()
+            && self.transfer.is_none()
+            && self.backdrop.is_none()
+        {
+            for (dst, &[r, g, b, a]) in row.iter_mut().zip(colors) {
+                if a == 255 {
+                    for (d, s) in dst.iter_mut().zip([r, g, b]) {
+                        *d = ((u16::from(*d) * u16::from(s) + 127) / 255) as u8;
+                    }
+                } else if a != 0 {
+                    self.write(dst, None, 0, [r, g, b], WEIGHTS[usize::from(a)]);
+                }
+            }
+            return;
+        }
         if self.knockout || self.gray || self.transfer.is_some() || self.blend != Blend::Normal {
             for (i, (dst, &[r, g, b, a])) in row.iter_mut().zip(colors).enumerate() {
                 let alpha = alpha.as_deref_mut().map(|a| &mut a[i]);
@@ -736,6 +855,28 @@ impl Composite {
             }
             if let Some(below) = below {
                 *below = byte(total * 255.);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn multiply_on_paper_matches_compositing_each_sample() {
+        let blend = Composite {
+            blend: Blend::Multiply,
+            ..Default::default()
+        };
+        let colors: Vec<_> = (0..=255).map(|s| [s, s, s, 255 - s % 3]).collect();
+        for d in 0..=255 {
+            let mut row = [[d; 3]; 256];
+            blend.lay([0., 256.], (0, 0), &mut row, None, &colors);
+            for (pixel, &[r, g, b, a]) in row.iter().zip(&colors) {
+                let mut expected = [d; 3];
+                blend.write(&mut expected, None, 0, [r, g, b], f32::from(a) / 255.);
+                assert_eq!(*pixel, expected);
             }
         }
     }

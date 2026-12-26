@@ -1279,7 +1279,19 @@ impl Draw<'_> {
                         self.pattern(&pattern, op.ends_with(b"*"))?
                     } else {
                         let _stage = stage(Stage::Fill);
-                        self.canvas.fill_ink_with_cancel(
+                        // Al llegar al relleno de una trama larga pueden haber
+                        // terminado los productores. Tomar solo los puestos libres
+                        // y devolverlos incluso si se cancela el dibujo.
+                        let workers = self.canvas.workers();
+                        let seat = self
+                            .share
+                            .as_ref()
+                            .filter(|share| share.shared() && self.path.bytes() >= 1 << 20)
+                            .map(|share| share.claim());
+                        if let Some(seat) = &seat {
+                            self.canvas.set_threads(1 + seat.1);
+                        }
+                        let painted = self.canvas.fill_ink_with_cancel(
                             &self.path,
                             self.state.overprint.ink(
                                 self.state.fill,
@@ -1288,7 +1300,11 @@ impl Draw<'_> {
                             ),
                             op.ends_with(b"*"),
                             self.cancelled.as_ref(),
-                        )?
+                        );
+                        if seat.is_some() {
+                            self.canvas.set_threads(workers);
+                        }
+                        painted?
                     }
                 }
                 if stroke && !combined {

@@ -14,6 +14,7 @@ pub(super) struct Runs {
     // Solo se reserva al encontrar la primera textura que cabe en la lista.
     strips: Vec<Vec<texture::Strip>>,
     remaining: usize,
+    replay: usize,
 }
 
 impl Runs {
@@ -35,6 +36,7 @@ impl Runs {
             rows,
             strips: Vec::new(),
             remaining,
+            replay: (w * h).saturating_mul(8),
             background: None,
             prefix: None,
         })
@@ -79,7 +81,7 @@ impl Runs {
                 paint(sub, run.span[0], run.span[1], run.color);
             }
         }
-        self.paint_marks(y, dst, w);
+        self.paint_marks(y, dst, w, None);
     }
 
     fn prefix(&self, y: usize) -> &[Mark] {
@@ -116,9 +118,72 @@ impl Runs {
         true
     }
 
-    fn paint_marks(&self, y: usize, dst: &mut [Color], w: usize) {
+    /// Leer solo la subfila que el grupo necesita. Limitar la suma de las
+    /// lecturas para que una sucesión de grupos anidados o superpuestos
+    /// no vuelva a ejecutar las marcas de la página indefinidamente.
+    pub(super) fn backdrop(
+        &mut self,
+        width: usize,
+        w: usize,
+        to_parent: Matrix,
+        data: &mut [[u8; 4]],
+        threads: usize,
+    ) -> bool {
+        let [a, 0., 0., d, e, f] = to_parent.0 else {
+            return false;
+        };
+        let sample = |i: usize| {
+            let v = d * (i as f64 + 0.5) + f;
+            (0. ..self.rows.len() as f64)
+                .contains(&v)
+                .then_some((v * 4.) as usize)
+        };
+        for sub in (0..data.len() / w).filter_map(sample) {
+            let Some(left) = self.replay.checked_sub(self.weight(sub / 4, width)) else {
+                return false;
+            };
+            self.replay = left;
+        }
+        let aligned = a == 1. && e.fract() == 0. && e >= 0. && e + w as f64 <= width as f64;
+        super::bands(threads.min(8), w, data, |first, rows| {
+            let mut line = vec![self.paper; width];
+            for (i, dst) in rows.chunks_exact_mut(w).enumerate() {
+                let Some(sub) = sample(first + i) else {
+                    continue;
+                };
+                line.fill(self.paper);
+                if let Some(bg) = &self.background {
+                    paint(&mut line, bg.span[0], bg.span[1], bg.color);
+                }
+                self.paint_marks(sub / 4, &mut line, width, Some(sub % 4));
+                if aligned {
+                    for (pixel, &[r, g, b]) in dst.iter_mut().zip(&line[e as usize..]) {
+                        *pixel = [r, g, b, 255];
+                    }
+                    continue;
+                }
+                for (x, pixel) in dst.iter_mut().enumerate() {
+                    let u = a * (x as f64 + 0.5) + e;
+                    if (0. ..width as f64).contains(&u) {
+                        let [r, g, b] = line[u as usize];
+                        *pixel = [r, g, b, 255];
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    #[inline]
+    fn paint_marks(&self, y: usize, dst: &mut [Color], w: usize, sub: Option<usize>) {
         let mut marks = self.rows[y].iter().enumerate().peekable();
         let paint = |dst: &mut [Color], run: &Mark| {
+            if let Some(k) = sub {
+                if run.subrow() == k {
+                    run.paint(dst);
+                }
+                return;
+            }
             let start = run.subrow() * w;
             run.paint(&mut dst[start..start + w]);
         };
@@ -129,7 +194,11 @@ impl Runs {
             while let Some((_, run)) = marks.next_if(|(i, _)| *i < strip.after) {
                 paint(dst, run);
             }
-            strip.paint(dst, w);
+            if let Some(k) = sub {
+                strip.paint_sample(k as u8, dst);
+            } else {
+                strip.paint(dst, w);
+            }
         }
         for (_, run) in marks {
             paint(dst, run);
@@ -201,7 +270,7 @@ impl Runs {
                 for sub in line.chunks_exact_mut(w) {
                     sub[left..right].copy_from_slice(&background[left..right]);
                 }
-                self.paint_marks(y0 + i, &mut line, w);
+                self.paint_marks(y0 + i, &mut line, w, None);
                 // Dar al vectorizador cuatro tramos contiguos de igual longitud.
                 let stride = w * 3;
                 let (a, rest) = line.as_flattened().split_at(stride);
@@ -315,15 +384,16 @@ pub struct RunStart {
 #[derive(Clone, Copy)]
 pub(super) struct Mark {
     span: Span,
-    /// Fracción de la altura de la subfila que ocupa.
+    /// Fracción de la altura de la subfila o, con OPACITY, opacidad del relleno.
     weight: f32,
     color: Color,
-    /// Los dos bits bajos indican la subfila. El siguiente distingue
-    /// Multiply sin aumentar el tamaño de todas las marcas de la página.
+    /// Los dos bits bajos indican la subfila. Los siguientes distinguen
+    /// Multiply y la opacidad sin agrandar las marcas de toda la página.
     row: u8,
 }
 impl Mark {
     const MULTIPLY: u8 = 4;
+    const OPACITY: u8 = 8;
     fn subrow(&self) -> usize {
         usize::from(self.row & 3)
     }
@@ -336,13 +406,19 @@ impl Mark {
     }
 
     pub(super) fn paint(&self, row: &mut [Color]) {
-        if self.row & Self::MULTIPLY == 0 {
+        if self.row & (Self::MULTIPLY | Self::OPACITY) == 0 {
             return queue::shade(row, self.span, self.color, self.weight);
         }
         let [l, r] = self.span;
         let end = (r.ceil() as usize).min(row.len());
+        let translucent = self.row & Self::OPACITY != 0;
         let blend = Composite {
-            blend: Blend::Multiply,
+            blend: if translucent {
+                Blend::Normal
+            } else {
+                Blend::Multiply
+            },
+            opacity: if translucent { self.weight } else { 1. },
             ..Default::default()
         };
         let first = (l.ceil() as usize).min(end);
@@ -351,6 +427,9 @@ impl Mark {
             let x = i as f64;
             let cover = (r.min(x + 1.) - l.max(x)) as f32;
             blend.write(&mut row[i], None, 0, self.color, cover);
+        }
+        if translucent {
+            return blend::uniform(&mut row[first..last], self.color, self.weight);
         }
         for dst in &mut row[first..last] {
             for (d, s) in dst.iter_mut().zip(self.color) {
@@ -457,6 +536,12 @@ impl Canvas {
             b,
             color,
         );
+    }
+
+    pub(super) fn translucent_interval(&mut self, i: usize, span: Span, color: Color) {
+        let mut mark = Mark::new(i, span, color, self.composite.opacity);
+        mark.row |= Mark::OPACITY;
+        self.paint_part(i, &mark);
     }
 
     fn paint_part(&mut self, i: usize, mark: &Mark) {
@@ -648,6 +733,76 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deferred_layers_match_full_samples_with_masks_and_fractional_clips() {
+        let (w, h) = (400, 260);
+        let mut pixels = vec![[0u8; 4]; 340 * 180];
+        for (y, line) in pixels.chunks_exact_mut(340).enumerate() {
+            if y < 5 || y == 94 {
+                continue;
+            }
+            for (x, pixel) in line[9..330].iter_mut().enumerate() {
+                *pixel = [x as u8, (y / 6) as u8, 93, (x * 7) as u8];
+            }
+        }
+        let draw = |defer: bool, small: bool| {
+            let mut canvas = Canvas::new(w, h, 4, 16 << 20).unwrap();
+            canvas.set_threads(4);
+            if !defer {
+                canvas.materialize();
+            }
+            let mut clip = Path::default();
+            clip.rect(Matrix::default(), [32.35, 19.5, 340.7, 190.2])
+                .unwrap();
+            canvas.clip(&clip, false).unwrap();
+            let mut path = Path::default();
+            path.begin([0., 15.]).unwrap();
+            path.line([367.4, 64.9]).unwrap();
+            path.line([90., 244.4]).unwrap();
+            canvas
+                .set_composite(Composite {
+                    opacity: 0.43,
+                    ..Default::default()
+                })
+                .unwrap();
+            canvas.fill(&path, [91, 71, 3], false).unwrap();
+            if defer && small {
+                canvas.runs.as_mut().unwrap().remaining = 1024;
+            }
+            for blend in [Blend::Normal, Blend::Multiply] {
+                canvas
+                    .set_composite(Composite {
+                        mask: Some(Arc::new((0..w * h).map(|i| (i % 251) as u8).collect())),
+                        blend,
+                        opacity: 0.79,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                canvas.place([20, 13, 360, 193], &pixels);
+            }
+            assert_eq!(canvas.runs.is_some(), defer && !small);
+            let mut result = Vec::new();
+            for matrix in [
+                Matrix([1., 0., 0., 1., 14., 18.999]),
+                Matrix([1., 0., 0., 1., 14.1, 18.999]),
+                Matrix([0.89, 0., 0., 1.4, -12., 24.75]),
+                Matrix([-1., 0., 0., -1., 200., 100.]),
+            ] {
+                result.push(canvas.group_backdrop(232, 63, matrix).unwrap());
+            }
+            if defer && !small {
+                let runs = canvas.runs.as_mut().unwrap();
+                runs.replay = 0;
+            }
+            result.push(canvas.group_backdrop(232, 63, Matrix::default()).unwrap());
+            assert!(canvas.runs.is_none());
+            (result, canvas.finish())
+        };
+        let expected = draw(false, false);
+        assert!(expected == draw(true, false));
+        assert!(expected == draw(true, true));
+    }
+
     #[test]
     fn images_follow_the_marks_across_clipping_and_early_flush() {
         let render = |defer: bool, flush: bool| {

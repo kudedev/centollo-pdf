@@ -1324,9 +1324,11 @@ impl Draw<'_> {
                             let period = [dx * local.0[0], dy * local.0[3].abs()];
                             Tiling::new(&layer, local.concat(inv), period, (taps, reach))
                         } {
-                            self.canvas.shade_rows(
-                                |y| tiling.row(y),
-                                |row, x| Some(tiling.color(row, x as usize)),
+                            let (w, h) = self.canvas.dimensions();
+                            self.canvas.shade_spans(
+                                [0, 0, w, h],
+                                |y| Some(tiling.row(y)),
+                                |row, x, dst| tiling.span(row, x, dst),
                             );
                         } else {
                             self.canvas.shade(|[px, py]| {

@@ -525,7 +525,7 @@ impl Canvas {
         self.both(|canvas| canvas.lay_faint(list))
     }
     fn lay_faint(&mut self, list: &[Faint]) -> Result<()> {
-        const BAND: usize = 32;
+        const BAND: usize = 8;
         if self.pending.is_some() {
             self.flush()
         }

@@ -554,11 +554,45 @@ fn nearest(left: u8, up: u8, diag: u8) -> u8 {
     }
 }
 
+/// Sub suma las diferencias de cada canal módulo 256. Dentro del bloque,
+/// duplicar en cada paso la distancia de la suma parcial. El último píxel
+/// del bloque anterior aporta el acumulado, incluso si un RGB queda partido.
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn sub_blocks<const N: usize>(simd: impl fearless_simd::Simd, row: &mut [u8]) {
+    use fearless_simd::{prelude::*, u8x16};
+    let start = row.len() / 16 * 16;
+    let (blocks, _) = row.as_chunks_mut::<16>();
+    let prior: [u8; 16] = std::array::from_fn(|i| (16 - N + i % N) as u8);
+    let shift = |n: usize| -> [u8; 16] {
+        std::array::from_fn(|i| i.checked_sub(n).map_or(255, |j| j as u8))
+    };
+    let mut carry = u8x16::splat(simd, 0);
+    for block in blocks {
+        let mut v = u8x16::from_slice(simd, block);
+        let mut n = N;
+        while n < 16 {
+            v += v.swizzle_dyn_precise(shift(n));
+            n *= 2;
+        }
+        v += carry;
+        v.store_slice(block);
+        carry = v.swizzle_dyn_precise(prior);
+    }
+    for i in start..row.len() {
+        row[i] = row[i].wrapping_add(row[i - N]);
+    }
+}
+
 // Cada canal depende solo de su propio valor anterior. Con un acumulador por
 // canal el bucle no vuelve a leer los bytes recién escritos.
 fn png_pixels<const N: usize>(row: &mut [u8], previous: &[u8], filter: u8) {
     if filter == 4 && !previous.is_empty() {
         return paeth::restore::<N>(row, previous);
+    }
+    #[cfg(feature = "simd")]
+    if filter == 1 && row.len() >= 256 && !fearless_simd::Level::new().is_fallback() {
+        return fearless_simd::dispatch!(fearless_simd::Level::new(), level => sub_blocks::<N>(level, row));
     }
     let (pixels, _) = row.as_chunks_mut::<N>();
     let mut left = [0u8; N];
@@ -1402,6 +1436,25 @@ mod tests {
         let mut data = vec![1, 1, 1, 1, 2, 1, 2, 3];
         predict(&mut data, v.dict().unwrap(), false).unwrap();
         assert_eq!(data, [1, 2, 3, 2, 4, 6]);
+    }
+
+    #[cfg(feature = "simd")]
+    #[test]
+    fn png_sub_preserves_each_channel_across_vector_boundaries() {
+        fn check<const N: usize>() {
+            for pixels in 125..=290 {
+                let mut row: Vec<u8> = (0..pixels * N).map(|i| (i * 197 + i / 7) as u8).collect();
+                let mut expected = row.clone();
+                for i in N..expected.len() {
+                    expected[i] = expected[i].wrapping_add(expected[i - N]);
+                }
+                super::png_pixels::<N>(&mut row, &[], 1);
+                assert_eq!(row, expected);
+            }
+        }
+        check::<1>();
+        check::<3>();
+        check::<4>();
     }
 
     #[test]

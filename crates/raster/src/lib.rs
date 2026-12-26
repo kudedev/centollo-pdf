@@ -910,14 +910,14 @@ impl Canvas {
         let color = rounded(color);
         if bands.is_empty() {
             self.crossings(path)?;
-            self.paint_crossings(color, odd);
+            self.paint_crossings(color, odd, Self::paint_interval);
         } else {
             for band in bands {
                 if stop() {
                     return Err(Cancelled);
                 }
                 self.crossings_in(path, band)?;
-                self.paint_crossings(color, odd);
+                self.paint_crossings(color, odd, Self::paint_interval);
                 // Las reservas de una franja no se acumulan en las siguientes.
                 for row in &mut self.rows[self.active.clone()] {
                     *row = Crossings::default();
@@ -941,7 +941,11 @@ impl Canvas {
             let clip = self.save_clip();
             self.clip(path, odd)?;
             let [r, g, b] = color;
-            self.shade(|_| Some([r, g, b, 255]));
+            self.shade_lines(
+                [0, 0, self.width, self.height],
+                |_| (),
+                |_, _| Some([r, g, b, 255]),
+            );
             return self.restore_clip(clip);
         }
         let mut bands = match batch::fill_bands(path, self.samples, self.clip.1.clone()) {
@@ -949,7 +953,17 @@ impl Canvas {
             Err(Limit) => return self.fill_winding(path, ink, odd, stop),
             Err(e) => return Err(e),
         };
-        self.flush();
+        let c = &self.composite;
+        let defer = self.runs.is_some()
+            && self.is_settled()
+            && self.alpha.is_none()
+            && c.uniform_opacity()
+            && c.opacity < 1.;
+        if defer {
+            self.drain();
+        } else {
+            self.flush();
+        }
         let [left, _, right, _] = self.touched(path);
         let single = bands.is_empty();
         if single {
@@ -960,7 +974,11 @@ impl Canvas {
                 return Err(Cancelled);
             }
             self.crossings_in(path, band)?;
-            self.blend_crossings(color, odd, right - left);
+            if defer {
+                self.paint_crossings(color, odd, Self::translucent_interval);
+            } else {
+                self.blend_crossings(color, odd, right - left);
+            }
             if !single {
                 for row in &mut self.rows[self.active.clone()] {
                     *row = Crossings::default();
@@ -983,11 +1001,7 @@ impl Canvas {
         });
         // En modo normal sin máscara toda la fila comparte la opacidad.
         // Solo los dos bordes necesitan calcular su cobertura.
-        let uniform = composite.linear()
-            && composite.mask.is_none()
-            && composite.transfer.is_none()
-            && !composite.gray
-            && composite.opacity >= f32::MIN_POSITIVE;
+        let uniform = composite.uniform_opacity();
         let mut covers = self
             .alpha
             .as_mut()
@@ -1031,7 +1045,9 @@ impl Canvas {
                             let dst = &mut pixels[inner.clone()];
                             if let Some(alpha) = cover.as_deref_mut() {
                                 let alpha = &mut alpha[inner.clone()];
-                                if alpha.iter().all(|&a| a == 0) {
+                                if alpha.iter().all(|&a| a == 255) {
+                                    blend::uniform(dst, color, opacity);
+                                } else if alpha.iter().all(|&a| a == 0) {
                                     dst.fill(color);
                                     alpha.fill(byte(opacity * 255.));
                                 } else {
@@ -1049,12 +1065,7 @@ impl Canvas {
                                     }
                                 }
                             } else {
-                                for pixel in dst {
-                                    for (d, s) in pixel.iter_mut().zip(color) {
-                                        let v = f32::from(*d);
-                                        *d = byte(v + (f32::from(s) - v) * opacity);
-                                    }
-                                }
+                                blend::uniform(dst, color, opacity);
                             }
                         }
                         for i in (a..inner.start).chain(inner.end..b) {
@@ -1071,7 +1082,12 @@ impl Canvas {
             }
         });
     }
-    fn paint_crossings(&mut self, color: Color, odd: bool) {
+    fn paint_crossings(
+        &mut self,
+        color: Color,
+        odd: bool,
+        paint: impl Fn(&mut Self, usize, Span, Color),
+    ) {
         let mut spans = Vec::new();
         for i in self.active.clone() {
             let line = &mut self.rows[i];
@@ -1080,12 +1096,12 @@ impl Canvas {
             match row {
                 Row::One([a, b]) => {
                     if a < b {
-                        self.paint_interval(i, [a, b], color);
+                        paint(self, i, [a, b], color);
                     }
                 }
                 Row::Many(_) => {
                     for span in row.covered() {
-                        self.paint_interval(i, span, color);
+                        paint(self, i, span, color);
                     }
                     if let Row::Many(buffer) = row {
                         spans = buffer;
@@ -1198,6 +1214,21 @@ impl Canvas {
         bands(self.threads, width, &mut self.integrated, |first, band| {
             if blank {
                 return band.fill(paper);
+            }
+            if samples == 4 {
+                // Sumar los cuatro canales homólogos antes de convertirlos.
+                // La división por cuatro es exacta también en coma flotante.
+                let rows = pixels[first * 4 * width..].chunks_exact(4 * width);
+                for (target, rows) in band.chunks_exact_mut(width).zip(rows) {
+                    let line = |j| rows[j * width..][..width].as_flattened();
+                    let (a, b, c, d) = (line(0), line(1), line(2), line(3));
+                    for (i, dst) in target.as_flattened_mut().iter_mut().enumerate() {
+                        let sum =
+                            u16::from(a[i]) + u16::from(b[i]) + u16::from(c[i]) + u16::from(d[i]);
+                        *dst = f32::from(sum) * 0.25;
+                    }
+                }
+                return;
             }
             let rows = pixels[first * samples * width..].chunks_exact(samples * width);
             for (target, rows) in band.chunks_exact_mut(width).zip(rows) {

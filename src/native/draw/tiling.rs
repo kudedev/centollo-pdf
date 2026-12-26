@@ -92,27 +92,42 @@ impl<'a> Tiling<'a> {
             at[1].wrapping_add(v.step.wrapping_mul(count)),
         ]
     }
-    /// Media de las muestras del píxel `x`. Los canales se suman de dos en dos.
-    #[inline]
-    pub fn color(&self, row: &Row, x: usize) -> [u8; 4] {
+    pub fn span(&self, row: &Row, x: usize, pixels: &mut [[u8; 4]]) {
+        // Si el paso cabe en la capa, todas las muestras tienen color.
+        // Elegir una sola vez por tramo la longitud y el recorte de la celda.
+        let full = self
+            .axes
+            .iter()
+            .all(|a| a.period <= u64::from(a.size) << 16);
+        match (self.taps, full) {
+            (8, true) => self.fill(row, x, pixels, 8, true),
+            (16, true) => self.fill(row, x, pixels, 16, true),
+            _ => self.fill(row, x, pixels, self.taps, false),
+        }
+    }
+
+    #[inline(always)]
+    fn fill(&self, row: &Row, x: usize, pixels: &mut [[u8; 4]], taps: u32, full: bool) {
         const PAIR: u32 = 0x00ff_00ff;
         let [u, v] = &self.axes;
-        let first = x as u64 * u64::from(self.taps);
+        let first = x as u64 * u64::from(taps);
         let [mut at, mut other] = row.map(|at| self.next(at, first));
-        let half = self.taps / 2 * 0x0001_0001;
-        let (mut even, mut odd) = (half, half);
-        for _ in 0..self.taps {
-            let (i, j) = (u.index(at[0]), v.index(at[1]));
-            if i < u.size && j < v.size {
-                let place = j as usize * u.size as usize + i as usize;
-                let pixel = u32::from_ne_bytes(self.layer.data[place]);
-                even += pixel & PAIR;
-                odd += pixel >> 8 & PAIR;
+        let half = taps / 2 * 0x0001_0001;
+        for dst in pixels {
+            let (mut even, mut odd) = (half, half);
+            for _ in 0..taps {
+                let (i, j) = (u.index(at[0]), v.index(at[1]));
+                if full || (i < u.size && j < v.size) {
+                    let place = j as usize * u.size as usize + i as usize;
+                    let pixel = u32::from_ne_bytes(self.layer.data[place]);
+                    even += pixel & PAIR;
+                    odd += pixel >> 8 & PAIR;
+                }
+                (at, other) = (other, self.next(at, 2));
             }
-            (at, other) = (other, self.next(at, 2));
+            let shift = taps.trailing_zeros();
+            *dst = ((even >> shift & PAIR) | (odd >> shift & PAIR) << 8).to_ne_bytes();
         }
-        let shift = self.taps.trailing_zeros();
-        ((even >> shift & PAIR) | (odd >> shift & PAIR) << 8).to_ne_bytes()
     }
 }
 
@@ -162,14 +177,17 @@ mod tests {
                 let (s, c) = angle.sin_cos();
                 let [s, c] = [s * scale, c * scale];
                 let m = Matrix([c, s, -s, c, -712.37, 95.113]);
-                for taps in [(1, 0.25), (2, 0.), (4, 0.25), (8, 0.0625)] {
+                for taps in [(1, 0.25), (2, 0.), (4, 0.25), (8, 0.0625), (16, 0.0625)] {
                     let tiling = Tiling::new(&layer, m, period, taps).unwrap();
                     for y in 0..40 {
                         let y = f64::from(y) + 0.375;
                         let row = tiling.row(y);
-                        for x in 0..90 {
+                        let mut pixels = [[0; 4]; 90];
+                        tiling.span(&row, 0, &mut pixels[..17]);
+                        tiling.span(&row, 17, &mut pixels[17..]);
+                        for (x, pixel) in pixels.into_iter().enumerate() {
                             assert_eq!(
-                                tiling.color(&row, x),
+                                pixel,
                                 direct(&layer, m, period, taps, [x as f64, y]),
                                 "{period:?} {angle} {taps:?} {x} {y}"
                             );

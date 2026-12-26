@@ -185,6 +185,14 @@ impl Composite {
     pub(super) fn linear(&self) -> bool {
         self.blend == Blend::Normal && !self.knockout
     }
+    /// En modo normal sin máscara, toda la fila comparte la opacidad.
+    pub(super) fn uniform_opacity(&self) -> bool {
+        self.linear()
+            && self.mask.is_none()
+            && self.transfer.is_none()
+            && !self.gray
+            && self.opacity >= f32::MIN_POSITIVE
+    }
     /// Lo opaco sustituye a lo que hubiera, salvo por el paso a grises.
     pub(super) fn direct(&self) -> bool {
         !self.knockout
@@ -291,6 +299,15 @@ impl Composite {
         }
     }
 }
+pub(super) fn uniform(row: &mut [Color], color: Color, opacity: f32) {
+    for pixel in row {
+        for (d, s) in pixel.iter_mut().zip(color) {
+            let v = f32::from(*d);
+            *d = byte(v + (f32::from(s) - v) * opacity);
+        }
+    }
+}
+
 pub(super) fn luminance(rgb: Color) -> u8 {
     let [r, g, b] = rgb.map(u16::from);
     ((30 * r + 59 * g + 11 * b + 50) / 100) as u8
@@ -358,13 +375,29 @@ impl Canvas {
         // Una capa plana conserva una sola muestra por píxel. Consultar el
         // fondo de un grupo hijo no obliga a multiplicar esa memoria.
         let flat = self.flat && self.twin.is_none() && self.alpha.is_some();
-        if !flat {
-            self.settle_samples();
-        }
         let count = w.checked_mul(h).ok_or(Limit)?;
         let mut data = Vec::new();
         data.try_reserve_exact(count).map_err(|_| Limit)?;
         data.resize(count, [0; 4]);
+        if count == 0 {
+            return Ok(Arc::new(data));
+        }
+        if self.runs.is_some()
+            && self.twin.is_none()
+            && self.alpha.is_none()
+            && self.is_settled()
+            && !self.composite.knockout
+        {
+            self.drain();
+            if let Some(runs) = &mut self.runs
+                && runs.backdrop(self.width, w, to_parent, &mut data, self.threads)
+            {
+                return Ok(Arc::new(data));
+            }
+        }
+        if !flat {
+            self.settle_samples();
+        }
         let inside = |v: f64, n: usize| (0. ..n as f64).contains(&v);
         super::bands(self.threads, w, &mut data, |first, band| {
             for (i, row) in band.chunks_exact_mut(w).enumerate() {
@@ -525,6 +558,14 @@ impl Canvas {
         let resolve = |base: usize, block: &mut [[u8; 4]]| {
             for (row, line) in block.chunks_exact_mut(self.width).enumerate() {
                 let y = base + row;
+                let start = y * self.samples * self.width;
+                if self.alpha.as_ref().is_some_and(|a| {
+                    a[start..start + self.samples * self.width]
+                        .iter()
+                        .all(|&v| v == 0)
+                }) {
+                    continue;
+                }
                 if self.even(y) {
                     let from = y * self.samples * self.width;
                     let alpha = self.alpha.as_ref().map(|a| &a[from..from + self.width]);
