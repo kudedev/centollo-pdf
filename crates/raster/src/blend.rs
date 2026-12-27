@@ -201,6 +201,31 @@ impl Composite {
             && self.mask.is_none()
             && self.transfer.is_none()
     }
+    /// En un grupo con calado, la forma completa sustituye también la
+    /// opacidad anterior. Si la forma no depende del alfa y el color no
+    /// consulta el fondo, basta componer una muestra para todo el interior.
+    pub(super) fn replacement(&self, color: Color, alpha: bool) -> Option<(Color, u8)> {
+        if self.direct() {
+            let ink = if self.gray {
+                [luminance(color); 3]
+            } else {
+                color
+            };
+            return Some((ink, 255));
+        }
+        if alpha
+            && self.knockout
+            && !self.alpha_is_shape
+            && self.mask.is_none()
+            && self.blend == Blend::Normal
+        {
+            let (mut ink, mut opacity) = ([0; 3], 0);
+            self.write(&mut ink, Some(&mut opacity), 0, color, 1.);
+            return Some((ink, opacity));
+        }
+        None
+    }
+
     pub(super) fn write(
         &self,
         dst: &mut Color,
@@ -639,6 +664,33 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn knockout_replacement_matches_each_backdrop() {
+        let color = [47, 111, 191];
+        for opacity in [0., 0.01, 0.5, 0.65, 1.] {
+            for gray in [false, true] {
+                let mut c = Composite {
+                    knockout: true,
+                    opacity,
+                    gray,
+                    ..Default::default()
+                };
+                let expected = c.replacement(color, true).unwrap();
+                for a in 0..=255 {
+                    let (mut dst, mut alpha) = ([a, 72, 255 - a], a);
+                    c.write(&mut dst, Some(&mut alpha), 0, color, 1.);
+                    assert_eq!((dst, alpha), expected);
+                }
+                assert!(c.replacement(color, false).is_none());
+                c.alpha_is_shape = true;
+                assert!(c.replacement(color, true).is_none());
+                c.alpha_is_shape = false;
+                c.mask = Some(Arc::new(vec![127]));
+                assert!(c.replacement(color, true).is_none());
+            }
+        }
+    }
+
     #[test]
     fn translated_group_matches_individual_samples() {
         use crate::Matrix;

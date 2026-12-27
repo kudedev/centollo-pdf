@@ -32,21 +32,6 @@ En [las pruebas nativas](../tests/native.rs) hay casos reproducibles de CMYK, pe
 
 El adaptador de Linux pasa de 5,19 a 8,89 MiB. Las doce fuentes Liberation aportan 4.360.440 bytes. Si se usa el perfil `habitual`, las tres variantes regulares ocupan 1.124.136 bytes. Ese perfil también omite varios códecs. Consulta las [opciones de compilación](API.md#elegir-una-compilación) y los [avisos de distribución](../vendor/README.md#recursos).
 
-## PDF Arena
-
-Se usó [PDF Arena e1f43df](https://github.com/devruso-php-caca/pdf-arena/tree/e1f43dff9cd781d5fe7a87b93b43c2d73a4a7dce) con la semilla `860008013` y el lado mayor a 1.000 píxeles. Se alternó qué versión se ejecutaba primero en cuatro parejas de rondas. Cada ronda suma los tiempos de las 15 sesiones de [medir.py](../arena/medir.py) y toma el mayor RSS. La tabla muestra las medianas de los cuatro resultados de cada versión.
-
-| Indicador | 1.0.0 | 1.1.0-alpha.1 |
-| --- | ---: | ---: |
-| Sesiones completadas por ronda | 15/15 | 15/15 |
-| Tiempo total | 6,6255 s | 6,6740 s |
-| Dibujo | 5,7487 s | 5,8255 s |
-| RSS máximo por ronda | 146,2 MiB | 147,5 MiB |
-
-Los tiempos totales por ronda fueron 6,718, 6,781, 6,493 y 6,533 s en la base y 6,787, 6,694, 6,578 y 6,654 s en la versión experimental. La diferencia de medianas del 0,73 % queda dentro de la dispersión de estas rondas.
-
-Las ocho imágenes que cuentan con referencia mantienen el mismo error absoluto medio RGB. Los píxeles son reproducibles entre rondas de cada versión. Entre versiones cambian cuatro imágenes sin referencia, una de Abismo y tres de Infinito. Ambas pruebas usan Helvetica sin incrustar. Estas cuatro imágenes carecen de veredicto visual independiente en esta medición.
-
 ## Texto, transparencia, tintas y formularios híbridos
 
 Revisión de la rama experimental el 21 de diciembre de 2026. La ejecución de `cargo test --release --workspace --locked` en Linux x86-64 pasó 280 pruebas. Se ejecutaron aparte las dos pruebas de documento grande y navegación prolongada. El control `python3 checks/local.py` pasó en los siete perfiles, con sus consumidores, Clippy, generación de documentación y adaptador instalado.

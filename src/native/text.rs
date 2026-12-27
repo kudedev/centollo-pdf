@@ -1559,8 +1559,7 @@ impl Fonts {
                                 g.outline.append(&mut self.path, transform)?;
                             }
                             if t.separate && t.mode.is_multiple_of(4) && canvas.blends() {
-                                canvas.fill_ink(&self.path, color, false)?;
-                                self.path.clear();
+                                canvas.fill_text(&mut self.path, color)?;
                             }
                         }
                     }
@@ -1595,7 +1594,11 @@ impl Fonts {
             }
         }
         if t.mode.is_multiple_of(2) && self.path.current().is_ok() {
-            canvas.fill_ink(&self.path, color, false)?
+            if t.mode == 0 {
+                canvas.fill_text(&mut self.path, color)?
+            } else {
+                canvas.fill_ink(&self.path, color, false)?
+            }
         }
         t.cursor = t.cursor.concat(Matrix([1., 0., 0., 1., x, y]));
         Ok(())

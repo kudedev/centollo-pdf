@@ -34,7 +34,17 @@ impl Profile {
     }
 
     pub fn cmyk(ink: [f64; 4]) -> Result<[u8; 3]> {
-        Self::print()?.single(&ink.map(|v| (v * 255.).round() as u8))
+        let values = ink.map(|v| (v * 255.).round() as u8);
+        let (axis, value) = match values {
+            [0, 0, 0, k] => (3, k),
+            [c, 0, 0, 0] => (0, c),
+            [0, m, 0, 0] => (1, m),
+            [0, 0, y, 0] => (2, y),
+            _ => return Self::print()?.single(&values),
+        };
+        const TABLE: &[u8; 4 * 256 * 3] =
+            include_bytes!(concat!(env!("OUT_DIR"), "/single-inks.rgb"));
+        Ok(TABLE.as_chunks::<3>().0[256 * axis + usize::from(value)])
     }
 
     pub fn load(doc: &Document, profile: &Value, stats: &mut Stats) -> Result<Self> {
@@ -260,6 +270,28 @@ impl Conversion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_inks_match_the_print_profile() {
+        let profile = Profile::print().unwrap();
+        let check = |values: [u8; 4]| {
+            let ink = values.map(|v| f64::from(v) / 255.);
+            assert_eq!(
+                Profile::cmyk(ink).unwrap(),
+                profile.single(&values).unwrap(),
+                "{values:?}"
+            );
+        };
+        for axis in 0..4 {
+            for n in 0..=255 {
+                let mut values = [0; 4];
+                values[axis] = n;
+                check(values);
+            }
+        }
+        check([32, 0, 0, 255]);
+        check([255, 23, 100, 17]);
+    }
 
     #[test]
     fn cmyk_runs_match_direct_transforms_and_preserve_alpha() {

@@ -35,18 +35,6 @@ python3 -B checks/blends.py target/release/centollo-arena
 
 El contraste de colores necesita NumPy, Pillow, Ghostscript y Poppler. Se ejecutaron 187 pruebas del espacio de trabajo más las dos de permanencia y de capacidad de 2.816 MiB. Los controles locales incluyeron seis perfiles, consumidores externos, instalación, formato, Clippy y documentación. Para esos controles se desactivó LTO y se usaron 16 unidades de generación de código. Se comprobó Rust 1.95 con `cargo check --release --locked --all-targets` en Linux. Para Linux y Android ARM64 se ejecutó `cargo check` con `codecs`. Queda pendiente la ejecución nativa fuera de Linux x86-64.
 
-## PDF Arena y tamaño
-
-Se usaron la revisión `e1f43df`, la semilla `860008013` y el lado mayor de 1.000 píxeles. Las rondas se alternaron en orden A, B, B, A, A, B. Se presentan las medianas de los tiempos por ronda y el mayor pico RSS entre las sesiones de las tres rondas por binario.
-
-| Medida | A | B |
-| --- | ---: | ---: |
-| Sesiones completadas por ronda | 15/15 | 15/15 |
-| Tiempo total | 6,775 s | 6,687 s |
-| Dibujo | 5,952 s | 5,843 s |
-| Mayor pico RSS | 146,2 MiB | 146,7 MiB |
-| Adaptador completo en Linux | 11,77 MiB | 13,33 MiB |
-
-Los tiempos de A fueron 6,689, 6,903 y 6,775 segundos. Los de B fueron 6,648, 6,863 y 6,687 segundos. Las 15 huellas de imágenes y las ocho comparaciones con referencia coinciden en todas las rondas. La diferencia de medianas de 88 ms es menor que la dispersión de cada grupo. Para comparar cambios de código se usan los dos binarios medidos en esta sesión. El informe anterior corresponde a otro momento de carga del equipo.
+## Dependencias del perfil completo
 
 El perfil completo incorpora Noto Sans Arabic, HarfRust y su versión de `read-fonts`. Se pueden excluir esos recursos eligiendo `habitual` o activando solo las opciones necesarias. [dependencies.py](../checks/dependencies.py) verifica el grafo para 17 perfiles y cinco destinos. El perfil mínimo conserva las dos dependencias locales de sintaxis y rasterización.

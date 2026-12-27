@@ -4,6 +4,24 @@ use super::*;
 /// Máximo de cruces simultáneos en un barrido.
 pub(super) const CROSSINGS: usize = 4_000_000;
 
+/// Extremos por bloques de ocho vértices sin una cadena de
+/// comparaciones que abarque todo el trazado.
+#[inline]
+fn vertical(blocks: &[[Point; 8]]) -> [f64; 2] {
+    const N: usize = 8;
+    let (mut low, mut high) = ([f64::MAX; N], [f64::MIN; N]);
+    for block in blocks {
+        for i in 0..N {
+            let y = block[i][1];
+            low[i] = if y < low[i] { y } else { low[i] };
+            high[i] = if y > high[i] { y } else { high[i] };
+        }
+    }
+    let low = low.into_iter().fold(f64::MAX, f64::min);
+    let high = high.into_iter().fold(f64::MIN, f64::max);
+    [low, high]
+}
+
 /// Cada contorno repetido ocupa un solo juego de cruces. El cálculo de
 /// las franjas y el barrido deben contar exactamente las mismas aristas.
 pub(super) fn grouped_contours(path: &Path) -> impl Iterator<Item = (&[Point], i32)> {
@@ -43,6 +61,17 @@ pub(super) fn fill_bands(
     if sides.saturating_mul(clip.len()) <= CROSSINGS || clip.is_empty() {
         return Ok(Vec::new());
     }
+    // Las letras de una línea suelen ocupar una fracción mínima de la
+    // altura. Acotar antes de reservar un contador por subfila.
+    let clip = if path.boxes.is_empty() && path.deferred.is_empty() {
+        let window = path.window(samples, &clip);
+        if sides.saturating_mul(window.len()) <= CROSSINGS {
+            return Ok(Vec::new());
+        }
+        window
+    } else {
+        clip
+    };
     // Marcar el inicio y el fin de cada lado. La suma acumulada da el
     // número de cruces de cada subfila sin construirlos todavía.
     let mut delta = Vec::new();
@@ -120,18 +149,8 @@ pub(super) fn scan(
     // Si todos los puntos caen en la subfila `line`, o fuera de la banda por
     // ese mismo lado, ninguno de sus lados la cruza.
     let idle = |points: &[Point], line: usize| {
-        const N: usize = 8;
-        let (blocks, tail) = points.as_chunks::<N>();
-        let (mut low, mut high) = ([f64::MAX; N], [f64::MIN; N]);
-        for block in blocks {
-            for i in 0..N {
-                let y = block[i][1];
-                low[i] = if y < low[i] { y } else { low[i] };
-                high[i] = if y > high[i] { y } else { high[i] };
-            }
-        }
-        let low = low.into_iter().fold(f64::MAX, f64::min);
-        let high = high.into_iter().fold(f64::MIN, f64::max);
+        let (blocks, tail) = points.as_chunks::<8>();
+        let [low, high] = vertical(blocks);
         (blocks.is_empty() || [low, high].map(|y| sample([0., y])) == [line; 2])
             && tail.iter().all(|&p| sample(p) == line)
     };
@@ -260,8 +279,9 @@ impl Path {
         samples: usize,
         band: &std::ops::Range<usize>,
     ) -> std::ops::Range<usize> {
-        let (mut top, mut bottom) = (f64::MAX, f64::MIN);
-        for p in &self.points {
+        let (blocks, tail) = self.points.as_chunks::<8>();
+        let [mut top, mut bottom] = vertical(blocks);
+        for p in tail {
             top = top.min(p[1]);
             bottom = bottom.max(p[1]);
         }

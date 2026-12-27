@@ -48,7 +48,7 @@ impl Strip {
         let first = usize::from(self.rows.start) * width + self.left;
         let size = self.colors.len();
         let same = self.rows.len() > 1
-            && self.blend.is_some()
+            && (self.blend.is_some() || size >= 64)
             && (1..self.rows.len()).all(|i| {
                 let at = first + i * width;
                 line[first..first + size].as_flattened() == line[at..at + size].as_flattened()
@@ -830,6 +830,21 @@ impl Canvas {
         });
     }
 }
+/// Comprobar varios alfa a la vez con operaciones de palabra.
+fn opaque(colors: &[[u8; 4]]) -> bool {
+    let (blocks, tail) = colors.as_chunks::<8>();
+    let mut alpha = u32::MAX;
+    for block in blocks {
+        for &pixel in block {
+            alpha &= u32::from_ne_bytes(pixel);
+        }
+        if alpha.to_ne_bytes()[3] != 255 {
+            return false;
+        }
+    }
+    tail.iter().all(|p| p[3] == 255)
+}
+
 /// Opacidad de 0 a 1 de cada valor de un byte.
 static WEIGHTS: [f32; 256] = {
     let mut table = [0.; 256];
@@ -872,6 +887,14 @@ impl Composite {
         let (row, colors) = (&mut row[inner.clone()], &colors[inner.clone()]);
         let mut alpha = alpha.map(|a| &mut a[inner]);
         if replace {
+            // Una franja de fotografía opaca no necesita comprobar la opacidad
+            // entre escrituras. Los bordes fraccionarios ya están resueltos.
+            if count >= 64 && opaque(colors) {
+                for (dst, &[r, g, b, _]) in row.iter_mut().zip(colors) {
+                    *dst = [r, g, b];
+                }
+                return;
+            }
             for (dst, &[r, g, b, a]) in row.iter_mut().zip(colors) {
                 match a {
                     255 => *dst = [r, g, b],
@@ -979,6 +1002,29 @@ impl Composite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_runs_keep_partial_edges_and_isolated_transparency() {
+        let blend = Composite::default();
+        for width in [63, 64, 65, 66, 73] {
+            let span = [2.25, 2. + width as f64 - 0.125];
+            let mut colors: Vec<_> = (0..width).map(|i| [i as u8, 41, 237, 255]).collect();
+            for i in 0..width {
+                for alpha in [255, 0, 127] {
+                    colors[i][3] = alpha;
+                    let mut row = vec![[71, 23, 45]; width];
+                    let mut expected = row.clone();
+                    blend.lay(span, (0, 2), &mut row, None, &colors);
+                    for j in 0..width {
+                        blend.lay(span, (0, 2 + j), &mut expected[j..=j], None, &colors[j..=j]);
+                    }
+                    assert_eq!(row, expected, "width={width} index={i} alpha={alpha}");
+                }
+                colors[i][3] = 255;
+            }
+        }
+    }
+
     #[test]
     fn multiply_on_paper_matches_compositing_each_sample() {
         let blend = Composite {
