@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 /// Cruces que justifican otro hilo.
 const GRAIN: usize = 1 << 14;
 /// Cruces, puntos y piezas que se juntan como mucho.
-const WORK: usize = 1 << 20;
-const POINTS: usize = 1 << 18;
-const PIECES: usize = 1 << 13;
+const WORK: usize = 1 << 22;
+const POINTS: usize = 1 << 19;
+const PIECES: usize = 1 << 14;
 
 #[derive(Default)]
 pub(super) struct Queue {
@@ -152,7 +152,14 @@ impl Queue {
         if self.pieces.is_empty() || self.work < 4096 {
             return None;
         }
+        // A gran escala una letra puede cruzar varias bandas. Reducir las
+        // repeticiones sin dedicar más de 128 Ki píxeles por banda al ajuste.
         let rows = (32768 / width).clamp(12, 48);
+        let rows = if width * height >= 2 << 20 {
+            rows.max((131072 / width).min(28))
+        } else {
+            rows
+        };
         let budget = 6 * self.points + 8192;
         let mut cost = self.pieces.len() * height.div_ceil(rows);
         for p in &self.pieces {
@@ -275,10 +282,46 @@ impl Canvas {
 
     /// Apunta un relleno para más tarde. Devuelve `false` si necesita otra ruta.
     pub(super) fn postpone(&mut self, path: &Path, color: Color, odd: bool) -> bool {
+        let Some((lines, work, sides)) = self.ready_fill(path) else {
+            return false;
+        };
+        if lines.is_empty() {
+            return true;
+        }
+        let mut copy = self.queue.spare.pop().unwrap_or_default();
+        copy.clone_from(path);
+        self.join(Shape::Fill(copy, odd), lines, color, work, sides);
+        true
+    }
+    /// Entrega el trazado de un relleno de texto a la cola. A diferencia
+    /// de un trazo o recorte, el siguiente operador ya no lo necesita.
+    pub fn fill_text(&mut self, path: &mut Path, ink: Ink) -> Result<()> {
+        // Una superficie doble necesita el mismo contorno en ambos fondos.
+        // Las figuras grandes y los fondos mantienen sus rutas habituales.
+        if self.twin.is_none()
+            && path.points.len() > 5
+            && path.points.len() < density::DENSE
+            && path.points.capacity() <= 2 * path.points.len()
+            && let Some((lines, work, sides)) = self.ready_fill(path)
+        {
+            if !lines.is_empty() {
+                let mut spare = self.queue.spare.pop().unwrap_or_default();
+                spare.clear();
+                let owned = std::mem::replace(path, spare);
+                self.join(Shape::Fill(owned, false), lines, rounded(ink), work, sides);
+            }
+        } else {
+            self.fill_ink(path, ink, false)?;
+        }
+        path.clear();
+        Ok(())
+    }
+
+    fn ready_fill(&mut self, path: &Path) -> Option<(Range<usize>, usize, usize)> {
         let sides = path.points.len() + 4 * path.boxes.len();
         let band = &self.clip.1;
         if !(self.waits() || self.can_multiply()) || path.covers(self.width, self.height) {
-            return false;
+            return None;
         }
         // Un fondo que cruza toda la página tiene su propio sitio.
         if self.runs.is_some()
@@ -287,19 +330,19 @@ impl Canvas {
             && first_sample(top * self.samples as f64) == 0
             && first_sample(bottom * self.samples as f64) >= self.clip.0.len()
         {
-            return false;
+            return None;
         }
         let lines = if path.boxes.is_empty() && path.deferred.is_empty() {
             path.window(self.samples, band)
         } else {
             let Some([_, top, _, bottom]) = path.reach() else {
-                return true;
+                return Some((0..0, 0, 0));
             };
             let line = |y: f64| first_sample(y * self.samples as f64).clamp(band.start, band.end);
             line(top)..line(bottom)
         };
         if lines.is_empty() {
-            return true;
+            return Some((0..0, 0, 0));
         }
         let boxes = path.boxes.iter().map(|b| (b[3] - b[1]).abs());
         let boxes = boxes.sum::<f64>() * 2. * self.samples as f64;
@@ -307,15 +350,12 @@ impl Canvas {
         // Cada contorno se cierra con un lado que no mide más que los demás.
         let most = work.saturating_mul(2).saturating_add(2 * sides);
         if most.min(sides.saturating_mul(lines.len())) > batch::CROSSINGS {
-            return false;
+            return None;
         }
         if path.points.len() <= 5 && path.boxes.is_empty() {
             self.shared_edge(path, &lines);
         }
-        let mut copy = self.queue.spare.pop().unwrap_or_default();
-        copy.clone_from(path);
-        self.join(Shape::Fill(copy, odd), lines, color, work.min(WORK), sides);
-        true
+        Some((lines, work.min(WORK), sides))
     }
     /// Apunta una raya, o la devuelve si hay que pintarla ya.
     pub(super) fn postpone_rule(
@@ -516,6 +556,56 @@ mod tests {
         assert_eq!(draw(false, 0.), [64, 0, 191]);
         assert_eq!(draw(true, 0.), [64, 0, 191]);
         assert!(draw(false, 0.25)[1] > 0);
+    }
+
+    #[test]
+    fn text_reuses_the_contour_and_preserves_clips_and_blends() {
+        let draw = |take: bool, threads| {
+            let mut canvas = Canvas::new(480, 320, 4, 16 << 20).unwrap();
+            canvas.set_threads(threads);
+            let full = canvas.save_clip();
+            let mut path = Path::default();
+            path.rect(Matrix::default(), [35.3, 10., 421., 301.])
+                .unwrap();
+            canvas.clip(&path, false).unwrap();
+            assert!(canvas.rows.is_empty());
+            for n in 0..180 {
+                if n == 70 {
+                    canvas.restore_clip(full.clone()).unwrap();
+                }
+                if n == 130 {
+                    canvas
+                        .set_composite(Composite {
+                            opacity: 0.6,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
+                path.clear();
+                let x = f64::from(n * 29 % 480) + 0.3;
+                let y = f64::from(n * 17 % 320) - 4.1;
+                path.begin([x, y]).unwrap();
+                for [u, v] in [[12., 1.], [6., 6.], [17., 13.], [1., 15.], [2., 4.]] {
+                    path.line([x + u, y + v]).unwrap();
+                }
+                path.close().unwrap();
+                let ink = [n as f32, 0., 48.];
+                if take {
+                    canvas.fill_text(&mut path, ink).unwrap();
+                    assert!(path.is_empty());
+                } else {
+                    canvas.fill_ink(&path, ink, false).unwrap();
+                }
+                if n == 0 {
+                    assert!(canvas.rows.is_empty());
+                    assert_eq!(canvas.queue.pieces.len(), 1);
+                }
+            }
+            canvas.finish()
+        };
+        let expected = draw(false, 1);
+        assert!(draw(true, 1) == expected);
+        assert!(draw(true, 8) == expected);
     }
 
     #[test]

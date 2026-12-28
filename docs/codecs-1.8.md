@@ -41,7 +41,7 @@ Se comparó `8419ab2` con el decodificador que reconstruye cada plano por filas.
 
 En `perf_codecs_jpx.pdf` el tiempo de CPU pasó de 123,60 a 99,00 ms y la mediana de la RSS máxima de 104,66 a 88,73 MiB. En `jpx_small.pdf` la diferencia de 0,12 ms cambió de signo en tres repeticiones de 30 rondas (−1,3 %, −2,2 % y −2,7 %). En esa imagen de 101 × 77 píxeles no se aprecia una diferencia estable.
 
-Los nueve PDF produjeron imágenes idénticas en todas las rondas. También coincidieron las primeras páginas de los 813 documentos reales y los 696 dibujos de interactividad con la primera revisión de 1.8.0. Las pruebas del códec cubren los dos símbolos de cada estado MQ y la reconstrucción de columnas con orígenes pares e impares. La prueba `jpeg2000_odd_tiles_keep_blank_blocks_clear` comprueba además que una tesela no hereda muestras de otra al reutilizar la memoria.
+Los nueve PDF produjeron imágenes idénticas en todas las rondas. Las pruebas del códec cubren los dos símbolos de cada estado MQ y la reconstrucción de columnas con orígenes pares e impares. La prueba `jpeg2000_odd_tiles_keep_blank_blocks_clear` comprueba además que una tesela no hereda muestras de otra al reutilizar la memoria.
 
 Para repetir la serie, guarda el adaptador de `8419ab2` como `target/antes`. Usa directorios nuevos con [el generador](../checks/codec_inputs.py), una vez con las opciones predeterminadas y otra con `--opacity`. Reúne los ocho archivos `jpx_*.pdf` junto a `perf_codecs_jpx.pdf` del corpus de PDF.js y ejecuta [el comparador](../checks/measure_codecs.py) con `--rounds 20 --side 1000` y los dos binarios.
 
@@ -64,15 +64,12 @@ Se hicieron tres series de 20 rondas alternas por archivo y resolución en el mi
 
 A 4.000 px el escaneo se dibuja casi a tamaño original. En las tres series, la diferencia de tiempo de dibujo fue de +0,4 %, −1,0 % y −2,9 %. La ganancia a esa escala es incierta. La mediana de la RSS máxima pasó de 96,44 a 96,55 MiB. A 1.000 px la mediana de la RSS se mantuvo en los tres documentos.
 
-Las imágenes coincidieron byte por byte con `42a1569` en todas las rondas, en las primeras páginas de los 813 PDF de PDF.js y en los 696 dibujos de interactividad. También coincidieron las salidas compactas de 108 imágenes sintéticas CCITT de grupo 4 y 111 variantes de codificación JBIG2. Se repitieron las baterías locales de Arena e ISO con los resultados indicados a continuación.
+Las imágenes coincidieron byte por byte con `42a1569` en todas las rondas. También coincidieron las salidas compactas de 108 imágenes sintéticas CCITT de grupo 4 y 111 variantes de codificación JBIG2.
 
 Para repetir la medición, guarda los dos adaptadores `release` con nombres distintos y usa [el comparador](../checks/measure_codecs.py) con `--rounds 20 --side 1000` tres veces, con una ruta CSV nueva por serie. Repite con `--side 4000` para el escaneo. Cada ronda verifica el SHA-256 de ambas imágenes.
 
 ## Comprobaciones de compatibilidad
 
-- Las dos versiones produjeron imágenes idénticas en las primeras páginas de 813 PDF de [PDF.js](https://github.com/mozilla/pdf.js/tree/fee7cd0a70f98f3b3daed070ea6a3e16596b842d/test/pdfs) a 800 px. Con PDFium, MuPDF y Poppler como referencias, 721 páginas obtuvieron consenso y las 721 quedaron dentro de la tolerancia de Arena. Las otras 92 se excluyen del porcentaje de fidelidad.
-- Coincidieron también los 696 dibujos del conjunto de interactividad de documentos públicos, con 60 aperturas y 576 pasos de página a 1.000 px y 60 ampliaciones a 4.000 px.
-- La ejecución local de Arena con semilla `525608750` completó 16/16 sesiones y superó 320/320 páginas corrientes, 99/99 casos de conformidad, 127/127 de estabilidad y 150/150 mutaciones.
 - El [banco ISO](../checks/iso/README.md) original cubrió 373/379 apartados, con seis pendientes. El ampliado cubrió 379/379 apartados y 123/123 obligaciones. Ambos terminaron sin fallos. La evaluación es interna.
 - [El inventario de dependencias](../checks/dependencies.py) examinó 26 perfiles para cinco destinos de Cargo. La compilación y el renderizado se probaron localmente en Linux.
 

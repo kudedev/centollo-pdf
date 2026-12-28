@@ -13,13 +13,45 @@ fn unpack(bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
 /// El lector, el compositor y el generador de subconjuntos comparten
 /// una única descompresión durante la vida del proceso.
 pub(in crate::native) fn font_bytes() -> Result<&'static [u8]> {
-    static DATA: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
-        unpack(
-            include_bytes!("../../../assets/cjk/DroidSansFallbackFull.ttf.z"),
-            5 << 20,
-        )
-    });
+    static DATA: LazyLock<Option<Vec<u8>>> = LazyLock::new(join_blocks);
     DATA.as_deref().ok_or(Error::Pdf("fuente CJK"))
+}
+/// Descomprime a la vez los bloques independientes que prepara build.rs. En un
+/// solo flujo, el primer carácter chino de un documento esperaría por todos.
+fn join_blocks() -> Option<Vec<u8>> {
+    let packed: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cjk-font.blocks"));
+    let (words, _) = packed.as_chunks::<4>();
+    let word = |i: usize| words.get(i).map(|w| u32::from_le_bytes(*w) as usize);
+    let (size, block, count) = (word(0)?, word(1)?, word(2)?);
+    let mut blocks = Vec::with_capacity(count);
+    let mut rest = packed.get(4 * (3 + count)..)?;
+    for i in 0..count {
+        blocks.push(rest.split_off(..word(3 + i)?)?);
+    }
+    let mut font = vec![0; size];
+    let work = std::sync::Mutex::new(font.chunks_mut(block).zip(blocks));
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let run = || loop {
+        let next = work.lock().ok().and_then(|mut work| work.next());
+        let Some((out, data)) = next else { break };
+        let length = out.len();
+        let (written, status) = zlib_rs::decompress_slice(out, data, Default::default());
+        if status != zlib_rs::ReturnCode::Ok || written.len() != length {
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..crate::workers::maximum().min(count).min(8) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, run);
+        }
+        run();
+    });
+    (!failed.into_inner()).then_some(font)
+}
+#[test]
+fn font_blocks_match_the_original_file() {
+    let whole = include_bytes!("../../../assets/cjk/DroidSansFallbackFull.ttf.z");
+    assert_eq!(font_bytes().unwrap(), unpack(whole, 5 << 20).unwrap());
 }
 
 pub(super) fn fallback() -> Result<ScalerFont> {

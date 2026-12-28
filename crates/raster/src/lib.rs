@@ -40,6 +40,14 @@ pub fn byte(v: f32) -> u8 {
 pub fn byte64(v: f64) -> u8 {
     (v + 0.5f64.next_down()) as u8
 }
+/// Búfer de ceros. El sistema entrega esa memoria ya limpia y cada hilo
+/// estrena la de su banda. Rellenarla aquí la recorrería entera en uno solo.
+pub fn zeroed<T: Copy + Default>(count: usize) -> Result<Vec<T>> {
+    Vec::<T>::new()
+        .try_reserve_exact(count)
+        .map_err(|_| Limit)?;
+    Ok(vec![T::default(); count])
+}
 /// Reparte filas completas entre hilos, incluido el actual. `run` recibe el
 /// número de la primera fila de su banda.
 pub fn bands<T: Send>(
@@ -753,9 +761,9 @@ impl Canvas {
             composite: Default::default(),
             clip: Clip::full(width, height * samples),
             edges: vec![],
-            rows: (0..height * samples)
-                .map(|_| Crossings::default())
-                .collect(),
+            // Las texturas, los rectángulos y la cola por bandas no usan
+            // el barrido de página completa.
+            rows: Vec::new(),
             pending: None,
             active: 0..0,
             queue: Default::default(),
@@ -850,7 +858,7 @@ impl Canvas {
         if clip.same(&self.clip) {
             return Ok(());
         }
-        if clip.0.len() != self.rows.len() {
+        if clip.0.len() != self.height * self.samples {
             return Err(Geometry);
         }
         if self.pending.is_some() {
@@ -863,6 +871,10 @@ impl Canvas {
         self.crossings_in(path, self.clip.1.clone())
     }
     fn crossings_in(&mut self, path: &Path, band: std::ops::Range<usize>) -> Result<()> {
+        if self.rows.is_empty() {
+            self.rows
+                .resize_with(self.height * self.samples, Crossings::default);
+        }
         self.active = batch::scan(
             path,
             self.samples,
@@ -1059,10 +1071,7 @@ impl Canvas {
         let threads = self.threads.min(active.len() * span / 131072).max(1);
         let area = active.start * width..active.end * width;
         let (clips, composite) = (&self.clip.0, &self.composite);
-        let plain = composite.direct().then(|| match composite.gray {
-            true => [blend::luminance(color); 3],
-            false => color,
-        });
+        let plain = composite.replacement(color, self.alpha.is_some());
         // En modo normal sin máscara toda la fila comparte la opacidad.
         // Solo los dos bordes necesitan calcular su cobertura.
         let uniform = composite.uniform_opacity();
@@ -1099,10 +1108,10 @@ impl Canvas {
                             b..b
                         };
                         let inner = inner.start..inner.end.max(inner.start);
-                        if let Some(color) = plain {
-                            pixels[inner.clone()].fill(color);
+                        if let Some((ink, opacity)) = plain {
+                            pixels[inner.clone()].fill(ink);
                             if let Some(cover) = cover.as_deref_mut() {
-                                cover[inner.clone()].fill(255);
+                                cover[inner.clone()].fill(opacity);
                             }
                         } else if uniform {
                             let opacity = composite.opacity;
@@ -1535,8 +1544,17 @@ fn mix(p: &mut Color, c: Color, a: f64) {
     // Trasladar el origen a la tesela cambia unas ulp de las intersecciones.
     // Conservar el mismo desempate al cuantizar un canal en el punto medio.
     let half = 0.5 + 1e-9;
-    for i in 0..3 {
-        p[i] = (p[i] as f64 + (c[i] as f64 - p[i] as f64) * a + half) as u8
+    let channel = |d: u8, s: u8| {
+        let v = f64::from(d);
+        (v + (f64::from(s) - v) * a + half) as u8
+    };
+    // En tinta y papel neutros el redondeo de los tres canales coincide.
+    if c == [c[0]; 3] && *p == [p[0]; 3] {
+        *p = [channel(p[0], c[0]); 3];
+    } else {
+        for i in 0..3 {
+            p[i] = channel(p[i], c[i]);
+        }
     }
 }
 fn paint(p: &mut [Color], l: f64, r: f64, c: Color) {

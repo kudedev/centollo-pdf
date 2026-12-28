@@ -156,9 +156,7 @@ struct Rows {
 }
 impl Rows {
     fn new([w, h, tw, th]: [usize; 4], threads: usize) -> Option<Self> {
-        let mut data = Vec::new();
-        data.try_reserve_exact(tw * th).ok()?;
-        data.resize(tw * th, [0; 4]);
+        let data = centollo_raster::zeroed(tw * th).ok()?;
         let stride = w * 3;
         let lanes = threads.min(6).min(1 + (4 << 20) / (stride * 2));
         let mut scratch = Vec::new();

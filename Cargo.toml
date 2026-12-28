@@ -1,6 +1,6 @@
 [package]
 name = "centollo-pdf"
-version = "1.9.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Motor de lectura, escritura y rasterización de PDF"
@@ -82,6 +82,7 @@ path = "checks/platform_probe.rs"
 required-features = ["arena", "write", "arabic", "cjk", "icc", "jpeg", "jpeg2000"]
 
 [build-dependencies]
+moxcms = {version = "0.8.2", default-features = false, features = ["lut"], optional = true}
 zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator"], optional = true }
 
 [dependencies]

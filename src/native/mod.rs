@@ -187,6 +187,8 @@ struct Inner {
     count: usize,
     tree: Mutex<pages::Tree>,
     groups: std::sync::OnceLock<optional::Groups>,
+    #[cfg(feature = "icc")]
+    profiles: images::icc::Profiles,
     allocation: Option<budget::Reservation>,
 }
 #[derive(Clone)]
@@ -423,6 +425,8 @@ impl Document {
                 count,
                 tree: Mutex::new(pages::Tree::new(root, count)),
                 groups: Default::default(),
+                #[cfg(feature = "icc")]
+                profiles: Default::default(),
                 allocation,
             }),
             Default::default(),

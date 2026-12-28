@@ -156,10 +156,6 @@ El texto de relleno ordinario admite una tabla temporal de hasta 512 contornos y
 
 ## Medir la lectura y el zoom
 
-La [comparación de 1.9.0 con 1.8.0](interactividad-1.9.md) incluye las latencias de apertura, navegación y ampliación, así como los controles de fidelidad.
-
-La [comparativa de interactividad con 1.6.1](interactividad.md) detalla las páginas de mayor coste, el método de medición y los controles visuales.
-
 Con Rust y Python 3.11 o posterior, ejecuta desde la raíz del proyecto los siguientes comandos. El ensayo genera un documento sintético de 1.000 páginas y guarda los resultados de cada recorrido en una carpeta nueva.
 
 ```sh

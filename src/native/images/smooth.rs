@@ -129,14 +129,21 @@ impl<'a> Layer<'a> {
     }
 }
 
-/// Devuelve si se ha podido pintar así. Una imagen girada no va por filas.
-pub(super) fn draw(target: &mut Canvas, image: &Image, inverse: Matrix, smooth: bool) -> bool {
-    let [a, b, c, d, e, f] = inverse.0;
+/// Las matrices llevan al contorno, a la imagen y a su máscara, que pueden tener
+/// las celdas en sitios distintos. Devuelve si se ha podido pintar así. Una
+/// imagen girada no va por filas.
+pub(super) fn draw(
+    target: &mut Canvas,
+    image: &Image,
+    [outline, inverse, veil]: [Matrix; 3],
+    smooth: bool,
+) -> bool {
+    let [a, b, c, d, e, f] = outline.0;
     if b != 0. || c != 0. {
         return false;
     }
     let width = target.dimensions().0;
-    let (top, bottom) = image_rows(target, inverse);
+    let (top, bottom) = image_rows(target, outline);
     if top >= bottom {
         return true;
     }
@@ -146,18 +153,29 @@ pub(super) fn draw(target: &mut Canvas, image: &Image, inverse: Matrix, smooth: 
     let Some(left) = (0..width).find(|&x| inside(&place(x))) else {
         return true;
     };
-    let places: Vec<_> = (left..width).map(place).take_while(inside).collect();
-    let color = Layer::new(image, smooth, &places);
+    let right = left + (left..width).map(place).take_while(inside).count();
+    let layer = |image, smooth, inverse: Matrix| {
+        let [a, .., e, _] = inverse.0;
+        let place = |x: usize| (a * (x as f64 + 0.5) + e).clamp(0., 1.);
+        Layer::new(image, smooth, &(left..right).map(place).collect::<Vec<_>>())
+    };
+    let color = layer(image, smooth, inverse);
     let mask = image.mask.as_deref();
-    let mask = mask.map(|mask| Layer::new(mask, mask.smooth, &places));
+    let mask = mask.map(|mask| layer(mask, mask.smooth, veil));
     target.shade_spans(
-        [left, top, left + places.len(), bottom],
+        [left, top, right, bottom],
         |y| {
-            let v = d * y + f;
             let part = |k: usize| (k as f64 + 0.5) / HEIGHTS as f64;
-            let heights = std::array::from_fn(|k| d * (y.floor() + part(k)) + f);
-            let mask = mask.as_ref().map(|mask| mask.line(v, heights));
-            inside(&v).then(|| (color.line(v, heights), mask))
+            let line = |layer: &Layer, inverse: Matrix| {
+                let [.., d, _, f] = inverse.0;
+                let height = |y: f64| (d * y + f).clamp(0., 1.);
+                let heights = std::array::from_fn(|k| height(y.floor() + part(k)));
+                layer.line(height(y), heights)
+            };
+            inside(&(d * y + f)).then(|| {
+                let veil = mask.as_ref().map(|mask| line(mask, veil));
+                (line(&color, inverse), veil)
+            })
         },
         |(line, veil), start, out| {
             let span = start - left..start - left + out.len();

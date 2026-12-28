@@ -1,10 +1,11 @@
 //! Colores de un degradado por tramos de su parámetro.
 //!
 //! Entre dos cortes, cada componente de una función exponencial, muestreada o
-//! por tramos solo crece o solo decrece. Si los dos extremos de un intervalo
-//! dan el mismo color, todo el intervalo lo tiene. Los intervalos con un corte o
-//! con dos colores se siguen evaluando en cada píxel, así que el resultado es
-//! el mismo que sin la tabla.
+//! por tramos solo crece o solo decrece. Un perfil ICC recibe esos componentes
+//! en ocho bits. Si los dos extremos de un intervalo dan los mismos bytes, todo
+//! el intervalo tiene el mismo color. Los intervalos con un corte o con dos
+//! colores se siguen evaluando en cada píxel, así que el resultado es el mismo
+//! que sin la tabla.
 use super::{CHANNELS, Curve, Function, Tone};
 use centollo_raster::Point;
 
@@ -22,15 +23,10 @@ pub(super) struct Ramp {
 impl Ramp {
     pub fn new(function: &Function, tone: Tone, [a, b]: Point, pixels: usize) -> Option<Self> {
         let (low, high) = (a.min(b), a.max(b));
-        // Un espacio propio puede mezclar componentes.
-        if tone.space.is_some()
-            || !matches!(tone.channels, 1 | 3)
-            || pixels < FEW
-            || !(high - low).is_normal()
-        {
+        if pixels < FEW || !(high - low).is_normal() {
             return None;
         }
-        let count = (pixels / 64).min(MOST);
+        let count = (pixels / 8).min(MOST);
         let mut cuts = Vec::new();
         function.cuts(&mut cuts, count / 8)?;
         let step = (high - low) / count as f64;
@@ -47,7 +43,7 @@ impl Ramp {
             .collect();
         broken.sort_unstable();
         broken.dedup();
-        let color = |i: usize| {
+        let sample = |i: usize| {
             let at = if i == count {
                 high
             } else {
@@ -57,22 +53,22 @@ impl Ramp {
             let value = &mut value[..tone.channels];
             function.evaluate(&mut [at, 0.], value).ok()?;
             value.iter().all(|v| v.is_finite()).then_some(())?;
-            tone.color(value).ok()
+            Some((tone.samples(value)?, tone.color(value).ok()?))
         };
         let mut colors = vec![[0; 4]; count];
         let mut first = 0;
         let mut list = Vec::new();
         for end in broken.into_iter().chain([count]) {
             if first < end {
-                list.push((first..end, [color(first)?, color(end)?]));
+                list.push((first..end, [sample(first)?, sample(end)?]));
             }
             first = end + 1;
             while let Some((range, [left, right])) = list.pop() {
-                if left == right {
-                    colors[range].fill(left);
+                if left.0 == right.0 {
+                    colors[range].fill(left.1);
                 } else if range.len() > 1 {
                     let middle = range.start.midpoint(range.end);
-                    let half = color(middle)?;
+                    let half = sample(middle)?;
                     list.push((range.start..middle, [left, half]));
                     list.push((middle..range.end, [half, right]));
                 }
@@ -102,5 +98,50 @@ impl Function {
             Curve::Code(..) => return None,
         }
         (out.len() <= most).then_some(())
+    }
+}
+
+#[cfg(all(test, feature = "icc"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inks_match_evaluating_every_point() {
+        let tone = Tone {
+            channels: 4,
+            space: None,
+        };
+        let ends = [
+            ([0., 0.1, 0.9, 0.], [1., 0.4, 0., 0.3]),
+            ([0.2, 0., 0., 0.], [0.7, 0., 0., 0.]),
+            ([1., 0.6, 0.3, 0.05], [0., 0.61, 0.3, 0.95]),
+        ];
+        let mut hits = 0;
+        for (first, last) in ends {
+            for exponent in [0.4, 1., 2.7] {
+                let function = Function {
+                    domain: vec![[0., 1.]],
+                    range: vec![[0., 1.]; 4],
+                    curve: Curve::Power {
+                        first: first.to_vec(),
+                        last: last.to_vec(),
+                        exponent,
+                    },
+                };
+                let ramp = Ramp::new(&function, tone, [0., 1.], 1 << 18).unwrap();
+                for i in 0..40_000 {
+                    let at = f64::from(i) / 39_999.;
+                    let Some(color) = ramp.color(at) else {
+                        continue;
+                    };
+                    let mut value = [0.; 4];
+                    function.evaluate(&mut [at, 0.], &mut value).unwrap();
+                    assert_eq!(color, tone.color(&value).unwrap(), "{at}");
+                    hits += 1;
+                }
+            }
+        }
+        // La mayoría de los puntos no necesita evaluar la función.
+        assert!(hits > 300_000, "{hits}");
     }
 }

@@ -10,6 +10,8 @@ mod fold;
 mod frame;
 #[cfg(feature = "icc")]
 pub(super) mod icc;
+#[cfg(feature = "icc")]
+mod inks;
 pub(super) mod palette;
 #[cfg(feature = "flate")]
 mod reduce;
@@ -46,11 +48,16 @@ struct Key {
     size: [usize; 2],
     usage: Usage,
 }
+/// Bytes de muestras que se guardan como mucho.
+const SAMPLES: usize = 16 << 20;
 #[derive(Default)]
 pub(super) struct Cache {
     #[cfg(feature = "flate")]
     scan: Option<window::Scan>,
     images: std::collections::VecDeque<(Key, Image)>,
+    /// Muestras de las que se repiten en otra posición, por su lugar en el
+    /// archivo. Reducirlas otra vez cuesta mucho menos que leerlas.
+    samples: std::collections::VecDeque<(usize, std::sync::Arc<Vec<u8>>)>,
     pub(super) bytes: usize,
     // Parte de la cuota que ya está ocupada por otras escalas de la página.
     pub(super) lent: usize,
@@ -62,7 +69,14 @@ impl Cache {
     }
     fn take(&mut self, key: &Key, frame: Option<&Frame>) -> Option<Image> {
         // Una reducción alineada solo sirve en la misma posición.
-        let fits = |img: &Image| img.frame.is_none() || img.frame.as_ref() == frame;
+        let fits = |img: &Image| {
+            let frames = [Some(img), img.mask.as_deref()];
+            let mut frames = frames
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.frame.as_ref());
+            frames.all(|own| Some(own) == frame)
+        };
         let mut images = self.images.iter();
         let pos = images.position(|(k, img)| k == key && fits(img))?;
         let (_, img) = self.images.remove(pos)?;
@@ -72,6 +86,11 @@ impl Cache {
     pub(super) fn trim(&mut self, limit: usize) {
         #[cfg(feature = "flate")]
         self.trim_scan(limit);
+        while self.bytes > limit
+            && let Some((_, last)) = self.samples.pop_back()
+        {
+            self.bytes -= last.len();
+        }
         while self.bytes > limit {
             if let Some((_, last)) = self.images.pop_back() {
                 self.bytes -= last.bytes()
@@ -97,6 +116,39 @@ impl Cache {
         img.data.shrink_to_fit();
         self.bytes += cost;
         self.images.push_front((key, img))
+    }
+    /// Si conviene guardar las muestras de una imagen que se va a leer: ocupa
+    /// poco, o ya se ha dibujado a este tamaño en otra posición.
+    fn repeats(&self, offset: usize, size: [usize; 2], bytes: usize) -> bool {
+        const SMALL: usize = 256 << 10;
+        let seen =
+            |(k, img): &(Key, Image)| k.offset == offset && k.size == size && img.frame.is_some();
+        bytes <= SMALL || (bytes <= SAMPLES && self.images.iter().any(seen))
+    }
+    fn keep(&mut self, offset: usize, data: Vec<u8>, limit: usize) {
+        let limit = limit.saturating_sub(self.lent);
+        let cost = data.len();
+        if cost > limit / 2 || self.samples.iter().any(|(at, _)| *at == offset) {
+            return;
+        }
+        let mut held: usize = self.samples.iter().map(|(_, data)| data.len()).sum();
+        while held + cost > SAMPLES
+            && let Some((_, last)) = self.samples.pop_back()
+        {
+            held -= last.len();
+            self.bytes -= last.len();
+        }
+        self.trim(limit - cost);
+        self.bytes += cost;
+        self.samples.push_front((offset, std::sync::Arc::new(data)));
+    }
+    fn kept(&mut self, offset: usize, bytes: usize) -> Option<std::sync::Arc<Vec<u8>>> {
+        let same =
+            |(at, data): &(usize, std::sync::Arc<Vec<u8>>)| *at == offset && data.len() == bytes;
+        let pos = self.samples.iter().position(same)?;
+        let entry = self.samples.remove(pos)?;
+        self.samples.push_front(entry);
+        Some(self.samples[0].1.clone())
     }
 }
 /// Columna de la imagen que cubre una coordenada de 0 a 1.
@@ -219,16 +271,12 @@ impl Image {
     fn bytes(&self) -> usize {
         self.data.len() * 4 + self.mask.as_ref().map_or(0, |m| m.bytes())
     }
-    fn sample(&self, u: f64, v: f64, smooth: bool) -> [u8; 4] {
-        let mut p = if smooth {
+    fn sample(&self, [u, v]: [f64; 2], smooth: bool) -> [u8; 4] {
+        if smooth {
             self.bilinear(u, v)
         } else {
             self.pixel(u, v)
-        };
-        if let Some(mask) = &self.mask {
-            p[3] = mask.sample(u, v, mask.smooth)[0];
         }
-        p
     }
     fn bilinear(&self, u: f64, v: f64) -> [u8; 4] {
         bilinear(
@@ -266,6 +314,11 @@ pub(super) fn stencil_grid(m: Matrix, width: usize, height: usize) -> Matrix {
     let (y, d) = axis(y, d, height);
     Matrix([a, b, c, d, x, y])
 }
+/// Píxeles de ancho y alto de la imagen en la página.
+fn extent(matrix: Matrix) -> [usize; 2] {
+    let [a, b, c, d, ..] = matrix.0;
+    [a.hypot(b), c.hypot(d)].map(frame::whole_pixels)
+}
 
 pub(super) fn draw(
     doc: &Document,
@@ -290,8 +343,7 @@ pub(super) fn draw(
     let Some(inverse) = matrix.inverse() else {
         return Ok(());
     };
-    let [a, b, c, e, ..] = matrix.0;
-    let size = [a.hypot(b).ceil() as usize, c.hypot(e).ceil() as usize];
+    let size = extent(matrix);
     let intent = match d.opt("Intent") {
         Some(v) => colors::Intent::parse(doc.resolve(v)?.name()?),
         None => inherited,
@@ -319,7 +371,7 @@ pub(super) fn draw(
     } else {
         None
     };
-    let aligned = Frame::new(matrix).filter(|_| !masked);
+    let aligned = Frame::new(matrix);
     let frame = aligned.as_ref().map(|(frame, _)| frame);
     let image = if let Some(hit) = key.as_ref().and_then(|k| cache.take(k, frame)) {
         stats.image_hits += 1;
@@ -336,7 +388,15 @@ pub(super) fn draw(
         if let Some(key) = &key
             && key.size[0].saturating_mul(key.size[1]) > doc.0.options.surface_bytes / 4
             && (size == key.size || d.opt("Interpolate") != Some(&Value::Bool(true)))
-            && match viewport::draw(doc, target, d, &raw, (inverse, key.size), cancelled, stats) {
+            && match viewport::draw(
+                doc,
+                target,
+                d,
+                &raw,
+                (inverse, key.size, aligned.as_ref()),
+                cancelled,
+                stats,
+            ) {
                 // La lectura completa sí admite datos de más o de menos.
                 Err(Error::Pdf(_) | Error::Limit("bytes decodificados")) if doc.0.preview => false,
                 drawn => drawn?,
@@ -393,7 +453,9 @@ pub(super) fn draw(
                 intent,
                 usage: Usage::Mask { inverted },
             };
-            let mut alpha = if let Some(hit) = cache.take(&mask_key, None) {
+            // Con Matte comparten las muestras, así que también las celdas.
+            let frame = frame.filter(|_| matte.is_none() || image.frame.is_some());
+            let mut alpha = if let Some(hit) = cache.take(&mask_key, frame) {
                 stats.image_hits += 1;
                 hit
             } else {
@@ -401,7 +463,7 @@ pub(super) fn draw(
                     doc,
                     dict,
                     Input::Object(mask_id, range),
-                    (size, None, intent),
+                    (size, frame, intent),
                     cancelled,
                     stats,
                     (cache, last),
@@ -413,10 +475,12 @@ pub(super) fn draw(
                 }
                 alpha
             };
-            alpha.smooth = dict.opt("Interpolate") == Some(&Value::Bool(true))
-                && (size[0] > alpha.w || size[1] > alpha.h);
+            alpha.smooth =
+                dict.opt("Interpolate") == Some(&Value::Bool(true)) && alpha.enlarged(size);
             // Con Matte ambas tienen las mismas muestras (11.6.5.2).
-            let aligned = image.w.is_multiple_of(alpha.w) && image.h.is_multiple_of(alpha.h);
+            let aligned = image.w.is_multiple_of(alpha.w)
+                && image.h.is_multiple_of(alpha.h)
+                && image.frame == alpha.frame;
             let Some(matte) = matte else {
                 if !aligned || alpha.smooth {
                     image.mask = Some(Box::new(alpha));
@@ -454,26 +518,35 @@ pub(super) fn draw(
         }
         image
     };
-    let inverse = match aligned {
-        Some((_, cells)) if image.frame.is_some() => cells.inverse().unwrap_or(inverse),
-        _ => inverse,
-    };
-    paint(target, &image, inverse, d, size);
+    let cells = aligned.and_then(|(_, cells)| cells.inverse());
+    paint(target, &image, [inverse, cells.unwrap_or(inverse)], d, size);
     if let Some(k) = key {
         cache.put(k, image, doc.0.options.cache_bytes / 3)
     }
     Ok(())
 }
-fn paint(target: &mut Canvas, image: &Image, inverse: Matrix, d: &Dict, size: [usize; 2]) {
+/// La segunda matriz es la de las celdas de una imagen alineada.
+fn paint(target: &mut Canvas, image: &Image, inverses: [Matrix; 2], d: &Dict, size: [usize; 2]) {
+    let place = |aligned: bool| inverses[usize::from(aligned)];
+    let framed = image.frame.is_some();
+    let inverse = place(framed);
     let filter = d.opt("Interpolate") == Some(&Value::Bool(true)) && image.enlarged(size);
     if filter || image.mask.is_some() {
-        if !smooth::draw(target, image, inverse, filter) {
+        // Con una de las dos alineada, el contorno es el de sus píxeles.
+        let mask = image.mask.as_deref();
+        let veiled = mask.is_some_and(|mask| mask.frame.is_some());
+        let (outline, veil) = (place(framed || veiled), place(veiled));
+        if !smooth::draw(target, image, [outline, inverse, veil], filter) {
             target.shade(|p| {
-                let [u, v] = inverse.map(p);
-                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-                    return None;
-                }
-                Some(image.sample(u, v, filter))
+                let inside = outline.map(p).iter().all(|v| (0.0..1.0).contains(v));
+                let at = |inverse: Matrix| inverse.map(p).map(|v| v.clamp(0., 1.));
+                inside.then(|| {
+                    let mut color = image.sample(at(inverse), filter);
+                    if let Some(mask) = mask {
+                        color[3] = mask.sample(at(veil), mask.smooth)[0];
+                    }
+                    color
+                })
             });
         }
     } else if !target.blit_nearest(&image.data, image.w, inverse) {
@@ -494,7 +567,7 @@ pub(super) struct Prepared {
     image: Image,
     key: Key,
     size: [usize; 2],
-    inverse: Matrix,
+    inverses: [Matrix; 2],
     bytes: u64,
 }
 
@@ -509,8 +582,7 @@ pub(super) fn prepare(
 ) -> Option<Prepared> {
     let d = object.value.dict().ok()?;
     let range = object.stream.clone()?;
-    let [a, b, c, e, ..] = matrix.0;
-    let size = [a.hypot(b).ceil() as usize, c.hypot(e).ceil() as usize];
+    let size = extent(matrix);
     let key = Key {
         intent,
         offset: range.start,
@@ -524,21 +596,24 @@ pub(super) fn prepare(
         max_workers: 1,
         ..Default::default()
     };
+    let aligned = Frame::new(matrix);
     let image = read(
         doc,
         d,
         Input::Object(id, range),
-        (size, None, intent),
+        (size, aligned.as_ref().map(|(frame, _)| frame), intent),
         cancelled,
         &mut stats,
         (&mut Cache::default(), &mut None),
     )
     .ok()?;
+    let inverse = matrix.inverse()?;
+    let cells = aligned.and_then(|(_, cells)| cells.inverse());
     Some(Prepared {
         image,
         key,
         size,
-        inverse: matrix.inverse()?,
+        inverses: [inverse, cells.unwrap_or(inverse)],
         bytes: stats.bytes_decoded,
     })
 }
@@ -558,20 +633,28 @@ impl Prepared {
             .checked_add(self.bytes)
             .filter(|n| *n <= doc.0.options.decoded_bytes)
             .ok_or(Error::Limit("imagen decodificada"))?;
-        paint(target, &self.image, self.inverse, d, self.size);
+        paint(target, &self.image, self.inverses, d, self.size);
         cache.put(self.key, self.image, doc.0.options.cache_bytes / 3);
         Ok(())
     }
+}
+
+/// De una imagen enorme sin predictor se guardan puntos de acceso para las demás
+/// escalas, que se dibujan con celdas iguales. Su primer dibujo también.
+fn resumable(d: &Dict, predictor: Option<filters::Predictor>, [w, h]: [usize; 2]) -> bool {
+    predictor.is_none()
+        && filters::flate_only(d)
+        && w.saturating_mul(h).saturating_mul(3) >= 64 << 20
 }
 
 fn read(
     doc: &Document,
     d: &Dict,
     raw: Input,
-    (size, _frame, _intent): ([usize; 2], Option<&Frame>, colors::Intent),
+    (size, frame, _intent): ([usize; 2], Option<&Frame>, colors::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    (_cache, last): (&mut Cache, &mut colors::LastProfile),
+    (cache, last): (&mut Cache, &mut colors::LastProfile),
 ) -> Result<Image> {
     // Tras autenticar el flujo, las rutas de lectura posicional sobre el
     // archivo todavía cifrado no son aplicables.
@@ -641,7 +724,13 @@ fn read(
     #[cfg(feature = "icc")]
     let mut conversion = None;
     let mut tones = None;
-    let tw = w.min(size[0].max(1));
+    let pred = filters::Predictor::image(d)?;
+    let frame = frame.filter(|_| !resumable(d, pred, [w, h]));
+    let grid = frame.and_then(|frame| frame.whole(w, h));
+    let [tw, th] = match &grid {
+        Some(cuts) => [0, 1].map(|k| cuts[k].len() - 1),
+        None => [w.min(size[0].max(1)), h.min(size[1].max(1))],
+    };
     let channels = if stencil {
         1
     } else {
@@ -748,23 +837,28 @@ fn read(
     let opts = &doc.0.options;
     let row_bytes = (stride * bits).div_ceil(8);
     let packed = row_bytes.checked_mul(h).ok_or(Error::TooLarge)?;
-    let pred = filters::Predictor::image(d)?;
     let input = pred.map_or(Ok(packed), |p| p.input_len(packed))?;
+    let offset = match &raw {
+        Input::Object(_, range) if grid.is_some() && depth.is_none() => Some(range.start),
+        _ => None,
+    };
+    let kept = offset.and_then(|at| cache.kept(at, packed));
     // Incluir los selectores de PNG y las dos mitades de las muestras de 16 bits.
-    stats.bytes_decoded = stats
-        .bytes_decoded
-        .checked_add(len.max(input) as u64)
-        .filter(|n| *n <= opts.decoded_bytes)
-        .ok_or(Error::Limit("imagen decodificada"))?;
+    if kept.is_none() {
+        stats.bytes_decoded = stats
+            .bytes_decoded
+            .checked_add(len.max(input) as u64)
+            .filter(|n| *n <= opts.decoded_bytes)
+            .ok_or(Error::Limit("imagen decodificada"))?;
+    }
     if d.opt("Filter").is_none() && raw.data(doc).len() != packed {
         if doc.0.preview {
-            let view = (size, _frame, _intent);
-            return trimmed(doc, d, &raw, packed, view, cancelled, stats, (_cache, last));
+            let view = (size, frame, _intent);
+            return trimmed(doc, d, &raw, packed, view, cancelled, stats, (cache, last));
         }
         return Err(Error::Pdf("longitud de imagen"));
     }
 
-    let th = h.min(size[1].max(1));
     let count = tw
         .checked_mul(th)
         .filter(|&v| {
@@ -802,10 +896,10 @@ fn read(
             doc,
             &raw,
             pred,
-            ([w, h, tw, th], _frame),
+            ([w, h, tw, th], frame),
             cancelled.as_ref(),
             stats.max_workers,
-            _cache,
+            cache,
         )
     {
         return Ok(image);
@@ -826,8 +920,28 @@ fn read(
         transparent: transparent.as_ref(),
     };
     let limits = (stats.max_workers, opts.surface_bytes);
+    let cells = || -> Result<_> {
+        let cells = cells::Cells::new(reading, limits, cancelled)?;
+        Ok(match &grid {
+            Some(cuts) => cells.along(cuts.clone()),
+            None => cells,
+        })
+    };
+    let finished = |data| Image {
+        frame: grid.as_ref().and(frame).copied(),
+        ..Image::new(tw, th, data)
+    };
+    if let Some(samples) = kept {
+        let mut cells = cells()?;
+        cells.push(&samples)?;
+        return Ok(finished(cells.finish()?));
+    }
+    // Las que han llegado hasta aquí dentro de su tamaño y pueden repetirse.
+    let wanted = [w.min(size[0]), h.min(size[1])];
+    let offset = offset.filter(|&at| cache.repeats(at, wanted, packed));
     #[cfg(feature = "jpeg")]
     if len >= 4 << 20
+        && offset.is_none()
         && len <= opts.surface_bytes
         && matches!(channels, 1 | 3)
         && bits == 8
@@ -840,15 +954,19 @@ fn read(
             .all(|key| d.opt(key).is_none())
         && raw.data(doc).ends_with(b"\xff\xd9")
     {
-        let mut cells = cells::Cells::new(reading, limits, cancelled)?;
-        let result = super::codecs::jpeg_rows(raw.data(doc), [w, h, channels], cancelled, |rows| {
-            cells.run(rows).map_err(Error::from)
-        });
+        let mut cells = cells()?;
+        let result = super::codecs::jpeg_rows(
+            raw.data(doc),
+            [w, h, channels],
+            stats.max_workers,
+            cancelled,
+            |rows| cells.run(rows).map_err(Error::from),
+        );
         if cancelled() {
             return Err(Error::Cancelled);
         }
         if result? {
-            return Ok(Image::new(tw, th, cells.finish()?));
+            return Ok(finished(cells.finish()?));
         }
     }
     #[cfg(any(
@@ -889,11 +1007,17 @@ fn read(
         feature = "jbig2"
     )))]
     let decoded: Option<Vec<u8>> = None;
-    let mut cells = cells::Cells::new(reading, limits, cancelled)?;
+    let mut cells = cells()?;
+    let mut copy = Vec::new();
     let result = if let Some(buf) = &decoded {
         cells.push(buf).map_err(Error::from)
     } else {
-        visit_image(doc, d, &raw, input, pred, &mut |part| cells.push(part))
+        visit_image(doc, d, &raw, input, pred, &mut |part| {
+            if offset.is_some() && copy.len() + part.len() <= packed {
+                copy.extend_from_slice(part);
+            }
+            cells.push(part)
+        })
     };
     if cancelled() {
         return Err(Error::Cancelled);
@@ -902,21 +1026,28 @@ fn read(
     // Si ya eran las muestras justas, volver a leerlas daría el mismo error.
     let exact = d.opt("Filter").is_none() && raw.data(doc).len() == packed;
     if result.is_err() && doc.0.preview && !exact && filters::is_plain(d) {
-        let view = (size, _frame, _intent);
-        return trimmed(doc, d, &raw, packed, view, cancelled, stats, (_cache, last));
+        let view = (size, frame, _intent);
+        return trimmed(doc, d, &raw, packed, view, cancelled, stats, (cache, last));
     }
     #[cfg_attr(not(feature = "jpeg2000"), allow(unused_mut))]
     let mut data = result?;
+    if let Some(at) = offset {
+        let samples = decoded.map_or(copy, Vec::from);
+        if samples.len() == packed {
+            cache.keep(at, samples, opts.cache_bytes / 3);
+        }
+    }
     #[cfg(feature = "jpeg2000")]
     if let Some(alpha) = jpx.as_ref().and_then(|j| j.alpha.as_ref()) {
         opacity(
             &mut data,
             &alpha.samples,
             [w, h, tw, th],
+            grid.as_ref(),
             alpha.premultiplied,
         );
     }
-    Ok(Image::new(tw, th, data))
+    Ok(finished(data))
 }
 
 /// Dibuja una imagen a la que le sobran o le faltan datos, solo para mostrarla.
@@ -959,11 +1090,19 @@ fn trimmed(
 /// Aplica la opacidad que viene con las muestras. Con `multiplied`, el color
 /// ya está multiplicado por ella (tabla 87, SMaskInData).
 #[cfg(feature = "jpeg2000")]
-fn opacity(data: &mut [[u8; 4]], alpha: &[u8], [w, h, tw, th]: [usize; 4], multiplied: bool) {
+fn opacity(
+    data: &mut [[u8; 4]],
+    alpha: &[u8],
+    [w, h, tw, th]: [usize; 4],
+    grid: Option<&[Vec<usize>; 2]>,
+    multiplied: bool,
+) {
+    let column = |x: usize| grid.map_or(x * w / tw, |cuts| cuts[0][x]);
+    let line = |y: usize| grid.map_or(y * h / th, |cuts| cuts[1][y]);
     for (y, row) in data.chunks_exact_mut(tw).enumerate() {
-        let rows = y * h / th..(y + 1) * h / th;
+        let rows = line(y)..line(y + 1);
         for (x, p) in row.iter_mut().enumerate() {
-            let columns = x * w / tw..(x + 1) * w / tw;
+            let columns = column(x)..column(x + 1);
             let total: u64 = rows
                 .clone()
                 .flat_map(|y| &alpha[y * w..][columns.clone()])

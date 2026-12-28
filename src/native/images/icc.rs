@@ -4,7 +4,7 @@ use super::colors::Intent;
 use super::*;
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor};
 use moxcms::{RenderingIntent, TransformOptions};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 struct Variants {
     profile: ColorProfile,
@@ -17,6 +17,36 @@ pub(in crate::native) struct Profile {
     variants: Option<Box<Variants>>,
     channels: usize,
     limits: [[u8; 2]; 4],
+}
+
+/// Perfiles leídos de un documento, del más reciente al más antiguo. Casi
+/// todas las imágenes y los colores de un documento comparten uno o dos.
+#[derive(Default)]
+pub(in crate::native) struct Profiles(Mutex<Vec<Saved>>);
+
+struct Saved {
+    id: centollo_syntax::Id,
+    source: Source,
+    profile: Arc<Profile>,
+    _charge: Option<crate::native::budget::Reservation>,
+}
+
+/// Datos de los que sale un perfil. Muchos generadores repiten el mismo en
+/// un objeto distinto para cada imagen.
+struct Source {
+    range: std::ops::Range<usize>,
+    coding: [Option<Value>; 3],
+    channels: usize,
+    limits: [[u8; 2]; 4],
+}
+impl Source {
+    fn same(&self, other: &Self, bytes: &[u8]) -> bool {
+        self.channels == other.channels
+            && self.limits == other.limits
+            && self.coding == other.coding
+            && self.range.len() == other.range.len()
+            && bytes[self.range.clone()] == bytes[other.range.clone()]
+    }
 }
 
 impl Profile {
@@ -33,12 +63,34 @@ impl Profile {
         PRINT.as_ref().ok_or(Error::Unsupported("perfil CMYK"))
     }
 
+    /// Muestras de las que depende el color de unas tintas.
+    pub fn samples(ink: [f64; 4]) -> [u8; 4] {
+        ink.map(|v| (v * 255.).round() as u8)
+    }
     pub fn cmyk(ink: [f64; 4]) -> Result<[u8; 3]> {
-        Self::print()?.single(&ink.map(|v| (v * 255.).round() as u8))
+        let values = Self::samples(ink);
+        let (axis, value) = match values {
+            [0, 0, 0, k] => (3, k),
+            [c, 0, 0, 0] => (0, c),
+            [0, m, 0, 0] => (1, m),
+            [0, 0, y, 0] => (2, y),
+            _ => return Self::print()?.single(&values),
+        };
+        const TABLE: &[u8; 4 * 256 * 3] =
+            include_bytes!(concat!(env!("OUT_DIR"), "/single-inks.rgb"));
+        Ok(TABLE.as_chunks::<3>().0[256 * axis + usize::from(value)])
     }
 
-    pub fn load(doc: &Document, profile: &Value, stats: &mut Stats) -> Result<Self> {
-        let obj = doc.object(profile.id()?)?;
+    pub fn load(doc: &Document, profile: &Value, stats: &mut Stats) -> Result<Arc<Self>> {
+        const SAVED: usize = 8;
+        let id = profile.id()?;
+        // Quien pida el mismo perfil desde otro hilo espera a que esté.
+        let mut saved = doc.0.profiles.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = saved.iter().position(|s| s.id == id) {
+            saved[..=i].rotate_right(1);
+            return Ok(saved[0].profile.clone());
+        }
+        let obj = doc.object(id)?;
         let d = obj.value.dict()?;
         let n = doc.resolve(d.req("N")?)?.uint()?;
         if !matches!(n, 1 | 3 | 4) {
@@ -61,17 +113,48 @@ impl Profile {
                 *dest = [lo, hi].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
             }
         }
-        let max = doc
-            .0
-            .options
-            .decoded_bytes
-            .saturating_sub(stats.bytes_decoded)
-            .min(8 << 20) as usize;
-        let bytes = doc.decode(d, &doc.stream(profile.id()?, &obj, "perfil ICC")?, max)?;
-        stats.bytes_decoded += bytes.len() as u64;
-        let mut result = Self::parse(&bytes, n)?;
-        result.limits = limits;
-        Ok(result)
+        let source = Source {
+            range: obj.stream.clone().ok_or(Error::Pdf("perfil ICC"))?,
+            coding: ["Filter", "DecodeParms", "DP"].map(|key| d.opt(key).cloned()),
+            channels: n,
+            limits,
+        };
+        let twin = saved
+            .iter()
+            .filter(|_| doc.access().is_none())
+            .find(|s| s.source.same(&source, &doc.0.bytes))
+            .map(|s| s.profile.clone());
+        let profile = match twin {
+            Some(profile) => profile,
+            None => {
+                let max = doc
+                    .0
+                    .options
+                    .decoded_bytes
+                    .saturating_sub(stats.bytes_decoded)
+                    .min(8 << 20) as usize;
+                let bytes = doc.decode(d, &doc.stream(id, &obj, "perfil ICC")?, max)?;
+                stats.bytes_decoded += bytes.len() as u64;
+                let mut result = Self::parse(&bytes, n)?;
+                result.limits = limits;
+                Arc::new(result)
+            }
+        };
+        // Las tablas de un perfil CMYK ocupan unos pocos MB.
+        let cost = if n == 4 { 4 << 20 } else { 512 << 10 };
+        if let Ok(charge) = doc.reserve(cost) {
+            saved.truncate(SAVED - 1);
+            saved.insert(
+                0,
+                Saved {
+                    id,
+                    source,
+                    profile: profile.clone(),
+                    _charge: charge,
+                },
+            );
+        }
+        Ok(profile)
     }
 
     /// Perfil suelto, como el que puede traer una imagen JPEG 2000.
@@ -125,6 +208,9 @@ impl Profile {
             _ if profile.lut_a_to_b_colorimetric.is_some() => RenderingIntent::RelativeColorimetric,
             _ => RenderingIntent::Perceptual,
         };
+        if let Some(grid) = inks::Grid::new(profile, rendering_intent) {
+            return Some(Arc::new(grid));
+        }
         profile
             .create_transform_8bit(
                 layout,
@@ -260,6 +346,28 @@ impl Conversion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_inks_match_the_print_profile() {
+        let profile = Profile::print().unwrap();
+        let check = |values: [u8; 4]| {
+            let ink = values.map(|v| f64::from(v) / 255.);
+            assert_eq!(
+                Profile::cmyk(ink).unwrap(),
+                profile.single(&values).unwrap(),
+                "{values:?}"
+            );
+        };
+        for axis in 0..4 {
+            for n in 0..=255 {
+                let mut values = [0; 4];
+                values[axis] = n;
+                check(values);
+            }
+        }
+        check([32, 0, 0, 255]);
+        check([255, 23, 100, 17]);
+    }
 
     #[test]
     fn cmyk_runs_match_direct_transforms_and_preserve_alpha() {

@@ -1,6 +1,10 @@
 use super::{Document, Error, Result};
 use centollo_syntax::{Dict, Keys, Value};
 use std::borrow::Cow;
+#[cfg(feature = "jpeg")]
+mod entropy;
+#[cfg(feature = "jpeg")]
+mod stripes;
 
 /// Filtro que entrega las muestras, el último de la cadena.
 pub(super) fn last(d: &Dict) -> Option<&[u8]> {
@@ -211,6 +215,7 @@ pub(super) fn jpx(
 pub(super) fn jpeg_rows(
     source: &[u8],
     [w, h, channels]: [usize; 3],
+    workers: usize,
     stop: &super::Cancel,
     mut accept: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<bool> {
@@ -223,6 +228,20 @@ pub(super) fn jpeg_rows(
         3 => ColorSpace::RGB,
         _ => return Ok(false),
     };
+    if workers > 1
+        && let Some(stripes) = stripes::Stripes::new(source, [w, h], cs, workers)
+    {
+        // Si ya ha entregado filas, no se puede volver a empezar aquí.
+        let mut started = false;
+        let done = stripes.run(workers, stop, |rows| {
+            started = true;
+            accept(&rows)?;
+            Ok(rows)
+        })?;
+        if done || started {
+            return Ok(done);
+        }
+    }
     let options = DecoderOptions::default()
         .set_max_width(w)
         .set_max_height(h)
@@ -277,16 +296,16 @@ fn jpeg_stripes_match_whole_output_and_propagate_consumer_errors() {
     let stop: super::Cancel = std::sync::Arc::new(|| false);
     let mut actual = Vec::new();
     assert!(
-        jpeg_rows(data, [4, 3, 3], &stop, |rows| {
+        jpeg_rows(data, [4, 3, 3], 1, &stop, |rows| {
             actual.extend_from_slice(rows);
             Ok(())
         })
         .unwrap()
     );
     assert_eq!(actual, expected);
-    assert!(!jpeg_rows(data, [4, 5, 3], &stop, |_| panic!()).unwrap());
+    assert!(!jpeg_rows(data, [4, 5, 3], 1, &stop, |_| panic!()).unwrap());
     assert!(matches!(
-        jpeg_rows(data, [4, 3, 3], &stop, |_| Err(Error::Cancelled)),
+        jpeg_rows(data, [4, 3, 3], 1, &stop, |_| Err(Error::Cancelled)),
         Err(Error::Cancelled)
     ));
 }
@@ -369,7 +388,27 @@ pub(super) fn expand(
                 let raw = decoder.options().jpeg_set_out_colorspace(stored);
                 decoder.set_options(raw);
             }
-            let mut samples = decoder.decode().map_err(|_| Error::Pdf("JPEG"))?;
+            // Con marcas de reinicio, varios hilos reparten las filas.
+            let mut split = None;
+            if stats.max_workers > 1
+                && transform.is_none()
+                && let Some(stripes) = stripes::Stripes::new(source, [w, h], cs, stats.max_workers)
+            {
+                let mut whole = Vec::new();
+                let done = stripes.run(stats.max_workers, stop, |mut rows| {
+                    if whole.is_empty() && rows.len() == len {
+                        return Ok(std::mem::replace(&mut whole, rows));
+                    }
+                    whole.reserve_exact(len.saturating_sub(whole.len()));
+                    whole.append(&mut rows);
+                    Ok(rows)
+                })?;
+                split = done.then_some(whole);
+            }
+            let mut samples = match split {
+                Some(samples) => samples,
+                None => decoder.decode().map_err(|_| Error::Pdf("JPEG"))?,
+            };
             if transform.is_some_and(|t| t != 0)
                 && matches!(stored, ColorSpace::RGB | ColorSpace::CMYK)
             {
@@ -484,12 +523,7 @@ fn untransform(samples: &mut [u8], channels: usize) {
 #[cfg(any(feature = "ccitt", feature = "jbig2"))]
 fn monochrome(w: usize, h: usize) -> Result<Vec<u8>> {
     let len = w.div_ceil(8).checked_mul(h).ok_or(Error::TooLarge)?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(len)
-        .map_err(|_| Error::Limit("códec de imagen"))?;
-    output.resize(len, 0);
-    Ok(output)
+    centollo_raster::zeroed(len).map_err(|_| Error::Limit("códec de imagen"))
 }
 
 #[cfg(feature = "ccitt")]

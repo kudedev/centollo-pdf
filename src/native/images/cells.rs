@@ -59,6 +59,11 @@ pub(super) struct Cells<'a> {
     stride: usize,
     /// Columna donde acaba cada celda.
     ends: Vec<usize>,
+    /// Fila donde empieza cada celda, y el final de la última.
+    tops: Vec<usize>,
+    /// Columnas de la menor y la mayor celda. Las de los extremos aparte.
+    inner: [usize; 2],
+    widest: usize,
     lanes: Vec<Lane>,
     block: Vec<u8>,
     /// Filas leídas y primera fila de salida sin cerrar.
@@ -103,11 +108,15 @@ static PREFIX: [u64; 256] = {
     table
 };
 
-/// Media redondeada de una celda monocroma de hasta 64 muestras.
-static GRAY: [[u8; 65]; 65] = {
-    let mut table = [[0; 65]; 65];
+/// Lado de la mayor celda monocroma que se resuelve con una tabla. Las del borde
+/// de la imagen pueden ser la mitad mayores que las demás.
+const MONO: usize = 12;
+const AREA: usize = MONO * MONO;
+/// Media redondeada de una celda monocroma de hasta `AREA` muestras.
+static GRAY: [[u8; AREA + 1]; AREA + 1] = {
+    let mut table = [[0; AREA + 1]; AREA + 1];
     let mut area = 1;
-    while area <= 64 {
+    while area <= AREA {
         let mut n = 0;
         while n <= area {
             table[area][n] = ((255 * n + area / 2) / area) as u8;
@@ -124,7 +133,7 @@ impl<'a> Cells<'a> {
         (workers, limit): (usize, usize),
         cancelled: &'a super::super::Cancel,
     ) -> Result<Self> {
-        let [w, _, tw, th] = reading.size;
+        let [w, h, tw, th] = reading.size;
         let depth = match reading.palette {
             Some(_) => 3,
             None => reading.channels,
@@ -136,11 +145,7 @@ impl<'a> Cells<'a> {
         };
         let first = scale(0);
         let even = (1..depth).all(|k| scale(k) == first);
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(tw * th)
-            .map_err(|_| Error::Limit("imagen"))?;
-        pixels.resize(tw * th, [0; 4]);
+        let pixels = centollo_raster::zeroed(tw * th).map_err(|_| Error::Limit("imagen"))?;
         let lane = Lane {
             columns: vec![0; w * depth],
             lines: 0,
@@ -165,6 +170,9 @@ impl<'a> Cells<'a> {
             depth,
             stride: (w * reading.channels * reading.bits).div_ceil(8),
             ends: (1..=tw).map(|x| boundary(x, w, tw)).collect(),
+            tops: (0..=th).map(|y| boundary(y, h, th)).collect(),
+            inner: [w / tw, w.div_ceil(tw)],
+            widest: w.div_ceil(tw),
             lanes,
             block: Vec::new(),
             rows: 0,
@@ -173,6 +181,24 @@ impl<'a> Cells<'a> {
             cancelled,
             reading,
         })
+    }
+    /// Reparte las muestras por estos cortes en vez de a partes iguales. Son
+    /// tantas celdas como las pedidas y ninguna está vacía.
+    pub fn along(mut self, [mut columns, lines]: [Vec<usize>; 2]) -> Self {
+        let widths = |cuts: &[usize]| {
+            let widths = cuts.windows(2).map(|c| c[1] - c[0]);
+            widths.fold([usize::MAX, 0], |[a, b], n| [a.min(n), b.max(n)])
+        };
+        let all = widths(&columns);
+        self.widest = all[1];
+        self.inner = match columns.len() {
+            n @ 4.. => widths(&columns[1..n - 1]),
+            _ => all,
+        };
+        columns.remove(0);
+        self.ends = columns;
+        self.tops = lines;
+        self
     }
     /// Recibe un trozo cualquiera de las muestras.
     pub fn push(&mut self, mut part: &[u8]) -> centollo_syntax::Result<()> {
@@ -219,7 +245,7 @@ impl<'a> Cells<'a> {
     }
     /// Suma filas enteras y cierra las de salida que completan.
     pub(super) fn run(&mut self, data: &[u8]) -> centollo_syntax::Result<()> {
-        let [w, h, tw, th] = self.reading.size;
+        let [w, h, tw, _] = self.reading.size;
         if (self.cancelled)() {
             return Err(Syntax::Limit("cancelación"));
         }
@@ -230,13 +256,10 @@ impl<'a> Cells<'a> {
         if end > h {
             return Err(Syntax::Invalid("exceso de filas"));
         }
-        let top = |y: usize| boundary(y, h, th);
+        let top = |y: usize| self.tops[y];
         let first = self.next;
         // Primera fila de salida que empieza donde acaban estos datos o después.
-        let mut stop = boundary(end, th, h);
-        while top(stop) < end {
-            stop += 1;
-        }
+        let stop = self.tops.partition_point(|&row| row < end);
         let partial = top(stop) > end;
         let work = (end - start) * w * self.reading.channels;
         let tasks = (work / GRAIN)
@@ -261,7 +284,7 @@ impl<'a> Cells<'a> {
         let mono = plain && self.reading.bits == 1 && self.depth == 1;
         let direct = (mono || (plain && self.reading.bits == 8))
             && matches!(self.depth, 1 | 3)
-            && (tw..=2 * tw).contains(&w);
+            && self.inner[1] <= 2;
         let band = |first: usize, lane: &mut Lane, dst: &mut [[u8; 4]]| {
             let mut row = top(first).max(start);
             for (i, line) in dst.chunks_exact_mut(tw).enumerate() {
@@ -273,7 +296,7 @@ impl<'a> Cells<'a> {
                 // valores de entrada del perfil. Evitar la suma por celda.
                 #[cfg(feature = "icc")]
                 if w == tw
-                    && h == th
+                    && h == self.reading.size[3]
                     && self.reading.bits == 8
                     && self.reading.transparent.is_none()
                     && self.scale != Scale::Other
@@ -305,18 +328,24 @@ impl<'a> Cells<'a> {
                     if self.reading.bits == 1 {
                         expand(src, 1, &mut lane.samples, w);
                         self.direct_row(&lane.samples, line);
-                    } else if bottom == row + 1 && self.reading.palette.is_none() {
-                        self.direct_row(src, line);
+                        self.outer([&lane.samples; 2], line);
                     } else {
                         let last = (bottom - 1 - start) * self.stride;
-                        self.small_cells(src, &data[last..last + self.stride], line);
+                        let last = &data[last..last + self.stride];
+                        if bottom == row + 1 && self.reading.palette.is_none() {
+                            self.direct_row(src, line);
+                        } else {
+                            self.small_cells(src, last, line);
+                        }
+                        self.outer([src, last], line);
                     }
                     row = bottom;
                     continue;
                 }
-                // Una celda de hasta 8 × 8 cabe en el contador de un byte.
+                // Una celda de este tamaño cabe en el contador de un byte.
                 // Si la banda la corta, conservar la suma general entre llamadas.
-                if mono && w <= 8 * tw && lane.rows == 0 && bottom <= end && bottom - row <= 8 {
+                let small = self.widest <= MONO && bottom - row <= MONO;
+                if mono && small && lane.rows == 0 && bottom <= end {
                     let at = (row - start) * self.stride;
                     let rows = bottom - row;
                     let src = &data[at..at + rows * self.stride];
@@ -397,6 +426,29 @@ impl<'a> Cells<'a> {
         }
     }
 
+    /// Las celdas de los extremos pueden tener una columna más que las otras.
+    /// Con una sola fila las dos de `rows` son la misma.
+    fn outer(&self, rows: [&[u8]; 2], dst: &mut [[u8; 4]]) {
+        if self.widest <= 2 {
+            return;
+        }
+        let invert = if self.scale == Scale::Inverse { 255 } else { 0 };
+        for x in [0, dst.len() - 1] {
+            let start = if x == 0 { 0 } else { self.ends[x - 1] };
+            let columns = start..self.ends[x];
+            let count = 2 * columns.len();
+            for k in 0..3 {
+                let sample = |row: &[u8], i: usize| match self.reading.palette {
+                    Some(table) => table[usize::from(row[i])][k],
+                    None if self.depth == 3 => row[3 * i + k] ^ invert,
+                    None => row[i] ^ invert,
+                };
+                let both = |i| rows.map(|row| usize::from(sample(row, i)));
+                let sum: usize = columns.clone().flat_map(both).sum();
+                dst[x][k] = ((sum + count / 2) / count) as u8;
+            }
+        }
+    }
     fn direct_row(&self, src: &[u8], dst: &mut [[u8; 4]]) {
         let invert = if self.scale == Scale::Inverse { 255 } else { 0 };
         if self.depth == 3 && src.len() == dst.len() * 3 {
@@ -438,7 +490,7 @@ impl<'a> Cells<'a> {
         let mut base = 0u8;
         for (x, group) in sums.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             // Cada byte de la palabra cuenta los unos hasta esa columna.
-            // Ocho filas suman como máximo 64, sin acarreo entre columnas.
+            // Doce filas suman como máximo 96, sin acarreo entre columnas.
             let mut prefix = 0u64;
             for row in src.chunks_exact(self.stride) {
                 prefix += PREFIX[usize::from(row[x] ^ invert)];
@@ -485,8 +537,12 @@ impl<'a> Cells<'a> {
             return;
         }
         if let Some(palette) = self.reading.palette {
-            colors.clear();
-            colors.extend(source.iter().flat_map(|&v| palette[usize::from(v)]));
+            // Una paleta tiene siempre los 256 colores que admite un byte.
+            let palette: &[_; 256] = palette.try_into().unwrap_or(&[[0; 3]; 256]);
+            colors.resize(source.len() * 3, 0);
+            for (color, &v) in colors.as_chunks_mut::<3>().0.iter_mut().zip(source) {
+                *color = palette[usize::from(v)];
+            }
             source = colors;
         }
         // Una fila sola no necesita pasar por las sumas de columnas.
@@ -609,28 +665,34 @@ impl<'a> Cells<'a> {
     }
     fn average(&self, rows: usize, totals: &mut [u64], values: &mut Vec<u8>) {
         values.clear();
-        // Todas las celdas tienen uno de dos anchos. El cuarto de unidad evita
-        // que el producto por el inverso caiga por debajo de un cociente exacto.
-        let least = self.reading.size[0] / self.reading.size[2];
-        let sizes = [least, least + 1].map(|n| (n * rows) as u64);
-        let halves = match self.scale {
-            Scale::Inverse => sizes.map(|n| (n.max(1) - 1) / 2),
-            _ => sizes.map(|n| n / 2),
+        // Salvo en los extremos, las celdas tienen uno de dos anchos. El cuarto
+        // de unidad evita que el producto por el inverso caiga por debajo de un
+        // cociente exacto.
+        let least = self.inner[0];
+        let shape = |width: usize| {
+            let size = (width * rows) as u64;
+            let half = match self.scale {
+                Scale::Inverse => (size.max(1) - 1) / 2,
+                _ => size / 2,
+            };
+            (size, half, 1. / size.max(1) as f64)
         };
-        let inverses = sizes.map(|n| 1. / n.max(1) as f64);
+        let usual = [least, least + 1].map(shape);
         let mut start = 0;
         for (sums, &end) in totals.chunks_exact(self.depth).zip(&self.ends) {
-            let k = end - start - least;
+            let width = end - start;
             start = end;
-            let mean = |&sum: &u64| (((sum + halves[k]) as f64 + 0.25) * inverses[k]) as u8;
+            let (size, half, inverse) = match width.wrapping_sub(least) {
+                k @ 0..=1 => usual[k],
+                _ => shape(width),
+            };
+            let mean = |&sum: &u64| (((sum + half) as f64 + 0.25) * inverse) as u8;
             match self.scale {
                 Scale::Same => values.extend(sums.iter().map(mean)),
                 Scale::Inverse => values.extend(sums.iter().map(|sum| 255 - mean(sum))),
                 Scale::Other => {
                     let sums = sums.iter().enumerate();
-                    values.extend(
-                        sums.map(|(c, &sum)| self.general(c, sum as f64 / sizes[k] as f64)),
-                    );
+                    values.extend(sums.map(|(c, &sum)| self.general(c, sum as f64 / size as f64)));
                 }
             }
         }

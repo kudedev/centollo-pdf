@@ -461,6 +461,20 @@ impl<'a> Tone<'a> {
         let [r, g, b] = space.convert(value)?;
         Ok([r.round() as u8, g.round() as u8, b.round() as u8, 255])
     }
+    /// Bytes de los que depende el color, cada uno de un solo componente y en
+    /// su mismo orden. Dos valores con los mismos bytes tienen el mismo color, y
+    /// también los que haya entre ellos. Nada si no se puede asegurar.
+    fn samples(self, value: &[f64]) -> Option<[u8; 4]> {
+        let value = &value[..self.channels];
+        match (self.space, value) {
+            (Some(space), _) => space.samples(value),
+            (None, [v]) => Some([byte(*v); 4]),
+            (None, &[r, g, b]) => Some([byte(r), byte(g), byte(b), 0]),
+            #[cfg(feature = "icc")]
+            (None, &[c, m, y, k]) => Some(super::images::icc::Profile::samples([c, m, y, k])),
+            _ => None,
+        }
+    }
 }
 
 // Una malla interpola los componentes en su propio espacio y los deja, de 0 a
@@ -881,6 +895,17 @@ impl Area<'_> {
         let bands = std::sync::Mutex::new(output.chunks_mut(unit).enumerate());
         everywhere(jobs, &|| {
             let _stage = stage(Stage::Shade);
+            // Fuera de sus extremos, un degradado repite el mismo parámetro.
+            let mut last = (f64::NAN, [0; 4]);
+            let mut exact = |at: f64| {
+                if last.0 != at {
+                    let mut value = [0.; CHANNELS];
+                    let value = &mut value[..self.tone.channels];
+                    func.evaluate(&mut [at, 0.], value)?;
+                    last = (at, self.tone.color(value)?);
+                }
+                Ok::<_, Error>(last.1)
+            };
             loop {
                 let item = bands.lock().map_err(|_| Error::Render)?.next();
                 let Some((i, pixels)) = item else {
@@ -905,12 +930,7 @@ impl Area<'_> {
                                 }
                                 *pixel = match ramp.as_ref().and_then(|r| r.color(at)) {
                                     Some(color) => color,
-                                    None => {
-                                        let mut value = [0.; CHANNELS];
-                                        let value = &mut value[..self.tone.channels];
-                                        func.evaluate(&mut [at, 0.], value)?;
-                                        self.tone.color(value)?
-                                    }
+                                    None => exact(at)?,
                                 };
                             }
                         }

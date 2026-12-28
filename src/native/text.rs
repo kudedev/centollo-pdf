@@ -1007,11 +1007,13 @@ impl TextReader {
     }
 }
 /// Contornos de uso frecuente, a la escala de la página y sin la traslación.
+/// Una fuente suele repetirse en varios tamaños, con un contorno para cada uno.
 /// La clave incluye la fuente resuelta y el carácter de sustitución de un CID.
 /// La memoria se libera al terminar este dibujo, también si se cancela.
 #[derive(Default)]
 struct Shapes {
-    items: HashMap<GlyphKey, ([f64; 4], Contour)>,
+    items: HashMap<GlyphKey, Vec<([f64; 4], Contour)>>,
+    count: usize,
     bytes: usize,
 }
 
@@ -1020,12 +1022,17 @@ impl Shapes {
     fn append(&mut self, path: &mut Path, glyph: &Glyph, key: GlyphKey, m: Matrix) -> Result<()> {
         let [a, b, c, d, x, y] = m.0;
         let linear = [a, b, c, d];
-        if let Some((scale, shape)) = self.items.get(&key) {
-            if linear == *scale && shape.append(path, [x, y]) {
+        const SIZES: usize = 8;
+        const COUNT: usize = 2048;
+        const BYTES: usize = 4 << 20;
+        let sizes = self.items.get(&key).map_or(&[][..], Vec::as_slice);
+        if let Some((_, shape)) = sizes.iter().find(|(scale, _)| linear == *scale) {
+            if shape.append(path, [x, y]) {
                 return Ok(());
             }
-        } else if self.items.len() < 512
-            && self.bytes < 1 << 20
+        } else if sizes.len() < SIZES
+            && self.count < COUNT
+            && self.bytes < BYTES
             && glyph.outline.ops.len() <= 256
             && linear.iter().all(|v| v.abs() <= 256.)
         {
@@ -1035,9 +1042,10 @@ impl Shapes {
                 .draw::<true>(&mut shape, Matrix([a, b, c, d, 0., 0.]))?;
             if let Some(shape) = Contour::new(shape) {
                 let cost = shape.bytes() + 4 * size_of::<(Contour, [f64; 4], GlyphKey)>();
-                if self.bytes + cost <= 1 << 20 && shape.append(path, [x, y]) {
+                if self.bytes + cost <= BYTES && shape.append(path, [x, y]) {
                     self.bytes += cost;
-                    self.items.insert(key, (linear, shape));
+                    self.count += 1;
+                    self.items.entry(key).or_default().push((linear, shape));
                     return Ok(());
                 }
             }
@@ -1559,8 +1567,7 @@ impl Fonts {
                                 g.outline.append(&mut self.path, transform)?;
                             }
                             if t.separate && t.mode.is_multiple_of(4) && canvas.blends() {
-                                canvas.fill_ink(&self.path, color, false)?;
-                                self.path.clear();
+                                canvas.fill_text(&mut self.path, color)?;
                             }
                         }
                     }
@@ -1595,7 +1602,11 @@ impl Fonts {
             }
         }
         if t.mode.is_multiple_of(2) && self.path.current().is_ok() {
-            canvas.fill_ink(&self.path, color, false)?
+            if t.mode == 0 {
+                canvas.fill_text(&mut self.path, color)?
+            } else {
+                canvas.fill_ink(&self.path, color, false)?
+            }
         }
         t.cursor = t.cursor.concat(Matrix([1., 0., 0., 1., x, y]));
         Ok(())
