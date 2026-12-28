@@ -75,6 +75,81 @@ fn adjacent_faint_stripes_share_a_pixel_without_leaking_paper() {
 }
 
 #[test]
+fn repeated_faint_ink_preserves_each_rounding_step() {
+    let background = [
+        [255.; 3],
+        [255.; 3],
+        [0., 255., 0.],
+        [0., 255., 0.],
+        [7.25, 99., 128.],
+    ];
+    for (alpha, copies) in [(0., 2), (1., 5), (0.003, 71), (0.5, 2048)] {
+        let line = Faint {
+            outline: Path::default(),
+            ink: [0., 12.75, 255.],
+            alpha,
+        };
+        let mut expected = background;
+        for _ in 0..copies {
+            for pixel in &mut expected {
+                for (value, ink) in pixel.iter_mut().zip(line.ink) {
+                    *value += (ink - *value) * alpha;
+                }
+            }
+        }
+        let mut actual = background;
+        line.paint(&mut actual, copies);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn consecutive_faint_strokes_respect_order_clips_and_sampling() {
+    let draw = |separate: bool, samples, budget, threads| {
+        let mut canvas = Canvas::new(19, 35, samples, budget).unwrap();
+        canvas.set_threads(threads);
+        let mut clip = Path::default();
+        clip.rect(Matrix::default(), [1.25, 1.5, 16., 33.]).unwrap();
+        canvas.clip(&clip, false).unwrap();
+        let mut list = Vec::new();
+        for (copies, y, ink, alpha) in [
+            (512, 10.25, [0., 0., 255.], 0.003),
+            (3, 10.25, [255., 17., 32.], 0.003),
+            (2, 10.25, [255., 17., 32.], 0.25),
+            (1, 21.75, [255., 17., 32.], 0.25),
+            (5, 10.25, [0., 0., 255.], 0.003),
+        ] {
+            let path = line(&[[-3., y], [21., y + 6.]]);
+            let (outline, _) = canvas.outline(&path, &stroke(14., 0, 0)).unwrap().unwrap();
+            for _ in 0..copies {
+                list.push(Faint {
+                    outline: outline.clone(),
+                    ink,
+                    alpha,
+                });
+                if separate {
+                    // Un trazo sin tinta separa las copias sin alterar el fondo
+                    // ni promediar las submuestras antes de terminar el lote.
+                    list.push(Faint {
+                        outline: outline.clone(),
+                        ink,
+                        alpha: 0.,
+                    });
+                }
+            }
+        }
+        canvas.paint_faint(&list).unwrap();
+        canvas.finish()
+    };
+    for (samples, limit) in [(1, 1 << 20), (4, 1 << 20), (4, 32 << 10)] {
+        let expected = draw(true, samples, limit, 1);
+        assert_eq!(expected[0], [255; 3]);
+        assert_ne!(expected[13 * 19 + 8], [255; 3]);
+        assert_eq!(draw(false, samples, limit, 4), expected);
+    }
+}
+
+#[test]
 fn closed_miters_match_the_union_of_segments_and_joins() {
     let m = Matrix([1.12, -0.07, 0.13, 1.24, 4.1, 7.3]);
     let inverse = m.inverse().unwrap();

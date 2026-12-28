@@ -400,6 +400,39 @@ impl Faint {
     pub fn is_empty(&self) -> bool {
         self.outline.is_empty()
     }
+
+    fn same(&self, next: &Self) -> bool {
+        self.alpha == next.alpha && self.ink == next.ink && self.outline == next.outline
+    }
+
+    /// Una sola proyección para trazos consecutivos iguales, conservando el
+    /// redondeo de cada aplicación de tinta sobre el fondo de cada muestra.
+    fn paint(&self, pixels: &mut [Ink], copies: usize) {
+        let mix = |p: &mut Ink| {
+            for (dst, src) in p.iter_mut().zip(self.ink) {
+                *dst += (src - *dst) * self.alpha;
+            }
+        };
+        if copies == 1 {
+            for p in pixels {
+                mix(p);
+            }
+            return;
+        }
+        // Sobre un fondo uniforme basta calcular una muestra. Una vez que
+        // la mezcla deja de cambiarla, volver a aplicarla ya no tiene efecto.
+        for span in pixels.chunk_by_mut(|a, b| a == b) {
+            let mut color = span[0];
+            for _ in 0..copies {
+                let before = color;
+                mix(&mut color);
+                if color == before {
+                    break;
+                }
+            }
+            span.fill(color);
+        }
+    }
 }
 
 impl Canvas {
@@ -607,14 +640,17 @@ impl Canvas {
         // Priorizar la memoria de las bandas. Si no sobra para las aristas
         // o el trazo es más complejo, se sigue usando el barrido general.
         let mut quads = Vec::new();
+        let mut uncached = list;
         if scale == 4
-            && list.len() <= (available - threads * band_bytes) / size_of::<Option<FaintQuad>>()
+            && list.len()
+                <= (available - threads * band_bytes) / size_of::<(&[Faint], Option<FaintQuad>)>()
             && quads.try_reserve_exact(list.len()).is_ok()
         {
-            quads.extend(
-                list.iter()
-                    .map(|line| FaintQuad::new(&line.outline, scale, self.height * scale)),
-            );
+            quads.extend(list.chunk_by(Faint::same).map(|run| {
+                let quad = FaintQuad::new(&run[0].outline, scale, self.height * scale);
+                (run, quad)
+            }));
+            uncached = &[];
         }
         let clip = &self.clip.0;
         let failed = std::sync::Mutex::new(None);
@@ -644,17 +680,15 @@ impl Canvas {
                     }
                     fine.as_mut_slice()
                 };
-                for (i, line) in list.iter().enumerate() {
-                    let Faint {
-                        outline,
-                        ink,
-                        alpha,
-                    } = line;
-                    let found = if let Some(Some(quad)) = quads.get(i) {
+                let cached = quads.iter().map(|(run, quad)| (*run, quad.as_ref()));
+                let other = uncached.chunk_by(Faint::same).map(|run| (run, None));
+                for (run, quad) in cached.chain(other) {
+                    let line = &run[0];
+                    let found = if let Some(quad) = quad {
                         Ok(quad.scan(&band, &mut rows))
                     } else {
                         batch::scan(
-                            outline,
+                            &line.outline,
                             scale,
                             scale,
                             band.end / scale,
@@ -683,11 +717,7 @@ impl Canvas {
                                 first_sample(r * scale as f64).min(stride),
                             );
                             if start < end {
-                                for p in &mut target[start..end] {
-                                    for i in 0..3 {
-                                        p[i] += (ink[i] - p[i]) * alpha
-                                    }
-                                }
+                                line.paint(&mut target[start..end], run.len());
                             }
                         }
                     }

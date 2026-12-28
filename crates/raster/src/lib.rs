@@ -249,7 +249,7 @@ impl Outline {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Path {
     points: Vec<Point>,
     starts: Vec<usize>,
