@@ -178,6 +178,21 @@ impl Space {
             _ => [0., 1.],
         }
     }
+    /// Muestras de ocho bits de las que depende por completo el color. Cada una
+    /// sale de un solo componente, sin decrecer. Nada si no es así.
+    pub(in crate::native) fn samples(&self, _input: &[f64]) -> Option<[u8; 4]> {
+        match self.0.as_ref() {
+            #[cfg(feature = "icc")]
+            Conversion::Icc(_) => {
+                let mut samples = [0; 4];
+                for (dst, v) in samples.iter_mut().zip(_input) {
+                    *dst = channel(*v).round() as u8;
+                }
+                Some(samples)
+            }
+            _ => None,
+        }
+    }
     /// Color de unos componentes que van de 0 a 1 dentro de su intervalo, como
     /// las muestras de una imagen o los bytes de una paleta.
     pub(in crate::native) fn scaled(&self, input: &[f64]) -> Result<[u8; 3]> {
@@ -198,10 +213,7 @@ impl Space {
         match self.0.as_ref() {
             #[cfg(feature = "icc")]
             Conversion::Icc(profile) => {
-                let mut samples = [0; 4];
-                for (dst, v) in samples.iter_mut().zip(input) {
-                    *dst = channel(*v).round() as u8;
-                }
+                let samples = self.samples(input).ok_or(Error::Pdf("ICC"))?;
                 Ok(profile.single(&samples[..input.len()])?.map(f32::from))
             }
             Conversion::Pattern(..) => Err(Error::Pdf("falta el nombre del patrón")),
@@ -274,7 +286,7 @@ struct TintTransform {
 enum Conversion {
     Pattern(usize, Option<Space>),
     #[cfg(feature = "icc")]
-    Icc(images::icc::Profile),
+    Icc(Arc<images::icc::Profile>),
     Indexed(Vec<[u8; 3]>),
     Tint(usize, TintTransform, Plate),
     Gray {

@@ -10,6 +10,8 @@ mod fold;
 mod frame;
 #[cfg(feature = "icc")]
 pub(super) mod icc;
+#[cfg(feature = "icc")]
+mod inks;
 pub(super) mod palette;
 #[cfg(feature = "flate")]
 mod reduce;
@@ -841,9 +843,13 @@ fn read(
         && raw.data(doc).ends_with(b"\xff\xd9")
     {
         let mut cells = cells::Cells::new(reading, limits, cancelled)?;
-        let result = super::codecs::jpeg_rows(raw.data(doc), [w, h, channels], cancelled, |rows| {
-            cells.run(rows).map_err(Error::from)
-        });
+        let result = super::codecs::jpeg_rows(
+            raw.data(doc),
+            [w, h, channels],
+            stats.max_workers,
+            cancelled,
+            |rows| cells.run(rows).map_err(Error::from),
+        );
         if cancelled() {
             return Err(Error::Cancelled);
         }

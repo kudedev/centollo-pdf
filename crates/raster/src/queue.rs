@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 /// Cruces que justifican otro hilo.
 const GRAIN: usize = 1 << 14;
 /// Cruces, puntos y piezas que se juntan como mucho.
-const WORK: usize = 1 << 20;
-const POINTS: usize = 1 << 18;
-const PIECES: usize = 1 << 13;
+const WORK: usize = 1 << 22;
+const POINTS: usize = 1 << 19;
+const PIECES: usize = 1 << 14;
 
 #[derive(Default)]
 pub(super) struct Queue {

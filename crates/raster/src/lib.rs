@@ -40,6 +40,14 @@ pub fn byte(v: f32) -> u8 {
 pub fn byte64(v: f64) -> u8 {
     (v + 0.5f64.next_down()) as u8
 }
+/// Búfer de ceros. El sistema entrega esa memoria ya limpia y cada hilo
+/// estrena la de su banda. Rellenarla aquí la recorrería entera en uno solo.
+pub fn zeroed<T: Copy + Default>(count: usize) -> Result<Vec<T>> {
+    Vec::<T>::new()
+        .try_reserve_exact(count)
+        .map_err(|_| Limit)?;
+    Ok(vec![T::default(); count])
+}
 /// Reparte filas completas entre hilos, incluido el actual. `run` recibe el
 /// número de la primera fila de su banda.
 pub fn bands<T: Send>(

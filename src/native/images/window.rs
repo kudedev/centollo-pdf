@@ -148,10 +148,7 @@ impl Scan {
                 .ok_or(Error::Limit("detalle"))?;
             parts.push((rows, offset, state))
         }
-        let mut data = Vec::new();
-        data.try_reserve_exact(points)
-            .map_err(|_| Error::Limit("detalle"))?;
-        data.resize(points, [0; 4]);
+        let mut data = centollo_raster::zeroed(points).map_err(|_| Error::Limit("detalle"))?;
         let render = |(rows, mut offset, mut decoder): (Range<usize>, usize, Decoder),
                       out: &mut [[u8; 4]]|
          -> Result<()> {

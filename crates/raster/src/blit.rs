@@ -51,7 +51,7 @@ impl Canvas {
         // pendientes. Las subfilas se escriben solo si luego hay que expandir.
         self.queue = Default::default();
         if self.runs.take().is_some() {
-            self.pixels.resize(self.width * self.height, [0; 3]);
+            self.pixels = vec![[0; 3]; self.width * self.height];
         }
         self.pending = None;
         self.integrated.clear();

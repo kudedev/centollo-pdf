@@ -324,6 +324,167 @@ impl Composite {
         }
     }
 }
+/// Píxeles que se mezclan a la vez, con cada canal por separado.
+const BLOCK: usize = 64;
+
+/// Un canal de píxeles guardados en palabras, de 0 a 255.
+#[inline(always)]
+fn plane(pixels: &[u32], channel: usize, out: &mut [f32; BLOCK]) {
+    for (v, p) in out.iter_mut().zip(pixels) {
+        *v = (p >> (8 * channel) & 255) as i32 as f32;
+    }
+}
+/// Como `byte`, para valores que ya están entre 0 y 255. La conversión a entero
+/// comprueba los límites valor a valor. Al sumar esta potencia, la parte
+/// entera queda en los bits bajos y se pueden convertir varios a la vez.
+#[inline(always)]
+fn level(v: f32) -> u32 {
+    const SHIFT: f32 = 8388608.;
+    let v = v + 0.5f32.next_down();
+    let sum = v + SHIFT;
+    // La suma redondea al más cercano y aquí se descarta la fracción.
+    let sum = if sum - SHIFT > v { sum - 1. } else { sum };
+    sum.to_bits() & 255
+}
+
+impl Composite {
+    /// Mezcla los colores de un tramo cubierto por completo, sobre papel opaco
+    /// o sobre una capa con las opacidades `alpha`. Da lo mismo que `write` en
+    /// cada píxel. Devuelve `false` si el modo necesita los tres canales a la
+    /// vez o consultar algo más.
+    pub(super) fn cover(
+        &self,
+        row: &mut [Color],
+        alpha: Option<&mut [u8]>,
+        colors: &[[u8; 4]],
+        mask: Option<&[u8]>,
+    ) -> bool {
+        macro_rules! modes {
+            ($($mode:ident),*) => {
+                match self.blend {
+                    // La fuente sustituye al fondo.
+                    Blend::Normal => self.blocks(row, alpha, colors, mask, |_, s| s),
+                    $(Blend::$mode => self.blocks(row, alpha, colors, mask, |d, s| {
+                        Blend::$mode.channel(d, s)
+                    }),)*
+                    _ => return false,
+                }
+            };
+        }
+        if self.knockout
+            || self.gray
+            || self.transfer.is_some()
+            || (self.blend != Blend::Normal && self.backdrop.is_some())
+            // Productos que podrían ser subnormales.
+            || (self.opacity != 0. && self.opacity < 1e-20)
+        {
+            return false;
+        }
+        modes!(
+            Multiply, Screen, Darken, Lighten, Overlay, HardLight, SoftLight, ColorDodge,
+            ColorBurn, Difference, Exclusion
+        );
+        true
+    }
+    #[inline(always)]
+    fn blocks(
+        &self,
+        row: &mut [Color],
+        mut alpha: Option<&mut [u8]>,
+        colors: &[[u8; 4]],
+        mask: Option<&[u8]>,
+        mode: impl Fn(f32, f32) -> f32,
+    ) {
+        let (mut src, mut dst, mut out) = ([0; BLOCK], [0; BLOCK], [0; BLOCK]);
+        let (mut ink, mut below) = ([0.; BLOCK], [1.; BLOCK]);
+        let (mut d, mut s) = ([0.; BLOCK], [0.; BLOCK]);
+        for (n, line) in row.chunks_mut(BLOCK).enumerate() {
+            let area = n * BLOCK..n * BLOCK + line.len();
+            let count = line.len();
+            let (src, dst, out) = (&mut src[..count], &mut dst[..count], &mut out[..count]);
+            let (ink, below) = (&mut ink[..count], &mut below[..count]);
+            for (word, &color) in src.iter_mut().zip(&colors[area.clone()]) {
+                *word = u32::from_le_bytes(color);
+            }
+            // Lo que no lleva tinta y lo opaco son los casos más repetidos.
+            let (mut least, mut most) = (u32::MAX, 0);
+            for word in &*src {
+                least = least.min(*word);
+                most = most.max(*word);
+            }
+            if most >> 24 == 0 {
+                continue;
+            }
+            for (c, word) in ink.iter_mut().zip(&*src) {
+                *c = (word >> 24) as i32 as f32 / 255. * self.opacity;
+            }
+            let mut solid = least >> 24 == 255 && self.opacity == 1.;
+            if let Some(mask) = mask {
+                let mask = &mask[area.clone()];
+                let (mut least, mut most) = (255, 0);
+                for (c, &m) in ink.iter_mut().zip(mask) {
+                    *c *= f32::from(m) / 255.;
+                    least = least.min(m);
+                    most = most.max(m);
+                }
+                if most == 0 {
+                    continue;
+                }
+                solid &= least == 255;
+            }
+            if solid && self.blend == Blend::Normal {
+                for (pixel, &[r, g, b, _]) in line.iter_mut().zip(&colors[area.clone()]) {
+                    *pixel = [r, g, b];
+                }
+                if let Some(alpha) = alpha.as_deref_mut() {
+                    alpha[area].fill(255);
+                }
+                continue;
+            }
+            for (word, &[r, g, b]) in dst.iter_mut().zip(&*line) {
+                *word = u32::from_le_bytes([r, g, b, 0]);
+            }
+            out.fill(0);
+            if let Some(alpha) = alpha.as_deref_mut() {
+                let alpha = &mut alpha[area];
+                for (v, &a) in below.iter_mut().zip(&*alpha) {
+                    *v = f32::from(a) / 255.;
+                }
+                for channel in 0..3 {
+                    plane(dst, channel, &mut d);
+                    plane(src, channel, &mut s);
+                    let inks = ink.iter().zip(&*below);
+                    let marks = d.iter().zip(&s).zip(inks);
+                    for (out, ((&d, &s), (&ink, &below))) in out.iter_mut().zip(marks) {
+                        let sum = ink + below * (1. - ink);
+                        let v = s + below * (mode(d, s) - s);
+                        // Sin tinta ni fondo, el color se queda como estaba.
+                        let v = d + (v - d) * ink / sum.max(f32::MIN_POSITIVE);
+                        *out |= level(v) << (8 * channel);
+                    }
+                }
+                for (a, (&ink, &below)) in alpha.iter_mut().zip(ink.iter().zip(&*below)) {
+                    *a = level((ink + below * (1. - ink)) * 255.) as u8;
+                }
+            } else {
+                // Con papel opaco la opacidad de salida es siempre uno.
+                for channel in 0..3 {
+                    plane(dst, channel, &mut d);
+                    plane(src, channel, &mut s);
+                    let marks = d.iter().zip(&s).zip(&*ink);
+                    for (out, ((&d, &s), &ink)) in out.iter_mut().zip(marks) {
+                        let v = s + (mode(d, s) - s);
+                        *out |= level(d + (v - d) * ink) << (8 * channel);
+                    }
+                }
+            }
+            for (pixel, value) in line.iter_mut().zip(&*out) {
+                let [r, g, b, _] = value.to_le_bytes();
+                *pixel = [r, g, b];
+            }
+        }
+    }
+}
 pub(super) fn uniform(row: &mut [Color], color: Color, opacity: f32) {
     for pixel in row {
         for (d, s) in pixel.iter_mut().zip(color) {
@@ -407,9 +568,7 @@ impl Canvas {
         // fondo de un grupo hijo no obliga a multiplicar esa memoria.
         let flat = self.flat && self.twin.is_none() && self.alpha.is_some();
         let count = w.checked_mul(h).ok_or(Limit)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(count).map_err(|_| Limit)?;
-        data.resize(count, [0; 4]);
+        let mut data = super::zeroed(count)?;
         if count == 0 {
             return Ok(Arc::new(data));
         }
@@ -994,5 +1153,18 @@ mod tests {
         .unwrap();
         c.shade(|_| Some([200, 0, 0, 255]));
         assert_eq!(c.rgba(), [[200, 0, 0, 128], [0, 0, 0, 0]]);
+    }
+    #[test]
+    fn level_matches_byte() {
+        for i in 0..=255 * 4096 {
+            let v = i as f32 / 4096.;
+            for v in [v, v.next_up(), v.next_down().max(0.)] {
+                assert_eq!(
+                    super::level(v.min(255.)),
+                    u32::from(super::byte(v.min(255.))),
+                    "{v}"
+                );
+            }
+        }
     }
 }

@@ -854,6 +854,7 @@ mod tests {
             }
             if defer {
                 // Caben los tramos y tres filas, pero no una copia por subfila.
+                // Un recorte toma su parte de esas mismas filas.
                 canvas.runs.as_mut().unwrap().remaining = 200_000;
             } else {
                 canvas.materialize();
@@ -863,15 +864,15 @@ mod tests {
                 [10, 0, w - 10, h],
                 3,
                 |y| Some((y * 4.) as usize % 3),
-                |k| {
+                |k, line| {
                     calls.fetch_add(1, Ordering::Relaxed);
-                    (10..w - 10)
-                        .map(|x| [x as u8, 80 * k as u8, 62, 171])
-                        .collect()
+                    for (x, color) in (10..).zip(line) {
+                        *color = [x as u8, 80 * k as u8, 62, 171];
+                    }
                 },
             );
             assert_eq!(calls.load(Ordering::Relaxed), 3);
-            assert_eq!(canvas.runs.is_some(), defer && !cropped);
+            assert_eq!(canvas.runs.is_some(), defer);
             canvas.finish()
         };
         for crop in [false, true] {

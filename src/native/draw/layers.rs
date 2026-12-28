@@ -70,6 +70,16 @@ impl Draw<'_> {
     }
 }
 impl Overprint {
+    pub(super) fn enabled(self) -> bool {
+        self.stroke || self.fill
+    }
+    pub(super) fn mode_one(self) -> bool {
+        self.mode_one
+    }
+    /// Si ahora mismo puede cambiar el modo de pintar.
+    fn active(self) -> bool {
+        self.mode_one && self.enabled()
+    }
     // Sin una simulación posible se pinta sin sobreimpresión, como pide
     // ISO 32000-2, 8.6.7, a los dispositivos que no la admiten.
     fn simulation(self, blend: Blend, stroke: bool) -> Option<Color> {
@@ -685,7 +695,7 @@ impl Draw<'_> {
         if !knockout
             && self.state.composite == Composite::default()
             && self.state.stroke_opacity == 1.
-            && self.state.overprint == Overprint::default()
+            && !self.state.overprint.active()
             && self.state.pattern.is_none()
             && self.state.stroke_pattern.is_none()
             && self.pattern_depth == 0
@@ -697,7 +707,10 @@ impl Draw<'_> {
             && let Some(local) = d.opt("Resources")
             && let Ok(local) = self.memory.resolve(self.doc, local)
             && let Ok(resources) = local.dict()
-            && !self.layers.mixing.inside(self.doc, id, resources)
+            && !self
+                .layers
+                .mixing
+                .inside(self.doc, id, resources, self.state.overprint)
         {
             return Ok(false);
         }
@@ -771,7 +784,7 @@ impl Draw<'_> {
     /// ellos, sin volver a muestrearlo. Uno pequeño o repetido en otros sitios
     /// se dibuja una sola vez en su propia cuadrícula.
     fn on_page(&mut self, id: Id, matrix: Matrix, bbox: [f64; 4]) -> Option<[usize; 4]> {
-        const LARGE: usize = 1 << 16;
+        const LARGE: usize = 1 << 12;
         let [u, v, i, j, ..] = matrix.0;
         let [x, y, a, b] = bbox;
         let long = (u.hypot(v) * (a - x)).max(i.hypot(j) * (b - y)) > MAX_LAYER;
@@ -1016,9 +1029,11 @@ impl Draw<'_> {
         // para otros usos. La que ocupa los píxeles de la página solo tiene uno.
         let backed = parent.is_some()
             && (self.plate.is_some()
-                || state.overprint != Default::default()
                 || local.is_none()
-                || self.layers.mixing.inside(self.doc, id, resources));
+                || self
+                    .layers
+                    .mixing
+                    .inside(self.doc, id, resources, state.overprint));
         if !backed && bbox.is_none() {
             parent = None;
         }
@@ -1226,11 +1241,12 @@ impl Draw<'_> {
             let inv = mat.inverse().ok_or(Error::Pdf("matriz de patrón"))?;
             let [u, v, r, s, ..] = mat.0;
             let [pw, ph] = [u.hypot(v) * dx, r.hypot(s) * dy];
-            let (w, h) = self.canvas.dimensions();
-            let (w, h) = (w as f64, h as f64);
             // Con mucho zoom, la ventana puede ocupar solo una fracción de la celda.
             // En ese caso interpretar únicamente las instancias que la tocan.
-            let corners = [[0., 0.], [w, 0.], [0., h], [w, h]].map(|p| inv.map(p));
+            let window = self.canvas.clip_bounds().unwrap_or_default();
+            let window = window.map(|v| v as f64);
+            let corners = [[0, 1], [2, 1], [0, 3], [2, 3]];
+            let corners = corners.map(|p| inv.map(p.map(|k| window[k])));
             let bounds = |i: usize, base: f64, step: f64| {
                 let low = corners.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
                 let high = corners
@@ -1242,13 +1258,39 @@ impl Draw<'_> {
                     ((high - base) / step).floor() as i64,
                 )
             };
-            let (x0, x1) = bounds(0, x, dx);
-            let (y0, y1) = bounds(1, y, dy);
-            let (x0, y0) = (x0 - copies[0] + 1, y0 - copies[1] + 1);
+            let (x0, mut x1) = bounds(0, x, dx);
+            let (y0, mut y1) = bounds(1, y, dy);
+            let (mut x0, mut y0) = (x0 - copies[0] + 1, y0 - copies[1] + 1);
+            let cell = |ix: i64, iy: i64| {
+                mat.concat(Matrix([1., 0., 0., 1., ix as f64 * dx, iy as f64 * dy]))
+            };
+            let bbox = [x, y, a - x, b - y];
+            // Una celda que se ve una sola vez tampoco necesita una capa, que
+            // tendría varias muestras por píxel aunque asome solo una parte.
+            const SMALL: f64 = 128. * 128.;
+            let mut alone = false;
+            if copies == [1; 2] && x1 - x0 <= 2 && y1 - y0 <= 2 && pw * ph >= SMALL {
+                let mut seen = Vec::new();
+                for (ix, iy) in (x0..=x1).flat_map(|ix| (y0..=y1).map(move |iy| (ix, iy))) {
+                    let prior = self.canvas.save_clip();
+                    let mut edge = Path::default();
+                    edge.rect(cell(ix, iy), bbox)?;
+                    self.canvas.clip(&edge, false)?;
+                    if !self.canvas.clip_is_empty() {
+                        seen.push((ix, iy));
+                    }
+                    self.canvas.restore_clip(prior)?;
+                }
+                if let [(ix, iy)] = seen[..] {
+                    (x0, y0, x1, y1) = (ix, iy, ix, iy);
+                    alone = true;
+                }
+            }
             if self.plate.is_none()
-                && pw.max(ph) > 640.
-                && x1.abs_diff(x0) <= 3 * copies[0] as u64
-                && y1.abs_diff(y0) <= 3 * copies[1] as u64
+                && (alone
+                    || pw.max(ph) > 640.
+                        && x1.abs_diff(x0) <= 3 * copies[0] as u64
+                        && y1.abs_diff(y0) <= 3 * copies[1] as u64)
                 && self.state.composite == Composite::default()
             {
                 let res = self.doc.resolve(d.req("Resources")?)?;
@@ -1266,17 +1308,10 @@ impl Draw<'_> {
                         for iy in y0..=y1 {
                             let prev = draw.canvas.save_clip();
                             draw.state = saved.clone();
-                            draw.base = mat.concat(Matrix([
-                                1.,
-                                0.,
-                                0.,
-                                1.,
-                                ix as f64 * dx,
-                                iy as f64 * dy,
-                            ]));
+                            draw.base = cell(ix, iy);
                             draw.state.matrix = draw.base;
                             draw.state.enter_cell();
-                            draw.path.rect(draw.base, [x, y, a - x, b - y])?;
+                            draw.path.rect(draw.base, bbox)?;
                             draw.canvas.clip(&draw.path, false)?;
                             draw.path.clear();
                             if !draw.canvas.clip_is_empty() {
@@ -1391,7 +1426,7 @@ impl Draw<'_> {
             .flat_map(|x| (0..taps).map(move |i| x as f64 + (f64::from(i) + 0.5) / f64::from(taps)))
             .map(|x| index(cell([x, 0.])[0], w))
             .collect();
-        let strip = |row: usize| {
+        let strip = |row: usize, line: &mut [[u8; 4]]| {
             let source = &layer.data[row * w..][..w];
             let mean = |places: &[Option<usize>]| {
                 let mut total = [taps / 2; 4];
@@ -1402,7 +1437,9 @@ impl Draw<'_> {
                 }
                 total.map(|c| (c / taps) as u8)
             };
-            columns.chunks_exact(taps as usize).map(mean).collect()
+            for (color, places) in line.iter_mut().zip(columns.chunks_exact(taps as usize)) {
+                *color = mean(places);
+            }
         };
         self.canvas.repeat_rows(
             [left, top, right, bottom],

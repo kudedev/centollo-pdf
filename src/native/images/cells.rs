@@ -136,11 +136,7 @@ impl<'a> Cells<'a> {
         };
         let first = scale(0);
         let even = (1..depth).all(|k| scale(k) == first);
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(tw * th)
-            .map_err(|_| Error::Limit("imagen"))?;
-        pixels.resize(tw * th, [0; 4]);
+        let pixels = centollo_raster::zeroed(tw * th).map_err(|_| Error::Limit("imagen"))?;
         let lane = Lane {
             columns: vec![0; w * depth],
             lines: 0,
