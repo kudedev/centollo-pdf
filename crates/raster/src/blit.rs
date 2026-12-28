@@ -11,6 +11,9 @@ impl Canvas {
         if b != 0.
             || c != 0.
             || !self.simple()
+            // Los rellenos diferidos ya combinan la imagen con lo que venga después
+            // sin escribir las subfilas de toda la página.
+            || self.runs.is_some()
             || w == 0
             || src.is_empty()
             || !src.len().is_multiple_of(w)
@@ -50,9 +53,6 @@ impl Canvas {
         // La imagen opaca sustituye todo el papel, incluso las marcas
         // pendientes. Las subfilas se escriben solo si luego hay que expandir.
         self.queue = Default::default();
-        if self.runs.take().is_some() {
-            self.pixels = vec![[0; 3]; self.width * self.height];
-        }
         self.pending = None;
         self.integrated.clear();
         let mut previous = None;
@@ -100,7 +100,7 @@ impl Canvas {
 mod tests {
     use super::*;
     #[test]
-    fn opaque_page_replaces_deferred_paint_before_expansion() {
+    fn opaque_page_replaces_previous_paint_before_expansion() {
         let mut c = Canvas::new(512, 256, 4, 8 << 20).unwrap();
         let mut path = Path::default();
         path.rect(Matrix::default(), [6.25, 2.5, 400., 150.])
@@ -108,8 +108,11 @@ mod tests {
         c.fill(&path, [7; 3], false).unwrap();
         assert!(c.runs.is_some());
         let inv = Matrix([1. / 512., 0., 0., -1. / 256., 0., 1.]);
+        // Con rellenos diferidos la imagen es uno más de ellos.
+        assert!(!c.blit_nearest(&[[83, 83, 83, 255]], 1, inv));
+        c.materialize();
         assert!(c.blit_nearest(&[[83, 83, 83, 255]], 1, inv));
-        assert_eq!(c.pixels.len(), 512 * 256);
+        assert!(c.flat);
         c.fill(&path, [31; 3], false).unwrap();
         let result = c.finish();
         assert_eq!(result[0], [83; 3]);

@@ -7,7 +7,7 @@ pub(super) fn draw(
     target: &mut Canvas,
     d: &Dict,
     raw: &Input,
-    (inverse, [tw, th]): (Matrix, [usize; 2]),
+    (inverse, size, aligned): (Matrix, [usize; 2], Option<&(Frame, Matrix)>),
     cancelled: &super::super::Cancel,
     stats: &mut Stats,
 ) -> Result<bool> {
@@ -26,9 +26,18 @@ pub(super) fn draw(
     };
     let w = doc.resolve(d.req("Width")?)?.uint()?;
     let h = doc.resolve(d.req("Height")?)?.uint()?;
-    if w.max(h) > 262144 || tw == 0 || th == 0 {
+    if w.max(h) > 262144 || size.contains(&0) {
         return Ok(false);
     }
+    let pred = filters::Predictor::image(d)?;
+    // Las mismas celdas que al leer la imagen entera.
+    let grid = aligned
+        .filter(|_| !resumable(d, pred, [w, h]))
+        .and_then(|(frame, cells)| Some((frame.whole(w, h)?, cells.inverse()?)));
+    let (inverse, [tw, th]) = match &grid {
+        Some((cuts, cells)) => (*cells, [0, 1].map(|k| cuts[k].len() - 1)),
+        None => (inverse, size),
+    };
     let (cw, ch) = target.dimensions();
     let corners = [
         [0., 0.],
@@ -48,7 +57,6 @@ pub(super) fn draw(
     let stride = w * channels;
     let len = stride.checked_mul(h).ok_or(Error::TooLarge)?;
     let pixels = xs.len().checked_mul(ys.len()).ok_or(Error::TooLarge)?;
-    let pred = filters::Predictor::image(d)?;
     if d.opt("Filter").is_some() && pred.is_none() && !filters::flate_only(d) {
         return Ok(false);
     }
@@ -63,8 +71,12 @@ pub(super) fn draw(
         .checked_add(input as u64)
         .filter(|&n| n <= doc.0.options.decoded_bytes)
         .ok_or(Error::Limit("imagen decodificada"))?;
-    let col = |x: usize| (x as u64 * w as u64 / tw as u64) as usize;
-    let line = |y: usize| (y as u64 * h as u64 / th as u64) as usize;
+    let cut = |axis: usize, i: usize, n: usize, cells: usize| match &grid {
+        Some((cuts, _)) => cuts[axis][i],
+        None => (i as u64 * n as u64 / cells as u64) as usize,
+    };
+    let col = |x: usize| cut(0, x, w, tw);
+    let line = |y: usize| cut(1, y, h, th);
     let mut data = Vec::with_capacity(pixels);
     let mut totals = vec![[0u64; 3]; xs.len()];
     let mut row = Vec::with_capacity(stride);
