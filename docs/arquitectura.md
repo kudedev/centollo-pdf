@@ -10,10 +10,10 @@ Un módulo sin opción indicada se compila siempre.
 |---|---|---|---|
 | `centollo-pdf` | `src/` | El motor: abre el PDF, interpreta el contenido, dibuja, extrae texto y escribe | Las aplicaciones y el adaptador `centollo-arena` |
 | `centollo-syntax` | `crates/syntax` | Objetos PDF, índice de referencias, recuperación de archivos dañados y protección | Casi todos los módulos del motor |
-| `centollo-raster` | `crates/raster` | Rasterizador sin tipos PDF: trazados, recortes, mezcla y texturas sobre un lienzo | `draw`, `images`, `shade` y el renderizador |
+| `centollo-raster` | `crates/raster` | Rasterizador sin tipos PDF: trazados, recortes, mezcla y texturas sobre un lienzo | `color`, `draw`, `images`, `shade` y el renderizador |
 | `centollo-gpu` | `crates/gpu` | Ejecutores que calculan sombreados en una GPU o en otro proceso | `offload`, `shade` y `calc`, con la opción `offload` |
 | `centollo-ccitt`, `centollo-jbig2`, `centollo-jpeg2000` | `crates/` | Códecs de imagen derivados de Hayro | `codecs`, con las opciones `ccitt`, `jbig2` y `jpeg2000` |
-| `scan-inflate` | `vendor/scan-inflate` | Descompresor zlib que se puede reanudar, para imágenes Flate grandes | `filters`, `images` y `shade`, con la opción `flate` |
+| `scan-inflate` | `vendor/scan-inflate` | Descompresor zlib que se puede reanudar, para imágenes Flate grandes | `color`, `filters`, `images` y `shade`, con la opción `flate` |
 
 ## Recorrido de una página
 
@@ -47,11 +47,11 @@ Define `Document`, `Options`, `Error`, `Renderer`, `Session`, `RgbImage` y `Stat
 
 ### `budget`
 
-Presupuesto de memoria por reservas. Varias ventanas pueden compartir uno sin bloquearse. Lo usan el renderizador, `draw`, `filters`, `images` y `shade` antes de reservar superficies y tablas.
+Presupuesto de memoria por reservas. Varias ventanas pueden compartir uno sin bloquearse. Lo usan el renderizador, `color`, `draw`, `filters` y `shade` antes de reservar superficies y tablas.
 
 ### `calc`
 
-Funciones de calculadora PDF, las de tipo 4. Es un programa cerrado que evalúa muchas muestras a la vez. Lo usa `shade`.
+Funciones de calculadora PDF, las de tipo 4. Es un programa cerrado que evalúa muchas muestras a la vez. Lo usan `color`, en sus funciones, y `shade`.
 
 | Submódulo | Qué hace |
 |---|---|
@@ -71,9 +71,33 @@ Une los códecs de imagen con el motor: JPEG, JPEG 2000, CCITT y JBIG2. Lo usa `
 | `stripes` | Reparte un JPEG secuencial entre hilos por sus marcas de reinicio | `jpeg` |
 | `entropy` | Separa las filas de un JPEG sin marcas de reinicio | `jpeg` |
 
+### `color`
+
+Lo que convierte componentes en colores. Lo usan `draw`, `images` y `shade`, y no usa a ninguno de los tres. Usa `budget`, `calc`, `filters` y `operands`. `color.rs` define la intención de color (`Intent`) y el máximo de tintas de un color (`INKS`), y ofrece los nombres de `space` sin el del archivo: `color::Space`, `color::load`.
+
+Dentro, cada pieza usa solo las de un orden menor:
+
+| Orden | Submódulo | Qué hace | Opción |
+|:---:|---|---|---|
+| 1 | `icc` | Transformaciones de perfiles ICC y caché de los perfiles de un documento | `icc` |
+| 1 | `inks` | Conversión de CMYK a sRGB para perfiles de tabla en Lab | `icc` |
+| 2 | `function` | Funciones PDF de los tipos 0, 2, 3 y 4: su carga, su coste y su evaluación. También la lectura de su flujo, que usan las mallas de `shade` | |
+| 2 | `function/functions` | Funciones muestreadas, con interpolación multilineal, y funciones por tramos | |
+| 3 | `space` | Espacios de color: su carga, su número de componentes y su conversión a RGB. También el color de dispositivo de unos operandos | |
+| 3 | `palette` | Tabla de color de un espacio `Indexed` | |
+
+`space` y `palette` se llaman entre sí, y no se puede evitar: un espacio puede ser una paleta, y la base de una paleta es otro espacio (ISO 32000-2, 8.6.6.3).
+
+La forma de un espacio (`Space`) y la de una función (`Function`) son privadas de `color`. Quien necesita algo de su interior lo pide con un método:
+
+- **`draw/colors.rs`** conserva el `impl State`: el cambio de intención y el color del relleno y del trazo. Pide el perfil ICC de un espacio con `Space::profile`.
+- **`shade`** conserva los sombreados y sus rutas rápidas. Pregunta a una función por sus intervalos, con `domain` y `range`, y por su programa de calculadora, con `program`, para repartirlo por lotes o enviarlo a la GPU. Al guardar una función en su caché le pide, con `reduce`, que descarte lo que ya no hace falta para evaluarla.
+
+Nada de `color` forma parte de la API pública.
+
 ### `draw`
 
-El intérprete de contenido. `draw.rs` contiene el estado gráfico (`State`), el intérprete (`Draw`) y el bucle de lectura (`Draw::feed`). El bucle avanza de un token a otro. La lectura de operandos e imágenes en línea y el reparto de series entre hilos están en métodos aparte, junto a él. El reparto por operador (`Draw::operator`) está en `operators`. Lo llaman el renderizador, con `draw::page`, y `text`, con `draw::extract_cached`. Usa `text`, `images`, `shade`, `filters`, `pages`, `interactive` y `budget`.
+El intérprete de contenido. `draw.rs` contiene el estado gráfico (`State`), el intérprete (`Draw`) y el bucle de lectura (`Draw::feed`). El bucle avanza de un token a otro. La lectura de operandos e imágenes en línea y el reparto de series entre hilos están en métodos aparte, junto a él. Lo que ese reparto lleva de un operador a otro está en un solo campo de `Draw`, de tipo `Handoff`. El reparto por operador (`Draw::operator`) está en `operators`. Lo llaman el renderizador, con `draw::page`, y `text`, con `draw::extract_cached`. Usa `color`, `text`, `images`, `shade`, `filters`, `pages`, `interactive`, `operands` y `budget`.
 
 Los submódulos son de tres clases. Unos interpretan una parte del contenido:
 
@@ -81,7 +105,7 @@ Los submódulos son de tres clases. Unos interpretan una parte del contenido:
 |---|---|---|
 | `operators` | `Draw::operator`: descarta los operadores sin efecto y reparte los demás. Los de trazado y los de una sola expresión se resuelven ahí | |
 | `operators/state`, `color`, `paint`, `text`, `external`, `marked` | Una familia de operadores cada uno: estado gráfico, color, pintura, texto, objetos externos y contenido marcado | `fonts` en `text` |
-| `colors` | Espacios de color y conversión a RGB. También lo usan `images` y `shade` | |
+| `colors` | El color del relleno y del trazo en el estado gráfico: el cambio de intención y el color de unos operandos en el espacio vigente | |
 | `layers` | Grupos de transparencia, máscaras suaves, modos de mezcla y sobreimpresión | |
 | `mixing` | Averigua si un grupo usa algún modo de mezcla | |
 | `patterns`, `tiling` | Patrones vectoriales, rectos y girados | |
@@ -119,7 +143,7 @@ Descomprime los flujos: Flate, LZW, ASCII85, ASCIIHex, RunLength, Brotli y los p
 
 ### `images`
 
-Lee las imágenes, las reduce al tamaño de la página y las pinta. Lo usan `draw`, `shade`, `structure` y `write`. Usa `codecs`, `filters` y `draw::colors`.
+Lee las imágenes, las reduce al tamaño de la página y las pinta. Lo usan `draw`, `shade`, `structure` y `write`. Usa `codecs`, `color` y `filters`.
 
 | Submódulo | Qué hace | Opción |
 |---|---|---|
@@ -130,9 +154,6 @@ Lee las imágenes, las reduce al tamaño de la página y las pinta. Lo usan `dra
 | `viewport` | Lee por filas los escaneos que no caben enteros en memoria | |
 | `frame` | Coloca la imagen reducida sobre los píxeles del lienzo | |
 | `smooth` | Pinta una imagen interpolada o con una máscara de otra resolución | |
-| `palette` | Tabla de color de las imágenes indexadas | |
-| `icc` | Transformaciones de perfiles ICC. También lo usan `draw::colors` y `shade` | `icc` |
-| `inks` | Conversión de CMYK a sRGB para perfiles de tabla en Lab | `icc` |
 
 ### `interactive`
 
@@ -148,6 +169,10 @@ Datos de navegación: anotaciones, marcadores y destinos. Leerlos no abre archiv
 
 Uso opcional de una GPU para los sombreados que calculan enteros. Entrega lotes a un ejecutor de `centollo-gpu` y sigue trabajando en la CPU. Lo usa `shade`. Se activa con `offload`. Sin la opción, un módulo vacío en `mod.rs` ofrece las mismas funciones.
 
+### `operands`
+
+Operandos de un operador de contenido, para quien los interpreta. Tiene una función, `nums`, que lee un número fijo de operandos numéricos. Lo usan `draw` y `color`. No usa ningún otro módulo.
+
 ### `optional`
 
 Grupos de contenido opcional, las capas. Cada vista conserva su configuración. Lo usa `mod.rs`, que pasa al intérprete qué capas se ven.
@@ -162,11 +187,10 @@ Recuperación de lectura de archivos dañados. Añade métodos a `Document`. La 
 
 ### `shade`
 
-Degradados y mallas, los sombreados de tipo 1 a 7, y las funciones PDF que los colorean. Lo usa `draw`. Usa `calc`, `images`, `draw::colors`, `filters` y `offload`.
+Degradados y mallas, los sombreados de tipo 1 a 7. Las funciones PDF que los colorean están en `color::function`. Lo usa `draw`. Usa `budget`, `calc`, `color`, `filters` y `offload`.
 
 | Submódulo | Qué hace | Opción |
 |---|---|---|
-| `functions` | Funciones muestreadas, con interpolación multilineal | |
 | `ramp` | Colores de un degradado por tramos de su parámetro | |
 | `sweep` | Parámetro de un degradado axial o radial, varios píxeles a la vez | |
 | `mesh`, `mesh/dense`, `mesh/patches` | Mallas de triángulos, rejillas densas y parches de Coons y tensoriales | |
@@ -233,26 +257,103 @@ Cada fila dice qué otros módulos nombra un módulo. `mod.rs` los usa todos. Ad
 
 | Módulo | Usa |
 |---|---|
-| `draw` | `budget`, `filters`, `images`, `interactive`, `pages`, `shade`, `text` |
+| `color` | `budget`, `calc`, `filters`, `operands` |
+| `draw` | `budget`, `color`, `filters`, `images`, `interactive`, `operands`, `pages`, `shade`, `text` |
 | `filters` | `budget` |
-| `images` | `budget`, `codecs`, `draw`, `filters` |
+| `images` | `codecs`, `color`, `filters` |
 | `interactive` | `filters`, `pages` |
 | `optional` | `interactive` |
 | `pages` | `structure` |
 | `repair` | `filters` |
-| `shade` | `budget`, `calc`, `draw`, `filters`, `images`, `offload` |
+| `shade` | `budget`, `calc`, `color`, `filters`, `offload` |
 | `structure` | `filters`, `images`, `interactive`, `write` |
 | `text` | `draw`, `filters` |
 | `write` | `filters`, `images`, `interactive`, `pages`, `text` |
 
-`budget`, `calc`, `codecs`, `offload`, `shared` y `tiles` no nombran a ningún otro.
+`budget`, `calc`, `codecs`, `offload`, `operands`, `shared` y `tiles` no nombran a ningún otro.
 
 Hay dependencias en los dos sentidos:
 
-- `draw` e `images`: `images` usa `draw::colors`, y `draw::colors` usa `images::icc`, `images::palette` e `images::INKS`.
-- `draw` y `shade`: `shade` usa `draw::colors`, y `draw::colors` usa `shade::Function`.
 - `draw` y `text`: `text` llama a `draw::extract_cached` para extraer el texto.
 - `pages`, `structure` y `write` forman un ciclo: `pages` usa `structure::PageInfo`, `structure` usa `write::encode` y `write::objects`, y `write` usa `pages`.
+
+## Dependencias previstas
+
+Diseño de las fronteras entre módulos. El objetivo es que cada módulo de `src/native` nombre solo módulos de una capa inferior. **Está aplicado en parte**: el módulo `color` ya existe y, con él, `images` y `shade` han dejado de nombrar a `draw`. Falta lo que dice esta tabla.
+
+Quedan seis módulos en un ciclo: `draw`, `text`, `interactive`, `pages`, `structure` y `write`. Lo cierran tres dependencias. Al quitarlas no queda ninguno:
+
+| Dependencia que sobra | Por qué existe | Cómo se quita |
+|---|---|---|
+| `text` → `draw` | La extracción de texto entra por `text` y recorre el intérprete | La entrada sube al nivel del renderizador |
+| `pages` → `structure` | `PageInfo` está en `structure` | `PageInfo` baja a `pages` |
+| `structure` → `write` | El codificador de objetos y el contenido unido de una página están en `write` | Bajan a `structure` y a `pages`. Las rutas públicas `native::structure::ObjectWriter` y `native::structure::encode` no cambian |
+
+### Capas
+
+Así queda `src/native`. Cada módulo usa solo módulos de capas anteriores:
+
+| Capa | Módulo | Usa |
+|:---:|---|---|
+| 0 | `budget`, `calc`, `codecs`, `offload`, `operands`, `shared`, `tiles` | Ninguno |
+| 1 | `filters` | `budget` |
+| 2 | `color` | `budget`, `calc`, `filters`, `operands` |
+| 2 | `pages` | `filters` |
+| 2 | `repair` | `filters` |
+| 2 | `text` | `filters` |
+| 3 | `images` | `codecs`, `color`, `filters` |
+| 3 | `shade` | `budget`, `calc`, `color`, `filters`, `offload` |
+| 3 | `interactive` | `filters`, `pages` |
+| 4 | `optional` | `interactive` |
+| 4 | `structure` | `filters`, `images`, `interactive`, `pages` |
+| 4 | `draw` | `budget`, `color`, `filters`, `images`, `interactive`, `operands`, `pages`, `shade`, `text` |
+| 5 | `write` | `filters`, `images`, `interactive`, `pages`, `structure`, `text` |
+
+`mod.rs` está por encima de todos: contiene el documento y el renderizador, y a él suben la entrada de la extracción de texto y `Document::spot_plate`.
+
+Las filas de `color`, `images`, `shade` y `draw` ya son las de hoy. Las de `pages`, `structure`, `text` y `write` dicen la dirección, y el detalle se decide al hacer cada traslado.
+
+### Alternativas descartadas para `color`
+
+- **Dejar las funciones en `shade`** y que `color` use `shade::Function`. Es el cambio más pequeño, pero `color` y `shade` seguirían nombrándose entre sí.
+- **Un módulo por pieza**: `icc`, `function` y `color`. Da el mismo orden con tres módulos nuevos en lugar de uno.
+- **Llevar con las funciones lo que mira dentro de ellas**, `programs` y `orbits`. Arrastra el reparto por lotes y la GPU a un módulo que trata de color.
+- **Un rasgo para la transformación de tinta**, que `shade` implemente. Rompe el ciclo sin mover nada, pero añade una llamada indirecta en la conversión de cada color.
+
+## Lectores de contenido
+
+Cuatro sitios recorren un flujo de contenido operador a operador. Cada uno responde a una pregunta distinta:
+
+| Lector | Dónde | Para qué |
+|---|---|---|
+| Dibujo | `Draw::feed`, en `draw.rs` | Pinta la página o extrae su texto |
+| Edición | `objects`, en `write/objects/scan.rs` | Localiza el texto, las imágenes, los trazados y los formularios que se pueden editar, con los bytes que ocupa cada uno |
+| Archivos asociados | `structure/files.rs` | Busca las marcas `AF` del contenido |
+| Colocación de grupos | `read_placements`, en `draw/assembly.rs` | Reconoce un formulario que solo coloca otros grupos |
+
+Lo que comparten:
+
+- El lector léxico, `centollo_syntax::Cursor`: blancos y comentarios, operandos y palabras.
+- La lectura de una imagen en línea, `images::inline`, en los tres primeros.
+- Los parámetros de texto (`text::Text`) y la carga de fuentes (`text::Fonts`), en el dibujo y la edición.
+- Dos reglas escritas tres veces con el mismo texto, en los tres primeros: qué byte empieza un operando y el tope de 1.024 operandos pendientes, con el error `Limit("operandos")`.
+
+En todo lo demás difieren, y la diferencia es deliberada:
+
+| | Dibujo | Edición | Archivos asociados | Colocación de grupos |
+|---|---|---|---|---|
+| Lectura | Por bloques, a medida que se descomprime. El último elemento incompleto espera al bloque siguiente | El contenido entero, ya unido | El mismo contenido que la edición | El flujo entero del formulario, si no pasa de 256 KiB ya descomprimido |
+| Errores de sintaxis | Los tolera en la vista de lectura y repara los más comunes | Estricta | Estricta | Cualquier error o cualquier operador imprevisto devuelve «no es de este tipo», y sigue el intérprete general |
+| Operandos | Los números cortos tienen una ruta rápida | Todos por la ruta general | Todos por la ruta general | Solo números y nombres, hasta 6 |
+| Cancelación | Cada 64 operaciones, después de contar | Cada 512, antes de contar | No se cancela | No se cancela |
+| Límite de operaciones | `Limit("operaciones")` | `Limit("objetos de página")`, junto al tope de 65.536 objetos | `Limit("operaciones")`, contado antes de leer el operador | No cuenta |
+| Pila de `q` | 512 niveles. Un `Q` de más se perdona en la vista de lectura | 128 niveles. Un `Q` de más es un error | No la lleva | 64 niveles |
+| Operandos numéricos mal contados | `Pdf("operandos")` | `Pdf("operandos de edición")` | No los comprueba | Abandona |
+| Imágenes en línea | Las decodifica y las pinta | Las salta, y rechaza las que no tienen un final inequívoco | Las salta | Abandona |
+| Contenido marcado | Lleva la visibilidad de cada nivel, hasta 256 | Cuenta los niveles y no ofrece nada de dentro | Lee las propiedades de `AF` | Abandona |
+| Texto | Carga las fuentes y pinta o extrae cada carácter | Sigue la posición de cada línea y los parámetros, para ofrecer cadenas editables | No lo mira | Abandona |
+
+Por eso no hay un bucle común, y no conviene crearlo: unificar la cancelación, los límites o la tolerancia cambiaría qué error da un documento dañado o cuándo se interrumpe una lectura. Tampoco se unen `draw::nums` y `scan::numbers`, que hacen lo mismo con un texto de error distinto.
 
 ## `crates/raster`
 

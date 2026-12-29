@@ -2,7 +2,7 @@
 //! página se dibujan muchas regiones con el mismo programa, y analizarlo puede
 //! costar más que evaluarlo. Solo se guarda lo que hace falta para evaluar, que
 //! son las constantes y el final del programa.
-use super::{Batch, Curve, Function};
+use super::{Batch, Function};
 use crate::native::offload::Link;
 use crate::native::{Document, Result};
 use centollo_syntax::{Id, Object, Value};
@@ -20,9 +20,9 @@ pub(super) struct Ready {
 }
 impl Ready {
     pub fn new(function: Function) -> Self {
-        let batch = match &function.curve {
-            Curve::Code(program, _) if function.range.len() <= 4 => {
-                Batch::compile(program, &function.domain)
+        let batch = match function.program() {
+            Some((program, _)) if function.range().len() <= 4 => {
+                Batch::compile(program, function.domain())
             }
             _ => None,
         };
@@ -31,22 +31,17 @@ impl Ready {
     /// Descarta la parte del programa que ya está en las constantes o en los
     /// bloques. Si una muestra la necesitara, su evaluación fallaría.
     fn reduce(&mut self) {
-        if let Curve::Code(program, repeated) = &mut self.function.curve {
-            if let Some(batch) = &mut self.batch {
-                batch.reduce();
-                *repeated = None;
-                program.discard(batch.end())
-            } else if let Some(repeated) = repeated {
-                program.discard(repeated.end())
-            }
-        }
+        // Solo una función de calculadora tiene lote: ver `new`.
+        let prefix = self.batch.as_mut().map(|batch| {
+            batch.reduce();
+            batch.end()
+        });
+        self.function.reduce(prefix)
     }
     /// Memoria que ocupa, si conviene conservarla.
     fn bytes(&self) -> Option<usize> {
-        let Curve::Code(program, repeated) = &self.function.curve else {
-            return None;
-        };
-        let blocks = repeated.as_ref().map_or(0, |r| r.bytes());
+        let (program, repeated) = self.function.program()?;
+        let blocks = repeated.map_or(0, |r| r.bytes());
         let batch = self.batch.as_ref().map_or(0, Batch::bytes);
         (program.len() >= LENGTH).then(|| program.bytes() + blocks + batch)
     }
@@ -208,5 +203,77 @@ impl Memory {
             used -= list.remove(0).2
         }
         list.push((key, Arc::new(ready), bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::Stats;
+    #[allow(dead_code)]
+    mod support {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+    }
+    use support::*;
+
+    /// Una función larga recién analizada, con el número de su objeto. Las
+    /// de enteros solo se reducen con entradas que no son negativas.
+    fn analysed(kind: usize, program: &str) -> (Id, Ready) {
+        let domain = if kind < 2 { "-2 2 -2 2" } else { "0 2 0 2" };
+        let bytes = pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+            stream(
+                &format!("/FunctionType 4 /Domain [{domain}] /Range [0 1 0 1 0 1]"),
+                program.as_bytes(),
+            ),
+        ]);
+        let doc = Document::from_bytes(bytes).unwrap();
+        let id = Id(4, 0);
+        let mut stats = Stats {
+            max_workers: 1,
+            ..Default::default()
+        };
+        let function = Function::load(&doc, &Value::Ref(id), 2, 3, &mut stats).unwrap();
+        (id, Ready::new(function))
+    }
+    /// Si una función tiene lote, lo que ocupa entera y lo que ocupa en la
+    /// caché.
+    fn sizes(kind: usize, program: &str) -> (bool, usize, usize) {
+        let (id, ready) = analysed(kind, program);
+        let (batch, whole) = (ready.batch.is_some(), ready.bytes().unwrap());
+        let memory = Memory::default();
+        memory.keep((id, 2, 3), ready, usize::MAX);
+        (batch, whole, memory.bytes())
+    }
+    #[test]
+    fn a_kept_program_takes_less_room_than_the_whole_one() {
+        let sizes: Vec<_> = long_functions()
+            .iter()
+            .enumerate()
+            .map(|(kind, program)| sizes(kind, program))
+            .collect();
+        // Las cifras exactas dependen del equipo. Se imprimen para comparar
+        // dos versiones del motor: `cargo test ... -- --nocapture`.
+        println!("cada función larga: si tiene lote, bytes entera y bytes guardada: {sizes:?}");
+        for &(_, whole, kept) in &sizes {
+            assert!(0 < kept && kept < whole, "{whole} {kept}");
+        }
+        // Las dos maneras de reducir: hasta el final del lote y, sin lote,
+        // hasta el final de los bloques.
+        assert!(sizes.iter().any(|s| s.0) && sizes.iter().any(|s| !s.0));
+    }
+    #[test]
+    fn the_limit_counts_the_reduced_program() {
+        for (kind, program) in long_functions().iter().enumerate() {
+            let (_, _, kept) = sizes(kind, program);
+            for (limit, expected) in [(kept, kept), (kept - 1, 0)] {
+                let (id, ready) = analysed(kind, program);
+                let memory = Memory::default();
+                memory.keep((id, 2, 3), ready, limit);
+                assert_eq!(memory.bytes(), expected);
+            }
+        }
     }
 }

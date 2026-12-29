@@ -10,7 +10,7 @@ pub(super) struct Picture {
     object: Arc<Object>,
     matrix: Matrix,
     clip: Clip,
-    intent: colors::Intent,
+    intent: color::Intent,
     bytes: usize,
     cost: usize,
     ready: Option<images::Prepared>,

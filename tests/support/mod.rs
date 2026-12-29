@@ -91,3 +91,25 @@ pub fn boundaries(content: &[u8]) -> Vec<usize> {
         })
         .collect()
 }
+/// Bloques cuadráticos con y sin valor absoluto, y bloques de enteros.
+/// Todos admiten una versión reducida del programa.
+#[allow(dead_code)]
+pub fn long_functions() -> [String; 4] {
+    let step = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul sub neg 4 index add exch 3 index add 3 2 roll 1 add 3 1 roll } if ";
+    let quadratic = format!(
+        "{{ 0 0 0 {} pop pop 301 div 3 1 roll pop pop dup 1 exch sub 0 }}",
+        step.repeat(301)
+    );
+    let absolute = quadratic.replace("sub neg", "sub neg abs");
+    let mut modular = String::from("{ cvi exch cvi exch ");
+    for i in 0..400 {
+        modular += &format!("dup dup mul {} add 3 2 roll add 997 mod ", 919 * i % 997);
+    }
+    let tail = [
+        "997 div exch 997 div exch 2 copy add 2 div }",
+        // El final con saltos no se puede evaluar por columnas.
+        "997 div exch 997 div exch 2 copy gt { 2 copy sub } { 0 } ifelse }",
+    ];
+    let [plain, jumps] = tail.map(|t| format!("{modular}{t}"));
+    [quadratic, absolute, plain, jumps]
+}

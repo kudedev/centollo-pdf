@@ -94,7 +94,7 @@ impl Draw<'_> {
                             let v = self.doc.resolve(v)?;
                             match v.array()? {
                                 [] => [1., 0.9, 0.3].map(channel),
-                                c => color(c)?,
+                                c => color::device(c)?,
                             }
                         }
                         None => [1., 0.9, 0.3].map(channel),
@@ -232,7 +232,7 @@ impl Draw<'_> {
                 if let Some(ink) = appearance.dict()?.opt(key) {
                     let ink = self.doc.resolve(ink)?;
                     if !ink.array()?.is_empty() {
-                        let ink = color(ink.array()?)?;
+                        let ink = color::device(ink.array()?)?;
                         if key == "BG" {
                             self.path.rect(self.base, rect)?;
                             self.canvas.fill_ink(&self.path, ink, false)?;

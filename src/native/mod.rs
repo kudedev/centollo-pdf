@@ -11,6 +11,7 @@ mod calc;
     feature = "jbig2"
 ))]
 mod codecs;
+mod color;
 mod draw;
 mod filters;
 mod images;
@@ -34,6 +35,7 @@ mod offload {
 pub use centollo_gpu as gpu;
 #[cfg(feature = "offload")]
 pub use offload::{Acceleration, AccelerationStats, Fallback};
+mod operands;
 mod optional;
 pub use optional::{Layer, LayerId};
 mod pages;
@@ -188,7 +190,7 @@ struct Inner {
     tree: Mutex<pages::Tree>,
     groups: std::sync::OnceLock<optional::Groups>,
     #[cfg(feature = "icc")]
-    profiles: images::icc::Profiles,
+    profiles: color::icc::Profiles,
     allocation: Option<budget::Reservation>,
 }
 #[derive(Clone)]

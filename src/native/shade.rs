@@ -1,14 +1,14 @@
 use super::calc::lanes::{Batch, LANES};
+use super::color::function::{Function, byte, rgb, stream};
 #[cfg(feature = "flate")]
 use super::filters;
-use super::{Document, Error, Result, Stats, calc::Program, draw::colors::Space};
+use super::{Document, Error, Result, Stats, calc::Program, color::Space};
 use crate::trace::{Stage, stage};
-use centollo_raster::{Matrix, Point, byte64};
+use centollo_raster::{Matrix, Point};
 use centollo_syntax::{Dict, Keys, Value};
 use std::sync::Arc;
 pub(super) type Pixels = Arc<Vec<[u8; 4]>>;
 
-mod functions;
 mod mesh;
 #[cfg(feature = "simd")]
 mod orbits;
@@ -20,239 +20,7 @@ use programs::Ready;
 #[cfg(feature = "offload")]
 mod split;
 /// Componentes de color que admite un sombreado.
-const CHANNELS: usize = super::images::INKS;
-enum Curve {
-    Table(functions::Table),
-    Segments(functions::Segments),
-    Power {
-        first: Vec<f64>,
-        last: Vec<f64>,
-        exponent: f64,
-    },
-    Code(Program, Option<Box<super::calc::repeat::Repeated>>),
-    /// Una función por componente.
-    Joined(Vec<Function>),
-}
-pub(super) struct Function {
-    domain: Vec<[f64; 2]>,
-    range: Vec<[f64; 2]>,
-    curve: Curve,
-}
-/// Funciones que puede reunir otra. Un degradado exportado con una tabla de
-/// colores lleva una por tramo.
-const MAX_FUNCTIONS: usize = 1 << 16;
-/// Lo que comparte la carga de una función con las que contiene.
-struct Loading<'a> {
-    /// Funciones que aún se admiten.
-    remaining: usize,
-    /// Recibe el texto de cada programa antes de analizarlo.
-    program: &'a dyn Fn(&[u8]),
-}
-fn intervals(v: &Value, count: usize) -> Result<Vec<[f64; 2]>> {
-    let (pairs, remainder) = v.array()?.as_chunks::<2>();
-    if !remainder.is_empty() || pairs.len() != count {
-        return Err(Error::Pdf("dimensiones de función"));
-    }
-    pairs
-        .iter()
-        .map(|[lo, hi]| {
-            let [l, r] = [lo.number()?, hi.number()?];
-            if l > r {
-                return Err(Error::Pdf("intervalo de función"));
-            }
-            Ok([l, r])
-        })
-        .collect()
-}
-impl Function {
-    pub(super) fn load(
-        doc: &Document,
-        v: &Value,
-        inputs: usize,
-        outputs: usize,
-        stats: &mut Stats,
-    ) -> Result<Self> {
-        Self::load_with(doc, v, inputs, outputs, stats, &|_| {})
-    }
-    fn load_with(
-        doc: &Document,
-        v: &Value,
-        inputs: usize,
-        outputs: usize,
-        stats: &mut Stats,
-        program: &dyn Fn(&[u8]),
-    ) -> Result<Self> {
-        let mut loading = Loading {
-            remaining: MAX_FUNCTIONS,
-            program,
-        };
-        Self::load_at(doc, v, inputs, outputs, stats, 0, &mut loading)
-    }
-    fn load_at(
-        doc: &Document,
-        v: &Value,
-        inputs: usize,
-        outputs: usize,
-        stats: &mut Stats,
-        depth: usize,
-        loading: &mut Loading,
-    ) -> Result<Self> {
-        if depth > 16 || loading.remaining == 0 {
-            return Err(Error::Limit("funciones anidadas"));
-        }
-        loading.remaining -= 1;
-        let value = doc.resolve(v)?;
-        if let Value::Array(parts) = &value {
-            if parts.len() != outputs || depth > 0 {
-                return Err(Error::Pdf("dimensiones de función"));
-            }
-            let parts = parts
-                .iter()
-                .map(|v| Self::load_at(doc, v, inputs, 1, stats, depth + 1, loading))
-                .collect::<Result<Vec<_>>>()?;
-            return Ok(Self {
-                domain: vec![[f64::NEG_INFINITY, f64::INFINITY]; inputs],
-                range: vec![[f64::NEG_INFINITY, f64::INFINITY]; outputs],
-                curve: Curve::Joined(parts),
-            });
-        }
-        let d = value.dict()?;
-        let domain = intervals(d.req("Domain")?, inputs)?;
-        // Sin Range no se recorta: un color Lab, por ejemplo, llega a 100.
-        let range = if let Some(r) = d.opt("Range") {
-            intervals(r, outputs)?
-        } else {
-            vec![[f64::NEG_INFINITY, f64::INFINITY]; outputs]
-        };
-        let curve = match d.req("FunctionType")?.uint()? {
-            0 if d.opt("Range").is_some() => {
-                Curve::Table(functions::Table::load(doc, v, d, inputs, &range, stats)?)
-            }
-            3 if inputs == 1 => Curve::Segments(functions::Segments::load(
-                doc, d, domain[0], outputs, stats, depth, loading,
-            )?),
-            2 if inputs == 1 => {
-                let colors = |key: &str, val: f64| -> Result<Vec<f64>> {
-                    if outputs > CHANNELS {
-                        return Err(Error::Unsupported("salidas de función"));
-                    }
-                    let mut c = vec![val; outputs];
-                    if let Some(v) = d.opt(key) {
-                        let a = v.array()?;
-                        if a.len() != outputs {
-                            return Err(Error::Pdf("color de función"));
-                        }
-                        for (p, n) in c.iter_mut().zip(a) {
-                            *p = n.number()?
-                        }
-                    }
-                    Ok(c)
-                };
-                Curve::Power {
-                    first: colors("C0", 0.)?,
-                    last: colors("C1", 1.)?,
-                    exponent: d.req("N")?.number()?,
-                }
-            }
-            4 => {
-                let data = stream(doc, v, d, stats, &|| false)?;
-                (loading.program)(&data);
-                let mut p = Program::read(&data, stats.max_workers)?;
-                if doc.preview() {
-                    p.tolerate();
-                }
-                let repeated = if inputs <= 2 {
-                    super::calc::repeat::Repeated::compile(&p, inputs)
-                } else {
-                    None
-                };
-                Curve::Code(p, repeated.map(Box::new))
-            }
-            _ => return Err(Error::Unsupported("tipo de función")),
-        };
-        Ok(Self {
-            domain,
-            range,
-            curve,
-        })
-    }
-    pub(super) fn cost(&self) -> usize {
-        match &self.curve {
-            Curve::Code(p, _) => p.len(),
-            Curve::Table(t) => self.range.len().saturating_mul(t.nodes),
-            Curve::Segments(s) => s.cost(),
-            Curve::Joined(parts) => parts.iter().map(Self::cost).sum(),
-            _ => 1,
-        }
-    }
-    pub(super) fn sample(&self, args: Point) -> Result<[u8; 4]> {
-        self.tint(&mut { args })
-    }
-    pub(super) fn tint_components(&self, args: &mut [f64]) -> Result<[f64; 4]> {
-        let mut c = [0.; 4];
-        let out = c.get_mut(..self.range.len());
-        self.evaluate(args, out.ok_or(Error::Pdf("salidas de función"))?)?;
-        Ok(c)
-    }
-    pub(super) fn tint(&self, args: &mut [f64]) -> Result<[u8; 4]> {
-        rgb(&self.tint_components(args)?[..self.range.len()])
-    }
-    fn evaluate(&self, args: &mut [f64], c: &mut [f64]) -> Result<()> {
-        if self.domain.len() > args.len() || args.len() < 2 || c.len() != self.range.len() {
-            return Err(Error::Pdf("entradas de función"));
-        }
-        for (x, &[a, b]) in args.iter_mut().zip(&self.domain) {
-            *x = x.clamp(a, b)
-        }
-        match &self.curve {
-            Curve::Joined(parts) => {
-                for (c, part) in c.iter_mut().zip(parts) {
-                    let mut own = [0.; CHANNELS];
-                    let own = own.get_mut(..args.len()).ok_or(Error::Pdf("entradas"))?;
-                    own.copy_from_slice(args);
-                    part.evaluate(own, std::slice::from_mut(c))?;
-                }
-            }
-            Curve::Segments(s) => s.eval(args[0], c)?,
-            Curve::Table(t) => t.eval(args, &self.domain, c),
-            Curve::Power {
-                first,
-                last,
-                exponent,
-            } => {
-                let t = args[0].powf(*exponent);
-                for (i, c) in c.iter_mut().enumerate() {
-                    *c = first[i] + t * (last[i] - first[i])
-                }
-            }
-            Curve::Code(program, Some(b)) => b.run(program, &args[..self.domain.len()], c)?,
-            Curve::Code(program, None) => program.run(&args[..self.domain.len()], c)?,
-        }
-        for (v, &[l, r]) in c.iter_mut().zip(&self.range) {
-            *v = v.clamp(l, r)
-        }
-        Ok(())
-    }
-}
-fn rgb(values: &[f64]) -> Result<[u8; 4]> {
-    let [r, g, b] = match *values {
-        [v] => [v; 3],
-        [r, g, b] => [r, g, b],
-        #[cfg(feature = "icc")]
-        [r, g, b, k] => {
-            let [r, g, b] = super::images::icc::Profile::cmyk([r, g, b, k])?;
-            return Ok([r, g, b, 255]);
-        }
-        #[cfg(not(feature = "icc"))]
-        [r, g, b, k] => [r, g, b].map(|v| 1. - (v + k)),
-        _ => return Err(Error::Pdf("componentes de color")),
-    }
-    .map(byte);
-    Ok([r, g, b, 255])
-}
-fn byte(v: f64) -> u8 {
-    byte64(v * 255.)
-}
+const CHANNELS: usize = super::color::INKS;
 /// Rejilla RGB de vértices que se pinta mientras se descomprime. Nada si el
 /// flujo o el formato piden el camino general.
 #[cfg(feature = "flate")]
@@ -302,79 +70,6 @@ fn streamed(
         stats.bytes_decoded += bytes as u64;
         output
     }))
-}
-fn stream(
-    doc: &Document,
-    v: &Value,
-    d: &Dict,
-    stats: &mut Stats,
-    stop: &(dyn Fn() -> bool + Sync),
-) -> Result<Vec<u8>> {
-    let opts = doc.options();
-    let left = opts
-        .decoded_bytes
-        .saturating_sub(stats.bytes_decoded)
-        .min(opts.surface_bytes as u64);
-    let range = doc
-        .object(v.id()?)?
-        .stream
-        .ok_or(Error::Pdf("flujo de sombreado"))?;
-    let source =
-        doc.index()
-            .stream_data(doc.bytes(), v.id()?, d, range.clone(), opts.surface_bytes)?;
-    let encoded = source.as_ref();
-    #[cfg(not(feature = "flate"))]
-    let decoded: Option<Vec<u8>> = None;
-    #[cfg(feature = "flate")]
-    let decoded = if doc.access().is_none() && filters::flate_only(d) && d.opt("F").is_none() {
-        // Hasta 2 MiB de salida y 1 MiB de entrada por trabajador.
-        let workers = stats.max_workers.min(opts.surface_bytes / (6 << 20));
-        let budget = (left as usize).min(opts.surface_bytes / 2);
-        scan_inflate::dense_at(
-            encoded,
-            budget,
-            workers,
-            &|pos, buf| {
-                if stop() {
-                    return None;
-                }
-                doc.bytes()
-                    .read_exact_at(buf, (range.start + pos) as u64)
-                    .ok()
-            },
-            filters::run,
-        )
-    } else {
-        None
-    };
-    if stop() {
-        return Err(Error::Cancelled);
-    }
-    let data = match decoded {
-        Some(bytes) => bytes,
-        #[cfg(feature = "flate")]
-        None if doc.access().is_none()
-            && encoded.len() >= 4 << 20
-            && filters::flate_only(d)
-            && d.opt("F").is_none() =>
-        {
-            let mut out = Vec::new();
-            filters::window(doc, range, left as usize, |part| {
-                if stop() {
-                    return Err(centollo_syntax::Error::Limit("cancelación"));
-                }
-                out.try_reserve(part.len())
-                    .map_err(|_| centollo_syntax::Error::Limit("sombreado"))?;
-                out.extend_from_slice(part);
-                Ok(())
-            })
-            .map_err(|e| if stop() { Error::Cancelled } else { e.into() })?;
-            out
-        }
-        None => doc.decode(d, encoded, left as usize)?,
-    };
-    stats.bytes_decoded += data.len() as u64;
-    Ok(data)
 }
 enum Shape {
     Plane([f64; 4]),
@@ -442,7 +137,7 @@ impl<'a> Tone<'a> {
     fn new(doc: &Document, d: &Dict, space: Option<&'a Space>) -> Result<Self> {
         let channels = match space {
             Some(space) => space.channels(),
-            None => super::draw::colors::count(doc, d.req("ColorSpace")?)?,
+            None => super::color::count(doc, d.req("ColorSpace")?)?,
         };
         if channels > CHANNELS {
             return Err(Error::Unsupported("tintas de sombreado"));
@@ -468,7 +163,7 @@ impl<'a> Tone<'a> {
             (None, [v]) => Some([byte(*v); 4]),
             (None, &[r, g, b]) => Some([byte(r), byte(g), byte(b), 0]),
             #[cfg(feature = "icc")]
-            (None, &[c, m, y, k]) => Some(super::images::icc::Profile::samples([c, m, y, k])),
+            (None, &[c, m, y, k]) => Some(super::color::icc::Profile::samples([c, m, y, k])),
             _ => None,
         }
     }
@@ -524,7 +219,7 @@ impl Mesh<'_> {
         let cost =
             self.func.map_or(0, |f| f.cost() as u64) + self.tone.space.map_or(0, Space::cost);
         let cost = cost.saturating_mul(output.len() as u64);
-        super::draw::colors::charge(cost, stats, opts.calculations)?;
+        super::color::charge(cost, stats, opts.calculations)?;
         let channels = if self.func.is_some() {
             1
         } else {
@@ -699,7 +394,7 @@ pub(super) fn raster(
         };
         if let Some(space) = space {
             let cost = space.cost().saturating_mul((w * h) as u64);
-            super::draw::colors::charge(cost, stats, opts.calculations)?;
+            super::color::charge(cost, stats, opts.calculations)?;
             recolor(&mut output, space, stats.max_workers, stop)?;
         }
         return Ok(Surface {
@@ -840,8 +535,8 @@ impl Area<'_> {
         let mut output = vec![[0; 4]; w * h];
         let func = &ready.function;
         let cost = func.cost();
-        let field = match (&ready.batch, &func.curve) {
-            (Some(batch), Curve::Code(program, _)) => Some(Field {
+        let field = match (&ready.batch, func.program()) {
+            (Some(batch), Some((program, _))) => Some(Field {
                 tone: self.tone,
                 grid,
                 function: func,
@@ -959,14 +654,14 @@ impl Function {
     fn points(&self, grid: &Grid, from: usize) -> impl Iterator<Item = Option<Point>> {
         grid.walk(from).map(|input| {
             let mut point = input?;
-            for (v, &[l, r]) in point.iter_mut().zip(&self.domain) {
+            for (v, &[l, r]) in point.iter_mut().zip(self.domain()) {
                 *v = v.clamp(l, r)
             }
             Some(point)
         })
     }
     fn color(&self, tone: Tone, mut value: [f64; 4]) -> Result<[u8; 4]> {
-        for (v, &[l, r]) in value.iter_mut().zip(&self.range) {
+        for (v, &[l, r]) in value.iter_mut().zip(self.range()) {
             *v = v.clamp(l, r)
         }
         tone.color(&value)
@@ -1042,7 +737,7 @@ impl Field<'_> {
         pixels: &mut [[u8; 4]],
         mut eval: impl FnMut(&[Point], &mut [[f64; 4]], usize) -> Result<()>,
     ) -> Result<usize> {
-        let channels = self.function.range.len();
+        let channels = self.function.range().len();
         let points = self.function.points(&self.grid, from).take(pixels.len());
         let mut inputs = points.enumerate().filter_map(|(k, p)| Some((k, p?)));
         let mut places = [0; LANES];
@@ -1083,7 +778,7 @@ impl Field<'_> {
         let mut values = [[0.; 4]; LANES];
         for block in pixels.chunks_mut(LANES) {
             let values = &mut values[..block.len()];
-            eval(values, self.function.range.len())?;
+            eval(values, self.function.range().len())?;
             for (pixel, &value) in block.iter_mut().zip(&*values) {
                 *pixel = self.function.color(self.tone, value)?
             }

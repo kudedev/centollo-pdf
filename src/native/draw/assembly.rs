@@ -349,7 +349,7 @@ impl Draw<'_> {
             })
             .collect();
         let cost = size[0] * size[1] * density * density * pieces.len();
-        colors::charge(cost as u64, self.stats, self.doc.options().calculations)?;
+        color::charge(cost as u64, self.stats, self.doc.options().calculations)?;
         let _stage = stage(Stage::Compose);
         let workers = self.stats.max_workers;
         let stop = || (self.cancelled)();

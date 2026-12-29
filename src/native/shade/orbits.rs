@@ -45,11 +45,11 @@ impl Area<'_> {
         jobs: usize,
         output: &mut [[u8; 4]],
     ) -> Result<bool> {
-        let Curve::Code(program, Some(repeated)) = &func.curve else {
+        let Some((program, Some(repeated))) = func.program() else {
             return Ok(false);
         };
-        let outputs = func.range.len();
-        if func.domain.len() != 2 || !repeated.streams(outputs) {
+        let outputs = func.range().len();
+        if func.domain().len() != 2 || !repeated.streams(outputs) {
             return Ok(false);
         }
         let zones = repeated.zones(program, outputs);

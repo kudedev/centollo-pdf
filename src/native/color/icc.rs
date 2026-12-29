@@ -1,7 +1,8 @@
 //! Transformaciones de color compartidas por pintura y muestras de imagen.
 //! Solo las imágenes necesitan reservar espacio para filas.
-use super::colors::Intent;
-use super::*;
+use super::{Intent, inks};
+use crate::native::{Document, Error, Result, Stats};
+use centollo_syntax::{Error as Syntax, Keys, Value};
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor};
 use moxcms::{RenderingIntent, TransformOptions};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -162,7 +163,7 @@ impl Profile {
     }
 
     /// Perfil suelto, como el que puede traer una imagen JPEG 2000.
-    pub(super) fn parse(bytes: &[u8], channels: usize) -> Result<Self> {
+    pub(in crate::native) fn parse(bytes: &[u8], channels: usize) -> Result<Self> {
         let (space, layout) = match channels {
             1 => (DataColorSpace::Gray, Layout::Gray),
             3 => (DataColorSpace::Rgb, Layout::Rgb),
@@ -269,7 +270,12 @@ impl Profile {
         self.limits[channel].map(|v| f64::from(v) / 255.)
     }
 
-    pub(super) fn row(&self, doc: &Document, width: usize, intent: Intent) -> Result<Conversion> {
+    pub(in crate::native) fn row(
+        &self,
+        doc: &Document,
+        width: usize,
+        intent: Intent,
+    ) -> Result<Conversion> {
         let n = self.channels;
         if width > doc.options().surface_bytes / (n + 3) {
             return Err(Error::Limit("fila ICC"));
@@ -285,7 +291,7 @@ impl Profile {
 }
 
 #[derive(Clone)]
-pub(super) struct Conversion {
+pub(in crate::native) struct Conversion {
     transform: Arc<Transform8BitExecutor>,
     input: Vec<u8>,
     output: Vec<u8>,

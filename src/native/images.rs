@@ -1,4 +1,6 @@
-use super::draw::colors::{self, Space};
+#[cfg(feature = "icc")]
+use super::color::icc;
+use super::color::{self, INKS, Space, palette};
 use super::{Document, Error, Result, Stats, filters};
 use crate::trace::{Stage, stage};
 use centollo_raster::{Canvas, Matrix, byte64};
@@ -8,11 +10,6 @@ mod cells;
 #[cfg(feature = "flate")]
 mod fold;
 mod frame;
-#[cfg(feature = "icc")]
-pub(super) mod icc;
-#[cfg(feature = "icc")]
-mod inks;
-pub(super) mod palette;
 #[cfg(feature = "flate")]
 mod reduce;
 mod smooth;
@@ -20,10 +17,6 @@ mod viewport;
 #[cfg(feature = "flate")]
 mod window;
 use frame::Frame;
-/// Componentes de color por muestra, como máximo.
-/// Componentes de un color. La norma no pone límite a DeviceN. El modelo de
-/// Adobe, y con él los documentos reales, no pasa de 32.
-pub(super) const INKS: usize = 32;
 pub(super) enum Input<'a> {
     Object(centollo_syntax::Id, std::ops::Range<usize>),
     Inline(&'a [u8]),
@@ -43,7 +36,7 @@ enum Usage {
 }
 #[derive(PartialEq)]
 struct Key {
-    intent: colors::Intent,
+    intent: color::Intent,
     offset: usize,
     size: [usize; 2],
     usage: Usage,
@@ -325,9 +318,9 @@ pub(super) fn draw(
     target: &mut Canvas,
     d: &Dict,
     raw: Input,
-    (matrix, fill, inherited): (Matrix, centollo_raster::Ink, colors::Intent),
+    (matrix, fill, inherited): (Matrix, centollo_raster::Ink, color::Intent),
     cancelled: &super::Cancel,
-    (stats, cache, last): (&mut Stats, &mut Cache, &mut colors::LastProfile),
+    (stats, cache, last): (&mut Stats, &mut Cache, &mut color::LastProfile),
 ) -> Result<()> {
     let _stage = stage(Stage::Image);
     if target.outside(matrix, [0., 0., 1., 1.]) {
@@ -335,7 +328,7 @@ pub(super) fn draw(
         return Ok(());
     }
     if let Some(space) = d.opt("ColorSpace")
-        && colors::blank(doc, space)?
+        && color::blank(doc, space)?
     {
         return Ok(());
     }
@@ -345,7 +338,7 @@ pub(super) fn draw(
     };
     let size = extent(matrix);
     let intent = match d.opt("Intent") {
-        Some(v) => colors::Intent::parse(doc.resolve(v)?.name()?),
+        Some(v) => color::Intent::parse(doc.resolve(v)?.name()?),
         None => inherited,
     };
     let masked = d.opt("Mask").is_some() || d.opt("SMask").is_some();
@@ -430,9 +423,9 @@ pub(super) fn draw(
             let dict = mask.value.dict()?;
             let matte = if let Some(v) = dict.opt("Matte") {
                 // Está en el espacio de color de la imagen (11.6.5.2).
-                let (space, ..) = colors::load(doc, d.req("ColorSpace")?, stats, &mut None)?;
+                let (space, ..) = color::load(doc, d.req("ColorSpace")?, stats, &mut None)?;
                 let limit = doc.options().calculations;
-                Some(colors::paint(&space, v.array()?, stats, limit)?.map(f64::from))
+                Some(color::paint(&space, v.array()?, stats, limit)?.map(f64::from))
             } else {
                 None
             };
@@ -577,7 +570,7 @@ pub(super) fn prepare(
     id: centollo_syntax::Id,
     object: &centollo_syntax::Object,
     matrix: Matrix,
-    intent: colors::Intent,
+    intent: color::Intent,
     cancelled: &super::Cancel,
 ) -> Option<Prepared> {
     let d = object.value.dict().ok()?;
@@ -651,10 +644,10 @@ fn read(
     doc: &Document,
     d: &Dict,
     raw: Input,
-    (size, frame, _intent): ([usize; 2], Option<&Frame>, colors::Intent),
+    (size, frame, _intent): ([usize; 2], Option<&Frame>, color::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    (cache, last): (&mut Cache, &mut colors::LastProfile),
+    (cache, last): (&mut Cache, &mut color::LastProfile),
 ) -> Result<Image> {
     // Tras autenticar el flujo, las rutas de lectura posicional sobre el
     // archivo todavía cifrado no son aplicables.
@@ -688,7 +681,7 @@ fn read(
     let jpx = if super::codecs::last(d) == Some(b"JPXDecode") {
         let indexed = matches!(&space, Some(Value::Array(a)) if a.first().is_some_and(|v| v.name().ok() == Some(b"Indexed")));
         let wanted = match &space {
-            Some(space) => Some(colors::count(doc, space)?),
+            Some(space) => Some(color::count(doc, space)?),
             None => stencil.then_some(1),
         };
         let source = raw.data(doc);
@@ -768,7 +761,7 @@ fn read(
                 palette = Some(palette::indexed(doc, d, values, bits, stats, last)?);
                 1
             } else {
-                let (channels, space) = colors::sampled(doc, &space, stats, last)?;
+                let (channels, space) = color::sampled(doc, &space, stats, last)?;
                 tones = space;
                 channels
             }
@@ -872,7 +865,7 @@ fn read(
         let single = channels == 1;
         let colors = if single { 256 } else { count };
         let cost = space.cost().saturating_mul(colors as u64);
-        colors::charge(cost, stats, doc.options().calculations)?;
+        color::charge(cost, stats, doc.options().calculations)?;
         if single {
             // Un solo componente admite una tabla con todos sus colores.
             let [lo, hi] = std::mem::replace(&mut ranges[0], [0., 1.]);
@@ -1058,10 +1051,10 @@ fn trimmed(
     d: &Dict,
     raw: &Input,
     packed: usize,
-    view: ([usize; 2], Option<&Frame>, colors::Intent),
+    view: ([usize; 2], Option<&Frame>, color::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    cache: (&mut Cache, &mut colors::LastProfile),
+    cache: (&mut Cache, &mut color::LastProfile),
 ) -> Result<Image> {
     if packed > doc.options().surface_bytes {
         return Err(Error::Limit("imagen decodificada"));
@@ -1230,7 +1223,7 @@ pub(super) fn inline<'a>(
         let (channels, bits) = if stencil {
             (1, 1)
         } else {
-            let n = colors::count(doc, d.req("ColorSpace")?)?;
+            let n = color::count(doc, d.req("ColorSpace")?)?;
             (n, d.req("BitsPerComponent")?.uint()?)
         };
         let w = d.req("Width")?.uint()?;

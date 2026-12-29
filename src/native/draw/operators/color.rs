@@ -1,5 +1,7 @@
 //! Color de relleno y de trazo: espacios, componentes y patrones.
 use super::*;
+// `color` es aquí la familia de operadores de color, no el módulo del motor.
+use crate::native::color::{Space, paint, select};
 
 impl Draw<'_> {
     /// `scn` y `SCN` con un nombre: elige un patrón, con sus componentes si el
@@ -18,7 +20,7 @@ impl Draw<'_> {
         } else {
             self.state.fill_space.clone()
         };
-        let channels = space.as_ref().and_then(colors::Space::pattern_channels);
+        let channels = space.as_ref().and_then(Space::pattern_channels);
         // Un patrón con color propio no usa el espacio que lo acompaña.
         let colored = channels.is_some()
             && (args.is_empty() || self.tolerant())
@@ -36,8 +38,8 @@ impl Draw<'_> {
             if dict.req("PatternType")?.uint()? != 1 || dict.req("PaintType")?.uint()? != 2 {
                 return Err(Error::Pdf("tipo de pintura del patrón"));
             }
-            let color = colors::paint(
-                space.as_ref().map_or(&None, colors::Space::underlying),
+            let color = paint(
+                space.as_ref().map_or(&None, Space::underlying),
                 args,
                 self.stats,
                 self.doc.options().calculations,
@@ -65,7 +67,7 @@ impl Draw<'_> {
                     b"rg" | b"RG" => b"DeviceRGB",
                     _ => b"DeviceCMYK",
                 };
-                colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?.0
+                select(self.doc, res, key, self.stats, &mut self.last_profile)?.0
             } else {
                 None
             };
@@ -88,7 +90,7 @@ impl Draw<'_> {
                     b"rg" | b"RG" => b"DeviceRGB",
                     _ => b"DeviceCMYK",
                 };
-                colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?.0
+                select(self.doc, res, key, self.stats, &mut self.last_profile)?.0
             } else {
                 None
             };
@@ -108,7 +110,7 @@ impl Draw<'_> {
         let (space, c, black_ink) = if key == b"Pattern" {
             (None, [0.; 3], false)
         } else {
-            colors::select(self.doc, res, key, self.stats, &mut self.last_profile)?
+            select(self.doc, res, key, self.stats, &mut self.last_profile)?
         };
         #[cfg(feature = "icc")]
         {

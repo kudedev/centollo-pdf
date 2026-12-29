@@ -1,5 +1,7 @@
 //! Objetos de texto: su estado, su posición y la muestra de cadenas.
 use super::*;
+// `color` es aquí la familia de operadores de color, no el módulo del motor.
+use crate::native::color::Space;
 
 impl Draw<'_> {
     /// De `BT` a `"`. Los glifos de una fuente Type 3 son contenido y se
@@ -84,7 +86,7 @@ impl Draw<'_> {
                         .state
                         .fill_space
                         .as_ref()
-                        .is_some_and(colors::Space::non_marking)
+                        .is_some_and(Space::non_marking)
                 {
                     t.mode = match saved_mode {
                         0 | 4 => saved_mode + 3,

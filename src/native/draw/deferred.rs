@@ -91,7 +91,7 @@ impl Draw<'_> {
         {
             self.paint_pictures()?;
         }
-        if !self.pieces.is_empty() && !construction(op) {
+        if !self.handoff.pieces.is_empty() && !construction(op) {
             self.end_row(pool)?;
             self.release(pool);
             if op == b"S" && args.is_empty() && self.stroke_pieces()? {
@@ -111,7 +111,7 @@ impl Draw<'_> {
                 return Ok(());
             }
             self.settle()?;
-        } else if self.deferred.row > 0 && !independent(op, args) {
+        } else if self.handoff.deferred.row > 0 && !independent(op, args) {
             self.end_row(pool)?;
         }
         // Estos operadores pueden iniciar otro flujo o trabajar sobre toda la
@@ -119,7 +119,7 @@ impl Draw<'_> {
         let demanding = match op {
             _ if heavy => false,
             b"Do" | b"sh" => true,
-            b"gs" => (pool.len() > 0 || self.deferred.run > 0) && self.masks(res, args),
+            b"gs" => (pool.len() > 0 || self.handoff.deferred.run > 0) && self.masks(res, args),
             b"S" | b"s" => self.path.many_segments(),
             b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
                 !self.path.short_contour() || self.state.pattern.is_some()
@@ -131,8 +131,8 @@ impl Draw<'_> {
         }
         #[cfg(feature = "jpeg")]
         if op == b"Do" {
-            if !self.deferred.long
-                && self.deferred.queue.is_empty()
+            if !self.handoff.deferred.long
+                && self.handoff.deferred.queue.is_empty()
                 && self.queue_picture(args, res).is_some()
             {
                 return Ok(());
@@ -146,28 +146,29 @@ impl Draw<'_> {
     /// Aplica los rellenos pendientes y da por terminada la serie.
     pub(super) fn end_row(&mut self, pool: &mut parallel::Pool) -> Result<()> {
         self.settle()?;
-        pool.patience.learn(std::mem::take(&mut self.deferred.row));
+        pool.patience
+            .learn(std::mem::take(&mut self.handoff.deferred.row));
         Ok(())
     }
     /// Suelta el grupo antes de un operador que necesita todos los puestos.
     pub(super) fn release(&mut self, pool: &mut parallel::Pool) {
-        if self.deferred.long {
+        if self.handoff.deferred.long {
             pool.park(0);
         } else {
             pool.clear();
         }
-        self.deferred.run = 0;
+        self.handoff.deferred.run = 0;
     }
     // Crear los hilos cuesta más que varios rellenos. Una página que los suelta a
     // menudo no los recupera hasta que acumula cada vez más.
     fn worth(&mut self, pool: &parallel::Pool) -> bool {
-        self.deferred.row += 1;
-        self.deferred.run += 1;
-        if self.deferred.row <= pool.patience.0 {
+        self.handoff.deferred.row += 1;
+        self.handoff.deferred.run += 1;
+        if self.handoff.deferred.row <= pool.patience.0 {
             return false;
         }
-        let ready = pool.len() > 0 || self.deferred.run > 4 * self.deferred.starts;
-        self.deferred.starts += usize::from(pool.len() == 0 && ready);
+        let ready = pool.len() > 0 || self.handoff.deferred.run > 4 * self.handoff.deferred.starts;
+        self.handoff.deferred.starts += usize::from(pool.len() == 0 && ready);
         ready
     }
     /// Si se pinta sin mezclas sobre la página, y nada más depende de cuándo.
@@ -188,7 +189,7 @@ impl Draw<'_> {
     }
     /// Si el trazado actual se puede rellenar aparte y merece otro hilo.
     fn heavy(&self) -> bool {
-        let blank = |s: &colors::Space| s.non_marking();
+        let blank = |s: &color::Space| s.non_marking();
         self.path.weight() >= HEAVY
             && self.path.single_contour()
             && self.canvas.workers() >= 4
@@ -199,7 +200,7 @@ impl Draw<'_> {
     /// Aplaza el trazo actual si sus guiones son mucho menores que un píxel.
     fn defer_faint(&mut self) -> Result<bool> {
         let state = &self.state;
-        let blank = |s: &colors::Space| s.non_marking();
+        let blank = |s: &color::Space| s.non_marking();
         if state.dash.is_empty()
             || state.stroke_opacity != 1.
             || state.stroke_pattern.is_some()
@@ -208,10 +209,10 @@ impl Draw<'_> {
         {
             return Ok(false);
         }
-        if !self.deferred.queue.is_empty() {
+        if !self.handoff.deferred.queue.is_empty() {
             self.settle()?;
         }
-        if self.deferred.faint.is_empty() {
+        if self.handoff.deferred.faint.is_empty() {
             self.canvas.set_composite(Default::default())?;
         }
         let state = &self.state;
@@ -222,10 +223,10 @@ impl Draw<'_> {
             return Ok(false);
         };
         if !stroke.is_empty() {
-            self.deferred.faint.push(stroke);
+            self.handoff.deferred.faint.push(stroke);
         }
         self.path.clear();
-        if self.deferred.faint.len() >= FAINT {
+        if self.handoff.deferred.faint.len() >= FAINT {
             self.fade()?;
         }
         Ok(true)
@@ -235,33 +236,33 @@ impl Draw<'_> {
     fn keeps_faint(&mut self, op: &[u8], args: &[Value], res: &Dict) -> bool {
         match op {
             b"q" => {
-                self.deferred.levels += 1;
+                self.handoff.deferred.levels += 1;
                 true
             }
             b"Q" => {
                 // Desde su `q` no ha habido recortes que deshacer.
-                let known = self.deferred.levels > 0;
-                self.deferred.levels -= usize::from(known);
+                let known = self.handoff.deferred.levels > 0;
+                self.handoff.deferred.levels -= usize::from(known);
                 known
             }
             b"gs" => !self.masks(res, args),
             _ if independent(op, args) || marking(op) => true,
             _ => {
-                self.deferred.levels = 0;
+                self.handoff.deferred.levels = 0;
                 false
             }
         }
     }
     /// Pinta los trazos tenues pendientes.
     pub(super) fn fade(&mut self) -> Result<()> {
-        if !self.deferred.faint.is_empty() {
+        if !self.handoff.deferred.faint.is_empty() {
             let _stage = stage(Stage::Stroke);
             self.canvas.set_composite(Default::default())?;
-            let mut list = std::mem::take(&mut self.deferred.faint);
+            let mut list = std::mem::take(&mut self.handoff.deferred.faint);
             self.canvas.paint_faint(&list)?;
             self.canvas.set_composite(self.state.composite.clone())?;
             list.clear();
-            self.deferred.faint = list;
+            self.handoff.deferred.faint = list;
         }
         Ok(())
     }
@@ -269,7 +270,7 @@ impl Draw<'_> {
         if !self.worth(pool) {
             return Ok(false);
         }
-        if self.deferred.queue.is_empty() {
+        if self.handoff.deferred.queue.is_empty() {
             self.canvas.set_composite(Default::default())?;
         }
         let budget = self.doc.options().surface_bytes.min(48 << 20) / QUEUE;
@@ -278,13 +279,13 @@ impl Draw<'_> {
         let Some(view) = view else {
             return Ok(false);
         };
-        if self.deferred.queue.len() == QUEUE {
+        if self.handoff.deferred.queue.len() == QUEUE {
             self.settle_first()?;
         }
         let ink = self.state.fill;
         let path = std::mem::replace(
             &mut self.path,
-            self.deferred.spare.pop().unwrap_or_default(),
+            self.handoff.deferred.spare.pop().unwrap_or_default(),
         );
         let shared = pool.scratch();
         let work = pool.submit(move || {
@@ -298,11 +299,14 @@ impl Draw<'_> {
             (path, done.then_some(batch))
         });
         let work = work.ok_or(Error::Render)?;
-        self.deferred.queue.push_back(Fill { work, ink, odd });
+        self.handoff
+            .deferred
+            .queue
+            .push_back(Fill { work, ink, odd });
         Ok(true)
     }
     fn settle_first(&mut self) -> Result<()> {
-        let Some(Fill { work, ink, odd }) = self.deferred.queue.pop_front() else {
+        let Some(Fill { work, ink, odd }) = self.handoff.deferred.queue.pop_front() else {
             return Ok(());
         };
         let wait = stage(Stage::Wait);
@@ -321,7 +325,7 @@ impl Draw<'_> {
             }
         }
         path.clear();
-        self.deferred.spare.push(path);
+        self.handoff.deferred.spare.push(path);
         Ok(())
     }
     /// Si algo detiene la lectura, puede quedar pendiente un relleno que falla.
@@ -340,7 +344,7 @@ impl Draw<'_> {
         #[cfg(feature = "jpeg")]
         self.paint_pictures()?;
         self.fade()?;
-        while !self.deferred.queue.is_empty() {
+        while !self.handoff.deferred.queue.is_empty() {
             if (self.cancelled)() {
                 return Err(Error::Cancelled);
             }

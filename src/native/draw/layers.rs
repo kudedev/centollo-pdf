@@ -22,7 +22,7 @@ pub(super) enum ProcessInk {
     Color(Color),
 }
 impl ProcessInk {
-    pub(super) fn select(args: &[Value], space: &Option<colors::Space>) -> Result<Option<Self>> {
+    pub(super) fn select(args: &[Value], space: &Option<color::Space>) -> Result<Option<Self>> {
         if let Some(space) = space {
             return Ok(space.process(Some(args)).map(Self::Color));
         }
@@ -63,7 +63,7 @@ impl Draw<'_> {
             && let Some(curve) = self
                 .layers
                 .black
-                .get_or_init(|| colors::print_black(self.doc, self.stats))
+                .get_or_init(|| color::print_black(self.doc, self.stats))
         {
             *ink = Some(ProcessInk::Color(curve[k.round() as usize].map(f32::from)));
         }
@@ -337,14 +337,14 @@ struct Shading {
 }
 impl Draw<'_> {
     /// Espacio de color del sombreado. `None` si es de dispositivo.
-    pub(super) fn shading_space(&mut self, dict: &Dict) -> Result<Option<colors::Space>> {
+    pub(super) fn shading_space(&mut self, dict: &Dict) -> Result<Option<color::Space>> {
         let space = dict.req("ColorSpace")?;
-        Ok(colors::load(self.doc, space, self.stats, &mut self.last_profile)?.0)
+        Ok(color::load(self.doc, space, self.stats, &mut self.last_profile)?.0)
     }
     pub(super) fn shading(
         &mut self,
         value: &Value,
-        space: Option<&colors::Space>,
+        space: Option<&color::Space>,
         matrix: Matrix,
         bounds: [usize; 4],
     ) -> Result<Pixels> {
@@ -542,14 +542,14 @@ impl Draw<'_> {
                         {
                             None
                         }
-                        Some(v) if colors::count(self.doc, v)? != values.len() => {
+                        Some(v) if color::count(self.doc, v)? != values.len() => {
                             return Err(Error::Pdf("fondo de máscara"));
                         }
-                        Some(v) => colors::load(self.doc, v, self.stats, &mut self.last_profile)?.0,
+                        Some(v) => color::load(self.doc, v, self.stats, &mut self.last_profile)?.0,
                         None => None,
                     };
                     let limit = self.doc.options().calculations;
-                    luminance(colors::paint(&space, values, self.stats, limit)?)
+                    luminance(color::paint(&space, values, self.stats, limit)?)
                 } else {
                     0.
                 };
@@ -635,7 +635,7 @@ impl Draw<'_> {
         if let Ok(b"Identity" | b"Default") = self.doc.resolve(source)?.name() {
             return Ok(table);
         }
-        let f = super::super::shade::Function::load(self.doc, source, 1, 1, self.stats)?;
+        let f = super::super::color::function::Function::load(self.doc, source, 1, 1, self.stats)?;
         self.stats.calculations = self
             .stats
             .calculations

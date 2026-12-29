@@ -205,25 +205,26 @@ impl Draw<'_> {
             let mut path = piece.path;
             let last = path.split_last();
             let previous = std::mem::replace(&mut self.path, last);
-            self.pieces
+            self.handoff
+                .pieces
                 .extend([previous, path].into_iter().filter(|p| !p.is_empty()));
             used = range.start - start + piece.used;
             if piece.used < range.len() {
                 break;
             }
         }
-        if self.pieces.iter().map(Path::bytes).sum::<usize>() > HELD {
+        if self.handoff.pieces.iter().map(Path::bytes).sum::<usize>() > HELD {
             self.join_pieces()?;
         }
         Ok(used)
     }
     /// Une los fragmentos y el contorno actual en un solo trazado.
     pub(super) fn join_pieces(&mut self) -> Result<()> {
-        if self.pieces.is_empty() {
+        if self.handoff.pieces.is_empty() {
             return Ok(());
         }
         let last = std::mem::take(&mut self.path);
-        for piece in self.pieces.drain(..).chain([last]) {
+        for piece in self.handoff.pieces.drain(..).chain([last]) {
             self.path.append(&piece)?;
         }
         Ok(())
@@ -235,17 +236,18 @@ impl Draw<'_> {
         let marking = !state
             .stroke_space
             .as_ref()
-            .is_some_and(colors::Space::non_marking);
+            .is_some_and(color::Space::non_marking);
         if marking && state.stroke_pattern.is_none() {
             let _stage = stage(Stage::Stroke);
-            self.pieces.push(std::mem::take(&mut self.path));
+            self.handoff.pieces.push(std::mem::take(&mut self.path));
             self.stroke_composite()?;
             let s = &self.state;
             let ink = s.overprint.ink(s.stroke, s.composite.blend, true);
             // Un trazo así tarda más que varios bloques, y el descompresor no
             // puede adelantar tantos.
-            let size: usize = self.pieces.iter().map(Path::bytes).sum();
+            let size: usize = self.handoff.pieces.iter().map(Path::bytes).sum();
             let share = self
+                .handoff
                 .share
                 .as_ref()
                 .filter(|share| share.shared() && size >= HEAVY);
@@ -255,13 +257,13 @@ impl Draw<'_> {
                 self.canvas.set_threads((1 + seat.1).max(workers));
             }
             let style = s.stroke_style();
-            let done = self.canvas.stroke_pieces(&self.pieces, ink, &style);
+            let done = self.canvas.stroke_pieces(&self.handoff.pieces, ink, &style);
             if seat.is_some() {
                 self.canvas.set_threads(workers);
             }
             drop(seat);
             if done? {
-                self.pieces.clear();
+                self.handoff.pieces.clear();
                 return Ok(true);
             }
         }

@@ -10,7 +10,7 @@ struct Chunk {
     count: u64,
     /// Rellenos anteriores al primer color del fragmento. Usan el vigente.
     inherited: usize,
-    intent: Option<colors::Intent>,
+    intent: Option<color::Intent>,
     color: Option<Color>,
     used: usize,
 }
@@ -95,7 +95,7 @@ fn read(
                     // El espacio nuevo empieza en negro.
                     ink = Some([0.; 3]);
                 }
-                (b"ri", false) => intent = Some(colors::Intent::parse(&name)),
+                (b"ri", false) => intent = Some(color::Intent::parse(&name)),
                 (b"BMC", false) | (b"BDC", true) if name != b"OC" && cur.word().ok()? == b"EMC" => {
                     count += 1;
                 }
@@ -434,11 +434,18 @@ impl Draw<'_> {
         };
         // Pintar recortes ocupa a todos los hilos. Solo se adelantan otros si
         // cada uno pide su puesto.
-        if clips && ahead && !self.share.as_ref().is_some_and(|share| share.shared()) {
+        if clips
+            && ahead
+            && !self
+                .handoff
+                .share
+                .as_ref()
+                .is_some_and(|share| share.shared())
+        {
             return None;
         }
         let most = if clips {
-            (budget as f64 * 0.8 / self.spread) as usize
+            (budget as f64 * 0.8 / self.handoff.spread) as usize
         } else if ahead {
             usize::MAX
         } else {
@@ -467,8 +474,8 @@ impl Draw<'_> {
         let cut = std::sync::Arc::new(Cut(usize::MAX.into()));
         let shared = pool.scratch();
         let limit = cut.clone();
-        let turn = match &self.share {
-            Some(share) if ahead && self.flow.clipping() => share.hold(),
+        let turn = match &self.handoff.share {
+            Some(share) if ahead && self.handoff.flow.clipping() => share.hold(),
             _ => 0,
         };
         let work = pool.start_at(data, parts.clone(), threads, turn, move |i, p| {
@@ -530,7 +537,7 @@ impl Draw<'_> {
                     .state
                     .fill_space
                     .as_ref()
-                    .is_some_and(colors::Space::non_marking);
+                    .is_some_and(color::Space::non_marking);
             if chunk.used == 0
                 || hidden
                 || groups
@@ -568,16 +575,16 @@ impl Draw<'_> {
             }
         }
         if clips {
-            self.spread = widest;
+            self.handoff.spread = widest;
         }
         // El primer fragmento lo analiza el propio intérprete. Si no se llega al
         // segundo, el reparto solo ha costado tiempo: espaciar los siguientes.
-        self.lost = match groups.len() {
-            0 | 1 => (self.lost + 1).min(6),
+        self.handoff.lost = match groups.len() {
+            0 | 1 => (self.handoff.lost + 1).min(6),
             _ => 0,
         };
         if batch.wait != 0 {
-            batch.wait = share << self.lost;
+            batch.wait = share << self.handoff.lost;
         }
         if groups.is_empty() {
             return Ok(batch);
@@ -586,7 +593,7 @@ impl Draw<'_> {
         // para el barrido.
         {
             let _stage = stage(Stage::Fill);
-            let share = self.share.as_ref().filter(|share| share.shared());
+            let share = self.handoff.share.as_ref().filter(|share| share.shared());
             let workers = self.canvas.workers();
             // Los hilos de unos recortes toman puesto según queda libre.
             let (seat, crew) = match share {

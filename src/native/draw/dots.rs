@@ -79,7 +79,7 @@ impl Draw<'_> {
             || s.stroke_pattern.is_some()
             || s.stroke_space
                 .as_ref()
-                .is_some_and(colors::Space::non_marking)
+                .is_some_and(color::Space::non_marking)
             || !s.dash.is_empty()
             || s.join > 2
             || s.cap > 2

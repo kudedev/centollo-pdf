@@ -1,5 +1,7 @@
 //! Pintura del trazado en curso y de los sombreados sueltos.
 use super::*;
+// `color` es aquí la familia de operadores de color, no el módulo del motor.
+use crate::native::color::Space;
 
 impl Draw<'_> {
     /// `n`, `f`, `F`, `f*`, `B`, `B*`, `b`, `b*`, `S` y `s`: pinta el trazado, lo
@@ -13,12 +15,12 @@ impl Draw<'_> {
                 .state
                 .fill_space
                 .as_ref()
-                .is_some_and(colors::Space::non_marking)
+                .is_some_and(Space::non_marking)
                 || self
                     .state
                     .stroke_space
                     .as_ref()
-                    .is_some_and(colors::Space::non_marking)
+                    .is_some_and(Space::non_marking)
             {
                 return Err(patterns::FALLBACK);
             }
@@ -27,10 +29,7 @@ impl Draw<'_> {
         let state = &self.state;
         let fill = visible
             && !matches!(op, b"n" | b"S" | b"s")
-            && !state
-                .fill_space
-                .as_ref()
-                .is_some_and(colors::Space::non_marking);
+            && !state.fill_space.as_ref().is_some_and(Space::non_marking);
         let stroke = visible && !matches!(op, b"n" | b"f" | b"F" | b"f*");
         let combined = fill
             && stroke
@@ -39,10 +38,7 @@ impl Draw<'_> {
             && state.pattern.is_none()
             && state.stroke_pattern.is_none()
             && self.plate.is_none()
-            && !state
-                .stroke_space
-                .as_ref()
-                .is_some_and(colors::Space::non_marking)
+            && !state.stroke_space.as_ref().is_some_and(Space::non_marking)
             && state
                 .overprint
                 .composite(state.composite.clone(), true)
@@ -78,6 +74,7 @@ impl Draw<'_> {
                 // y devolverlos incluso si se cancela el dibujo.
                 let workers = self.canvas.workers();
                 let seat = self
+                    .handoff
                     .share
                     .as_ref()
                     .filter(|share| share.shared() && self.path.bytes() >= 1 << 20)

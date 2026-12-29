@@ -1,6 +1,6 @@
 mod annotations;
 mod assembly;
-pub(super) mod colors;
+mod colors;
 mod deferred;
 mod dots;
 mod flow;
@@ -24,6 +24,8 @@ mod specks;
 mod tiling;
 #[cfg(feature = "fonts")]
 mod type3;
+use super::color::{self, channel};
+use super::operands::nums;
 use super::{Document, Error, Result, Stats, filters, images, pages::Page, shade::Memory};
 use crate::trace::{Stage, stage};
 use centollo_raster::{Canvas, Clip, Ink as Color, Matrix, Path};
@@ -35,13 +37,13 @@ const LIST: usize = 1 << 20;
 
 #[derive(Clone, PartialEq)]
 struct State {
-    intent: colors::Intent,
+    intent: color::Intent,
     #[cfg(feature = "icc")]
     icc_samples: [[u8; 4]; 2],
     matrix: Matrix,
     fill: Color,
-    fill_space: Option<colors::Space>,
-    stroke_space: Option<colors::Space>,
+    fill_space: Option<color::Space>,
+    stroke_space: Option<color::Space>,
     overprint: layers::Overprint,
     composite: centollo_raster::Composite,
     stroke_opacity: f32,
@@ -60,6 +62,25 @@ struct State {
     #[cfg(feature = "fonts")]
     text: super::text::Text,
 }
+/// El reparto de series entre hilos: lo que el intérprete lleva de un
+/// operador a otro y de un bloque a otro para leer por adelantado, aplazar y
+/// pintar por lotes. Solo lo tocan los archivos de cada serie.
+struct Handoff {
+    /// Contornos anteriores a `path` del mismo trazado, leídos por fragmentos.
+    pieces: Vec<Path>,
+    deferred: deferred::Deferred,
+    /// Repartos seguidos de trazados en los que no ayudó ningún otro hilo.
+    lost: u32,
+    /// Reparto de puestos con la descompresión del flujo que se lee.
+    share: Option<std::sync::Arc<filters::Share>>,
+    /// Bloques de rellenos que se analizan por adelantado.
+    flow: flow::Flow,
+    /// Memoria de los últimos recortes en lote por cada byte de su texto.
+    spread: f64,
+    series: Option<specks::Series>,
+    /// Máscara vacía de la última serie de marcas.
+    mask: Option<(std::sync::Arc<centollo_raster::Specks>, specks::Disk)>,
+}
 struct Draw<'a> {
     doc: &'a Document,
     canvas: &'a mut Canvas,
@@ -68,7 +89,7 @@ struct Draw<'a> {
     memory: &'a Memory,
     state: State,
     layers: layers::Layers,
-    last_profile: colors::LastProfile,
+    last_profile: color::LastProfile,
     #[cfg(feature = "jpeg")]
     pictures: Vec<pictures::Picture>,
     images: images::Cache,
@@ -88,22 +109,10 @@ struct Draw<'a> {
     path: Path,
     /// Bytes del contenido que se han vuelto a leer por operandos ilegibles.
     reread: usize,
-    /// Contornos anteriores a `path` del mismo trazado, leídos por fragmentos.
-    pieces: Vec<Path>,
+    /// Lo que se reparte con otros hilos y lo que queda de una serie a otra.
+    handoff: Handoff,
     clip: Option<bool>,
     active: BTreeSet<Id>,
-    deferred: deferred::Deferred,
-    /// Repartos seguidos de trazados en los que no ayudó ningún otro hilo.
-    lost: u32,
-    /// Reparto de puestos con la descompresión del flujo que se lee.
-    share: Option<std::sync::Arc<filters::Share>>,
-    /// Bloques de rellenos que se analizan por adelantado.
-    flow: flow::Flow,
-    /// Memoria de los últimos recortes en lote por cada byte de su texto.
-    spread: f64,
-    series: Option<specks::Series>,
-    /// Máscara vacía de la última serie de marcas.
-    mask: Option<(std::sync::Arc<centollo_raster::Specks>, specks::Disk)>,
     #[cfg(feature = "fonts")]
     fonts: super::text::Fonts,
     #[cfg(feature = "fonts")]
@@ -283,12 +292,16 @@ fn setup<'a>(
         pattern_depth: 0,
         page_objects: None,
         bx_depth: 0,
-        lost: 0,
-        share: None,
-        flow: Default::default(),
-        spread: 24.,
-        series: None,
-        mask: None,
+        handoff: Handoff {
+            pieces: Vec::new(),
+            deferred: Default::default(),
+            lost: 0,
+            share: None,
+            flow: Default::default(),
+            spread: 24.,
+            series: None,
+            mask: None,
+        },
         visibility: vec![],
         recorded: None,
         paper: false,
@@ -319,11 +332,9 @@ fn setup<'a>(
         },
         path: Path::default(),
         reread: 0,
-        pieces: Vec::new(),
         clip: None,
         stack: vec![],
         active: BTreeSet::new(),
-        deferred: Default::default(),
         #[cfg(feature = "fonts")]
         fonts: Default::default(),
         #[cfg(feature = "fonts")]
@@ -373,39 +384,12 @@ pub(super) fn extract_cached(
     }
     Ok((ordered, draw.fonts.image_area))
 }
-fn channel(v: f64) -> f32 {
-    (v.clamp(0., 1.) * 255.) as f32
-}
-fn nums<const N: usize>(args: &[Value]) -> Result<[f64; N]> {
-    if args.len() != N {
-        return Err(Error::Pdf("operandos"));
-    }
-    let mut a = [0.; N];
-    for (v, n) in args.iter().zip(&mut a) {
-        *n = v.number()?
-    }
-    Ok(a)
-}
 fn only(args: &[Value]) -> Result<&Value> {
     if let [v] = args {
         Ok(v)
     } else {
         Err(Error::Pdf("operando único"))
     }
-}
-fn color(args: &[Value]) -> Result<Color> {
-    Ok(match args.len() {
-        1 => [channel(args[0].number()?); 3],
-        3 => nums(args)?.map(channel),
-        #[cfg(feature = "icc")]
-        4 => colors::device_cmyk(nums(args)?)?,
-        #[cfg(not(feature = "icc"))]
-        4 => {
-            let [c, m, y, k] = nums(args)?;
-            [c, m, y].map(|v| channel(1. - (v + k).min(1.)))
-        }
-        _ => return Err(Error::Pdf("color")),
-    })
 }
 impl Draw<'_> {
     fn execute(&mut self, streams: &[Id], resources: &Dict) -> Result<()> {
@@ -467,9 +451,9 @@ impl Draw<'_> {
                 self.recording = None;
             }
             let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
-            self.deferred.long = producers > 0;
+            self.handoff.deferred.long = producers > 0;
             let share = std::sync::Arc::new(filters::Share::new(producers, workers));
-            self.share = Some(share.clone());
+            self.handoff.share = Some(share.clone());
             let _release = filters::Release(share.clone());
             let lanes = match share.shared() {
                 true => workers,
@@ -509,7 +493,7 @@ impl Draw<'_> {
             });
             if let Some(e) = failed {
                 share.release();
-                self.flow.abandon();
+                self.handoff.flow.abandon();
                 return Err(e);
             }
             self.catch_up(&mut tail, &mut 0, &mut args, resources, pool)?;
@@ -531,8 +515,8 @@ impl Draw<'_> {
                 }
                 self.catch_up(&mut tail, &mut 0, &mut args, resources, pool)?;
             }
-            self.deferred.long = false;
-            self.share = None;
+            self.handoff.deferred.long = false;
+            self.handoff.share = None;
             pool.share = None;
             pool.trim(3);
             pool.forget();
@@ -738,7 +722,7 @@ impl Draw<'_> {
         pool: &mut parallel::Pool,
     ) -> Result<Next> {
         let (data, end) = (block.data, block.end);
-        if self.series.is_some()
+        if self.handoff.series.is_some()
             || (block.after_fill || block.after_stroke)
                 && cur.rest().len() >= specks::LONG
                 && cur.pos >= block.specks
@@ -747,7 +731,7 @@ impl Draw<'_> {
         {
             let used = self.specks(pool, data, cur.pos, (block.after_stroke, end))?;
             cur.pos += used;
-            if self.series.is_some() {
+            if self.handoff.series.is_some() {
                 return Ok(Next::Wait(cur.pos));
             }
             if used > 0 {
@@ -774,7 +758,7 @@ impl Draw<'_> {
                 // El final de un bloque es corto para repartirlo. Si la
                 // serie sigue, esperar al siguiente.
                 if !end && batch.wait == 0 && cur.rest().len() < geometry::TAIL {
-                    self.flow.reached_the_end();
+                    self.handoff.flow.reached_the_end();
                     return Ok(Next::Wait(cur.pos));
                 }
                 return Ok(Next::Again);
@@ -978,7 +962,7 @@ impl Draw<'_> {
     /// Hilos entre los que se reparte un análisis. En un contenido que los
     /// comparte pueden ser todos, porque cada uno espera su sitio.
     fn lanes(&self) -> usize {
-        match &self.share {
+        match &self.handoff.share {
             Some(share) if share.shared() => share.all,
             _ => self.canvas.workers(),
         }
@@ -1050,7 +1034,7 @@ impl Draw<'_> {
         let value = self.doc.resolve(v)?;
         let dict = value.dict()?;
         let space = self.shading_space(dict)?;
-        if space.as_ref().is_some_and(colors::Space::non_marking) {
+        if space.as_ref().is_some_and(color::Space::non_marking) {
             return Ok(());
         }
         // Las mallas se reutilizan con distintos recortes. Las funciones y
@@ -1173,7 +1157,7 @@ impl Draw<'_> {
         if !stencil && self.state.colorless {
             return Ok(());
         }
-        let blank = |s: &colors::Space| s.non_marking();
+        let blank = |s: &color::Space| s.non_marking();
         if stencil && self.state.fill_space.as_ref().is_some_and(blank) {
             return Ok(());
         }
@@ -1257,7 +1241,7 @@ impl Draw<'_> {
             .state
             .stroke_space
             .as_ref()
-            .is_some_and(colors::Space::non_marking)
+            .is_some_and(color::Space::non_marking)
         {
             return Ok(());
         }
