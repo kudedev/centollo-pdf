@@ -346,8 +346,7 @@ impl Draw<'_> {
                 if count
                     > self
                         .doc
-                        .0
-                        .options
+                        .options()
                         .operations
                         .saturating_sub(self.stats.operations)
                 {
@@ -424,7 +423,7 @@ impl Draw<'_> {
         let minimum = if long { TAIL } else { SHORT - 2048 };
         // Los recortes conservan todos sus puntos hasta que se aplica el lote, y
         // ocupan muchas veces su texto. El lote anterior indica cuántas.
-        let options = &self.doc.0.options;
+        let options = self.doc.options();
         let budget = options
             .surface_bytes
             .min(if clips { 128 << 20 } else { 48 << 20 });
@@ -541,7 +540,7 @@ impl Draw<'_> {
                 break;
             }
             self.stats.operations += chunk.count;
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             chunk.marks.tint(chunk.inherited, self.state.fill);

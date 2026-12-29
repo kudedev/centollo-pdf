@@ -85,7 +85,12 @@ impl Profile {
         const SAVED: usize = 8;
         let id = profile.id()?;
         // Quien pida el mismo perfil desde otro hilo espera a que esté.
-        let mut saved = doc.0.profiles.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = doc
+            .inner
+            .profiles
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(i) = saved.iter().position(|s| s.id == id) {
             saved[..=i].rotate_right(1);
             return Ok(saved[0].profile.clone());
@@ -122,14 +127,13 @@ impl Profile {
         let twin = saved
             .iter()
             .filter(|_| doc.access().is_none())
-            .find(|s| s.source.same(&source, &doc.0.bytes))
+            .find(|s| s.source.same(&source, doc.bytes()))
             .map(|s| s.profile.clone());
         let profile = match twin {
             Some(profile) => profile,
             None => {
                 let max = doc
-                    .0
-                    .options
+                    .options()
                     .decoded_bytes
                     .saturating_sub(stats.bytes_decoded)
                     .min(8 << 20) as usize;
@@ -267,7 +271,7 @@ impl Profile {
 
     pub(super) fn row(&self, doc: &Document, width: usize, intent: Intent) -> Result<Conversion> {
         let n = self.channels;
-        if width > doc.0.options.surface_bytes / (n + 3) {
+        if width > doc.options().surface_bytes / (n + 3) {
             return Err(Error::Limit("fila ICC"));
         }
         Ok(Conversion {

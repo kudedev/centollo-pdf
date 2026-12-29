@@ -35,7 +35,7 @@ pub(in crate::native) fn indexed(
     }
     if let Some(base) = &base {
         let cost = base.cost().saturating_mul(high as u64 + 1);
-        colors::charge(cost, stats, doc.0.options.calculations)?;
+        colors::charge(cost, stats, doc.options().calculations)?;
     }
     // Convertir la tabla una sola vez. Cada byte recorre el intervalo de su
     // componente en el espacio de base (ISO 32000-2, 8.6.6.3).

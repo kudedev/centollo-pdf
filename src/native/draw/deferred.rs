@@ -272,7 +272,7 @@ impl Draw<'_> {
         if self.deferred.queue.is_empty() {
             self.canvas.set_composite(Default::default())?;
         }
-        let budget = self.doc.0.options.surface_bytes.min(48 << 20) / QUEUE;
+        let budget = self.doc.options().surface_bytes.min(48 << 20) / QUEUE;
         let view = self.canvas.projection();
         let view = view.filter(|v| v.fits(&self.path, budget) && pool.ready(3));
         let Some(view) = view else {
@@ -417,13 +417,13 @@ mod tests {
         ] {
             let content = format!("{}{last}", heavy(3));
             let (expected, serial) = draw(&content, 1, 64);
-            assert_eq!(serial.parsers.started, 0);
+            assert_eq!(serial.retained.parsers.started, 0);
             let (image, r) = draw(&content, 4, 64);
             assert!(image == expected);
             // Otras pruebas pueden ocupar parte del cupo del proceso.
             if r.stats().max_workers == 4 {
-                assert_eq!(r.parsers.started, 3);
-                assert_eq!(r.parsers.len(), if kept { 3 } else { 0 }, "{last}");
+                assert_eq!(r.retained.parsers.started, 3);
+                assert_eq!(r.retained.parsers.len(), if kept { 3 } else { 0 }, "{last}");
             }
         }
     }
@@ -436,7 +436,7 @@ mod tests {
             let (image, r) = draw(&content, 4, 48);
             assert!(image == expected);
             if r.stats().max_workers == 4 {
-                assert_eq!(r.parsers.started, 3 * starts, "{fills}");
+                assert_eq!(r.retained.parsers.started, 3 * starts, "{fills}");
             }
         }
     }
@@ -447,11 +447,11 @@ mod tests {
         for (fills, deferred) in [(1, 0), (2, 0), (3, 1), (4, 30), (6, 46)] {
             let content = (heavy(fills) + "0 0 1 1 re f\n").repeat(8);
             let (expected, serial) = draw(&content, 1, 48);
-            assert_eq!(serial.parsers.submitted, 0);
+            assert_eq!(serial.retained.parsers.submitted, 0);
             let (image, mut r) = draw(&content, 4, 48);
             assert!(image == expected);
             if r.stats().max_workers == 4 {
-                assert_eq!(r.parsers.submitted, deferred, "{fills}");
+                assert_eq!(r.retained.parsers.submitted, deferred, "{fills}");
                 // La experiencia se conserva, pero el máximo es acumulativo y
                 // el segundo dibujo puede recibir menos puestos que el primero.
                 r.stats.max_workers = 0;
@@ -461,7 +461,7 @@ mod tests {
                 } else {
                     0
                 };
-                assert_eq!(r.parsers.submitted, deferred + again, "{fills}");
+                assert_eq!(r.retained.parsers.submitted, deferred + again, "{fills}");
                 assert!(next.as_raw() == draw(&content, 1, 64).0);
             }
         }
@@ -482,7 +482,7 @@ mod tests {
             let (image, r) = draw(&content, 4, side);
             assert!(image == expected);
             if r.stats().max_workers == 4 {
-                assert_eq!(r.parsers.submitted, deferred, "{side}");
+                assert_eq!(r.retained.parsers.submitted, deferred, "{side}");
             }
         }
     }
@@ -503,7 +503,7 @@ mod tests {
         let (image, r) = draw_within(&content, 4, 32, surface);
         assert!(image == expected);
         if r.stats().max_workers == 4 {
-            assert_eq!(r.parsers.submitted, 3);
+            assert_eq!(r.retained.parsers.submitted, 3);
         }
     }
 
@@ -518,7 +518,7 @@ mod tests {
                 if r.stats().max_workers == threads {
                     let kept = side == 48 || threads == 12;
                     assert_eq!(
-                        r.parsers.len(),
+                        r.retained.parsers.len(),
                         if kept { 3 } else { 0 },
                         "{side} {threads}"
                     );

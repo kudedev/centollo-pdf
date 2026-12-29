@@ -121,7 +121,7 @@ impl Encoding {
             .transpose()?;
         let mode = d.opt("WMode").map(Value::uint).transpose()?;
         let data = doc.decode(d, &doc.stream(id, &o, "CMap")?, 8 << 20)?;
-        Self::parse(&data, mode, base, doc.0.preview)
+        Self::parse(&data, mode, base, doc.preview())
     }
 
     /// Mapa predefinido (tabla 116).

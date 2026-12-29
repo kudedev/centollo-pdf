@@ -29,7 +29,7 @@ impl Editor {
         };
         let spec = doc.resolve(&spec)?.dict()?.clone();
         if doc
-            .object(doc.0.index.root)?
+            .object(doc.index().root)?
             .value
             .dict()?
             .opt("AF")
@@ -51,10 +51,9 @@ impl Editor {
         // El historial conserva los bytes para deshacer y rehacer.
         let mut budget = self
             .view
-            .0
-            .options
+            .options()
             .surface_bytes
-            .min(self.view.0.options.file_bytes as usize);
+            .min(self.view.options().file_bytes as usize);
         for change in &self.history[..self.cursor] {
             if let Change::Attachment(edit) = change
                 && let Some((_, bytes)) = &edit.file
@@ -157,7 +156,7 @@ impl<'a> Revision<'a> {
             return Ok(false);
         }
         let doc = self.document;
-        let root = doc.0.index.root;
+        let root = doc.index().root;
         let mut files = doc.embedded_files(cancel)?;
         let mut names = doc
             .object(root)?

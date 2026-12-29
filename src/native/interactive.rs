@@ -152,7 +152,7 @@ impl Document {
     /// Diccionario Info de la revisión más reciente. Solo devuelve entradas de texto.
     pub fn metadata(&self) -> Result<BTreeMap<String, String>> {
         let mut info = BTreeMap::new();
-        if let Some(v) = &self.0.index.info
+        if let Some(v) = &self.index().info
             && *v != Value::Null
         {
             let value = self.resolve(v)?;
@@ -238,11 +238,11 @@ impl Document {
                 if d.opt("Type").and_then(|v| v.name().ok()) == Some(b"StructElem")
                     || (d.opt("S").is_some() && d.opt("P").is_some())
                 {
-                    let mut left = self.0.options.objects;
+                    let mut left = self.options().objects;
                     id = match self.first_content_page(first, None, 0, &mut left)? {
                         Some(pg) => pg,
                         None => self
-                            .0
+                            .inner
                             .tree
                             .lock()
                             .map_err(|_| Error::Render)?
@@ -256,7 +256,7 @@ impl Document {
         })
     }
     pub fn bookmarks(&self) -> Result<Vec<Bookmark>> {
-        let root = self.object(self.0.index.root)?;
+        let root = self.object(self.index().root)?;
         let Some(tree) = root.value.dict()?.opt("Outlines") else {
             return Ok(vec![]);
         };
@@ -271,7 +271,7 @@ impl Document {
             if !seen.insert(id) {
                 return Err(Error::Pdf("ciclo de marcadores"));
             }
-            if seen.len() > self.0.options.objects.min(100_000) || depth > 1024 {
+            if seen.len() > self.options().objects.min(100_000) || depth > 1024 {
                 return Err(Error::Limit("marcadores"));
             }
             let object = self.object(id)?;
@@ -291,7 +291,7 @@ impl Document {
     }
     /// Traduce el identificador de un destino local al número de página desde 1.
     pub fn page_number(&self, id: PageRef) -> Result<usize> {
-        let mut tree = self.0.tree.lock().map_err(|_| Error::Render)?;
+        let mut tree = self.inner.tree.lock().map_err(|_| Error::Render)?;
         tree.locate(self, id.0)
     }
     pub fn annotations(&self, page: usize) -> Result<Vec<Annotation>> {

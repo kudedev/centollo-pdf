@@ -67,7 +67,7 @@ impl Draw<'_> {
     ) -> Result<usize> {
         let s = &self.state;
         if self.plate.is_some()
-            || self.doc.0.options.surface_bytes < 4 << 20
+            || self.doc.options().surface_bytes < 4 << 20
             || self.recording.is_some()
             || self.recorded.is_some()
             || !self.active.is_empty()
@@ -140,7 +140,7 @@ impl Draw<'_> {
                     return Err(Error::Cancelled);
                 }
                 let cost = 3 * part.len() as u64;
-                if self.stats.operations + cost > self.doc.0.options.operations {
+                if self.stats.operations + cost > self.doc.options().operations {
                     return Err(Error::Limit("operaciones"));
                 }
                 if !self.canvas.stroke_marks(part, s.stroke, &style) {

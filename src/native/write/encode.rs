@@ -248,7 +248,7 @@ pub(super) fn enqueue(
 }
 
 pub(super) fn header_version(doc: &Document) -> Option<&[u8]> {
-    let source = &doc.0.bytes;
+    let source = doc.bytes();
     source[..source.len().min(1024)]
         .windows(8)
         .find(|w| w.starts_with(b"%PDF-"))
@@ -263,9 +263,9 @@ impl Revision<'_> {
         cancel: &dyn Fn() -> bool,
     ) -> Result<()> {
         let doc = self.document;
-        let index = &doc.0.index;
+        let index = doc.index();
         let rev = index.revision();
-        let limit = doc.0.options.file_bytes.min(crate::MAX_FILE) as usize;
+        let limit = doc.options().file_bytes.min(crate::MAX_FILE) as usize;
         let mut out = Output {
             dest,
             offset: 0,
@@ -293,7 +293,7 @@ impl Revision<'_> {
         update_identifier(&mut trailer)?;
         match mode {
             SaveMode::Incremental => {
-                out.copy(&doc.0.bytes)?;
+                out.copy(doc.bytes())?;
                 if self.objects.is_empty() {
                     out.flush()?;
                     return out.check();
@@ -314,7 +314,7 @@ impl Revision<'_> {
                     out.object(&mut offsets, id, &o.value, self.raw(id))?;
                 }
                 if rev.stream {
-                    if self.next as usize >= doc.0.options.objects.min(8_000_000) {
+                    if self.next as usize >= doc.options().objects.min(8_000_000) {
                         return Err(Error::Limit("flujo de referencias"));
                     }
                     return out.finish_stream(offsets, self.next, trailer);
@@ -336,7 +336,7 @@ impl Revision<'_> {
                         v,
                         &mut pending,
                         &offsets,
-                        doc.0.options.objects.min(8_000_000),
+                        doc.options().objects.min(8_000_000),
                     )?;
                 }
                 while let Some(id) = pending.pop_first() {
@@ -349,7 +349,7 @@ impl Revision<'_> {
                         if !self.layout.is_empty() {
                             organize::check_resource(&raw.value)?;
                         }
-                        let bytes = raw.stream.clone().map(|r| &doc.0.bytes[r]);
+                        let bytes = raw.stream.clone().map(|r| &doc.bytes()[r]);
                         (&raw.value, bytes)
                     };
                     #[cfg(feature = "flate")]
@@ -364,7 +364,7 @@ impl Revision<'_> {
                         v,
                         &mut pending,
                         &offsets,
-                        doc.0.options.objects.min(8_000_000),
+                        doc.options().objects.min(8_000_000),
                     )?;
                 }
                 #[cfg(feature = "flate")]
@@ -613,15 +613,15 @@ impl Document {
         copy: bool,
     ) -> Result<Vec<u8>> {
         revision::check_source(self)?;
-        if !self.3.is_empty() {
+        if !self.edits.is_empty() {
             return Err(Error::Unsupported("guarde antes los campos editados"));
         }
         let index = self.objects()?;
-        let limit = self.0.options.file_bytes.min(crate::MAX_FILE) as usize;
+        let limit = self.options().file_bytes.min(crate::MAX_FILE) as usize;
         let mut writer = ObjectWriter::protected(limit, owner, user, print, copy)?;
         let mut trailer = index.trailer();
         trailer.retain(|k, _| matches!(k.as_slice(), b"Root" | b"Info"));
-        let max = self.0.options.objects.min(8_000_000);
+        let max = self.options().objects.min(8_000_000);
         let mut pending = BTreeSet::new();
         for value in trailer.values() {
             enqueue(value, &mut pending, &writer.offsets, max)?;
@@ -629,7 +629,7 @@ impl Document {
         while let Some(id) = pending.pop_first() {
             let obj = index.get(id)?;
             enqueue(&obj.value, &mut pending, &writer.offsets, max)?;
-            let bytes = obj.stream.map(|r| &self.0.bytes[r]);
+            let bytes = obj.stream.map(|r| &self.bytes()[r]);
             writer.object(id, obj.value, bytes)?;
             pending.remove(&id);
         }
@@ -671,16 +671,16 @@ impl Document {
         if !access.modify {
             return Err(Error::CopyRestricted);
         }
-        if !self.3.is_empty() {
+        if !self.edits.is_empty() {
             return Err(Error::Unsupported("valores de formulario pendientes"));
         }
         revision::check_structure(self, false)?;
         let info = self.page_info(page)?;
         let angle = (info.rotation.rem_euclid(360) + degrees.rem_euclid(360)) % 360;
-        let index = &self.0.index;
+        let index = self.index();
         let rev = index.revision();
-        let limit = self.0.options.file_bytes.min(crate::MAX_FILE) as usize;
-        let object_limit = self.0.options.objects.min(8_000_000);
+        let limit = self.options().file_bytes.min(crate::MAX_FILE) as usize;
+        let object_limit = self.options().objects.min(8_000_000);
         let next = rev.size.max(index.capacity());
         if next >= object_limit {
             return Err(Error::Limit("objetos de salida"));
@@ -703,7 +703,7 @@ impl Document {
                     return Err(Error::Limit("revisiones incrementales"));
                 }
                 pending.insert(info.id);
-                ObjectWriter::increment(&self.0.bytes, rev.startxref, rev.stream, limit)?
+                ObjectWriter::increment(self.bytes(), rev.startxref, rev.stream, limit)?
             }
             SaveMode::Full => {
                 let version = header_version(self)
@@ -721,14 +721,14 @@ impl Document {
             }
         };
         while let Some(id) = pending.pop_first() {
-            let mut raw = index.encrypted_object(&self.0.bytes, id)?;
+            let mut raw = index.encrypted_object(self.bytes(), id)?;
             if id == info.id {
                 let Value::Dict(ref mut d) = raw.value else {
                     return Err(Error::Pdf("página"));
                 };
                 put(d, "Rotate", number(angle as usize));
             }
-            let stream = raw.stream.map(|r| &self.0.bytes[r]);
+            let stream = raw.stream.map(|r| &self.bytes()[r]);
             if mode == SaveMode::Full {
                 enqueue(&raw.value, &mut pending, &writer.offsets, object_limit)?;
                 pending.remove(&id);
@@ -737,7 +737,7 @@ impl Document {
         }
         let mut bytes = writer.finish(trailer, next as u32)?;
         if mode == SaveMode::Incremental {
-            let mut all = self.0.bytes.to_vec();
+            let mut all = self.bytes().to_vec();
             all.append(&mut bytes);
             bytes = all;
         }
@@ -745,7 +745,7 @@ impl Document {
         let reopened = Document::from_snapshot_with_password(
             SharedBytes(owned.clone()),
             password,
-            self.0.options.clone(),
+            self.options().clone(),
         )?;
         if reopened.access() != Some(access)
             || reopened.is_repaired()

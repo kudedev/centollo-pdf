@@ -20,7 +20,7 @@ pub(super) struct Field {
 }
 
 pub(super) fn form(doc: &Document) -> Result<Option<Dict>> {
-    let root = doc.object(doc.0.index.root)?;
+    let root = doc.object(doc.index().root)?;
     match root.value.dict()?.opt("AcroForm") {
         Some(form) => Ok(Some(doc.resolve(form)?.dict()?.clone())),
         None => Ok(None),

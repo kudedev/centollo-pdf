@@ -4,18 +4,13 @@ use centollo_pdf::native::{Document, Error, RgbImage};
 #[allow(dead_code)]
 mod support;
 use support::{pdf, stream};
+#[allow(dead_code)]
+#[path = "support/drawing.rs"]
+mod drawing;
 
 // Página de 16 × 8 con el contenido dado y los objetos a partir del 5.
 fn page(resources: &str, content: &[u8], extra: &[Vec<u8>]) -> Result<RgbImage, Error> {
-    let mut objects = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
-        format!("<< /Type /Page /Parent 2 0 R /Resources << {resources} >> /Contents 4 0 R >>")
-            .into_bytes(),
-        stream("", content),
-    ];
-    objects.extend_from_slice(extra);
-    Document::from_bytes(pdf(&objects))?
+    Document::from_bytes(drawing::page([16, 8], resources, content, extra))?
         .renderer()
         .render(1, 16)
 }

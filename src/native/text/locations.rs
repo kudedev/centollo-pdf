@@ -58,7 +58,7 @@ pub(super) fn restore(doc: &Document, bytes: &mut [u8]) -> Option<()> {
         return None;
     }
     let needed = glyf.len() + count * size_of::<(usize, usize)>();
-    if needed > doc.0.options.surface_bytes {
+    if needed > doc.options().surface_bytes {
         return None;
     }
     let _reservation = doc.reserve(needed).ok()?;

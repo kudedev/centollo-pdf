@@ -265,7 +265,7 @@ impl Document {
             let pixels = size.map(|v| (v * scale).floor() as u32);
             let len = length(pixels)?;
             total += (len / 3) as u64;
-            if total > 1_050_000_000 || len > self.0.options.surface_bytes {
+            if total > 1_050_000_000 || len > self.options().surface_bytes {
                 return Err(Error::Limit("píxeles de censura"));
             }
             pages.push((size, pixels, Vec::new()));
@@ -293,7 +293,7 @@ impl Document {
             };
             boxes.push((span(0, x, w)?, span(1, y, h)?));
         }
-        let mut out = RasterPdf::new((self.0.options.file_bytes as usize).min(256 << 20))?;
+        let mut out = RasterPdf::new((self.options().file_bytes as usize).min(256 << 20))?;
         let mut renderer = self.renderer();
         for (i, (size, [w, h], boxes)) in pages.into_iter().enumerate() {
             let stride = w as usize * 3;

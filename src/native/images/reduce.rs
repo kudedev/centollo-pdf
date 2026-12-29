@@ -12,7 +12,7 @@ pub(super) fn preview(
     workers: usize,
     cache: &mut Cache,
 ) -> Option<Image> {
-    let opts = &doc.0.options;
+    let opts = doc.options();
     let plain = (w * 3).checked_mul(h)?;
     let expected = predictor.map_or(Some(plain), |p| p.input_len(plain).ok())?;
     let stride = w * 3;
@@ -52,8 +52,7 @@ pub(super) fn preview(
         let Input::Object(_, range) = input else {
             return None;
         };
-        doc.0
-            .bytes
+        doc.bytes()
             .read_exact_at(buf, (range.start + offset) as u64)
             .ok()
     };
@@ -129,7 +128,7 @@ pub(super) fn preview(
         rows.push(offset, data)
     };
     #[cfg(all(feature = "mapped", any(target_os = "linux", target_os = "macos")))]
-    let mapped = matches!(&*doc.0.bytes, crate::source::Bytes::Mapped(..));
+    let mapped = matches!(&**doc.bytes(), crate::source::Bytes::Mapped(..));
     #[cfg(not(all(feature = "mapped", any(target_os = "linux", target_os = "macos"))))]
     let mapped = false;
     let points = if mapped && matches!(input, Input::Object(..)) {

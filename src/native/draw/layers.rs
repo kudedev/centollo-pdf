@@ -377,8 +377,7 @@ impl Draw<'_> {
             && cost
                 <= self
                     .doc
-                    .0
-                    .options
+                    .options()
                     .cache_bytes
                     .saturating_sub(self.layers.cost)
         {
@@ -538,7 +537,7 @@ impl Draw<'_> {
                         // en los tres componentes de la luminosidad.
                         Some(v)
                             if values.len() == 1
-                                && self.doc.0.preview
+                                && self.doc.preview()
                                 && self.doc.resolve(v)?.name().ok() == Some(b"DeviceRGB") =>
                         {
                             None
@@ -549,7 +548,7 @@ impl Draw<'_> {
                         Some(v) => colors::load(self.doc, v, self.stats, &mut self.last_profile)?.0,
                         None => None,
                     };
-                    let limit = self.doc.0.options.calculations;
+                    let limit = self.doc.options().calculations;
                     luminance(colors::paint(&space, values, self.stats, limit)?)
                 } else {
                     0.
@@ -641,7 +640,7 @@ impl Draw<'_> {
             .stats
             .calculations
             .saturating_add(256u64.saturating_mul(f.cost() as u64));
-        if self.stats.calculations > self.doc.0.options.calculations {
+        if self.stats.calculations > self.doc.options().calculations {
             return Err(Error::Limit("función de transferencia"));
         }
         for (i, dst) in table.iter_mut().enumerate() {
@@ -675,7 +674,7 @@ impl Draw<'_> {
             && !self.state.composite.knockout
             && !self.extracting()
             && self.recorded.is_none()
-            && self.doc.0.preview
+            && self.doc.preview()
         {
             return Ok(true);
         }
@@ -812,7 +811,7 @@ impl Draw<'_> {
     /// de la memoria para los que contenga.
     fn strips(&self, [l, t, r, b]: [usize; 4]) -> Vec<[usize; 4]> {
         let samples = self.layer_samples([r - l, b - t]);
-        let spare = self.doc.0.options.surface_bytes;
+        let spare = self.doc.options().surface_bytes;
         let spare = spare.saturating_sub(self.layers.live) / 2;
         let rows = spare / ((r - l) * 4 * (samples + 2)).max(1);
         let rows = rows.max(32);
@@ -834,8 +833,8 @@ impl Draw<'_> {
     fn layer_samples(&self, [w, h]: [usize; 2]) -> usize {
         const FINE: usize = 1 << 18;
         match self.pattern_depth {
-            0 => self.doc.0.options.samples.clamp(1, 4),
-            1 | 2 if w * h <= FINE => self.doc.0.options.samples.clamp(1, 4),
+            0 => self.doc.options().samples.clamp(1, 4),
+            1 | 2 if w * h <= FINE => self.doc.options().samples.clamp(1, 4),
             _ => 1,
         }
     }
@@ -878,7 +877,7 @@ impl Draw<'_> {
             let (w, h) = self.canvas.dimensions();
             // Una máscara así se dibuja en los píxeles de la superficie si cabe.
             let [l, t, r, k] = self.reach(matrix, [x, y, a, b]);
-            let limit = self.doc.0.options.surface_bytes;
+            let limit = self.doc.options().surface_bytes;
             let spare = limit.saturating_sub(self.layers.live) / (4 * (r - l) * (k - t)).max(1);
             if l < r && t < k && spare >= 2 {
                 let window = [l, t, r, k];
@@ -923,7 +922,7 @@ impl Draw<'_> {
         // Un grupo oblicuo se vuelve a muestrear al componerlo. Ampliar en
         // pasos acotados solo si cabe incluso con el fondo del grupo padre.
         if !mask && ((u != 0. && v != 0.) || (i != 0. && j != 0.)) {
-            let opts = &self.doc.0.options;
+            let opts = self.doc.options();
             let [w, h] = size.map(|n| n.next_multiple_of(64));
             let samples = self.layer_samples([w, h]);
             if w * h * 4 * (samples + 2) <= opts.surface_bytes.saturating_sub(self.layers.live) {
@@ -1044,7 +1043,7 @@ impl Draw<'_> {
             self.stats.layer_hits += 1;
             return Ok((layer, matrix));
         }
-        let opts = &self.doc.0.options;
+        let opts = self.doc.options();
         let cost = w * h * 4;
         let need = cost * (samples + 1 + usize::from(backed));
         if self.layers.live + need > opts.surface_bytes {
@@ -1174,7 +1173,7 @@ impl Draw<'_> {
         {
             let value = pattern.value(self.doc)?;
             let d = value.dict()?;
-            if self.doc.0.preview && patterns::incomplete_tile(d) {
+            if self.doc.preview() && patterns::incomplete_tile(d) {
                 // Sin tipo de pintura o paso no hay una malla que recorrer.
                 self.canvas.restore_clip(prior)?;
                 return Ok(());
@@ -1346,8 +1345,7 @@ impl Draw<'_> {
                     let [w, h] = grid(6.);
                     let available = self
                         .doc
-                        .0
-                        .options
+                        .options()
                         .surface_bytes
                         .saturating_sub(self.layers.live);
                     if w * h * 4 * (self.layer_samples([w, h]) + 2) <= available / 2 {

@@ -3,7 +3,11 @@
 use centollo_pdf::native::{Document, RgbImage};
 #[allow(dead_code)]
 mod support;
-use support::{pdf, stream};
+use support::stream;
+#[allow(dead_code)]
+#[path = "support/drawing.rs"]
+mod drawing;
+use drawing::{at, page};
 
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
@@ -13,20 +17,8 @@ const WHITE: [u8; 3] = [255; 3];
 const HALVES: &str = "<< /ShadingType 2 /Coords [0 0 16 0] /ColorSpace /DeviceRGB /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] /Functions [<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0] /C1 [1 0 0] >> << /FunctionType 2 /Domain [0 1] /N 1 /C0 [0 1 0] /C1 [0 1 0] >>] >> >>";
 
 fn render(resources: &str, content: &str, extra: &[Vec<u8>]) -> RgbImage {
-    let mut objects = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
-        format!("<< /Type /Page /Parent 2 0 R /Resources << {resources} >> /Contents 4 0 R >>")
-            .into_bytes(),
-        stream("", content.as_bytes()),
-    ];
-    objects.extend_from_slice(extra);
-    let doc = Document::from_bytes(pdf(&objects)).unwrap();
+    let doc = Document::from_bytes(page([16, 16], resources, content.as_bytes(), extra)).unwrap();
     doc.renderer().render(1, 16).unwrap()
-}
-// Píxel en coordenadas del PDF, con el origen abajo.
-fn at(image: &RgbImage, x: u32, y: u32) -> [u8; 3] {
-    image[(x, 15 - y)].0
 }
 fn cell(entries: &str, content: &str) -> Vec<u8> {
     let entries = format!("/PatternType 1 /TilingType 1 /Resources << >> {entries}");

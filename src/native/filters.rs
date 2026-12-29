@@ -856,8 +856,7 @@ fn blocks(
     loop {
         if cursor == available && offset < range.end {
             available = input.len().min(range.end - offset);
-            doc.0
-                .bytes
+            doc.bytes()
                 .read_exact_at(&mut input[..available], offset as u64)
                 .map_err(|_| Incomplete)?;
             offset += available;
@@ -916,7 +915,7 @@ pub(super) fn producers(
     }
     if (LONG..=1 << 30).contains(&len)
         && workers >= 8
-        && doc.0.options.surface_bytes >= SPACE
+        && doc.options().surface_bytes >= SPACE
         && let Ok(space) = doc.reserve(SPACE)
     {
         // El decodificador paralelo necesita al menos cuatro puestos.
@@ -1148,12 +1147,11 @@ fn produce(
     let size = block(range.len());
     if share.most > 1 {
         let read = |offset: usize, buf: &mut [u8]| {
-            doc.0
-                .bytes
+            doc.bytes()
                 .read_exact_at(buf, (range.start + offset) as u64)
                 .ok()
         };
-        let data = &doc.0.bytes[range.clone()];
+        let data = &doc.bytes()[range.clone()];
         // Reservar el prefijo para lo que el intérprete deje por leer. El lector
         // puede quedarse con este bloque sin desplazar su contenido.
         let prefix = 64 + (size >> 5);
@@ -1239,14 +1237,13 @@ pub(super) fn content(
     let busy = share.most;
     if doc.access().is_some() {
         let clear =
-            doc.0
-                .index
-                .stream_data(&doc.0.bytes, id, d, range, doc.0.options.surface_bytes)?;
+            doc.index()
+                .stream_data(doc.bytes(), id, d, range, doc.options().surface_bytes)?;
         return visit(d, &clear, limit, |p| emit(Piece::Slice(p), busy));
     }
-    let source = &doc.0.bytes[range.clone()];
+    let source = &doc.bytes()[range.clone()];
     #[cfg(feature = "flate")]
-    if doc.0.preview && source.len() < 4 << 20 && sync_end(d, source) {
+    if doc.preview() && source.len() < 4 << 20 && sync_end(d, source) {
         return inflate_stream(source, limit, true, |p| emit(Piece::Slice(p), busy));
     }
     if share.most == 0 {

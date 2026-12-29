@@ -59,7 +59,7 @@ impl Draw<'_> {
     fn character(&mut self, id: Id, transform: Matrix, res: &Dict) -> Result<()> {
         // Cortar únicamente la llamada cíclica. Los demás glifos del
         // texto conservan su avance y su programa.
-        if self.doc.0.preview && self.active.contains(&id) {
+        if self.doc.preview() && self.active.contains(&id) {
             return Ok(());
         }
         if self.active.len() >= 32 || self.active.contains(&id) {

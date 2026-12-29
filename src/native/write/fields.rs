@@ -48,10 +48,10 @@ pub(super) fn text_commands(text: &str, size: f64, x: f64, y: f64) -> Result<Vec
 impl Revision<'_> {
     pub fn fields(&mut self, cancel: &dyn Fn() -> bool) -> Result<()> {
         let doc = self.document;
-        if doc.3.is_empty() {
+        if doc.edits.is_empty() {
             return Ok(());
         }
-        for (&key, change) in doc.3.iter() {
+        for (&key, change) in doc.edits.iter() {
             if cancel() {
                 return Err(Error::Cancelled);
             }
@@ -224,7 +224,7 @@ impl Revision<'_> {
                 put(self.update(id)?, "AP", Value::Dict(ap));
             }
         }
-        let root = doc.0.index.root;
+        let root = doc.index().root;
         let catalog = doc.object(root)?;
         if let Some(ac) = catalog.value.dict()?.opt("AcroForm") {
             let mut form = doc.resolve(ac)?.dict()?.clone();

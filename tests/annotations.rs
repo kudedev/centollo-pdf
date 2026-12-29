@@ -4,6 +4,10 @@ use centollo_pdf::native::{Document, Error, RgbImage};
 #[allow(dead_code)]
 mod support;
 use support::{pdf, stream};
+#[allow(dead_code)]
+#[path = "support/drawing.rs"]
+mod drawing;
+use drawing::at;
 
 const PAPER: [u8; 3] = [200, 220, 240];
 const RED: [u8; 3] = [255, 0, 0];
@@ -37,10 +41,6 @@ fn draw(annotation: &str) -> RgbImage {
         .renderer()
         .render(1, 100)
         .unwrap_or_else(|e| panic!("{annotation}: {e}"))
-}
-// Coordenadas PDF, con el origen abajo.
-fn at(image: &RgbImage, x: u32, y: u32) -> [u8; 3] {
-    image[(x, 99 - y)].0
 }
 
 #[test]

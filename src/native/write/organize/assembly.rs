@@ -32,7 +32,7 @@ pub(super) struct Source<'a> {
 
 impl<'a> Source<'a> {
     fn new(doc: &'a Document, base: bool, cancel: &dyn Fn() -> bool) -> Result<Self> {
-        let catalog = doc.object(doc.0.index.root)?.value.dict()?.clone();
+        let catalog = doc.object(doc.index().root)?.value.dict()?.clone();
         if catalog.opt("StructTreeRoot").is_some() {
             return Err(Error::Unsupported(
                 "reorganización de PDF con árbol de accesibilidad",
@@ -107,7 +107,7 @@ impl<'a> Source<'a> {
             if let Some(range) = obj.stream {
                 // Conservar los bytes codificados. Un recurso compartido se
                 // escribe una vez, sin volver a comprimirlo ni copiarlo en RAM.
-                rev.borrowed.insert(id, &self.doc.0.bytes[range]);
+                rev.borrowed.insert(id, &self.doc.bytes()[range]);
             }
             self.translate(&mut obj.value, rev)?;
             rev.store(id, obj.value)?;
@@ -300,7 +300,7 @@ impl PageEditor {
                 &source.labels,
                 s.page - 1,
                 pos,
-                base.0.options.surface_bytes,
+                base.options().surface_bytes,
             )?;
         }
         let mut catalog = sources[&0].catalog.clone();
@@ -327,7 +327,7 @@ impl PageEditor {
             source.resources(&mut rev, cancel)?;
         }
         forms.finish(&mut catalog, &mut rev)?;
-        rev.store(base.0.index.root, Value::Dict(catalog))?;
+        rev.store(base.index().root, Value::Dict(catalog))?;
         Ok(rev)
     }
 }

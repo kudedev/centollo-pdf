@@ -195,7 +195,7 @@ impl Document {
                         let object = self.object(*id)?;
                         if object.stream.is_some() {
                             let stream = self.stream(*id, &object, "texto del campo")?;
-                            let max = self.0.options.surface_bytes.min(16 << 20);
+                            let max = self.options().surface_bytes.min(16 << 20);
                             return Ok(Value::Bytes(crate::native::filters::decode(
                                 object.value.dict()?,
                                 &stream,
@@ -246,7 +246,7 @@ impl Document {
                 choices.push(Choice { value, label });
             }
         }
-        let edit = key.and_then(|key| self.3.get(&key));
+        let edit = key.and_then(|key| self.edits.get(&key));
         let button = matches!(kind, FieldKind::Checkbox | FieldKind::Radio);
         let on = if !button {
             Vec::new()
@@ -376,12 +376,12 @@ impl Document {
             .ok_or(Error::Unsupported("campo directo sin identificador"))?;
         let change = edit(w, item.id()?)?;
         let mut result = self.clone();
-        let edits = Arc::make_mut(&mut result.3);
+        let edits = Arc::make_mut(&mut result.edits);
         if edits.len() >= 4096 && !edits.contains_key(&key) {
             return Err(Error::Limit("campos modificados"));
         }
         edits.insert(key, change);
-        result.2 = Default::default();
+        result.shared = Default::default();
         Ok(result)
     }
 

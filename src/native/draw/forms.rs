@@ -42,7 +42,7 @@ pub(crate) struct Forms {
 
 impl Draw<'_> {
     pub(super) fn form(&mut self, id: Id, resources: &Dict) -> Result<()> {
-        let max = self.doc.0.options.form_capacity();
+        let max = self.doc.options().form_capacity();
         if max < 4 * size_of::<Entry>()
             || self.active.len() != 1
             || self.extracting()
@@ -69,7 +69,7 @@ impl Draw<'_> {
                 .checked_add(entry.operations)
                 .ok_or(Error::Limit("operaciones"))?;
             self.forms.items.push_front(entry);
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             self.stats.form_hits += 1;

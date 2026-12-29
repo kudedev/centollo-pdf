@@ -63,7 +63,7 @@ impl Document {
         let mut walk = Walk::new(self)?;
         let mut out = Vec::new();
         walk.files(
-            self.object(self.0.index.root)?.value.dict()?,
+            self.object(self.index().root)?.value.dict()?,
             FileOwner::Catalog,
             &mut out,
         )?;
@@ -94,7 +94,7 @@ impl Document {
             let bytes = super::super::write::objects::decoded(self, &page, &|| false)?;
             let mut cursor = Cursor::new(&bytes);
             let mut operands = Vec::new();
-            let mut left = self.0.options.operations;
+            let mut left = self.options().operations;
             loop {
                 cursor.skip();
                 let Some(&first) = cursor.rest().first() else {

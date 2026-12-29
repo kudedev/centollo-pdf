@@ -167,7 +167,7 @@ impl Renderer {
             })
         }
         let view = crate::workers::ActiveView::enter();
-        let limit = self.session.document.0.options.threads;
+        let limit = self.session.document.options().threads;
         for (_, region) in parts {
             request.check()?;
             let image =
@@ -269,7 +269,7 @@ impl Renderer {
     fn prefetch_tile(&mut self, request: &Request, page: usize, part: Region) -> Result<bool> {
         let doc = &self.session.document;
         let view = request.view;
-        let capacity = doc.0.options.pixel_capacity();
+        let capacity = doc.options().pixel_capacity();
         let cost = 3 * part.width as usize * part.height as usize;
         if self.used + cost > capacity
             || self.cache.len() >= 1024
@@ -286,7 +286,7 @@ impl Renderer {
             view.scale,
             part,
             request.generation,
-            share.share(doc.0.options.threads),
+            share.share(doc.options().threads),
         )?;
         request.check()?;
         Ok(true)
@@ -294,21 +294,24 @@ impl Renderer {
     /// Descarta primero las teselas menos recientes. El límite se aplica a
     /// los datos internos y excluye las copias retenidas por el consumidor.
     pub fn trim_cache(&mut self, limit: usize) {
-        let reserved = self.cached_list_bytes().saturating_add(self.images.bytes);
+        let reserved = self
+            .cached_list_bytes()
+            .saturating_add(self.retained.images.bytes);
         let cap = limit.saturating_sub(reserved);
         self.evict_to(cap);
         if self.cached_list_bytes() > limit {
-            self.list = None;
-            self.forms = Default::default();
+            self.retained.list = None;
+            self.retained.forms = Default::default();
         }
-        self.images
+        self.retained
+            .images
             .trim(limit.saturating_sub(self.cached_list_bytes() + self.used));
         if limit == 0 {
             self.cache_funds = None;
         }
     }
     pub fn cached_image_bytes(&self) -> usize {
-        self.images.bytes
+        self.retained.images.bytes
     }
     pub fn cached_pixel_bytes(&self) -> usize {
         self.used

@@ -229,7 +229,7 @@ impl Revision<'_> {
         if !self.layout.is_empty() {
             organize::check_resource(&o.value)?;
         }
-        Ok((o.value, o.stream.map(|r| &self.document.0.bytes[r])))
+        Ok((o.value, o.stream.map(|r| &self.document.bytes()[r])))
     }
 
     fn candidates(&self, stop: &dyn Fn() -> bool) -> Result<(Vec<Id>, [Vec<Id>; 3])> {
@@ -237,8 +237,8 @@ impl Revision<'_> {
         let mut seen = BTreeMap::new();
         let mut candidates: [Vec<Id>; 3] = Default::default();
         let mut reachable = Vec::new();
-        let mut trailer = self.document.0.index.revision().trailer.clone();
-        put(&mut trailer, "Root", Value::Ref(self.document.0.index.root));
+        let mut trailer = self.document.index().revision().trailer.clone();
+        put(&mut trailer, "Root", Value::Ref(self.document.index().root));
         if let Some(info) = &self.info {
             put(&mut trailer, "Info", info.clone());
         }
@@ -265,7 +265,7 @@ impl Revision<'_> {
     fn comparable(&self, id: Id, aliases: &Aliases) -> Result<(Value, Option<Cow<'_, [u8]>>)> {
         let (v, raw) = self.source_object(id)?;
         let mut attrs = normalized(v, aliases);
-        let max = (self.document.0.options.surface_bytes / 4).min(32 << 20);
+        let max = (self.document.options().surface_bytes / 4).min(32 << 20);
         if let (Value::Dict(d), Some(bytes)) = (&mut attrs, raw)
             && bytes.len() <= max
             && filters::flate_only(d)
@@ -323,7 +323,7 @@ impl Revision<'_> {
         if let Some(last) = reachable.iter().map(|id| id.0).max() {
             self.next = last + 1;
         }
-        let limit = self.document.0.options.surface_bytes;
+        let limit = self.document.options().surface_bytes;
         for id in aliases.keys() {
             self.objects.remove(id);
             self.borrowed.remove(id);
@@ -366,7 +366,7 @@ impl Revision<'_> {
                     item.value = value;
                 } else {
                     if let Some(range) = self.document.object(id)?.stream {
-                        self.borrowed.insert(id, &self.document.0.bytes[range]);
+                        self.borrowed.insert(id, &self.document.bytes()[range]);
                     }
                     self.store(id, value)?;
                 }

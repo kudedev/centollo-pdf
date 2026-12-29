@@ -173,4 +173,24 @@ python3 -B checks/variants.py --help
 python3 -B checks/regressions.py antes.json después.json
 ```
 
+Para comprobar que un cambio interno no altera el motor se comparan dos compilaciones de `centollo-arena` y del ejemplo `text_pages`: la base y la candidata. `checks/identity.py` exige los mismos píxeles, textos, errores y códigos de salida sobre un manifiesto de PDF. `checks/performance.py` decide si la velocidad o la memoria empeoran más que el ruido del equipo, que se mide una vez comparando la base con una copia de sí misma.
+
+```sh
+python3 -B checks/identity.py run --arena base/centollo-arena --text base/text_pages \
+  --manifest checks/identity.json --corpus corpus --output base.json
+python3 -B checks/identity.py run --arena cand/centollo-arena --text cand/text_pages \
+  --manifest checks/identity.json --corpus corpus --output cand.json
+python3 -B checks/identity.py compare checks/identity.json base.json cand.json
+
+cp base/centollo-arena base/copia
+python3 -B checks/variants.py --variant base=base/centollo-arena --variant copia=base/copia \
+  --corpus corpus --documents enigma abismo --cpus 4 0-7 --blocks 5 --output ruido.json
+python3 -B checks/variants.py --variant base=base/centollo-arena --variant cand=cand/centollo-arena \
+  --corpus corpus --documents enigma abismo --cpus 4 0-7 --blocks 3 --output medición.json
+python3 -B checks/performance.py --base base/centollo-arena --candidate cand/centollo-arena \
+  --flags avisos.json medición.json ruido.json
+```
+
+`performance.py` sale con 0 si no hay regresión, con 1 si la hay, con 2 si el informe no está entero y con 3 si solo hay avisos en sesiones sueltas. En ese caso se repiten esas sesiones con más bloques y la repetición se juzga con `--confirm avisos.json`. El manifiesto `checks/identity.json` describe un corpus que no está en el repositorio, y `identity.py manifest` crea uno para cualquier carpeta de PDF. Las pruebas de los dos controles están en `checks/test_identity.py` y `checks/test_performance.py`.
+
 En cada carpeta de `reading.py`, `summary.csv` recoge la mediana y el percentil 95 de la vista previa y el detalle. `requests.csv` conserva cada solicitud. Para comparar equipos, registra también la arquitectura, la versión de Rust, la configuración de compilación y el número de CPU disponibles.

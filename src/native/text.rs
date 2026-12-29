@@ -183,7 +183,7 @@ impl Font {
         // contornos. Si está dañado, la vista aún puede usar la codificación
         // propia de la fuente. Los límites de lectura se propagan siempre.
         let mut mapping = match unicode_mapping(doc, d) {
-            Err(Error::Pdf(_)) if doc.0.preview => cmap::Unicode::default(),
+            Err(Error::Pdf(_)) if doc.preview() => cmap::Unicode::default(),
             result => result?,
         };
         let implicit_encoding = mapping.is_empty() && d.opt("Encoding").is_none();
@@ -209,7 +209,7 @@ impl Font {
                     return Err(Error::Pdf("descendiente CID"));
                 };
                 child = doc.resolve(v)?;
-                if doc.0.preview
+                if doc.preview()
                     && matches!(child, Value::Null)
                     && !mapping.is_empty()
                     && encoding.name().ok() == Some(b"Identity-H")
@@ -274,7 +274,7 @@ impl Font {
                         // Aprovechar los contornos que se puedan leer.
                         Err(
                             centollo_syntax::Error::Invalid(_) | centollo_syntax::Error::Incomplete,
-                        ) if doc.0.preview => {
+                        ) if doc.preview() => {
                             damaged = true;
                             let mut bytes = doc.decode(dict, src, 32 << 20)?;
                             let whole = dict.opt("Length1").and_then(|v| v.uint().ok());
@@ -287,7 +287,7 @@ impl Font {
                 }
             }
         }
-        if doc.0.preview
+        if doc.preview()
             && let Some(bytes) = data.as_mut()
             && matches!(d.req("Subtype")?.name()?, b"CIDFontType2" | b"TrueType")
         {
@@ -342,7 +342,7 @@ impl Font {
             ),
         };
         // Sin un programa legible quedan la codificación y las anchuras.
-        if doc.0.preview && matches!(face, Some(None)) {
+        if doc.preview() && matches!(face, Some(None)) {
             face = None;
             sfnt = false;
         }
@@ -362,7 +362,7 @@ impl Font {
         let substitute = || {
             let name = match d.opt("BaseFont").map(Value::name) {
                 Some(Ok(name)) => name,
-                _ if doc.0.preview => b"Helvetica",
+                _ if doc.preview() => b"Helvetica",
                 _ => d.req("BaseFont")?.name()?,
             };
             let serif = custom.as_ref().is_some_and(|m| m.predefined);
@@ -419,7 +419,7 @@ impl Font {
                 && cid.is_some()
                 && name.is_some_and(substitute::is_windows),
             sfnt,
-            symbolic_subset: doc.0.preview
+            symbolic_subset: doc.preview()
                 && sfnt
                 && d.opt("Encoding").is_none()
                 && descriptor
@@ -1354,7 +1354,7 @@ impl Fonts {
         } else {
             let mut font = match Font::load(doc, desc, self) {
                 // Una fuente ilegible se cambia por otra con su nombre.
-                Err(Error::Pdf(_)) if self.extracted.is_none() && doc.0.preview => {
+                Err(Error::Pdf(_)) if self.extracted.is_none() && doc.preview() => {
                     self.replaced += 1;
                     Font::load(doc, &plain(desc), self)?
                 }

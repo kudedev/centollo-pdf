@@ -80,11 +80,11 @@ pub struct PageEditor {
 
 fn snapshot(doc: &Document) -> Result<Document> {
     revision::check_source(doc)?;
-    if doc.3.is_empty() {
+    if doc.edits.is_empty() {
         return Ok(doc.clone());
     }
     // Integrar los valores de una vista de formulario antes de copiar widgets.
-    Document::from_bytes_with(doc.to_pdf_bytes(SaveMode::Full)?, doc.0.options.clone())
+    Document::from_bytes_with(doc.to_pdf_bytes(SaveMode::Full)?, doc.options().clone())
 }
 
 impl Document {
@@ -124,7 +124,7 @@ impl PageEditor {
         Ok(n - 1)
     }
     fn check_count(&self, count: usize) -> Result<()> {
-        if count == 0 || count > self.sources[0].0.options.pages.min(crate::MAX_PAGES) {
+        if count == 0 || count > self.sources[0].options().pages.min(crate::MAX_PAGES) {
             return Err(Error::Limit("número de páginas de salida"));
         }
         Ok(())
@@ -301,7 +301,7 @@ impl PageEditor {
         self.prepare(&|| false)?.bytes(SaveMode::Full)
     }
     pub fn preview(&self) -> Result<Document> {
-        Document::from_bytes_with(self.to_bytes()?, self.sources[0].0.options.clone())
+        Document::from_bytes_with(self.to_bytes()?, self.sources[0].options().clone())
     }
     pub fn save_copy(&self, path: impl AsRef<Path>) -> Result<()> {
         self.save_copy_with_cancel(path, || false)

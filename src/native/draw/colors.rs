@@ -330,7 +330,7 @@ pub(in crate::native) type LastProfile = Option<(Id, Space, Color)>;
 /// ausente o ilegible deja disponible la simulación habitual de DeviceCMYK.
 #[cfg(feature = "icc")]
 pub(super) fn print_black(doc: &Document, stats: &mut Stats) -> Option<Box<[[u8; 3]; 256]>> {
-    let root = doc.object(doc.0.index.root).ok()?;
+    let root = doc.object(doc.index().root).ok()?;
     let intents = doc
         .resolve(root.value.dict().ok()?.opt("OutputIntents")?)
         .ok()?;
@@ -442,7 +442,7 @@ fn resolved(
                     let dict = object.value.dict()?;
                     let n = dict.req("N")?.uint()?;
                     if let Some(alt) = dict.opt("Alternate").map(|v| doc.resolve(v)).transpose()?
-                        && !(doc.0.preview && alt == value)
+                        && !(doc.preview() && alt == value)
                     {
                         if let Value::Array(a) = &alt
                             && !matches!(
@@ -520,7 +520,7 @@ fn resolved(
             charge(
                 fun.function.cost() as u64,
                 stats,
-                doc.0.options.calculations,
+                doc.options().calculations,
             )?;
             let initial = tint(&fun, &plate, [1.; INKS])?;
             (Conversion::Tint(count, fun, plate), initial)

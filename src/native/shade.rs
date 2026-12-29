@@ -158,7 +158,7 @@ impl Function {
                 let data = stream(doc, v, d, stats, &|| false)?;
                 (loading.program)(&data);
                 let mut p = Program::read(&data, stats.max_workers)?;
-                if doc.0.preview {
+                if doc.preview() {
                     p.tolerate();
                 }
                 let repeated = if inputs <= 2 {
@@ -264,7 +264,7 @@ fn streamed(
     stats: &mut Stats,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Vec<[u8; 4]>>> {
-    let opts = &doc.0.options;
+    let opts = doc.options();
     if doc.access().is_some() || !filters::flate_only(d) || d.opt("F").is_some() {
         return Ok(None);
     }
@@ -273,9 +273,8 @@ fn streamed(
         .stream
         .ok_or(Error::Pdf("flujo de sombreado"))?;
     let source =
-        doc.0
-            .index
-            .stream_data(&doc.0.bytes, v.id()?, d, range.clone(), opts.surface_bytes)?;
+        doc.index()
+            .stream_data(doc.bytes(), v.id()?, d, range.clone(), opts.surface_bytes)?;
     // Lo mismo que admitiría `stream`, que guarda los bytes.
     let budget = opts
         .decoded_bytes
@@ -288,7 +287,7 @@ fn streamed(
             return None;
         }
         let at = (range.start + pos) as u64;
-        doc.0.bytes.read_exact_at(buf, at).ok()
+        doc.bytes().read_exact_at(buf, at).ok()
     };
     let done = mesh::streamed(
         (&mut output, w),
@@ -311,7 +310,7 @@ fn stream(
     stats: &mut Stats,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<u8>> {
-    let opts = &doc.0.options;
+    let opts = doc.options();
     let left = opts
         .decoded_bytes
         .saturating_sub(stats.bytes_decoded)
@@ -321,9 +320,8 @@ fn stream(
         .stream
         .ok_or(Error::Pdf("flujo de sombreado"))?;
     let source =
-        doc.0
-            .index
-            .stream_data(&doc.0.bytes, v.id()?, d, range.clone(), opts.surface_bytes)?;
+        doc.index()
+            .stream_data(doc.bytes(), v.id()?, d, range.clone(), opts.surface_bytes)?;
     let encoded = source.as_ref();
     #[cfg(not(feature = "flate"))]
     let decoded: Option<Vec<u8>> = None;
@@ -340,8 +338,7 @@ fn stream(
                 if stop() {
                     return None;
                 }
-                doc.0
-                    .bytes
+                doc.bytes()
                     .read_exact_at(buf, (range.start + pos) as u64)
                     .ok()
             },
@@ -637,7 +634,7 @@ pub(super) fn raster(
     let ty = d.req("ShadingType")?.uint()?;
     let tone = Tone::new(doc, d, space)?;
     let channels = tone.channels;
-    let opts = &doc.0.options;
+    let opts = doc.options();
     if w * h > opts.surface_bytes / 4 {
         return Err(Error::Limit("sombreado"));
     }

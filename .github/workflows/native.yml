@@ -231,6 +231,8 @@ jobs:
         run: |
           python3 -B checks/test_platform_check.py
           python3 -B checks/test_regressions.py
+          python3 -B checks/test_identity.py
+          python3 -B checks/test_performance.py
       - name: Exigir todas las imágenes y comparar con Linux x86_64
         shell: bash
         run: |

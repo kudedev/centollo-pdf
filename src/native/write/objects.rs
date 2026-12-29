@@ -210,7 +210,7 @@ pub(in crate::native) fn decoded(
     page: &Page,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>> {
-    let opts = &doc.0.options;
+    let opts = doc.options();
     let limit = opts
         .surface_bytes
         .min(usize::try_from(opts.decoded_bytes).unwrap_or(usize::MAX));
@@ -268,7 +268,7 @@ pub(super) enum Action {
 
 impl Editor {
     fn check_target<K>(&self, obj: &PageObject<K>) -> Result<()> {
-        if !obj.0.source.ptr_eq(&Arc::downgrade(&self.view.0)) {
+        if !obj.0.source.ptr_eq(&Arc::downgrade(&self.view.inner)) {
             return Err(Error::Pdf("selección de otra revisión"));
         }
         if self.history[..self.cursor].iter().any(|change| {

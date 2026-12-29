@@ -213,7 +213,7 @@ impl Revision<'_> {
             return Ok(());
         }
         let doc = self.document;
-        let root = doc.0.index.root;
+        let root = doc.index().root;
         let ac = self.update(root)?.opt("AcroForm").cloned();
         let mut form = match ac.as_ref() {
             Some(Value::Ref(id)) => self.update(*id)?.clone(),

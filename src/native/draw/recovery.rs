@@ -10,7 +10,7 @@ impl Draw<'_> {
     /// Si una parte ilegible se omite en vez de dejar la página sin imagen. El
     /// texto extraído, las planchas y los mosaicos vectoriales deben ser exactos.
     pub(super) fn tolerant(&self) -> bool {
-        self.doc.0.preview && !self.extracting() && self.recorded.is_none() && self.plate.is_none()
+        self.doc.preview() && !self.extracting() && self.recorded.is_none() && self.plate.is_none()
     }
     /// Pasa por alto un error del contenido en una vista tolerante. Los límites
     /// y las funciones que faltan siguen siendo errores.
@@ -53,7 +53,7 @@ impl Draw<'_> {
         id: Option<Id>,
         draw: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        let id = id.filter(|_| self.doc.0.preview);
+        let id = id.filter(|_| self.doc.preview());
         if id.is_some_and(|id| self.memory.is_broken(id)) && self.tolerant() {
             self.stats.recovered += 1;
             return Ok(());

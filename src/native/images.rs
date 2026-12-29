@@ -31,7 +31,7 @@ pub(super) enum Input<'a> {
 impl Input<'_> {
     fn data<'a>(&'a self, doc: &'a Document) -> &'a [u8] {
         match self {
-            Self::Object(_, range) => &doc.0.bytes[range.clone()],
+            Self::Object(_, range) => &doc.bytes()[range.clone()],
             Self::Inline(bytes) => bytes,
         }
     }
@@ -386,7 +386,7 @@ pub(super) fn draw(
             return Ok(());
         }
         if let Some(key) = &key
-            && key.size[0].saturating_mul(key.size[1]) > doc.0.options.surface_bytes / 4
+            && key.size[0].saturating_mul(key.size[1]) > doc.options().surface_bytes / 4
             && (size == key.size || d.opt("Interpolate") != Some(&Value::Bool(true)))
             && match viewport::draw(
                 doc,
@@ -398,7 +398,7 @@ pub(super) fn draw(
                 stats,
             ) {
                 // La lectura completa sí admite datos de más o de menos.
-                Err(Error::Pdf(_) | Error::Limit("bytes decodificados")) if doc.0.preview => false,
+                Err(Error::Pdf(_) | Error::Limit("bytes decodificados")) if doc.preview() => false,
                 drawn => drawn?,
             }
         {
@@ -431,14 +431,14 @@ pub(super) fn draw(
             let matte = if let Some(v) = dict.opt("Matte") {
                 // Está en el espacio de color de la imagen (11.6.5.2).
                 let (space, ..) = colors::load(doc, d.req("ColorSpace")?, stats, &mut None)?;
-                let limit = doc.0.options.calculations;
+                let limit = doc.options().calculations;
                 Some(colors::paint(&space, v.array()?, stats, limit)?.map(f64::from))
             } else {
                 None
             };
             // Algunos generadores guardan un canal gris en Mask en lugar
             // de SMask. Solo una máscara de esténcil invierte la cobertura.
-            let gray = doc.0.preview
+            let gray = doc.preview()
                 && dict.opt("ImageMask").is_none()
                 && dict.opt("ColorSpace").and_then(|v| v.name().ok()) == Some(b"DeviceGray")
                 && dict.opt("BitsPerComponent") == Some(&Value::Num(1.));
@@ -500,7 +500,7 @@ pub(super) fn draw(
                         }
                     }
                 }
-                cache.put(mask_key, alpha, doc.0.options.cache_bytes / 3);
+                cache.put(mask_key, alpha, doc.options().cache_bytes / 3);
                 break 'mask;
             };
             for (i, p) in image.data.iter_mut().enumerate() {
@@ -514,14 +514,14 @@ pub(super) fn draw(
                     }
                 }
             }
-            cache.put(mask_key, alpha, doc.0.options.cache_bytes / 3);
+            cache.put(mask_key, alpha, doc.options().cache_bytes / 3);
         }
         image
     };
     let cells = aligned.and_then(|(_, cells)| cells.inverse());
     paint(target, &image, [inverse, cells.unwrap_or(inverse)], d, size);
     if let Some(k) = key {
-        cache.put(k, image, doc.0.options.cache_bytes / 3)
+        cache.put(k, image, doc.options().cache_bytes / 3)
     }
     Ok(())
 }
@@ -631,10 +631,10 @@ impl Prepared {
         stats.bytes_decoded = stats
             .bytes_decoded
             .checked_add(self.bytes)
-            .filter(|n| *n <= doc.0.options.decoded_bytes)
+            .filter(|n| *n <= doc.options().decoded_bytes)
             .ok_or(Error::Limit("imagen decodificada"))?;
         paint(target, &self.image, self.inverses, d, self.size);
-        cache.put(self.key, self.image, doc.0.options.cache_bytes / 3);
+        cache.put(self.key, self.image, doc.options().cache_bytes / 3);
         Ok(())
     }
 }
@@ -662,12 +662,12 @@ fn read(
     let raw = if let Input::Object(id, range) = &raw
         && doc.access().is_some()
     {
-        clear = doc.0.index.stream_data(
-            &doc.0.bytes,
+        clear = doc.index().stream_data(
+            doc.bytes(),
             *id,
             d,
             range.clone(),
-            doc.0.options.surface_bytes,
+            doc.options().surface_bytes,
         )?;
         Input::Inline(&clear)
     } else {
@@ -834,7 +834,7 @@ fn read(
     }
     let stride = w * channels;
     let len = stride.checked_mul(h).ok_or(Error::TooLarge)?;
-    let opts = &doc.0.options;
+    let opts = doc.options();
     let row_bytes = (stride * bits).div_ceil(8);
     let packed = row_bytes.checked_mul(h).ok_or(Error::TooLarge)?;
     let input = pred.map_or(Ok(packed), |p| p.input_len(packed))?;
@@ -852,7 +852,7 @@ fn read(
             .ok_or(Error::Limit("imagen decodificada"))?;
     }
     if d.opt("Filter").is_none() && raw.data(doc).len() != packed {
-        if doc.0.preview {
+        if doc.preview() {
             let view = (size, frame, _intent);
             return trimmed(doc, d, &raw, packed, view, cancelled, stats, (cache, last));
         }
@@ -872,7 +872,7 @@ fn read(
         let single = channels == 1;
         let colors = if single { 256 } else { count };
         let cost = space.cost().saturating_mul(colors as u64);
-        colors::charge(cost, stats, doc.0.options.calculations)?;
+        colors::charge(cost, stats, doc.options().calculations)?;
         if single {
             // Un solo componente admite una tabla con todos sus colores.
             let [lo, hi] = std::mem::replace(&mut ranges[0], [0., 1.]);
@@ -1025,7 +1025,7 @@ fn read(
     let result = result.and_then(|()| cells.finish());
     // Si ya eran las muestras justas, volver a leerlas daría el mismo error.
     let exact = d.opt("Filter").is_none() && raw.data(doc).len() == packed;
-    if result.is_err() && doc.0.preview && !exact && filters::is_plain(d) {
+    if result.is_err() && doc.preview() && !exact && filters::is_plain(d) {
         let view = (size, frame, _intent);
         return trimmed(doc, d, &raw, packed, view, cancelled, stats, (cache, last));
     }
@@ -1063,7 +1063,7 @@ fn trimmed(
     stats: &mut Stats,
     cache: (&mut Cache, &mut colors::LastProfile),
 ) -> Result<Image> {
-    if packed > doc.0.options.surface_bytes {
+    if packed > doc.options().surface_bytes {
         return Err(Error::Limit("imagen decodificada"));
     }
     let mut data = filters::decode_prefix(d, raw.data(doc), packed)?;
@@ -1137,7 +1137,7 @@ fn visit_image(
                 feature = "mapped",
                 any(target_os = "linux", target_os = "macos")
             ))]
-            if let crate::source::Bytes::Mapped(..) = &*doc.0.bytes
+            if let crate::source::Bytes::Mapped(..) = &**doc.bytes()
                 && let Input::Object(_, range) = source
                 && range.len() >= 8 << 20
             {
@@ -1153,7 +1153,7 @@ fn visit_image(
         return Ok(());
     }
     let limit = if d.opt("DecodeParms").is_some() {
-        len.saturating_mul(2).min(doc.0.options.surface_bytes)
+        len.saturating_mul(2).min(doc.options().surface_bytes)
     } else {
         len
     };
@@ -1242,7 +1242,7 @@ pub(super) fn inline<'a>(
     // Solo al final del contenido. Una frontera del descompresor podría
     // coincidir con una secuencia EI dentro del propio mapa de bits.
     } else if end
-        && doc.0.preview
+        && doc.preview()
         && matches!(
             d.opt("Filter").and_then(|v| v.name().ok()),
             Some(b"CCF" | b"CCITTFaxDecode")

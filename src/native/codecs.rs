@@ -53,8 +53,7 @@ fn encoded<'a>(
     let prior = chain[..chain.len() - 1].to_vec();
     filters.insert(b"Filter".to_vec(), Value::Array(prior));
     let remaining = doc
-        .0
-        .options
+        .options()
         .decoded_bytes
         .saturating_sub(stats.bytes_decoded);
     let budget = limit.min(usize::try_from(remaining).unwrap_or(usize::MAX));
@@ -94,7 +93,7 @@ pub(super) fn jpx(
     stop: &super::Cancel,
 ) -> Result<Jpx> {
     use centollo_jpeg2000::{CancelHandle, ColorSpace, DecodeSettings, DecoderContext, Image};
-    let limit = doc.0.options.surface_bytes;
+    let limit = doc.options().surface_bytes;
     let (source, _) = encoded(doc, d, source, limit, stats)?;
     let check = stop.clone();
     let settings = DecodeSettings {
@@ -146,8 +145,7 @@ pub(super) fn jpx(
         .ok_or(Error::Limit("códec de imagen"))?;
     if len as u64
         > doc
-            .0
-            .options
+            .options()
             .decoded_bytes
             .saturating_sub(stats.bytes_decoded)
     {
@@ -329,7 +327,7 @@ pub(super) fn expand(
     ) {
         return Ok(None);
     }
-    let limit = doc.0.options.surface_bytes;
+    let limit = doc.options().surface_bytes;
     if len > limit {
         return Err(Error::Limit("códec de imagen"));
     }

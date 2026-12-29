@@ -223,7 +223,7 @@ impl List {
                     return Err(Error::Cancelled);
                 }
                 draw.stats.operations += (mark.end - cursor) as u64;
-                if draw.stats.operations > draw.doc.0.options.operations {
+                if draw.stats.operations > draw.doc.options().operations {
                     return Err(Error::Limit("operaciones"));
                 }
                 draw.stats.culled += 1;
@@ -236,7 +236,7 @@ impl List {
                 return Err(Error::Cancelled);
             }
             draw.stats.operations += 1;
-            if draw.stats.operations > draw.doc.0.options.operations {
+            if draw.stats.operations > draw.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             let m = draw.state.matrix;
@@ -270,8 +270,8 @@ mod tests {
     #[test]
     fn workers_release_document_and_keep_only_requested_pixels() {
         let doc = Document::from_bytes(scene(&[PAINT], false)).unwrap();
-        let data = std::sync::Arc::downgrade(&doc.0.bytes);
-        let owner = std::sync::Arc::downgrade(&doc.0);
+        let data = std::sync::Arc::downgrade(doc.bytes());
+        let owner = std::sync::Arc::downgrade(&doc.inner);
         let mut serial = doc.renderer();
         let expected = [serial.render(1, 16).unwrap(), serial.render(1, 93).unwrap()];
         drop(serial);
@@ -331,8 +331,8 @@ mod tests {
                     assert_eq!(r.render_region(1, 1., [3, 1, 6, 6]).unwrap(), tile);
                     assert_eq!(r.stats().operations, reference.stats().operations);
                     assert_eq!(
-                        r.list.as_ref().unwrap().items,
-                        reference.list.as_ref().unwrap().items
+                        r.retained.list.as_ref().unwrap().items,
+                        reference.retained.list.as_ref().unwrap().items
                     );
                     assert_eq!(r.stats().list_hits, 1);
                 }
@@ -345,7 +345,7 @@ mod tests {
         let record = |parts: &[&[u8]]| {
             let mut r = Document::from_bytes(scene(parts, true)).unwrap().renderer();
             let image = r.render(1, 16).unwrap();
-            (r.list.unwrap().items, image)
+            (r.retained.list.unwrap().items, image)
         };
         let single = record(&[text]);
         assert_eq!(record(&[b"q", &text[1..]]), single);

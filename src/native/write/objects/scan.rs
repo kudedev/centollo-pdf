@@ -144,7 +144,7 @@ pub(super) fn objects(
     content: bool,
     mut graphics: Option<&mut Vec<GraphicObject>>,
 ) -> Result<Vec<PageObject>> {
-    let source = Arc::downgrade(&doc.0);
+    let source = Arc::downgrade(&doc.inner);
     let mut out = Vec::new();
     let mut cur = Cursor::new(bytes);
     let mut args = Vec::new();
@@ -195,7 +195,7 @@ pub(super) fn objects(
             return Err(Error::Cancelled);
         }
         operations += 1;
-        if operations > doc.0.options.operations
+        if operations > doc.options().operations
             || out.len() >= 65536
             || graphics.as_ref().is_some_and(|g| g.len() >= 65536)
         {

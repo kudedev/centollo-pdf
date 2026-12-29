@@ -37,7 +37,7 @@ impl Draw<'_> {
         Ok(())
     }
     fn needs_appearances(&self) -> Result<bool> {
-        let root = self.doc.object(self.doc.0.index.root)?.value;
+        let root = self.doc.object(self.doc.index().root)?.value;
         let Some(form) = root.dict()?.opt("AcroForm") else {
             return Ok(false);
         };
@@ -64,11 +64,12 @@ impl Draw<'_> {
             self.state.matrix = self.base;
         }
         let is_widget = d.opt("Subtype").and_then(|v| v.name().ok()) == Some(b"Widget");
-        let mut widget = if is_widget && (need || d.opt("AP").is_none() || !self.doc.3.is_empty()) {
-            Some(self.doc.widget(page, i, d)?)
-        } else {
-            None
-        };
+        let mut widget =
+            if is_widget && (need || d.opt("AP").is_none() || !self.doc.edits.is_empty()) {
+                Some(self.doc.widget(page, i, d)?)
+            } else {
+                None
+            };
         if let Some(w) = &widget
             && (d.opt("AP").is_none()
                 || ((w.edited || need)
@@ -162,7 +163,7 @@ impl Draw<'_> {
         };
         let form = self.doc.object(id)?;
         let dict = form.value.dict()?;
-        if self.doc.0.preview && (form.stream.is_none() || dict.opt("BBox").is_none()) {
+        if self.doc.preview() && (form.stream.is_none() || dict.opt("BBox").is_none()) {
             if is_widget && widget.is_none() {
                 widget = Some(self.doc.widget(page, i, d)?);
             }
@@ -220,7 +221,7 @@ impl Draw<'_> {
         // transparente. El valor y la marca del control siguen visibles.
         // La vista editable conserva el marco de las apariencias que
         // genera el escritor, también al cambiar y deshacer un valor.
-        let mut border = !self.doc.0.preview;
+        let mut border = !self.doc.preview();
         self.state.stroke = [0.; 3];
         self.state.fill = [0.; 3];
         if field.kind != FieldKind::Unknown
@@ -246,7 +247,7 @@ impl Draw<'_> {
         }
         self.state.width = (w.min(h) * 0.065).min(1.5);
         if border
-            && self.doc.0.preview
+            && self.doc.preview()
             && let Some(bs) = widget.opt("BS")
         {
             let style = self.doc.resolve(bs)?;
@@ -300,6 +301,8 @@ impl Draw<'_> {
                     }
                 }
             }
+            // Sin `fonts` el brazo se queda en el borde, y Clippy pide unirlo a la condición.
+            #[cfg_attr(not(feature = "fonts"), allow(clippy::collapsible_match))]
             FieldKind::Text | FieldKind::Combo | FieldKind::List if !field.password => {
                 if border {
                     self.path.rect(self.base, rect)?;

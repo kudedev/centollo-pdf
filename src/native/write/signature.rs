@@ -92,7 +92,7 @@ impl Outline {
             signed: false,
         };
         let form = revision::check_catalog(doc, false)?;
-        let root = doc.object(doc.0.index.root)?;
+        let root = doc.object(doc.index().root)?;
         if let Some(permissions) = root.value.dict()?.opt("Perms") {
             // Los derechos de uso (UR3) solo los conserva quien los concedió.
             let permissions = doc.resolve(permissions)?;
@@ -135,7 +135,7 @@ impl Outline {
         if self.rules.level == Some(1) {
             return Err(Error::Unsupported("documento cerrado por su firma"));
         }
-        for key in doc.3.keys() {
+        for key in doc.edits.keys() {
             let owner = self.fields.iter().find(|f| f.widgets.contains(key));
             if owner.is_none_or(|f| self.rules.locked(&f.name)) && self.signed {
                 return Err(LOCKED);
@@ -295,7 +295,7 @@ impl Revision<'_> {
     /// Enlaza la firma con el formulario y declara la extensión de PAdES.
     fn sign(&mut self, field: Option<Id>) -> Result<()> {
         let doc = self.document;
-        let root = doc.0.index.root;
+        let root = doc.index().root;
         let link = self.update(root)?.opt("AcroForm").cloned();
         let mut form = match &link {
             Some(Value::Ref(id)) => self.update(*id)?.clone(),
@@ -323,7 +323,7 @@ impl Revision<'_> {
             return Ok(());
         }
         let doc = self.document;
-        let catalog = self.update(doc.0.index.root)?;
+        let catalog = self.update(doc.index().root)?;
         let mut extensions = match catalog.opt("Extensions") {
             Some(v) => doc.resolve(v)?.dict()?.clone(),
             None => Dict::new(),
@@ -380,8 +380,8 @@ impl Slot {
     /// Completa la revisión de un diccionario de firma ya añadido.
     fn reserve(revision: Revision, signature: Id, capacity: usize) -> Result<Self> {
         let doc = revision.document;
-        let source = doc.0.bytes.len();
-        let options = doc.0.options.clone();
+        let source = doc.bytes().len();
+        let options = doc.options().clone();
         let mut bytes = revision.bytes(SaveMode::Incremental)?;
         let added = &bytes[source..];
         let range = source + only(added, RANGE)?;
@@ -465,7 +465,7 @@ fn lock_reference(doc: &Document, lock: &Value) -> Result<Value> {
         ("TransformMethod", name("FieldMDP")),
         ("TransformParams", Value::Dict(parameters)),
         ("DigestMethod", name("SHA256")),
-        ("Data", Value::Ref(doc.0.index.root)),
+        ("Data", Value::Ref(doc.index().root)),
     ]))]))
 }
 

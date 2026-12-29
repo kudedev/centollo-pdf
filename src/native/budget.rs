@@ -109,7 +109,7 @@ impl MemoryBudget {
 }
 impl Document {
     pub(super) fn reserve(&self, bytes: usize) -> Result<Option<Reservation>> {
-        self.0
+        self.inner
             .allocation
             .as_ref()
             .map(|funds| funds.pool.charge(bytes as u64))

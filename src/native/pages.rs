@@ -80,7 +80,7 @@ impl Tree {
     /// Recorre todo el árbol sin contar con sus recuentos y saltando las ramas
     /// que no se entienden. Devuelve el número de hojas.
     pub fn survey(&mut self, doc: &Document) -> Result<usize> {
-        let options = &doc.0.options;
+        let options = doc.options();
         let mut leaves = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut todo = vec![(self.root, Arc::<Inherited>::default())];
@@ -154,7 +154,7 @@ impl Tree {
             if (start || anchor(id.0))
                 && let Some(run) = map.runs.get(&id.0)
                 && self.leaves.len() + run.steps.len() <= n
-                && todo + self.seen.count + 2 * run.steps.len() <= doc.0.options.objects
+                && todo + self.seen.count + 2 * run.steps.len() <= doc.options().objects
             {
                 if new_range {
                     self.ranges.push((self.leaves.len(), inherited.clone()));
@@ -170,7 +170,7 @@ impl Tree {
             let Some([first, second]) = map.pair(id.0) else {
                 break;
             };
-            if todo + self.seen.count + 2 > doc.0.options.objects {
+            if todo + self.seen.count + 2 > doc.options().objects {
                 return Err(Invalid("hijos de páginas").into());
             }
             let child = Id(first, 0);
@@ -190,7 +190,7 @@ impl Tree {
     // hoja. El índice permanente conserva solo referencias e intervalos.
     fn advance(&mut self, doc: &Document) -> Result<Option<(Id, Value)>> {
         let (id, mut inherited) = self.todo.pop().ok_or(Invalid("recuento de páginas"))?;
-        if !self.seen.insert(id, doc.0.index.capacity()) {
+        if !self.seen.insert(id, doc.index().capacity()) {
             return Err(Invalid("árbol de páginas").into());
         }
         if id.1 == 0
@@ -205,7 +205,7 @@ impl Tree {
                 return Ok(None);
             }
             if len & PAIR != 0 {
-                if self.todo.len() + self.seen.count + 2 > doc.0.options.objects {
+                if self.todo.len() + self.seen.count + 2 > doc.options().objects {
                     return Err(Invalid("hijos de páginas").into());
                 }
                 self.todo.push((Id(len ^ PAIR, 0), inherited.clone()));
@@ -219,7 +219,7 @@ impl Tree {
                 } else {
                     len
                 };
-                if self.todo.len() + self.seen.count + len as usize > doc.0.options.objects {
+                if self.todo.len() + self.seen.count + len as usize > doc.options().objects {
                     return Err(Invalid("hijos de páginas").into());
                 }
                 for child in map.kids[start as usize..][..len as usize].iter().rev() {
@@ -241,7 +241,7 @@ impl Tree {
                     }
                 };
                 if kids.is_empty()
-                    || kids.len() + self.seen.count + self.todo.len() > doc.0.options.objects
+                    || kids.len() + self.seen.count + self.todo.len() > doc.options().objects
                 {
                     return Err(Invalid("hijos de páginas").into());
                 }
@@ -294,7 +294,7 @@ impl Tree {
     fn layout(&mut self, doc: &Document, n: usize) -> Result<Layout> {
         if self.survey.is_none() {
             match self.walk(doc, n) {
-                Err(Error::Pdf(_)) if doc.0.preview => self.survey(doc)?,
+                Err(Error::Pdf(_)) if doc.preview() => self.survey(doc)?,
                 result => return result,
             };
         }
@@ -316,10 +316,10 @@ impl Tree {
         // comparten flujos, basta resolver lo que toca el recorrido. Pasar al
         // índice compacto si se dispersan. No usar /Count para saltar ramas.
         if self.compact.is_none() && n > self.leaves.len() + 4096 && n <= self.count / 8 {
-            let start = doc.0.index.block_loads();
+            let start = doc.index().block_loads();
             let mut probe = 0usize;
             while self.leaves.len() < n && probe < 65536 {
-                if probe.is_multiple_of(32) && doc.0.index.block_loads().saturating_sub(start) >= 64
+                if probe.is_multiple_of(32) && doc.index().block_loads().saturating_sub(start) >= 64
                 {
                     break;
                 }
@@ -347,7 +347,7 @@ impl Tree {
             let quota = self
                 .leaves
                 .many()
-                .then(|| crate::workers::Workers::reserve(doc.0.options.threads.clamp(1, 20)));
+                .then(|| crate::workers::Workers::reserve(doc.options().threads.clamp(1, 20)));
             let shape = (map.capacity, quota.map_or(1, |quota| quota.0));
             if !self.leaves.settle(&map.runs, &mut self.seen, shape) {
                 self.failed = true;
@@ -384,7 +384,7 @@ impl Tree {
         let d = value.dict()?;
         boxes(doc, d, &mut state)?;
         let usable = |&[x, y, a, b]: &[f64; 4]| x < a && y < b;
-        if doc.0.preview && state.media.as_ref().is_none_or(|m| !usable(m)) {
+        if doc.preview() && state.media.as_ref().is_none_or(|m| !usable(m)) {
             // Si falta el papel o es nulo, conservar el recorte
             // utilizable. Sin otra pista usar Carta (en puntos PDF).
             state.media = Some(state.crop.filter(usable).unwrap_or([0., 0., 612., 792.]));
@@ -394,7 +394,7 @@ impl Tree {
         let mut bounds = media;
         if let Some([l, t, r, h]) = state.crop {
             let intersection = [x.max(l), y.max(t), a.min(r), b.min(h)];
-            if !doc.0.preview || usable(&intersection) {
+            if !doc.preview() || usable(&intersection) {
                 bounds = intersection;
             }
         }
@@ -403,8 +403,8 @@ impl Tree {
             .map(|v| doc.resolve(v)?.number().map_err(Error::from))
             .transpose();
         let scale = match scale {
-            Err(Error::Pdf(_)) if doc.0.preview => None,
-            Ok(Some(scale)) if doc.0.preview && scale <= 0. => None,
+            Err(Error::Pdf(_)) if doc.preview() => None,
+            Ok(Some(scale)) if doc.preview() && scale <= 0. => None,
             scale => scale?,
         }
         .unwrap_or(1.);
@@ -440,7 +440,7 @@ impl Tree {
 
     pub fn page(&mut self, doc: &Document, n: usize) -> Result<Page> {
         // Al mostrar, lo que no se entiende de una página se deja vacío.
-        let tolerant = doc.0.preview;
+        let tolerant = doc.preview();
         let layout = self.layout(doc, n)?;
         let d = layout.value.dict()?;
         let mut state = layout.state;
@@ -543,7 +543,7 @@ fn boxes(doc: &Document, d: &Dict, state: &mut Inherited) -> Result<()> {
         let Some(value) = d.opt(key) else { continue };
         match attribute(doc, key, value, state) {
             // Al mostrar vale lo heredado, o lo habitual si no hay nada.
-            Err(Error::Pdf(_)) if doc.0.preview => {}
+            Err(Error::Pdf(_)) if doc.preview() => {}
             result => result?,
         }
     }
@@ -557,7 +557,7 @@ fn attribute(doc: &Document, key: &str, value: &Value, state: &mut Inherited) ->
                 return Ok(());
             }
             let v = v.number()?;
-            if v.fract() != 0. || v.abs() > i32::MAX as f64 || doc.0.preview && v % 90. != 0. {
+            if v.fract() != 0. || v.abs() > i32::MAX as f64 || doc.preview() && v % 90. != 0. {
                 return Err(Invalid("rotación").into());
             }
             state.rotate = v as i32
@@ -826,8 +826,8 @@ impl Compact {
         self.runs = runs.into_inner().unwrap_or_default();
     }
     fn build(doc: &Document) -> Result<Self> {
-        let index = &doc.0.index;
-        let quota = crate::workers::Workers::reserve(doc.0.options.threads.clamp(1, 20));
+        let index = doc.index();
+        let quota = crate::workers::Workers::reserve(doc.options().threads.clamp(1, 20));
         let tasks = quota.0;
         let blocks = index.packed_blocks(tasks);
         if blocks.is_empty() {
@@ -859,10 +859,10 @@ impl Compact {
                     children.clear();
                     attrs.clear();
                     let result = index.visit_block_at(
-                                &doc.0.bytes,
+                                doc.bytes(),
                                 block,
                                 &mut scratch,
-                                |out, offset| doc.0.bytes.read_exact_at(out, offset),
+                                |out, offset| doc.bytes().read_exact_at(out, offset),
                                 |id, mut cursor| {
                                     if let Some([a,b])=links(cursor.rest()) {
                                         if b!=0 {
@@ -914,7 +914,7 @@ impl Compact {
                     // Si se necesita más tarde, la resolución normal lo valida.
                     let Ok(bytes) = result else { continue };
                     if total.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64
-                        > doc.0.options.decoded_bytes
+                        > doc.options().decoded_bytes
                     {
                         return Err(Error::Limit("índice"));
                     }
@@ -922,7 +922,7 @@ impl Compact {
                     if !children.is_empty() {
                         let (kids, inherited) = &mut *lock.lock().map_err(|_| Error::Render)?;
                         base = kids.len();
-                        if base + children.len() > doc.0.options.objects {
+                        if base + children.len() > doc.options().objects {
                             return Err(Error::Limit("índice de páginas"));
                         }
                         kids.extend_from_slice(&children);

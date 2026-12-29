@@ -253,7 +253,7 @@ impl Cid {
                 let entry = list.next().ok_or(Error::Pdf("anchuras CID"))?;
                 // Un rango completamente fuera de los CID de 16 bits no
                 // representa ningún glifo. Consumirlo sin expandirlo.
-                if doc.0.preview
+                if doc.preview()
                     && start.number()? > 65535.
                     && entry.number().is_ok_and(|v| v > 65535.)
                 {
@@ -325,7 +325,7 @@ impl Vertical {
                 let triple = |v: &[Value; 3]| -> Result<[f64; 3]> {
                     Ok([v[0].number()?, v[1].number()?, v[2].number()?].map(|x| x / 1000.))
                 };
-                if doc.0.preview
+                if doc.preview()
                     && first.number()? > 65535.
                     && item.number().is_ok_and(|v| v > 65535.)
                 {

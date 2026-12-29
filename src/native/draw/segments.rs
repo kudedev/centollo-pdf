@@ -198,7 +198,7 @@ impl Draw<'_> {
                 break;
             }
             self.stats.operations += piece.count;
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             // El contorno anterior ya no se puede prolongar.
@@ -276,7 +276,7 @@ impl Draw<'_> {
             && self.recording.is_none()
             && self.recorded.is_none()
             && self.pattern_depth == 0
-            && self.doc.0.options.surface_bytes >= 8 << 20
+            && self.doc.options().surface_bytes >= 8 << 20
     }
     pub(super) fn segments(
         &mut self,
@@ -321,7 +321,7 @@ impl Draw<'_> {
                 return Err(Error::Cancelled);
             }
             self.stats.operations += group.len() as u64;
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             for cmd in group {

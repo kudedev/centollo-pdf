@@ -16,19 +16,19 @@ pub(super) struct Pack {
 
 impl Pack {
     pub fn new(rev: &Revision) -> Option<Self> {
-        let limit = rev.document.0.options.objects.min(8_000_000) as u32;
+        let limit = rev.document.options().objects.min(8_000_000) as u32;
         // La última referencia es siempre la del propio flujo XRef.
         if !rev.optimized
             || rev.next < 8
             || rev.next >= limit
-            || (rev.next as usize + 1) * 7 > rev.document.0.options.surface_bytes / 2
+            || (rev.next as usize + 1) * 7 > rev.document.options().surface_bytes / 2
         {
             return None;
         }
         Some(Self {
             next: rev.next,
             limit,
-            root: rev.document.0.index.root,
+            root: rev.document.index().root,
             index: BTreeMap::new(),
             header: vec![],
             body: vec![],

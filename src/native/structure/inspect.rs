@@ -77,7 +77,7 @@ impl Document {
         ]))
     }
     pub fn file_identifiers(&self) -> Result<Option<[Vec<u8>; 2]>> {
-        let Some(ids) = self.0.index.revision().trailer.opt("ID") else {
+        let Some(ids) = self.index().revision().trailer.opt("ID") else {
             return Ok(None);
         };
         let [Value::Bytes(a), Value::Bytes(b)] = ids.array()? else {
@@ -86,13 +86,13 @@ impl Document {
         Ok(Some([a.clone(), b.clone()]))
     }
     pub fn language(&self) -> Result<Option<String>> {
-        text(self, self.object(self.0.index.root)?.value.dict()?, "Lang")
+        text(self, self.object(self.index().root)?.value.dict()?, "Lang")
     }
     pub fn viewer_preferences(&self) -> Result<Dict> {
         Walk::new(self)?;
         let mut d = dictionary(
             self,
-            self.object(self.0.index.root)?.value.dict()?,
+            self.object(self.index().root)?.value.dict()?,
             "ViewerPreferences",
         )?;
         for v in d.values_mut() {
@@ -105,7 +105,7 @@ impl Document {
         let mut walk = Walk::new(self)?;
         let form = dictionary(
             self,
-            self.object(self.0.index.root)?.value.dict()?,
+            self.object(self.index().root)?.value.dict()?,
             "AcroForm",
         )?;
         let mut out = Vec::new();
@@ -117,7 +117,7 @@ impl Document {
     pub fn articles(&self) -> Result<Vec<Article>> {
         let mut walk = Walk::new(self)?;
         let mut articles = Vec::new();
-        let root = self.object(self.0.index.root)?;
+        let root = self.object(self.index().root)?;
         let Some(threads) = root.value.dict()?.opt("Threads") else {
             return Ok(articles);
         };

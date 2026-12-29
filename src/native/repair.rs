@@ -40,7 +40,7 @@ impl Document {
             }
             Err(error) => return Err(error),
         };
-        let inner = Arc::get_mut(&mut doc.0).ok_or(Error::Render)?;
+        let inner = Arc::get_mut(&mut doc.inner).ok_or(Error::Render)?;
         inner
             .index
             .allow_stream_recovery(inner.bytes.len(), options.objects);
@@ -69,8 +69,13 @@ impl Document {
     }
     fn reconstructed(bytes: Arc<Bytes>, index: Index, options: Options) -> Result<Self> {
         let mut doc = Self::from_index(bytes, index, options, None, Opening::Reconstructed)?;
-        let count = doc.0.tree.lock().map_err(|_| Error::Render)?.survey(&doc)?;
-        Arc::get_mut(&mut doc.0).ok_or(Error::Render)?.count = count;
+        let count = doc
+            .inner
+            .tree
+            .lock()
+            .map_err(|_| Error::Render)?
+            .survey(&doc)?;
+        Arc::get_mut(&mut doc.inner).ok_or(Error::Render)?.count = count;
         Ok(doc)
     }
 
@@ -252,7 +257,7 @@ impl Document {
         #[cfg(feature = "write")]
         let doc = {
             let mut doc = doc;
-            std::sync::Arc::get_mut(&mut doc.0)
+            std::sync::Arc::get_mut(&mut doc.inner)
                 .ok_or(Error::Render)?
                 .repaired = true;
             doc
@@ -269,7 +274,7 @@ impl Document {
         options: Options,
     ) -> Result<Self> {
         let mut doc = Self::from_snapshot(data, options)?;
-        let inner = std::sync::Arc::get_mut(&mut doc.0).ok_or(Error::Render)?;
+        let inner = std::sync::Arc::get_mut(&mut doc.inner).ok_or(Error::Render)?;
         inner
             .tree
             .get_mut()

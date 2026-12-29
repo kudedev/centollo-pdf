@@ -95,10 +95,10 @@ impl Draw<'_> {
         }
         let resources = self.doc.resolve(d.req("Resources")?)?;
         let resources = resources.dict()?;
-        let doc = &self.doc.0;
+        let doc = self.doc;
         let source = doc
-            .index
-            .stream_data(&doc.bytes, id, d, range, 2 * CONTENT)?;
+            .index()
+            .stream_data(doc.bytes(), id, d, range, 2 * CONTENT)?;
         let content = self.doc.decode(d, &source, 4 * CONTENT)?;
         let mut cur = centollo_syntax::Cursor::new(&content);
         let mut args = Vec::new();
@@ -319,7 +319,7 @@ impl Draw<'_> {
                 None => {
                     let layer = self.texture(piece.id, object.value.dict()?, bbox, size, scale)?;
                     total += layer.size[0] * layer.size[1] * 4;
-                    if total > self.doc.0.options.surface_bytes {
+                    if total > self.doc.options().surface_bytes {
                         return Err(Error::Limit("capas"));
                     }
                     textures.push((piece.id, size, layer.clone()));
@@ -349,7 +349,7 @@ impl Draw<'_> {
             })
             .collect();
         let cost = size[0] * size[1] * density * density * pieces.len();
-        colors::charge(cost as u64, self.stats, self.doc.0.options.calculations)?;
+        colors::charge(cost as u64, self.stats, self.doc.options().calculations)?;
         let _stage = stage(Stage::Compose);
         let workers = self.stats.max_workers;
         let stop = || (self.cancelled)();
@@ -381,7 +381,7 @@ impl Draw<'_> {
             return Ok(layer);
         }
         let cost = size[0] * size[1] * 4;
-        if self.layers.live + cost > self.doc.0.options.surface_bytes {
+        if self.layers.live + cost > self.doc.options().surface_bytes {
             return Err(Error::Limit("capas"));
         }
         if self.active.len() >= 64 || !self.active.insert(id) {
@@ -401,7 +401,7 @@ impl Draw<'_> {
             state,
             layer.clone(),
             charge,
-            self.doc.0.options.cache_bytes,
+            self.doc.options().cache_bytes,
         );
         Ok(layer)
     }

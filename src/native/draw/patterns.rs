@@ -193,7 +193,7 @@ impl Draw<'_> {
             transform = next;
             resolution = size
         }
-        let taps = self.doc.0.options.samples.clamp(1, 8);
+        let taps = self.doc.options().samples.clamp(1, 8);
         // En patrones alineados se repite la misma proyección de columna
         // para todas las subfilas. Separar también las dos posibilidades
         // de ajuste, ya que el original envuelve ambos ejes si uno sale.
@@ -203,7 +203,7 @@ impl Draw<'_> {
             && node.inverse.0[1] == 0.
             && node.inverse.0[2] == 0.
             && size * node.period >= 2.
-            && w * taps * size_of::<Axis>() <= self.doc.0.options.cache_bytes / 8
+            && w * taps * size_of::<Axis>() <= self.doc.options().cache_bytes / 8
         {
             let [l, t, a, b] = node.bounds;
             let axis = |p| node.inverse.map(transform.map(p));
@@ -213,7 +213,7 @@ impl Draw<'_> {
                     Axis::new(axis([x, 0.])[0], l, a, &node.columns, &node.x)
                 })
                 .collect();
-            let spare = (self.doc.0.options.cache_bytes / 8)
+            let spare = (self.doc.options().cache_bytes / 8)
                 .saturating_sub(size_of_val(columns.as_slice()));
             let (slots, count) = projected_columns(&columns, spare, self.canvas.workers());
             self.canvas.shade_rows(
@@ -292,7 +292,7 @@ impl Draw<'_> {
         }
         let obj = self.doc.object(id)?;
         let d = obj.value.dict()?;
-        if self.doc.0.preview && incomplete_tile(d) {
+        if self.doc.preview() && incomplete_tile(d) {
             return Err(FALLBACK);
         }
         if d.req("PatternType")?.uint()? != 1 || d.req("PaintType")?.uint()? != 1 {

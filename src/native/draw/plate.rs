@@ -39,7 +39,7 @@ impl Document {
         let scale = side as f64 / w.max(h);
         let dim = |v: f64| ((v * scale).round() as u32).clamp(1, side);
         let (width, height) = (dim(w), dim(h));
-        let options = &self.0.options;
+        let options = self.options();
         let _budget = self.reserve(options.surface_bytes)?;
         let _worker =
             crate::workers::Workers::reserve_until(1, &|| false).ok_or(Error::Cancelled)?;
@@ -290,7 +290,7 @@ impl Draw<'_> {
         }
         let w = self.doc.resolve(d.req("Width")?)?.uint()?;
         let h = self.doc.resolve(d.req("Height")?)?.uint()?;
-        let limit = self.doc.0.options.surface_bytes;
+        let limit = self.doc.options().surface_bytes;
         let pixels = w
             .checked_mul(h)
             .filter(|n| *n > 0 && *n <= limit / 5 && w.max(h) <= 262144)
@@ -319,9 +319,8 @@ impl Draw<'_> {
             let data = match raw {
                 images::Input::Object(id, range) => {
                     self.doc
-                        .0
-                        .index
-                        .stream_data(&self.doc.0.bytes, id, d, range, limit)?
+                        .index()
+                        .stream_data(self.doc.bytes(), id, d, range, limit)?
                 }
                 images::Input::Inline(bytes) => std::borrow::Cow::Borrowed(bytes),
             };

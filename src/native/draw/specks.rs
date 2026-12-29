@@ -323,7 +323,7 @@ impl Draw<'_> {
     }
     fn count(&mut self, operations: u64) -> Result<()> {
         self.stats.operations += operations;
-        if self.stats.operations > self.doc.0.options.operations {
+        if self.stats.operations > self.doc.options().operations {
             return Err(Error::Limit("operaciones"));
         }
         Ok(())

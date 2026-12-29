@@ -101,7 +101,7 @@ impl Scan {
         };
         let end = line(ys.end).checked_mul(stride).ok_or(Error::TooLarge)?;
         let points = xs.len().checked_mul(ys.len()).ok_or(Error::TooLarge)?;
-        let limit = doc.0.options.surface_bytes;
+        let limit = doc.options().surface_bytes;
         if points > limit.saturating_sub(stride * 3) / 4 || ys.len() > th / 2 {
             return Ok(false);
         }
@@ -144,7 +144,7 @@ impl Scan {
             stats.bytes_decoded = stats
                 .bytes_decoded
                 .checked_add(amount as u64)
-                .filter(|&v| v <= doc.0.options.decoded_bytes)
+                .filter(|&v| v <= doc.options().decoded_bytes)
                 .ok_or(Error::Limit("detalle"))?;
             parts.push((rows, offset, state))
         }
@@ -166,7 +166,7 @@ impl Scan {
                         let at = decoder.input_offset();
                         available = window.len().min(range.len().saturating_sub(at));
                         if available != 0 {
-                            doc.0.bytes.read_exact_at(
+                            doc.bytes().read_exact_at(
                                 &mut window[..available],
                                 (range.start + at) as u64,
                             )?;
@@ -255,8 +255,7 @@ mod tests {
         let data = sample::stored(&src);
         let doc = Document::from_bytes(sample::scene(&[&data], false)).unwrap();
         let start = doc
-            .0
-            .bytes
+            .bytes()
             .windows(32)
             .position(|v| v == &data[..32])
             .unwrap();
