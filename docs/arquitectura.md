@@ -43,6 +43,8 @@ La extracción de texto recorre el mismo intérprete sin lienzo: `text` llama a 
 
 Define `Document`, `Options`, `Error`, `Renderer`, `Session`, `RgbImage` y `Stats`. Abre el documento, da acceso a páginas, texto y anotaciones, y dibuja. Lo llaman las aplicaciones. Los demás módulos añaden métodos a `Document` y a `Renderer` desde sus propios bloques `impl`.
 
+Aquí está también la entrada de la extracción de texto: `Document::text`, `text_page`, `reading_page`, `is_scan` y el lector secuencial `TextReader`, que recorre las páginas en orden y entrega a cada una las fuentes simples que dejó cargadas la anterior. Todos llaman al intérprete de `draw`, que usa a `text`. Así `text` no necesita nombrar a `draw`.
+
 `Document` tiene cuatro campos: `inner`, el archivo abierto, que comparten todas sus vistas; `visible`, las capas cuya visibilidad ha cambiado la vista; `shared`, las imágenes que comparten sus renderizadores; y `edits`, los valores de formulario que ha cambiado. Los demás módulos leen las opciones, el índice, los bytes y el modo de lectura tolerante con los métodos internos `options()`, `index()`, `bytes()` y `preview()`, sin conocer la forma de `inner`.
 
 ### `budget`
@@ -179,7 +181,9 @@ Grupos de contenido opcional, las capas. Cada vista conserva su configuración. 
 
 ### `pages`
 
-Árbol de páginas. Da para cada página su tamaño, su matriz, sus recursos, su contenido y sus anotaciones. Lo usan `mod.rs`, `draw`, `interactive` y `write`. El submódulo `leaves` recorre entre varios hilos los árboles muy largos.
+Árbol de páginas. Da para cada página su tamaño, su matriz, sus recursos, su contenido y sus anotaciones. Lo usan `mod.rs`, `draw`, `interactive`, `structure` y `write`. Usa `filters`. El submódulo `leaves` recorre entre varios hilos los árboles muy largos.
+
+Con `write` se activan dos piezas más. `PageInfo`, la geometría y la referencia de una hoja, se define aquí y es pública como `structure::PageInfo`. El submódulo `content` sirve a los dos lectores estrictos del contenido, la edición y la búsqueda de archivos asociados: `decoded` une los flujos de una página y `operands` junta los operandos de cada instrucción.
 
 ### `repair`
 
@@ -204,17 +208,18 @@ Comparte las páginas ya dibujadas entre los renderizadores de una misma revisi�
 
 ### `structure`
 
-Acceso de bajo nivel para editores: objetos, diccionarios y flujos con sus referencias originales. Es público. Lo usan las aplicaciones y `pages`. Usa `write` para serializar. Se activa con `write`.
+Acceso de bajo nivel para editores: objetos, diccionarios y flujos con sus referencias originales. Es público. Lo usan las aplicaciones y `write`. Se activa con `write`.
 
 | Submódulo | Qué hace |
 |---|---|
+| `output` | Serialización: el codificador de valores (`encode`), la salida que cuenta posiciones y escribe las tablas de referencias, y `ObjectWriter` |
 | `inspect` | Propiedades del documento, de las páginas y de las fuentes |
 | `files` | Archivos asociados y relacionados |
 | `tagged` | Estructura lógica y particiones de PDF 2.0 |
 
 ### `text`
 
-Fuentes y texto: carga las fuentes simples y CID, elige los glifos y extrae el texto. Lo usan `draw` y `write`. Se activa con `fonts`.
+Fuentes y texto: carga las fuentes simples y CID, elige los glifos y extrae el texto. Lo usan `mod.rs`, `draw` y `write`. Usa `filters`. Se activa con `fonts`. La extracción entra por `mod.rs`: `text` guarda lo que el intérprete le entrega, y no lo llama.
 
 | Submódulo | Qué hace | Opción |
 |---|---|---|
@@ -234,11 +239,11 @@ Entrega progresiva de la página en teselas al desplazar la ventana. Añade mét
 
 ### `write`
 
-Edición y guardado. Parte de un documento abierto y crea un archivo nuevo, sin modificar el de entrada. Es público. Lo usan las aplicaciones y `structure`. Se activa con `write`.
+Edición y guardado. Parte de un documento abierto y crea un archivo nuevo, sin modificar el de entrada. Es público. Lo usan las aplicaciones. Usa `structure` para serializar y `pages` para leer el contenido. Se activa con `write`.
 
 | Submódulo | Qué hace | Opción |
 |---|---|---|
-| `encode`, `encode/packed`, `encode/raster` | Serialización, flujos de objetos y documentos de solo imagen | |
+| `encode`, `encode/packed`, `encode/raster` | Guardado de una revisión, flujos de objetos y documentos de solo imagen. Cada objeto lo serializa `structure::output` | |
 | `revision` | Revisión nueva sobre el documento original | |
 | `objects`, `objects/scan`, `objects/text`, `objects/reflow` | Selección y edición de objetos del contenido de una página | |
 | `graphics`, `marks`, `annotations` | Contenido vectorial, marcas y anotaciones nuevas | |
@@ -263,35 +268,20 @@ Cada fila dice qué otros módulos nombra un módulo. `mod.rs` los usa todos. Ad
 | `images` | `codecs`, `color`, `filters` |
 | `interactive` | `filters`, `pages` |
 | `optional` | `interactive` |
-| `pages` | `structure` |
+| `pages` | `filters` |
 | `repair` | `filters` |
 | `shade` | `budget`, `calc`, `color`, `filters`, `offload` |
-| `structure` | `filters`, `images`, `interactive`, `write` |
-| `text` | `draw`, `filters` |
-| `write` | `filters`, `images`, `interactive`, `pages`, `text` |
+| `structure` | `filters`, `images`, `interactive`, `pages` |
+| `text` | `filters` |
+| `write` | `filters`, `images`, `interactive`, `pages`, `structure`, `text` |
 
 `budget`, `calc`, `codecs`, `offload`, `operands`, `shared` y `tiles` no nombran a ningún otro.
 
-Hay dependencias en los dos sentidos:
+No hay dependencias en los dos sentidos ni ciclos: ningún módulo nombra a otro que lo nombre a él, ni directamente ni a través de terceros.
 
-- `draw` y `text`: `text` llama a `draw::extract_cached` para extraer el texto.
-- `pages`, `structure` y `write` forman un ciclo: `pages` usa `structure::PageInfo`, `structure` usa `write::encode` y `write::objects`, y `write` usa `pages`.
+## Capas de `src/native`
 
-## Dependencias previstas
-
-Diseño de las fronteras entre módulos. El objetivo es que cada módulo de `src/native` nombre solo módulos de una capa inferior. **Está aplicado en parte**: el módulo `color` ya existe y, con él, `images` y `shade` han dejado de nombrar a `draw`. Falta lo que dice esta tabla.
-
-Quedan seis módulos en un ciclo: `draw`, `text`, `interactive`, `pages`, `structure` y `write`. Lo cierran tres dependencias. Al quitarlas no queda ninguno:
-
-| Dependencia que sobra | Por qué existe | Cómo se quita |
-|---|---|---|
-| `text` → `draw` | La extracción de texto entra por `text` y recorre el intérprete | La entrada sube al nivel del renderizador |
-| `pages` → `structure` | `PageInfo` está en `structure` | `PageInfo` baja a `pages` |
-| `structure` → `write` | El codificador de objetos y el contenido unido de una página están en `write` | Bajan a `structure` y a `pages`. Las rutas públicas `native::structure::ObjectWriter` y `native::structure::encode` no cambian |
-
-### Capas
-
-Así queda `src/native`. Cada módulo usa solo módulos de capas anteriores:
+Cada módulo nombra solo módulos de una capa anterior:
 
 | Capa | Módulo | Usa |
 |:---:|---|---|
@@ -309,9 +299,21 @@ Así queda `src/native`. Cada módulo usa solo módulos de capas anteriores:
 | 4 | `draw` | `budget`, `color`, `filters`, `images`, `interactive`, `operands`, `pages`, `shade`, `text` |
 | 5 | `write` | `filters`, `images`, `interactive`, `pages`, `structure`, `text` |
 
-`mod.rs` está por encima de todos: contiene el documento y el renderizador, y a él suben la entrada de la extracción de texto y `Document::spot_plate`.
+`mod.rs` está por encima de todos: contiene el documento, el renderizador y la entrada de la extracción de texto. El diseño prevé que suba también `Document::spot_plate`, que hoy está en `draw/plate.rs`.
 
-Las filas de `color`, `images`, `shade` y `draw` ya son las de hoy. Las de `pages`, `structure`, `text` y `write` dicen la dirección, y el detalle se decide al hacer cada traslado.
+### Cómo se llegó a estas capas
+
+Ocho módulos formaban un ciclo. Se deshizo en dos partes.
+
+El color estaba repartido entre `draw`, `images` y `shade`, que se nombraban entre sí. Ahora tiene un módulo propio, `color`, por debajo de los tres.
+
+Quedaban seis módulos en un ciclo, `draw`, `text`, `interactive`, `pages`, `structure` y `write`, cerrado por tres dependencias:
+
+| Dependencia que sobraba | Por qué existía | Cómo se quitó |
+|---|---|---|
+| `text` → `draw` | La extracción de texto entraba por `text` y recorría el intérprete | La entrada, con `TextReader`, subió a `mod.rs` |
+| `pages` → `structure` | `PageInfo` estaba en `structure` | `PageInfo` bajó a `pages`, y `structure` lo reexporta |
+| `structure` → `write` | El codificador de objetos y el contenido unido de una página estaban en `write` | Bajaron a `structure::output` y a `pages::content`. Las rutas públicas `native::structure::ObjectWriter`, `native::structure::encode` y `native::structure::PageInfo` no cambiaron |
 
 ### Alternativas descartadas para `color`
 
@@ -336,7 +338,8 @@ Lo que comparten:
 - El lector léxico, `centollo_syntax::Cursor`: blancos y comentarios, operandos y palabras.
 - La lectura de una imagen en línea, `images::inline`, en los tres primeros.
 - Los parámetros de texto (`text::Text`) y la carga de fuentes (`text::Fonts`), en el dibujo y la edición.
-- Dos reglas escritas tres veces con el mismo texto, en los tres primeros: qué byte empieza un operando y el tope de 1.024 operandos pendientes, con el error `Limit("operandos")`.
+- Dos reglas, en los tres primeros: qué byte empieza un operando y el tope de 1.024 operandos pendientes, con el error `Limit("operandos")`. La edición y la búsqueda de archivos asociados las toman de `pages::content::operands`, que junta los operandos de una instrucción y se detiene delante de la palabra de su operador. El dibujo las repite en `feed`, porque lee por bloques y tiene una ruta rápida para los números.
+- El contenido unido de la página, `pages::content::decoded`, en la edición y la búsqueda de archivos asociados.
 
 En todo lo demás difieren, y la diferencia es deliberada:
 
@@ -353,7 +356,7 @@ En todo lo demás difieren, y la diferencia es deliberada:
 | Contenido marcado | Lleva la visibilidad de cada nivel, hasta 256 | Cuenta los niveles y no ofrece nada de dentro | Lee las propiedades de `AF` | Abandona |
 | Texto | Carga las fuentes y pinta o extrae cada carácter | Sigue la posición de cada línea y los parámetros, para ofrecer cadenas editables | No lo mira | Abandona |
 
-Por eso no hay un bucle común, y no conviene crearlo: unificar la cancelación, los límites o la tolerancia cambiaría qué error da un documento dañado o cuándo se interrumpe una lectura. Tampoco se unen `draw::nums` y `scan::numbers`, que hacen lo mismo con un texto de error distinto.
+Por eso no hay un bucle común, y no conviene crearlo: unificar la cancelación, los límites o la tolerancia cambiaría qué error da un documento dañado o cuándo se interrumpe una lectura. Lo común a los dos lectores estrictos termina al juntar los operandos: `operands` no lee la palabra del operador, y así cada uno conserva el orden de sus comprobaciones. Tampoco se unen `operands::nums` y `scan::numbers`, que hacen lo mismo con un texto de error distinto.
 
 ## `crates/raster`
 

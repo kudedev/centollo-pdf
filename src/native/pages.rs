@@ -5,6 +5,8 @@ use leaves::{Leaves, Seen};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "write")]
+pub(super) mod content;
 mod leaves;
 
 #[derive(Clone, Default)]
@@ -45,6 +47,15 @@ pub(crate) struct Page {
     pub resources: Dict,
     pub contents: Vec<Id>,
     pub annotations: Vec<Value>,
+}
+/// Geometría y referencia de una hoja. Es pública en `structure`.
+#[cfg(feature = "write")]
+pub struct PageInfo {
+    pub id: Id,
+    pub unit: f64,
+    pub matrix: [f64; 6],
+    pub size: [f64; 2],
+    pub rotation: i32,
 }
 type Node = (Id, Arc<Inherited>);
 pub(super) struct Tree {
@@ -423,13 +434,9 @@ impl Tree {
     }
 
     #[cfg(feature = "write")]
-    pub(super) fn page_info(
-        &mut self,
-        doc: &Document,
-        n: usize,
-    ) -> Result<super::structure::PageInfo> {
+    pub(super) fn page_info(&mut self, doc: &Document, n: usize) -> Result<PageInfo> {
         let p = self.layout(doc, n)?;
-        Ok(super::structure::PageInfo {
+        Ok(PageInfo {
             id: p.id,
             unit: p.unit,
             matrix: p.matrix.0,

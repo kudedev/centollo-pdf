@@ -9,7 +9,14 @@ son fallos, nunca un «igual». Tampoco lo es un proceso que termina mal, aunque
 los dos terminen igual de mal: un PDF dañado da un error que el programa
 cuenta y sale con 0 o 1, y cualquier otra cosa es una terminación anormal.
 `manifest` crea el manifiesto con una compilación de referencia. Los tiempos no se comparan aquí: para eso están variants.py y
-regressions.py."""
+regressions.py.
+
+Con `--probe`, `run` recorre además el ejemplo identity_probe, que entra por
+donde los otros dos no pasan: el lector secuencial de texto, con la posición
+de cada carácter, y la edición, con las consultas de estructura, la
+serialización de objetos y las copias guardadas de un juego fijo de cambios,
+una incremental y otra completa. De una copia guardada se compara todo menos
+el identificador de la revisión, que es aleatorio."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
@@ -17,6 +24,7 @@ import hashlib
 import json
 from pathlib import Path
 import queue
+import re
 import shutil
 import tempfile
 
@@ -25,6 +33,15 @@ import bench
 LABELS = ("la base", "la candidata")
 # Órdenes de text_pages: en orden de flujo y en orden de lectura.
 MODES = dict(raw=["--raw"], reading=[])
+# Modo de identity_probe: todas las páginas con un solo TextReader.
+READER = "reader"
+# Lo que deja identity_probe al editar un documento que consigue abrir.
+QUERIES, EDITS = "consultas.txt", "ediciones.txt"
+# Final de un PDF guardado por el motor, con la posición de su tabla de referencias.
+END = re.compile(rb"startxref\n(\d+)\n%%EOF\n\Z")
+# Los dos identificadores, como los escribe el motor en el tráiler: el del
+# archivo y el de la revisión, que son 16 bytes al azar en cada guardado.
+IDS = re.compile(rb" /ID \[(?:<[0-9A-F]*>|\([^()\\]*\)) (<[0-9A-F]{32}>|\([^()\\]{16}\)) \]")
 SHOWN = 240
 # Códigos con los que salen centollo-arena y text_pages cuando funcionan: 0, o
 # 1 si el PDF o alguna de sus páginas dio un error.
@@ -80,9 +97,10 @@ def draw(command, pdf, doc, side, timeout, folder):
 
 
 def extract(command, pdf, mode, timeout, folder):
-    """Extrae el texto de todas las páginas en un proceso de text_pages."""
+    """Extrae el texto de todas las páginas en un proceso de text_pages, o de
+    identity_probe en el modo del lector secuencial."""
     out = Path(folder) / mode
-    run = bench.execute([*command, pdf, out, *MODES[mode]], timeout)
+    run = bench.execute([*command, pdf, out, *MODES.get(mode, [])], timeout)
     pages = {}
     if out.is_dir():
         for file in out.iterdir():
@@ -91,7 +109,50 @@ def extract(command, pdf, mode, timeout, folder):
     return measures(run) | dict(pages=pages)
 
 
-def document(doc, corpus, arena, text, side, timeout, cpus):
+def revision(data):
+    """Intervalo que ocupa el identificador de la revisión en un PDF guardado
+    por el motor, o None si no lo lleva. Solo se busca en el tráiler de la
+    última revisión, que es un diccionario suelto o el de un flujo de
+    referencias: una cadena igual en cualquier otro sitio sí se compara."""
+    end = END.search(data, max(0, len(data) - 64))
+    if not end:
+        return None
+    start = int(end.group(1))
+    if data.startswith(b"xref\n", start):
+        first = data.find(b"trailer\n", start, end.start())
+        span = (first + 8, end.start()) if first >= 0 else None
+    else:
+        head = re.compile(rb"\d+ \d+ obj\n").match(data, start)
+        last = data.find(b"\nstream\n", head.end(), end.start()) if head else -1
+        span = (head.end(), last) if last >= 0 else None
+    found = IDS.search(data, *span) if span else None
+    return found.span(1) if found else None
+
+
+def saved(path):
+    """Huella de una copia guardada, sin el identificador de la revisión."""
+    data = Path(path).read_bytes()
+    span = revision(data)
+    parts = [data[:span[0]], b"<revision>", data[span[1]:]] if span else [data]
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part)
+    return dict(sha256=digest.hexdigest(), revision=bool(span))
+
+
+def edit(command, pdf, doc, timeout, folder):
+    """Consulta y edita un documento en un proceso de identity_probe."""
+    out = Path(folder) / "edits"
+    run = bench.execute([*command, pdf, out, *doc["pages"]], timeout)
+    files = {}
+    if out.is_dir():
+        for file in sorted(out.iterdir()):
+            files[file.name] = saved(file) if file.suffix == ".pdf" else dict(sha256=bench.digest(file))
+        shutil.rmtree(out)
+    return measures(run) | dict(files=files)
+
+
+def document(doc, corpus, arena, text, side, timeout, cpus, probe=None):
     """Resultado de un PDF. Toma un grupo de CPU libre mientras trabaja."""
     pdf = Path(corpus) / doc["file"]
     if not pdf.is_file() or bench.digest(pdf) != doc["sha256"]:
@@ -103,6 +164,10 @@ def document(doc, corpus, arena, text, side, timeout, cpus):
             result = dict(arena=draw([*prefix, arena], pdf, doc, doc.get("side", side), timeout, folder))
             if doc.get("text"):
                 result["text"] = {m: extract([*prefix, text], pdf, m, timeout, folder) for m in MODES}
+                if probe:
+                    result["text"][READER] = extract([*prefix, probe, "reader"], pdf, READER, timeout, folder)
+            if probe:
+                result["edits"] = edit([*prefix, probe, "edits"], pdf, doc, timeout, folder)
             return result
     finally:
         cpus.put(taken)
@@ -119,8 +184,9 @@ def groups(cpus, jobs):
     return list(cpus), sizes.pop()
 
 
-def measure(manifest, corpus, arena, text, cpus=None, jobs=1, progress=None):
-    """Informe de una compilación sobre el manifiesto."""
+def measure(manifest, corpus, arena, text, cpus=None, jobs=1, progress=None, probe=None):
+    """Informe de una compilación sobre el manifiesto. Con `probe`, también el
+    lector secuencial y la edición."""
     free = queue.Queue()
     sets, threads = groups(cpus, jobs)
     for item in sets:
@@ -128,15 +194,18 @@ def measure(manifest, corpus, arena, text, cpus=None, jobs=1, progress=None):
     side, timeout = manifest["side"], manifest["timeout"]
 
     def one(doc):
-        result = document(doc, corpus, arena, text, side, timeout, free)
+        result = document(doc, corpus, arena, text, side, timeout, free, probe)
         if progress:
             progress(doc["file"], result)
         return doc["file"], result
 
     with ThreadPoolExecutor(len(sets)) as pool:
         cases = dict(pool.map(one, manifest["documents"]))
+    binaries = dict(arena=bench.digest(arena), text=bench.digest(text))
+    if probe:
+        binaries["probe"] = bench.digest(probe)
     return dict(manifest=identifier(manifest), threads=threads, environment=bench.environment(),
-                binaries=dict(arena=bench.digest(arena), text=bench.digest(text)), cases=cases)
+                binaries=binaries, probe=bool(probe), cases=cases)
 
 
 def brief(value):
@@ -235,10 +304,10 @@ def refused(run):
     return bool(lines) and lines[-1].startswith("Error: ")
 
 
-def reading(name, doc, a, b):
+def reading(name, doc, a, b, modes=tuple(MODES)):
     """Avisos del texto de un documento y páginas que se pudieron comparar."""
     issues, compared = [], 0
-    for mode in MODES:
+    for mode in modes:
         title = f"{name} · texto {mode}"
         x, y = a.get(mode), b.get(mode)
         missing = [label for label, run in zip(LABELS, (x, y)) if run is None]
@@ -268,6 +337,39 @@ def reading(name, doc, a, b):
     return issues, compared
 
 
+def editing(name, a, b):
+    """Avisos de la edición de un documento y archivos que se pudieron comparar:
+    las consultas, lo serializado y cada copia guardada."""
+    title = f"{name} · edición"
+    missing = [label for label, run in zip(LABELS, (a, b)) if run is None]
+    if missing:
+        return [f"{title} · falta en {both(missing)}"], 0
+    issues, compared = list(process(title, a, b, refused)), 0
+    empty, partial = [], []
+    for label, run in zip(LABELS, (a, b)):
+        if run["expired"]:
+            continue
+        # La sonda deja siempre sus dos registros, salvo que no abra el documento.
+        if not run["files"]:
+            if not (run["status"] and run["stderr"]):
+                empty.append(label)
+        elif not {QUERIES, EDITS} <= set(run["files"]):
+            partial.append(label)
+    if empty:
+        issues.append(f"{title} · sin salida ni error en {both(empty)}")
+    if partial:
+        issues.append(f"{title} · salida incompleta en {both(partial)}")
+    for file in sorted(set(a["files"]) | set(b["files"])):
+        absent = [label for label, run in zip(LABELS, (a, b)) if file not in run["files"]]
+        if absent:
+            issues.append(f"{title} · {file} · falta en {both(absent)}")
+            continue
+        compared += 1
+        if a["files"][file] != b["files"][file]:
+            issues.append(f"{title} · {file} · distinto")
+    return issues, compared
+
+
 def compare(manifest, base, candidate):
     """Devuelve los avisos entre dos informes y lo que se llegó a comparar."""
     for label, report in zip(LABELS, (base, candidate)):
@@ -277,8 +379,12 @@ def compare(manifest, base, candidate):
             raise ValueError(f"El informe de {label} está vacío")
     if base.get("threads") != candidate.get("threads"):
         raise ValueError("Los informes se midieron con distinto número de hilos")
+    probed = bool(base.get("probe"))
+    if probed != bool(candidate.get("probe")):
+        raise ValueError("Solo uno de los informes se midió con la sonda")
+    modes = (*MODES, READER) if probed else tuple(MODES)
     names = [doc["file"] for doc in manifest["documents"]]
-    issues, pages, texts = [], 0, 0
+    issues, pages, texts, edits = [], 0, 0, 0
     for label, report in zip(LABELS, (base, candidate)):
         issues.extend(f"{name} · sobra en {label}" for name in sorted(set(report["cases"]) - set(names)))
     for doc in manifest["documents"]:
@@ -297,13 +403,17 @@ def compare(manifest, base, candidate):
         issues.extend(found)
         pages += count
         if doc.get("text"):
-            found, count = reading(name, doc, a.get("text", {}), b.get("text", {}))
+            found, count = reading(name, doc, a.get("text", {}), b.get("text", {}), modes)
             issues.extend(found)
             texts += count
+        if probed:
+            found, count = editing(name, a.get("edits"), b.get("edits"))
+            issues.extend(found)
+            edits += count
     expected = sum(len(doc["pages"]) for doc in manifest["documents"])
     if pages != expected:
         issues.append(f"Se compararon {pages} de las {expected} páginas del manifiesto")
-    return issues, dict(documents=len(names), pages=pages, texts=texts)
+    return issues, dict(documents=len(names), pages=pages, texts=texts, edits=edits)
 
 
 def spread(count, wanted):
@@ -371,6 +481,8 @@ def main():
     make.add_argument("--jobs", type=int, default=1)
     run = commands.add_parser("run", help="Mide una compilación y guarda su informe")
     run.add_argument("--text", required=True, type=Path, help="Ejemplo text_pages de la misma compilación")
+    run.add_argument("--probe", type=Path,
+                     help="Ejemplo identity_probe de la misma compilación: añade el lector secuencial y la edición")
     run.add_argument("--manifest", required=True, type=Path)
     run.add_argument("--cpus", nargs="+", metavar="CPU",
                      help="Un grupo de CPU por proceso simultáneo, como 0,2 4,6. Solo en Linux")
@@ -393,10 +505,11 @@ def main():
                   f" {sum(len(d['pages']) for d in manifest['documents'])} páginas")
             return 0
         if args.command == "run":
-            report = measure(load(args.manifest), args.corpus, args.arena, args.text, args.cpus, args.jobs)
+            report = measure(load(args.manifest), args.corpus, args.arena, args.text, args.cpus, args.jobs,
+                             probe=args.probe)
             save(args.output, report)
             late = sum(run["expired"] for case in report["cases"].values() if "arena" in case
-                       for run in (case["arena"], *case.get("text", {}).values()))
+                       for run in (case["arena"], *case.get("text", {}).values(), *filter(None, [case.get("edits")])))
             print(f"{len(report['cases'])} documentos medidos, {late} plazos agotados")
             return 0
         issues, done = compare(load(args.manifest), load(args.baseline), load(args.candidate))
@@ -405,8 +518,9 @@ def main():
         return 2
     for issue in issues:
         print(issue)
-    print(f"{len(issues)} avisos en {done['documents']} documentos, {done['pages']} páginas"
-          f" y {done['texts']} textos")
+    edited = f", {done['texts']} textos y {done['edits']} archivos de edición" if done["edits"] else \
+        f" y {done['texts']} textos"
+    print(f"{len(issues)} avisos en {done['documents']} documentos, {done['pages']} páginas{edited}")
     return int(bool(issues))
 
 

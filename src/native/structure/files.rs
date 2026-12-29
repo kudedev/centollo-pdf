@@ -1,5 +1,6 @@
 //! Archivos asociados y relacionados. Los nombres se devuelven como datos,
 //! nunca se interpretan como rutas del sistema anfitrión.
+use super::super::pages::content;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,25 +92,11 @@ impl Document {
         walk.xobjects(&page.resources, 0, &mut out)?;
         let props = dictionary(self, &page.resources, "Properties")?;
         if !props.is_empty() {
-            let bytes = super::super::write::objects::decoded(self, &page, &|| false)?;
+            let bytes = content::decoded(self, &page, &|| false)?;
             let mut cursor = Cursor::new(&bytes);
             let mut operands = Vec::new();
             let mut left = self.options().operations;
-            loop {
-                cursor.skip();
-                let Some(&first) = cursor.rest().first() else {
-                    break;
-                };
-                if matches!(
-                    first,
-                    b'0'..=b'9' | b'+' | b'-' | b'.' | b'/' | b'(' | b'[' | b'<'
-                ) {
-                    if operands.len() >= 1024 {
-                        return Err(Error::Limit("operandos"));
-                    }
-                    operands.push(cursor.operand()?);
-                    continue;
-                }
+            while content::operands(&mut cursor, &mut operands)?.is_some() {
                 left = left.checked_sub(1).ok_or(Error::Limit("operaciones"))?;
                 match cursor.word()? {
                     b"BI" => {

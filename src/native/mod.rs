@@ -65,7 +65,7 @@ use std::sync::{
 };
 use std::{fmt, io, path::Path};
 #[cfg(feature = "fonts")]
-pub use text::{SearchIndex, SearchOptions, TextPage, TextReader, TextSpan};
+pub use text::{SearchIndex, SearchOptions, TextPage, TextSpan};
 // Los códecs pueden conservar la comprobación durante la decodificación.
 // Solo se retienen la generación y su contador, nunca el documento.
 type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -523,6 +523,13 @@ impl Document {
     pub fn reading_page(&self, n: usize) -> Result<TextPage> {
         draw::extract(self, &self.page(n)?, true)
     }
+    #[cfg(feature = "fonts")]
+    pub fn text_reader(&self) -> TextReader {
+        TextReader {
+            doc: self.clone(),
+            cache: text::Reuse::default(),
+        }
+    }
     /// Tamaño de la revisión abierta. Se mantiene al modificar o borrar el original.
     pub fn source_len(&self) -> u64 {
         self.bytes().len() as u64
@@ -554,6 +561,21 @@ impl Document {
             epoch: Arc::default(),
             current: Arc::default(),
         }
+    }
+}
+/// Extracción secuencial con un máximo de cuatro fuentes simples reutilizadas.
+#[cfg(feature = "fonts")]
+pub struct TextReader {
+    doc: Document,
+    cache: text::Reuse,
+}
+#[cfg(feature = "fonts")]
+impl TextReader {
+    /// Número de página desde uno, tamaño en puntos y glifos en orden de contenido.
+    pub fn page(&mut self, n: usize) -> Result<([f32; 2], TextPage)> {
+        let page = self.doc.page(n)?;
+        let text = draw::extract_cached(&self.doc, &page, false, Some(&mut self.cache))?.0;
+        Ok((page.size.map(|x| x as f32), text))
     }
 }
 /// Conversión entre coordenadas PDF y la página recortada y rotada.

@@ -985,27 +985,6 @@ impl Font {
     }
 }
 
-/// Extracción secuencial con un máximo de cuatro fuentes simples reutilizadas.
-pub struct TextReader {
-    doc: Document,
-    cache: Reuse,
-}
-impl Document {
-    pub fn text_reader(&self) -> TextReader {
-        TextReader {
-            doc: self.clone(),
-            cache: Reuse::default(),
-        }
-    }
-}
-impl TextReader {
-    /// Número de página desde uno, tamaño en puntos y glifos en orden de contenido.
-    pub fn page(&mut self, n: usize) -> Result<([f32; 2], TextPage)> {
-        let page = self.doc.page(n)?;
-        let text = super::draw::extract_cached(&self.doc, &page, false, Some(&mut self.cache))?.0;
-        Ok((page.size.map(|x| x as f32), text))
-    }
-}
 /// Contornos de uso frecuente, a la escala de la página y sin la traslación.
 /// Una fuente suele repetirse en varios tamaños, con un contorno para cada uno.
 /// La clave incluye la fuente resuelta y el carácter de sustitución de un CID.
@@ -1713,6 +1692,78 @@ fn embedded_control_codes_are_preserved() {
         assert_eq!(unicode(c, true), char::from(c));
         assert_eq!(unicode(c, false), char::REPLACEMENT_CHARACTER);
     }
+}
+
+/// El lector secuencial entrega a cada página las fuentes simples que dejó
+/// cargadas la anterior, y da lo mismo que leer la página suelta.
+#[test]
+fn sequential_reader_hands_simple_fonts_to_the_next_page() {
+    #[allow(dead_code)]
+    mod support {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+    }
+    let font = |name: &str| {
+        format!(
+            "<</Type/Font/Subtype/Type1/BaseFont/{name}/FirstChar 97/LastChar 98/Widths[500 600]>>"
+        )
+        .into_bytes()
+    };
+    let page = |fonts: &str, contents: u32| {
+        format!("<</Type/Page/Parent 2 0 R/Resources<</Font<<{fonts}>>>>/Contents {contents} 0 R>>")
+            .into_bytes()
+    };
+    let doc = Document::from_bytes(support::pdf(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/MediaBox[0 0 160 80]/Count 3/Kids[3 0 R 4 0 R 5 0 R]>>".to_vec(),
+        page("/A 9 0 R", 6),
+        page("/A 9 0 R/D<</Type/Font/Subtype/Type1/BaseFont/Courier>>", 7),
+        page("/A 9 0 R/B 10 0 R/C 11 0 R/E 12 0 R/F 13 0 R/G 14 0 R", 8),
+        support::stream("", b"BT /A 10 Tf 2 12 Td (ab) Tj ET"),
+        support::stream("", b"BT /A 10 Tf 2 12 Td (ab) Tj /D 10 Tf (ba) Tj ET"),
+        support::stream(
+            "",
+            b"BT 2 12 Td /A 8 Tf (a) Tj /B 8 Tf (b) Tj /C 8 Tf (a) Tj /E 8 Tf (b) Tj /F 8 Tf (a) Tj /G 8 Tf (b) Tj ET",
+        ),
+        font("Helvetica"),
+        font("Courier"),
+        font("Times-Roman"),
+        font("Helvetica-Bold"),
+        font("Courier-Bold"),
+        font("Times-Bold"),
+    ]))
+    .unwrap();
+    let mut reader = doc.text_reader();
+    assert!(reader.cache.0.is_empty());
+    // Cada página, y cuántas fuentes quedan guardadas al terminarla.
+    for (n, saved) in [(1, 1), (2, 1), (3, 4), (1, 1)] {
+        let (size, text) = reader.page(n).unwrap();
+        let alone = doc.text_page(n).unwrap();
+        assert_eq!(size, [160., 80.]);
+        assert!(!text.glyphs.is_empty());
+        assert_eq!(text.content, alone.content);
+        let places = |page: &TextPage| -> Vec<_> {
+            page.glyphs
+                .iter()
+                .map(|g| (g.range.clone(), g.quad))
+                .collect()
+        };
+        assert_eq!(places(&text), places(&alone));
+        // Solo se guardan fuentes indirectas, las de la página, y cuatro como mucho.
+        assert_eq!(reader.cache.0.len(), saved);
+        assert!(reader.cache.0.keys().all(|id| (9..=14).contains(&id.0)));
+    }
+    // La página siguiente recibe la fuente guardada, no otra carga: una marca
+    // puesta en ella se nota en el texto y sigue ahí al terminar la página.
+    let mut reader = doc.text_reader();
+    reader.page(1).unwrap();
+    let width = &mut reader.cache.0.get_mut(&Id(9, 0)).unwrap().widths[0];
+    *width += 0.125;
+    let marked = *width;
+    let (_, text) = reader.page(2).unwrap();
+    let alone = doc.text_page(2).unwrap();
+    assert_eq!(text.content, alone.content);
+    assert_ne!(text.glyphs[1].quad, alone.glyphs[1].quad);
+    assert_eq!(reader.cache.0[&Id(9, 0)].widths[0], marked);
 }
 
 /// Métricas de una fuente de página sin depender del rasterizador ni

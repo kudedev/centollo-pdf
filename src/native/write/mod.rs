@@ -37,6 +37,7 @@ pub use signature::{Certificate, Obstacle, PendingSignature, SignatureOptions};
 #[cfg(feature = "verification")]
 pub use signature::{PendingDocumentTimestamp, PendingTimestamp, verify};
 mod xfa;
+use super::structure::output::{name, number, numbers, put};
 use super::{
     Document, Error, FieldKind, Id, Keys, Matrix, Result, Value, interactive::fields::Edit,
 };
@@ -61,18 +62,6 @@ pub enum SaveMode {
     Optimized,
 }
 
-fn number(n: usize) -> Value {
-    Value::Num(n as f64)
-}
-fn numbers<const N: usize>(v: [f64; N]) -> Value {
-    Value::Array(v.map(Value::Num).into())
-}
-fn name(s: &str) -> Value {
-    Value::Name(s.as_bytes().to_vec())
-}
-fn put(d: &mut Dict, k: &str, v: Value) {
-    d.insert(k.as_bytes().to_vec(), v);
-}
 fn dict<const N: usize>(pairs: [(&str, Value); N]) -> Dict {
     pairs
         .into_iter()
