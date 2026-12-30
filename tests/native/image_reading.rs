@@ -920,7 +920,8 @@ fn image_reading_reduces_rgb_with_a_predictor_a_color_key_or_decode() {
     // uno. Un color transparente que no tiene ninguna muestra y un Decode que
     // no cambia nada dejan los mismos píxeles, con predictor de PNG o sin él.
     // Una imagen así de 64 MiB o más se reduce por otro camino, sin celdas,
-    // al que una prueba pequeña no llega: aquí se lee siempre por ellas.
+    // al que una prueba pequeña no llega: aquí se lee siempre por ellas. Ese
+    // camino lo comprueba la prueba siguiente.
     let colors = [[200, 20, 20], [20, 200, 20], [20, 20, 200], [200, 200, 20]];
     let color = |x: usize, y: usize| colors[usize::from(x >= 16) + 2 * usize::from(y >= 8)];
     let plain: Vec<u8> = (0..16)
@@ -978,6 +979,191 @@ fn image_reading_reduces_rgb_with_a_predictor_a_color_key_or_decode() {
     assert_eq!(
         shown(&dict.replace("DeviceRGB", "DeviceGray"), &gray),
         grays
+    );
+}
+
+/// Flujo de zlib con un solo bloque de códigos fijos (RFC 1951, 3.2.6),
+/// escrito por tramos de un mismo byte: el primero va literal y los demás son
+/// copias del anterior. Deja en 2 MiB una imagen de 259.
+#[cfg(feature = "flate")]
+struct Runs {
+    data: Vec<u8>,
+    /// Bits que aún no completan un byte, y cuántos son.
+    pending: (u32, u32),
+    /// Las dos sumas de Adler-32.
+    sums: [u64; 2],
+}
+#[cfg(feature = "flate")]
+impl Runs {
+    fn new() -> Self {
+        let mut runs = Self {
+            data: vec![0x78, 0x01],
+            pending: (0, 0),
+            sums: [1, 0],
+        };
+        // Último bloque, con códigos fijos.
+        runs.bits(0b011, 3);
+        runs
+    }
+    /// Los campos van del bit menos significativo al más.
+    fn bits(&mut self, value: u32, count: u32) {
+        let (held, filled) = &mut self.pending;
+        *held |= value << *filled;
+        *filled += count;
+        while *filled >= 8 {
+            self.data.push(*held as u8);
+            *held >>= 8;
+            *filled -= 8;
+        }
+    }
+    /// Un literal, una longitud o el fin del bloque. Los códigos van al revés
+    /// que los demás campos.
+    fn symbol(&mut self, symbol: u32) {
+        let (code, count) = match symbol {
+            0..=143 => (0x30 + symbol, 8),
+            144..=255 => (0x190 + symbol - 144, 9),
+            256..=279 => (symbol - 256, 7),
+            _ => (0xC0 + symbol - 280, 8),
+        };
+        self.bits(code.reverse_bits() >> (32 - count), count);
+    }
+    fn run(&mut self, byte: u8, count: usize) {
+        let [a, b] = self.sums;
+        let (n, v) = (count as u64, u64::from(byte));
+        self.sums = [
+            (a + n * v) % 65521,
+            (b + n * a + v * n * (n + 1) / 2) % 65521,
+        ];
+        self.symbol(u32::from(byte));
+        let mut left = count - 1;
+        while left > 0 {
+            // Las longitudes de 3 a 10 y la de 258 no llevan bits de más.
+            let length = match left {
+                258.. => 258,
+                10..=257 => 10,
+                3..=9 => left,
+                _ => {
+                    self.symbol(u32::from(byte));
+                    left -= 1;
+                    continue;
+                }
+            };
+            self.symbol(if length == 258 {
+                285
+            } else {
+                254 + length as u32
+            });
+            // A distancia 1: el byte anterior.
+            self.bits(0, 5);
+            left -= length;
+        }
+    }
+    fn finish(mut self) -> Vec<u8> {
+        self.symbol(256);
+        // Lo que falte para completar el último byte.
+        self.bits(0, 7);
+        let [a, b] = self.sums;
+        self.data.extend((((b << 16) | a) as u32).to_be_bytes());
+        self.data
+    }
+}
+
+#[cfg(feature = "flate")]
+#[test]
+// Optimizada tarda medio segundo. Sin optimizar, veinte.
+#[cfg_attr(
+    debug_assertions,
+    ignore = "Lee cinco veces una imagen de 259 MiB. Ejecutar en release."
+)]
+fn image_reading_reduces_a_huge_rgb_image_directly_unless_it_needs_cells() {
+    // Una imagen RGB de ocho bits con predictor de PNG, recta en la página y
+    // de 256 MiB o más con los selectores de sus filas, se reduce mientras se
+    // descomprime, sin pasar por las celdas. Son 9.600 × 9.435 muestras en
+    // una página de 96 × 74: a cada píxel le tocan 100 columnas y 127,5 filas.
+    //
+    // Cuatro cuadrantes de un color y, cada 255 filas, una blanca, a caballo
+    // entre dos píxeles. La reducción directa le da media a cada uno, y lo
+    // que no tiene color queda en 255 × ½ ÷ 127,5 = 1. Por celdas la fila
+    // blanca va entera al píxel de abajo, que tiene 128 filas, y queda en
+    // 255 ÷ 128 = 2; el de arriba, con 127, se queda sin ella.
+    const WIDTH: usize = 9600;
+    const HEIGHT: usize = 9435;
+    let colors: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+    let mut rows = Runs::new();
+    for y in 0..HEIGHT {
+        if y % 255 == 127 {
+            // La blanca, sin predicción.
+            rows.run(0, 1);
+            rows.run(255, 3 * WIDTH);
+        } else if y == 0 || y % 255 == 128 {
+            // La primera de cada franja, con la diferencia entre un píxel y el
+            // anterior: el primer color y, a media fila, lo que va al segundo.
+            let [left, right] = [0, 1].map(|x| colors[x + 2 * usize::from(y > HEIGHT / 2)]);
+            let step = [0, 1, 2].map(|k| right[k].wrapping_sub(left[k]));
+            rows.run(1, 1);
+            for pixel in [left, step] {
+                for value in pixel {
+                    rows.run(value, 1);
+                }
+                rows.run(0, 3 * (WIDTH / 2 - 1));
+            }
+        } else {
+            // Las demás repiten la de arriba.
+            rows.run(2, 1);
+            rows.run(0, 3 * WIDTH);
+        }
+    }
+    let data = rows.finish();
+    let content = "96 0 0 74 0 0 cm /I Do";
+    let dict = format!(
+        "/Type /XObject /Subtype /Image /Width {WIDTH} /Height {HEIGHT} /ColorSpace /DeviceRGB \
+         /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /Columns {WIDTH} >>"
+    );
+    // Los píxeles de la página y lo que carga a los bytes decodificados, o el error.
+    let view = |entries: &str| {
+        let object = stream(&format!("{dict} {entries}"), &data);
+        let bytes = drawing::page(
+            [96, 74],
+            "/XObject << /I 5 0 R >>",
+            content.as_bytes(),
+            &[object],
+        );
+        let mut renderer = Document::from_bytes(bytes).unwrap().renderer();
+        let image = renderer.render(1, 96).map_err(|e| format!("{e:?}"))?;
+        Ok::<_, String>((image.as_raw().to_vec(), renderer.stats().bytes_decoded))
+    };
+    // Lo que queda donde el cuadrante no tiene color, en los píxeles pares y en los impares.
+    let picture = |blank: [u8; 2]| -> Vec<u8> {
+        let pixel = |x: usize, y: usize| {
+            colors[usize::from(x >= 48) + 2 * usize::from(y >= 37)].map(|v| v.max(blank[y % 2]))
+        };
+        (0..74)
+            .flat_map(|y| (0..96).flat_map(move |x| pixel(x, y)))
+            .collect()
+    };
+    let same = |entries: &str, expected: &[u8]| {
+        let (found, charged) = view(entries).unwrap();
+        let first = found.iter().zip(expected).position(|(a, b)| a != b);
+        let place = first.map(|at| (at / 3 % 96, at / 288, found[at], expected[at]));
+        assert_eq!((found.len(), place), (expected.len(), None), "{entries}");
+        // Se cargan las filas con el byte de su selector.
+        let lines = (3 * WIDTH + 1) * HEIGHT;
+        assert_eq!(charged, (content.len() + lines) as u64, "{entries}");
+    };
+    let direct = picture([1, 1]);
+    let by_cells = picture([0, 2]);
+    same("/BitsPerComponent 8", &direct);
+    // Un Decode que no cambia nada la deja en el mismo camino.
+    same("/BitsPerComponent 8 /Decode [0 1 0 1 0 1]", &direct);
+    // Con un color transparente, aunque no lo tenga ninguna muestra, o con un
+    // Decode que sí cambia los colores, se lee por celdas.
+    same("/BitsPerComponent 8 /Mask [1 1 1 1 1 1]", &by_cells);
+    let inverted: Vec<u8> = by_cells.iter().map(|v| 255 - v).collect();
+    same("/BitsPerComponent 8 /Decode [1 0 1 0 1 0]", &inverted);
+    // Con 16 bits a estos datos les falta la mitad, y tampoco se reduce.
+    assert_eq!(
+        view("/BitsPerComponent 16").unwrap_err(),
+        "Pdf(\"datos de imagen incompletos\")"
     );
 }
 
