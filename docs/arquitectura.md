@@ -114,7 +114,7 @@ Los submódulos son de tres clases. Unos interpretan una parte del contenido:
 | `annotations` | Dibuja las anotaciones y los controles de formulario de la página | |
 | `markup` | Crea el aspecto de las anotaciones que no traen el suyo | |
 | `type3` | Dibuja los caracteres de las fuentes Type 3 | `fonts` |
-| `plate` | Separación de una tinta plana, para `Document::spot_plate` | |
+| `plate` | Separación de una tinta plana: qué nombres valen y el dibujo de la plancha. La entrada, `Document::spot_plate`, está en `mod.rs` | |
 | `recovery` | Tolerancia a errores de sintaxis, solo en la vista de lectura | |
 
 Otros son rutas rápidas. Reconocen una serie larga de operadores del mismo tipo y la tratan de una vez, a veces entre varios hilos. Si la serie no cumple sus condiciones, sigue el intérprete general:
@@ -299,7 +299,9 @@ Cada módulo nombra solo módulos de una capa anterior:
 | 4 | `draw` | `budget`, `color`, `filters`, `images`, `interactive`, `operands`, `pages`, `shade`, `text` |
 | 5 | `write` | `filters`, `images`, `interactive`, `pages`, `structure`, `text` |
 
-`mod.rs` está por encima de todos: contiene el documento, el renderizador y la entrada de la extracción de texto. El diseño prevé que suba también `Document::spot_plate`, que hoy está en `draw/plate.rs`.
+Lo comprueba `checks/layers.py`, que pasa con `checks/local.py` y, con él, en la integración continua. Falla si un módulo depende de otro de su misma capa o de una posterior, si hay un ciclo, directo o a través de terceros, y si un módulo no tiene capa. Lee enteras las declaraciones `use`, con sus grupos y sus alias, y resuelve cada ruta y cada nombre del código, también lo que la raíz de `native` y la del crate reexportan de un módulo o renombran con `type`. Resuelve los nombres como el lenguaje: cada uno vale en su bloque, lo que se define dentro de un `impl` no es un nombre suelto, y los tipos, los valores y las macros no se tapan entre sí. Donde no puede saberlo cuenta una dependencia de más y nunca una de menos: una variable que se llama como una función de otro módulo cuenta como esa función, y dentro de la llamada a una macro cuentan todos los nombres, también los que una cadena de formato toma del código, como `{NOMBRE}`. No ve lo que no pasa por una ruta: las llamadas a métodos y a funciones asociadas, que el compilador resuelve por el tipo. Un módulo puede llamar a un método que otro añade a `Document` sin nombrarlo. Lo que nombra el cuerpo de una macro cuenta para el módulo que la define, y quien la llama depende de él. Si encuentra algo que no sabe seguir, no juzga y sale con 2: `#[path]`, `#[macro_use]`, `#[macro_export]`, `extern crate self` y una macro definida fuera de estos módulos que nombre a uno de ellos. Quien añada un módulo o una dependencia tiene que actualizar las capas del programa y las dos tablas de este documento, que `checks/test_layers.py` compara con el código.
+
+`mod.rs` está por encima de todos: contiene el documento, el renderizador, la entrada de la extracción de texto y la de las planchas de tinta, `Document::spot_plate`. La plancha y el renderizador comparten el encuadre de la página, `Document::fitted`: la comprobación del lado, la escala y el tamaño en píxeles. Lo que es de las tintas se queda en `draw::plate`.
 
 ### Cómo se llegó a estas capas
 
@@ -314,6 +316,8 @@ Quedaban seis módulos en un ciclo, `draw`, `text`, `interactive`, `pages`, `str
 | `text` → `draw` | La extracción de texto entraba por `text` y recorría el intérprete | La entrada, con `TextReader`, subió a `mod.rs` |
 | `pages` → `structure` | `PageInfo` estaba en `structure` | `PageInfo` bajó a `pages`, y `structure` lo reexporta |
 | `structure` → `write` | El codificador de objetos y el contenido unido de una página estaban en `write` | Bajaron a `structure::output` y a `pages::content`. Las rutas públicas `native::structure::ObjectWriter`, `native::structure::encode` y `native::structure::PageInfo` no cambiaron |
+
+Quedaba una cuarta, que no se veía porque estaba escrita por la raíz del crate. `interactive::fields` guarda los cambios pendientes de un formulario, y el de texto enriquecido llevaba sus tramos como `crate::write::RichRun`: `interactive` dependía de `write`, que depende de él. `RichRun` se define ahora en `interactive::fields`, junto a los demás tipos de los campos, y `write` lo reexporta. La ruta pública `write::RichRun` no cambió.
 
 ### Alternativas descartadas para `color`
 

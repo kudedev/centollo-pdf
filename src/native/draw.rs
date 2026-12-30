@@ -17,7 +17,7 @@ pub(super) mod parallel;
 mod patterns;
 #[cfg(feature = "jpeg")]
 mod pictures;
-mod plate;
+pub(super) mod plate;
 mod recovery;
 mod segments;
 mod specks;

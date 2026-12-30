@@ -4,6 +4,7 @@ motores de prueba saboteados."""
 import copy
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
@@ -260,21 +261,66 @@ class ProbeTests(unittest.TestCase):
                  "b.pdf · edición · terminación anormal (código 101) en la base y en la candidata", both=True)
 
 
-def classic(first, second, body=b"1 0 obj\n<< /Type /Catalog >>\nendobj\n"):
-    """Un PDF como los que guarda el motor con tabla de referencias."""
+def table(entries, body=b"1 0 obj\n<< /Type /Catalog >>\nendobj\n"):
+    """Un PDF como los que guarda el motor con tabla de referencias y esas claves en el tráiler."""
     data = b"%PDF-1.7\n" + body
     start = len(data)
-    return (data + b"xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /ID [" + first + b" "
-            + second + b" ] /Root 1 0 R /Size 2 >>\nstartxref\n" + str(start).encode() + b"\n%%EOF\n")
+    return (data + b"xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<<" + entries
+            + b" >>\nstartxref\n" + str(start).encode() + b"\n%%EOF\n")
 
 
-def stream(first, second):
+def flow(entries):
     """Y con flujo de referencias, donde el tráiler es el diccionario del flujo."""
     data = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
     start = len(data)
-    return (data + b"2 0 obj\n<< /ID [" + first + b" " + second + b" ] /Length 7 /Root 1 0 R /Size 3 /Type /XRef"
-            b" /W [1 4 2 ] >>\nstream\n\x01\x00\x00\x00\x09\x00\x00\nendstream\nendobj\nstartxref\n"
-            + str(start).encode() + b"\n%%EOF\n")
+    return (data + b"2 0 obj\n<<" + entries + b" >>\nstream\n\x01\x00\x00\x00\x09\x00\x00\nendstream\nendobj\n"
+            b"startxref\n" + str(start).encode() + b"\n%%EOF\n")
+
+
+def pair(first, second):
+    return b" /ID [" + first + b" " + second + b" ]"
+
+
+def classic(first, second, body=b"1 0 obj\n<< /Type /Catalog >>\nendobj\n", before=b"", after=b""):
+    """Con los dos identificadores, y más claves delante o detrás de /ID."""
+    return table(before + pair(first, second) + after + b" /Root 1 0 R /Size 2", body)
+
+
+def stream(first, second, before=b"", after=b""):
+    return flow(before + pair(first, second) + after + b" /Length 7 /Root 1 0 R /Size 3 /Type /XRef /W [1 4 2 ]")
+
+
+def position(data):
+    """Adónde apunta el startxref final."""
+    return int(re.search(rb"startxref\n(\d+)\n%%EOF\n\Z", data).group(1))
+
+
+def appended(first, second, target=None):
+    """Una segunda revisión añadida a un PDF, con tabla o con flujo de referencias según
+    la primera, con ese segundo identificador y con /Prev. `target` es adónde apunta el
+    startxref final, si no es a ella."""
+    data = first + b"5 0 obj\n<< /Extra true >>\nendobj\n"
+    start, prev = len(data), b" /Prev " + str(position(first)).encode()
+    if b"/XRef" in first:
+        own = (b"6 0 obj\n<<" + pair(b"<AABB>", second) + b" /Length 7" + prev
+               + b" /Root 1 0 R /Size 7 /Type /XRef /W [1 4 2 ] >>\nstream\n\x01\x00\x00\x00\x09\x00\x00\nendstream\nendobj\n")
+    else:
+        own = (b"xref\n5 1\n0000000000 00000 n \ntrailer\n<<" + pair(b"<AABB>", second) + prev
+               + b" /Root 1 0 R /Size 6 >>\n")
+    return data + own + b"startxref\n" + str(start if target is None else target).encode() + b"\n%%EOF\n"
+
+
+# Valores del tráiler que llevan dentro lo mismo que escribe el motor en /ID.
+# El %s es el segundo identificador.
+NESTED = (
+    b" /Custom << /ID [<CCDD> %s ] >>",                      # un diccionario
+    b" /Custom << /Deep << /ID [<CCDD> %s ] /Z 1 >> >>",     # dos niveles
+    b" /Custom [<< /ID [<CCDD> %s ] >> ]",                   # un diccionario dentro de un array
+    b" /Custom [1 /ID [<CCDD> %s ] ]",                       # un nombre y un array seguidos
+    b" /Custom ( /ID [<CCDD> %s ] )",                        # el texto de una cadena
+    b" /IDs [<CCDD> %s ]",                                   # una clave que empieza igual
+    b" /Custom << /ID [<CCDD> %s ] >> /Other << /ID [<CCDD> %s ] >>",
+)
 
 
 class SavedCopyTests(unittest.TestCase):
@@ -316,6 +362,176 @@ class SavedCopyTests(unittest.TestCase):
         # Ni un final que no es el de un PDF guardado por el motor.
         self.assertIsNone(revision(classic(self.FILE, self.ONE) + b"\n"))
         self.assertIsNone(revision(b""))
+
+    def test_only_the_identifier_of_the_trailer_itself_is_ignored(self):
+        # El tráiler lleva dentro de otro valor un /ID con la forma del principal,
+        # delante o detrás de él. Se ignora el segundo elemento del principal y
+        # nada de lo anidado.
+        for make in (classic, stream):
+            for nested in NESTED:
+                for place in ("before", "after"):
+                    def copy(revision, inner, nested=nested, place=place, make=make):
+                        return make(self.FILE, revision, **{place: nested.replace(b"%s", inner)})
+                    one = copy(self.ONE, self.ONE)
+                    # El /ID principal es el único que lleva el identificador del archivo.
+                    self.assertEqual(one.count(pair(self.FILE, self.ONE)), 1)
+                    main = one.index(pair(self.FILE, self.ONE)) + len(b" /ID [" + self.FILE + b" ")
+                    with self.subTest(make=make.__name__, nested=nested, place=place):
+                        self.assertEqual(revision(one), (main, main + len(self.ONE)))
+                        self.assertTrue(self.digest(one)["revision"])
+                        self.assertEqual(self.digest(one), self.digest(copy(self.OTHER, self.ONE)))
+                        self.assertNotEqual(self.digest(one), self.digest(copy(self.ONE, self.OTHER)))
+                        self.assertNotEqual(self.digest(one), self.digest(copy(self.OTHER, self.OTHER)))
+
+    def test_a_nested_identifier_is_not_the_revision(self):
+        # Sin /ID en el propio tráiler no hay nada que ignorar, lleve lo que lleve dentro.
+        rest = {table: b" /Root 1 0 R /Size 2", flow: b" /Length 7 /Root 1 0 R /Size 3 /Type /XRef /W [1 4 2 ]"}
+        for make, tail in rest.items():
+            for nested in NESTED:
+                one = make(nested.replace(b"%s", self.ONE) + tail)
+                with self.subTest(make=make.__name__, nested=nested):
+                    self.assertIn(self.ONE, one)
+                    self.assertIsNone(revision(one))
+                    self.assertFalse(self.digest(one)["revision"])
+                    self.assertNotEqual(self.digest(one), self.digest(make(nested.replace(b"%s", self.OTHER) + tail)))
+
+    def test_a_trailer_the_engine_does_not_write(self):
+        # Si el tráiler no es como los escribe el motor, no se ignora nada: una
+        # diferencia de más se ve, y una de menos no.
+        tail = b" /Root 1 0 R /Size 2"
+        ids = pair(self.FILE, self.ONE)
+        self.assertIsNotNone(revision(table(ids + tail)))
+        for entries in (
+            ids + ids + tail,                                    # la clave, dos veces
+            b" /ID [" + self.FILE + b" " + self.ONE + b" " + self.ONE + b" ]" + tail,   # tres elementos
+            b" /ID [1 " + self.ONE + b" ]" + tail,               # el primero no es una cadena
+            b" /ID [" + self.FILE + b" " + self.ONE + b"]" + tail,                      # sin el blanco final
+            b" /ID  [" + self.FILE + b" " + self.ONE + b" ]" + tail,                    # dos blancos
+            b" /ID << /ID [" + self.FILE + b" " + self.ONE + b" ] >>" + tail,           # un diccionario
+            ids + b" /Custom %comentario\n1" + tail,
+            ids + b" /Custom (sin cerrar" + tail,
+            ids + b" /Custom (con \\) escape)" + tail,
+            ids + b" /Custom <<" + tail,
+            ids + b" /Custom 1e3" + tail,
+            ids + tail + b" >> << /Size 2",                      # dos diccionarios
+            ids + b" /Custom " + b"[" * 100 + b"]" * 100 + tail,                        # más niveles de los que se siguen
+            ids + b" /Custom " + b"<< /A " * 100 + b"1" + b" >>" * 100 + tail,
+            ids + b" /Custom " + b"[" * 100000 + tail,           # y muchos más, sin cerrar
+        ):
+            with self.subTest(entries=entries[:60]):
+                self.assertIsNone(revision(table(entries)))
+                self.assertFalse(self.digest(table(entries))["revision"])
+        # Ni si algo separa el diccionario de lo que lo sigue.
+        good = classic(self.FILE, self.ONE)
+        self.assertIsNone(revision(good.replace(b" >>\nstartxref", b" >> \nstartxref")))
+        self.assertIsNone(revision(stream(self.FILE, self.ONE).replace(b" >>\nstream", b" >>\n\nstream")))
+
+    def changed(self, good, old, new):
+        """La copia con un cambio en un solo sitio, que no mueve adónde apunta startxref."""
+        self.assertEqual(good.count(old), 1, old)
+        bad = good.replace(old, new)
+        self.assertEqual(position(bad), position(good))
+        return bad
+
+    def test_a_stream_that_is_not_the_table_of_the_last_revision(self):
+        # startxref apunta a un diccionario seguido de un flujo. Solo es el tráiler si
+        # el flujo es de referencias y acaba justo donde empieza startxref.
+        good = stream(self.FILE, self.ONE)
+        self.assertIsNotNone(revision(good))
+        for old, new in (
+            (b"/Type /XRef", b"/Type /Form"),                    # otro objeto con un flujo
+            (b"/Type /XRef", b"/Type /XRefs"),
+            (b"/Type /XRef", b"/Subtype /XRef"),
+            (b"/Type /XRef", b"/Type [/XRef ]"),
+            (b"/Type /XRef", b"/Type << /Type /XRef >>"),
+            (b"/Type /XRef", b"/Type /XRef /Type /XRef"),
+            (b" /Type /XRef", b""),
+            (b"/Length 7", b"/Length 6"),                        # el flujo no acaba donde dice
+            (b"/Length 7", b"/Length 8"),
+            (b"/Length 7", b"/Length 7.0"),
+            (b"/Length 7", b"/Length -7"),
+            (b"/Length 7", b"/Length 7 0 R"),
+            (b"/Length 7", b"/Length 99999999999999999999999999"),
+            (b"/Length 7", b"/Length " + b"9" * 5000),         # más cifras de las que convierte `int`
+            (b" /Length 7", b""),
+            (b"/Length 7", b"/Length 7 /Length 7"),
+            (b"endstream\nendobj\nstartxref", b"endstream\nendobj\n\nstartxref"),      # algo entre el flujo y startxref
+            (b"endstream\nendobj\nstartxref", b"endstream\nendobj\n3 0 obj\n<< >>\nendobj\nstartxref"),
+            (b"\nendstream\nendobj", b"\nendstream \nendobj"),
+            (b"\nendstream\nendobj", b"endstream\nendobj"),
+            (b"2 0 obj\n<<", b"2 1 obj\n<<"),                   # otra generación
+            (b"/Root 1 0 R", b"/Root 1 0 R /Root 1 0 R"),        # una clave repetida, la que sea
+        ):
+            bad = self.changed(good, old, new)
+            with self.subTest(old=old, new=new):
+                self.assertIsNone(revision(bad))
+                self.assertFalse(self.digest(bad)["revision"])
+                # Como no se ignora nada, un cambio en ese identificador se ve.
+                self.assertNotEqual(self.digest(bad), self.digest(bad.replace(self.ONE, self.OTHER)))
+
+    def test_a_table_that_is_not_the_one_of_the_last_revision(self):
+        good = classic(self.FILE, self.ONE)
+        self.assertIsNotNone(revision(good))
+        for old, new in (
+            (b"0000000009 00000 n \n", b"0000000009 00000 n\n"),                         # una fila corta
+            (b"0000000009 00000 n \n", b"0000000009 00000 x \n"),
+            (b"0000000009 00000 n \n", b"0000000009 00000 n \n0000000009 00000 n \n"),   # una fila de más
+            (b"0000000009 00000 n \n", b""),                                             # y una de menos
+            (b"xref\n0 2\n", b"xref\n0 99999999999999999999999999\n"),
+            (b"xref\n0 2\n", b"xref\n0 " + b"9" * 5000 + b"\n"),
+            (b"xref\n0 2\n", b"xref\n" + b"0" * 5000 + b" 2\n"),
+            (b"xref\n0 2\n", b"xref\n0 2\n1 0 obj\n<< >>\nendobj\n"),                   # otra cosa antes del tráiler
+            (b"\ntrailer\n", b"\ntrailer\ntrailer\n"),
+            (b"/Size 2", b"/Size 2 /Size 2"),
+        ):
+            bad = self.changed(good, old, new)
+            with self.subTest(old=old, new=new):
+                self.assertIsNone(revision(bad))
+                self.assertNotEqual(self.digest(bad), self.digest(bad.replace(self.ONE, self.OTHER)))
+        # startxref apunta a un texto `xref` que no es la tabla: el de dentro de un flujo.
+        body = b"1 0 obj\n<< /Type /Catalog >>\nendobj\n4 0 obj\n<< /Length 5 >>\nstream\nxref\n\nendstream\nendobj\n"
+        whole = classic(self.FILE, self.ONE, body)
+        self.assertIsNotNone(revision(whole))
+        inner = whole.index(b"stream\nxref\n") + 7
+        stray = whole.replace(b"startxref\n%d\n" % position(whole), b"startxref\n%d\n" % inner)
+        self.assertEqual(position(stray), inner)
+        self.assertIsNone(revision(stray))
+
+    def test_only_the_last_revision_counts(self):
+        for make in (classic, stream):
+            first = make(self.FILE, self.ONE)
+            two = appended(first, self.OTHER)
+            with self.subTest(make=make.__name__):
+                # Con dos revisiones se ignora el identificador de la segunda y se compara el de la primera.
+                self.assertEqual(two[slice(*revision(two))], self.OTHER)
+                self.assertGreater(revision(two)[0], len(first))
+                self.assertEqual(self.digest(two), self.digest(appended(first, self.ONE)))
+                self.assertNotEqual(self.digest(two), self.digest(appended(make(self.FILE, self.OTHER), self.OTHER)))
+                # Si startxref apunta a la tabla o al flujo de la primera, que no acaba ahí, no se ignora nada.
+                back = appended(first, self.OTHER, position(first))
+                self.assertIsNone(revision(back))
+                self.assertFalse(self.digest(back)["revision"])
+                self.assertNotEqual(self.digest(back), self.digest(appended(first, self.ONE, position(first))))
+                # /Prev es una posición anterior a la de esta revisión, escrita como un entero.
+                start = str(position(two)).encode()
+                prev = b"/Prev " + str(position(first)).encode()
+                for new in (b"/Prev " + start, b"/Prev 99999", b"/Prev -1", b"/Prev 9.0", b"/Prev 9 0 R", b"/Prev [9 ]",
+                            b"/Prev " + b"9" * 5000, prev + b" " + prev):
+                    bad = self.changed(two, prev, new)
+                    with self.subTest(new=new):
+                        self.assertIsNone(revision(bad))
+                        self.assertNotEqual(self.digest(bad), self.digest(bad.replace(self.OTHER, self.ONE)))
+
+    def test_values_the_engine_writes_in_a_trailer(self):
+        # Lo que cabe en un tráiler guardado por el motor, alrededor de /ID.
+        for extra in (b" /Info 5 0 R /Prev 9", b" /Encrypt << /Filter /Standard /O <00FF> /P -1 /V 2.5 >>",
+                      b" /A#20B#23 [true false null -0.25 (texto con / y %) () <> /N#2F ]", b" /Vacio << >> /Lista []"):
+            for make in (classic, stream):
+                for place in ("before", "after"):
+                    one = make(self.FILE, self.ONE, **{place: extra})
+                    with self.subTest(make=make.__name__, extra=extra, place=place):
+                        self.assertEqual(one[slice(*revision(one))], self.ONE)
+                        self.assertEqual(self.digest(one), self.digest(make(self.FILE, self.OTHER, **{place: extra})))
 
     def test_identifiers_outside_the_last_trailer_are_compared(self):
         # La misma cadena dentro de un objeto, o en el tráiler de una revisión anterior.
@@ -389,10 +605,12 @@ PROBE = """\
         (out / "ediciones.txt").write_text("marcas completo")
         body = b"%PDF-1.7\\n" + data + (b"!" if fault == "saved" else b"")
         file = b"<AABC>" if fault == "file" else b"<AABB>"
+        # El tráiler lleva además un diccionario con su propio /ID, que no es aleatorio.
+        inner = b"<FFEEDDCCBBAA99887766554433221101>" if fault == "nested" else b"<FFEEDDCCBBAA99887766554433221100>"
         (out / "marcas-completo.pdf").write_bytes(
-            body + b"xref\\n0 1\\n0000000000 65535 f \\ntrailer\\n<< /ID [" + file + b" <"
-            + uuid.uuid4().hex.upper().encode() + b"> ] /Size 1 >>\\nstartxref\\n" + str(len(body)).encode()
-            + b"\\n%%EOF\\n")
+            body + b"xref\\n0 1\\n0000000000 65535 f \\ntrailer\\n<< /Custom << /ID [<AABB> " + inner
+            + b" ] >> /ID [" + file + b" <" + uuid.uuid4().hex.upper().encode() + b"> ] /Size 1 >>\\nstartxref\\n"
+            + str(len(body)).encode() + b"\\n%%EOF\\n")
     if fault == "panic":
         print("thread 'main' panicked at src/lib.rs:1:1:", file=sys.stderr)
         sys.exit(101)
@@ -496,7 +714,7 @@ class EndToEndTests(unittest.TestCase):
 
     def test_changed_saved_copy(self):
         self.with_probe()
-        for fault in ("saved", "file"):
+        for fault in ("saved", "file", "nested"):
             self.assertEqual(self.issues(fault), [f"{name} · edición · marcas-completo.pdf · distinto"
                                                   for name in ("tres.pdf", "una.pdf")])
 

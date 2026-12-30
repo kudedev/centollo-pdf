@@ -21,6 +21,8 @@ def run(*cmd):
 
 def main():
     run("cargo", "fmt", "--check", *PACKAGES, "-p", "scan-inflate")
+    # Las capas de src/native: ningún módulo depende de otro de su capa o de una posterior.
+    run(sys.executable, "-B", "checks/layers.py")
     run("cargo", "test", "--release", "--locked", "-p", "centollo-syntax",
         "-p", "centollo-raster", "-p", "scan-inflate", "-p", "centollo-gpu", *CODECS)
     run("cargo", "test", "--release", "--locked", "-p", "centollo-gpu", "--features", "noop")

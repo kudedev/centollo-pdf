@@ -21,6 +21,16 @@ pub struct Choice {
     pub label: String,
 }
 
+/// Tramo de texto enriquecido de un campo. Es público en `write`.
+#[cfg(all(feature = "fonts", feature = "write"))]
+#[derive(Clone, Debug, Default)]
+pub struct RichRun {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: [u8; 3],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormField {
     /// Índice en Document::annotations para esta página, desde cero.
@@ -54,7 +64,7 @@ pub(crate) enum Edit {
     Rich {
         widget: Id,
         value: String,
-        runs: Vec<crate::write::RichRun>,
+        runs: Vec<RichRun>,
     },
     Button {
         widget: Id,

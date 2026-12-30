@@ -9,7 +9,7 @@ mod fields;
 #[cfg(feature = "fonts")]
 mod styled;
 #[cfg(feature = "fonts")]
-pub use styled::RichRun;
+pub use super::interactive::fields::RichRun;
 #[cfg(feature = "fonts")]
 mod glyphs;
 mod graphics;

@@ -759,6 +759,51 @@ struct Key {
     scale: u64,
     region: Region,
 }
+impl Document {
+    /// La página `n` encuadrada en un cuadrado de `side` píxeles: la escala a
+    /// la que su lado mayor mide `side` y su tamaño en píxeles. Lo comparten
+    /// `Renderer::render` y `spot_plate`.
+    fn fitted(&self, n: usize, side: u32) -> Result<(pages::Page, f64, [u32; 2])> {
+        if !(1..=MAX_SIDE).contains(&side) {
+            return Err(Error::Size);
+        }
+        let page = self.page(n)?;
+        let [w, h] = page.size;
+        let scale = side as f64 / w.max(h);
+        let dim = |v: f64| ((v * scale).round() as u32).clamp(1, side);
+        Ok((page, scale, [dim(w), dim(h)]))
+    }
+    /// Separa una tinta directa en vectores, texto, imágenes y formas compatibles.
+    /// El nombre se indica en bytes PDF sin la barra. Negro representa
+    /// cobertura total. Se rechazan contenidos que requieren otra separación.
+    pub fn spot_plate(&self, page: usize, side: u32, ink: &[u8]) -> Result<RgbImage> {
+        draw::plate::check(ink)?;
+        let (page, scale, [width, height]) = self.fitted(page, side)?;
+        let options = self.options();
+        let _budget = self.reserve(options.surface_bytes)?;
+        let _worker =
+            crate::workers::Workers::reserve_until(1, &|| false).ok_or(Error::Cancelled)?;
+        let mut canvas = Canvas::new(
+            width as usize,
+            height as usize,
+            options.samples,
+            options.surface_bytes,
+        )?;
+        let matrix = Matrix([scale, 0., 0., scale, 0., 0.]).concat(page.matrix);
+        draw::plate::separate(self, &page, matrix, &mut canvas, ink)?;
+        let data = canvas
+            .finish()
+            .into_iter()
+            .map(Rgb)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Ok(RgbImage {
+            width,
+            height,
+            data: Arc::new(data),
+        })
+    }
+}
 pub struct Renderer {
     annotations: bool,
     session: Session,
@@ -810,19 +855,13 @@ impl Renderer {
     /// incluido el giro. Reutiliza los recursos y las anotaciones resueltos
     /// al determinar la escala.
     pub fn render_with_size(&mut self, n: usize, side: u32) -> Result<([f32; 2], RgbImage)> {
-        if !(1..=MAX_SIDE).contains(&side) {
-            return Err(Error::Size);
-        }
-        let page = self.session.document.page(n)?;
-        let [w, h] = page.size;
+        let (page, scale, [width, height]) = self.session.document.fitted(n, side)?;
         let size = page.size.map(|v| v as f32);
-        let scale = side as f64 / w.max(h);
-        let dim = |v: f64| ((v * scale).round() as u32).clamp(1, side);
         let region = Region {
             x: 0,
             y: 0,
-            width: dim(w),
-            height: dim(h),
+            width,
+            height,
         };
         let image = self.draw_prepared(n, page, scale, region)?;
         Ok((size, image))

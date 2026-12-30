@@ -19,6 +19,8 @@ mod layers;
 mod limits;
 #[path = "native/pages.rs"]
 mod pages;
+#[path = "native/plates.rs"]
+mod plates;
 #[cfg(feature = "fonts")]
 #[path = "native/reading.rs"]
 mod reading;

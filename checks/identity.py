@@ -39,9 +39,28 @@ READER = "reader"
 QUERIES, EDITS = "consultas.txt", "ediciones.txt"
 # Final de un PDF guardado por el motor, con la posición de su tabla de referencias.
 END = re.compile(rb"startxref\n(\d+)\n%%EOF\n\Z")
-# Los dos identificadores, como los escribe el motor en el tráiler: el del
-# archivo y el de la revisión, que son 16 bytes al azar en cada guardado.
-IDS = re.compile(rb" /ID \[(?:<[0-9A-F]*>|\([^()\\]*\)) (<[0-9A-F]{32}>|\([^()\\]{16}\)) \]")
+# Un valor suelto como lo escribe el motor: referencia, número, palabra, nombre,
+# cadena literal de caracteres imprimibles o cadena hexadecimal.
+PRINTABLE = rb"[ -'*-\[\]-~]"
+ATOM = re.compile(rb"\d+ \d+ R|-?\d+(?:\.\d+)?|true|false|null"
+                  rb"|/(?:#[0-9A-F]{2}|[^\x00-\x20\x7f-\xff#()<>\[\]{}/%])*"
+                  rb"|\(" + PRINTABLE + rb"*\)|<[0-9A-F]*>")
+# El valor de /ID tras guardar: el identificador del archivo y el de la
+# revisión, que son 16 bytes al azar en cada guardado.
+PAIR = re.compile(rb"\[(?:<[0-9A-F]*>|\(" + PRINTABLE + rb"*\)) (<[0-9A-F]{32}>|\(" + PRINTABLE + rb"{16}\)) \]")
+# Niveles de diccionarios y arrays que se siguen dentro del tráiler.
+DEPTH = 64
+# Una posición, una longitud o una cuenta: un entero sin signo de veinte cifras
+# como mucho, que son las de 2^64. Con más no es de ningún archivo, y pasadas
+# unas miles `int` no lo convierte.
+WHOLE = re.compile(rb"\d{1,20}")
+# Una tabla de referencias como la escribe el motor: subsecciones con su primer
+# número y su cuenta, y una fila de veinte bytes por objeto.
+SECTION = re.compile(rb"\d{1,20} (\d{1,20})\n")
+ROWS = re.compile(rb"(?:\d{10} \d{5} [nf] \n)*")
+# El principio y el final del objeto de un flujo de referencias.
+HEAD = re.compile(rb"\d{1,20} 0 obj\n")
+OPEN, CLOSE = b"\nstream\n", b"\nendstream\nendobj\n"
 SHOWN = 240
 # Códigos con los que salen centollo-arena y text_pages cuando funcionan: 0, o
 # 1 si el PDF o alguna de sus páginas dio un error.
@@ -109,24 +128,100 @@ def extract(command, pdf, mode, timeout, folder):
     return measures(run) | dict(pages=pages)
 
 
-def revision(data):
-    """Intervalo que ocupa el identificador de la revisión en un PDF guardado
-    por el motor, o None si no lo lleva. Solo se busca en el tráiler de la
-    última revisión, que es un diccionario suelto o el de un flujo de
-    referencias: una cadena igual en cualquier otro sitio sí se compara."""
+def after(data, pos, depth=0):
+    """Posición que sigue a un valor escrito por el motor, o None si no lo es."""
+    if data.startswith(b"<<", pos):
+        found = keys(data, pos, depth)
+        return found and found[1]
+    if not data.startswith(b"[", pos):
+        atom = ATOM.match(data, pos)
+        return atom and atom.end()
+    if depth >= DEPTH:
+        return None
+    pos += 1
+    while not data.startswith(b"]", pos):
+        pos = after(data, pos, depth + 1)
+        if pos is None or not data.startswith(b" ", pos):
+            return None
+        pos += 1
+    return pos + 1
+
+
+def keys(data, pos, depth=0):
+    """Las claves de un diccionario escrito por el motor, cada una con el
+    intervalo de su valor, y la posición que sigue al diccionario. None si no
+    es uno. Lo que hay dentro de un valor no cuenta: ni las claves de un
+    diccionario anidado ni el texto de una cadena."""
+    if not data.startswith(b"<<", pos) or depth >= DEPTH:
+        return None
+    pos += 2
+    found = []
+    while data.startswith(b" /", pos):
+        key = ATOM.match(data, pos + 1)
+        stop = after(data, key.end() + 1, depth + 1) if data.startswith(b" ", key.end()) else None
+        if stop is None:
+            return None
+        found.append((key.group(), key.end() + 1, stop))
+        pos = stop
+    return (found, pos + 3) if data.startswith(b" >>", pos) else None
+
+
+def rows(data, pos):
+    """Posición que sigue a las subsecciones de una tabla de referencias
+    escrita por el motor, o None si alguna no tiene las filas que dice."""
+    while True:
+        head = SECTION.match(data, pos)
+        if not head:
+            return pos
+        count = int(head.group(1))
+        pos = head.end() + 20 * count
+        if count > len(data) or not ROWS.fullmatch(data, head.end(), pos):
+            return None
+
+
+def trailer(data):
+    """Las claves del tráiler de la última revisión de un PDF guardado por el
+    motor, que es un diccionario suelto tras su tabla de referencias o el de
+    un flujo de referencias. None si el final del archivo no tiene esa forma:
+    `startxref` tiene que apuntar a una tabla bien formada, o a un flujo de
+    tipo /XRef, y lo que empieza ahí tiene que acabar justo donde empieza
+    `startxref`. Así no pasa por tráiler otro objeto con un flujo, ni la tabla
+    o el flujo de una revisión anterior. Si lleva /Prev, es una posición
+    anterior a la de esta revisión."""
     end = END.search(data, max(0, len(data) - 64))
     if not end:
         return None
     start = int(end.group(1))
     if data.startswith(b"xref\n", start):
-        first = data.find(b"trailer\n", start, end.start())
-        span = (first + 8, end.start()) if first >= 0 else None
+        first = rows(data, start + 5)
+        found = keys(data, first + 8) if first is not None and data.startswith(b"trailer\n", first) else None
+        closed = found and found[1] + 1 == end.start() and data.startswith(b"\n", found[1])
+        values = {key: data[a:b] for key, a, b in found[0]} if closed else {}
     else:
-        head = re.compile(rb"\d+ \d+ obj\n").match(data, start)
-        last = data.find(b"\nstream\n", head.end(), end.start()) if head else -1
-        span = (head.end(), last) if last >= 0 else None
-    found = IDS.search(data, *span) if span else None
-    return found.span(1) if found else None
+        head = HEAD.match(data, start)
+        found = keys(data, head.end()) if head else None
+        values = {key: data[a:b] for key, a, b in found[0]} if found else {}
+        length = values.get(b"/Length", b"")
+        stop = found[1] + len(OPEN) + int(length) if found and WHOLE.fullmatch(length) else -1
+        closed = (found and values.get(b"/Type") == b"/XRef" and data.startswith(OPEN, found[1])
+                  and data.startswith(CLOSE, stop) and stop + len(CLOSE) == end.start())
+    if not closed or len(values) != len(found[0]):
+        return None
+    previous = values.get(b"/Prev")
+    if previous is not None and not (WHOLE.fullmatch(previous) and int(previous) < start):
+        return None
+    return found[0]
+
+
+def revision(data):
+    """Intervalo que ocupa el identificador de la revisión en un PDF guardado
+    por el motor, o None si no lo lleva. Es el segundo elemento de la clave
+    /ID del propio tráiler de la última revisión, y nada más: un /ID de un
+    diccionario anidado en el tráiler, el de otro objeto, el del tráiler de
+    una revisión anterior y el mismo texto dentro de una cadena sí se comparan."""
+    ids = [span for key, *span in trailer(data) or [] if key == b"/ID"]
+    pair = PAIR.fullmatch(data, *ids[0]) if len(ids) == 1 else None
+    return pair and pair.span(1)
 
 
 def saved(path):

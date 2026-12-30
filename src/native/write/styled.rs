@@ -3,14 +3,6 @@ use super::super::interactive::fields::printable;
 use super::*;
 use std::io::Write;
 
-#[derive(Clone, Debug, Default)]
-pub struct RichRun {
-    pub text: String,
-    pub bold: bool,
-    pub italic: bool,
-    pub color: [u8; 3],
-}
-
 impl Editor {
     /// Selecciona por valor de exportación. El PDF conserva el orden de Opt.
     pub fn set_choices(&mut self, page: usize, annotation: usize, selected: &[&str]) -> Result<()> {
