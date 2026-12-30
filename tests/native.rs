@@ -11,6 +11,8 @@ mod content;
 #[allow(dead_code)]
 #[path = "support/drawing.rs"]
 mod drawing;
+#[path = "native/image_reading.rs"]
+mod image_reading;
 #[path = "native/images.rs"]
 mod images;
 #[path = "native/layers.rs"]
