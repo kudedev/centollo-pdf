@@ -266,6 +266,17 @@ impl Layer {
         }
         Some(self.data[y as usize * w + x as usize])
     }
+    /// Color medio de la capa.
+    fn mean(&self) -> [u8; 4] {
+        let mut total = [0u64; 4];
+        for pixel in self.data.iter() {
+            for (ch, v) in total.iter_mut().zip(pixel) {
+                *ch += *v as u64
+            }
+        }
+        let n = self.data.len() as f64;
+        total.map(|t| (t as f64 / n).round() as u8)
+    }
 }
 /// Mayor lado de una capa con cuadrícula propia.
 const MAX_LAYER: f64 = 2048.;
@@ -1179,32 +1190,7 @@ impl Draw<'_> {
                 return Ok(());
             }
             if d.req("PatternType")?.uint()? == 2 {
-                if self.plate.is_some() {
-                    return Err(Error::Unsupported("patrón sombreado en plancha"));
-                }
-                let mat = d
-                    .opt("Matrix")
-                    .map(Value::numbers)
-                    .transpose()?
-                    .map_or(self.base, |a| self.base.concat(Matrix(a)));
-                if let Some(own) = d.opt("ExtGState") {
-                    // El sombreado forma un grupo aislado. Su opacidad y su
-                    // máscara se suman a las del objeto pintado (11.6.7).
-                    let own = self.doc.resolve(own)?;
-                    let saved = self.state.clone();
-                    self.state.composite = Composite::default();
-                    self.state.matrix = mat;
-                    let result = self.parameters(own.dict()?, &Dict::new());
-                    let own = std::mem::replace(&mut self.state, saved).composite;
-                    result?;
-                    let mut composite = self.state.composite.clone();
-                    composite.opacity *= own.opacity;
-                    composite.mask = product(&composite.mask, &own.mask);
-                    composite.transfer = own.transfer.or(composite.transfer);
-                    self.canvas.set_composite(composite)?;
-                }
-                self.paint_shading(d.req("Shading")?, mat, true)?;
-                self.canvas.set_composite(self.state.composite.clone())?;
+                self.shading_pattern(d)?;
                 self.canvas.restore_clip(prior)?;
                 return Ok(());
             }
@@ -1214,200 +1200,310 @@ impl Draw<'_> {
             {
                 return Err(Error::Unsupported("tipo de patrón"));
             }
-            let [x, y, a, b] = d.req("BBox")?.rectangle()?;
-            let (dx, dy) = (
-                d.req("XStep")?.number()?.abs(),
-                d.req("YStep")?.number()?.abs(),
-            );
-            if dx == 0. || dy == 0. {
-                return Err(Error::Pdf("celda de patrón"));
-            }
-            if a <= x || b <= y {
+            let Some(lattice) = Lattice::read(d, self.base)? else {
                 self.canvas.restore_clip(prior)?;
                 return Ok(());
-            }
-            // Una celda mayor que el paso se solapa con las siguientes.
-            let copies = [(a - x) / dx, (b - y) / dy].map(|n| (n - 1e-9).ceil().max(1.));
-            if copies[0] * copies[1] > 1024. {
-                return Err(Error::Limit("celdas solapadas"));
-            }
-            let copies = copies.map(|n| n as i64);
-            let mat = if let Some(v) = d.opt("Matrix") {
-                self.base.concat(Matrix(v.numbers()?))
-            } else {
-                self.base
             };
-            let inv = mat.inverse().ok_or(Error::Pdf("matriz de patrón"))?;
-            let [u, v, r, s, ..] = mat.0;
-            let [pw, ph] = [u.hypot(v) * dx, r.hypot(s) * dy];
             // Con mucho zoom, la ventana puede ocupar solo una fracción de la celda.
             // En ese caso interpretar únicamente las instancias que la tocan.
             let window = self.canvas.clip_bounds().unwrap_or_default();
-            let window = window.map(|v| v as f64);
-            let corners = [[0, 1], [2, 1], [0, 3], [2, 3]];
-            let corners = corners.map(|p| inv.map(p.map(|k| window[k])));
-            let bounds = |i: usize, base: f64, step: f64| {
-                let low = corners.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
-                let high = corners
-                    .iter()
-                    .map(|p| p[i])
-                    .fold(f64::NEG_INFINITY, f64::max);
-                (
-                    ((low - base) / step).floor() as i64,
-                    ((high - base) / step).floor() as i64,
-                )
-            };
-            let (x0, mut x1) = bounds(0, x, dx);
-            let (y0, mut y1) = bounds(1, y, dy);
-            let (mut x0, mut y0) = (x0 - copies[0] + 1, y0 - copies[1] + 1);
-            let cell = |ix: i64, iy: i64| {
-                mat.concat(Matrix([1., 0., 0., 1., ix as f64 * dx, iy as f64 * dy]))
-            };
-            let bbox = [x, y, a - x, b - y];
-            // Una celda que se ve una sola vez tampoco necesita una capa, que
-            // tendría varias muestras por píxel aunque asome solo una parte.
-            const SMALL: f64 = 128. * 128.;
-            let mut alone = false;
-            if copies == [1; 2] && x1 - x0 <= 2 && y1 - y0 <= 2 && pw * ph >= SMALL {
-                let mut seen = Vec::new();
-                for (ix, iy) in (x0..=x1).flat_map(|ix| (y0..=y1).map(move |iy| (ix, iy))) {
-                    let prior = self.canvas.save_clip();
-                    let mut edge = Path::default();
-                    edge.rect(cell(ix, iy), bbox)?;
-                    self.canvas.clip(&edge, false)?;
-                    if !self.canvas.clip_is_empty() {
-                        seen.push((ix, iy));
-                    }
-                    self.canvas.restore_clip(prior)?;
-                }
-                if let [(ix, iy)] = seen[..] {
-                    (x0, y0, x1, y1) = (ix, iy, ix, iy);
-                    alone = true;
-                }
+            let mut span = lattice.reach(window);
+            let alone = self.lone(&lattice, span)?;
+            if let Some([ix, iy]) = alone {
+                span = [ix, iy, ix, iy];
             }
             if self.plate.is_none()
-                && (alone
-                    || pw.max(ph) > 640.
-                        && x1.abs_diff(x0) <= 3 * copies[0] as u64
-                        && y1.abs_diff(y0) <= 3 * copies[1] as u64)
+                && (alone.is_some() || lattice.few(span))
                 && self.state.composite == Composite::default()
             {
-                let res = self.doc.resolve(d.req("Resources")?)?;
-                let res = res.dict()?;
-                if self.active.len() >= 64 || !self.active.insert(id) {
-                    return Err(Error::Limit("patrones"));
-                }
-                let saved = self.state.clone();
-                let base = self.base;
-                let stack = std::mem::take(&mut self.stack);
-                let path = std::mem::take(&mut self.path);
-                let clip = self.clip.take();
-                let paint = |draw: &mut Self| -> Result<()> {
-                    for ix in x0..=x1 {
-                        for iy in y0..=y1 {
-                            let prev = draw.canvas.save_clip();
-                            draw.state = saved.clone();
-                            draw.base = cell(ix, iy);
-                            draw.state.matrix = draw.base;
-                            draw.state.enter_cell();
-                            draw.path.rect(draw.base, bbox)?;
-                            draw.canvas.clip(&draw.path, false)?;
-                            draw.path.clear();
-                            if !draw.canvas.clip_is_empty() {
-                                draw.execute(&[id], res)?
-                            }
-                            draw.stack.clear();
-                            draw.path.clear();
-                            draw.canvas.restore_clip(prev)?
-                        }
-                    }
-                    Ok(())
-                };
-                let painted = paint(self);
-                self.state = saved;
-                self.base = base;
-                self.stack = stack;
-                self.path = path;
-                self.clip = clip;
-                self.active.remove(&id);
-                painted?;
+                self.cells(id, d, &lattice, span)?;
             } else {
-                let nested = self.pattern_depth > 0;
-                // La cuadrícula de una celda oblicua no coincide con la de la
-                // página. Afinar solo la exterior, dejando espacio a las hijas.
-                const TAPS: u32 = 4;
-                let grid = |scale: f64| {
-                    [pw * (a - x) / dx, ph * (b - y) / dy]
-                        .map(|n| ((n * scale).round() as usize).clamp(64, 1600))
-                };
-                let mut size = grid(f64::from(TAPS));
-                if !nested && (u * v != 0. || r * s != 0.) {
-                    let [w, h] = grid(6.);
-                    let available = self
-                        .doc
-                        .options()
-                        .surface_bytes
-                        .saturating_sub(self.layers.live);
-                    if w * h * 4 * (self.layer_samples([w, h]) + 2) <= available / 2 {
-                        size = [w, h];
-                    }
-                }
-                self.pattern_depth += 1;
-                let (layer, local) = self.layer(id, d, ([x, y, a, b], size), None, None)?;
-                self.pattern_depth -= 1;
-                // En celdas anidadas de un solo muestreo, promediar evita
-                // que el giro amplifique el aliasing de períodos muy cortos.
-                if pw.max(ph) < if nested { 8. } else { 1. } {
-                    let mut total = [0u64; 4];
-                    for pixel in layer.data.iter() {
-                        for (ch, v) in total.iter_mut().zip(pixel) {
-                            *ch += *v as u64
-                        }
-                    }
-                    let n = layer.data.len() as f64;
-                    let mut avg = total.map(|t| (t as f64 / n).round() as u8);
-                    let cover = (a - x) * (b - y) / (dx * dy);
-                    avg[3] = (avg[3] as f64 * cover).round().min(255.) as u8;
-                    self.canvas.shade(|_| Some(avg))
-                } else {
-                    if copies != [1, 1] {
-                        self.canvas.shade(|[px, py]| {
-                            average(TAPS, px, |x0| {
-                                let [u, v] = inv.map([x0, py]);
-                                let p = [x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)];
-                                stacked(&layer, local, p, [dx, dy], copies)
-                            })
-                        })
-                    } else {
-                        let cell = |[u, v]: Point| {
-                            local.map([x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)])
-                        };
-                        if inv.0[1] == 0. && inv.0[2] == 0. {
-                            self.repeat(&layer, TAPS, |[px, py]| cell(inv.map([px, py])));
-                        } else if let Some(tiling) = {
-                            // El giro cruza las muestras con los píxeles de la capa.
-                            let taps = if nested { 2 * TAPS } else { 4 * TAPS };
-                            let reach = 0.25 / self.canvas.samples() as f64;
-                            let period = [dx * local.0[0], dy * local.0[3].abs()];
-                            Tiling::new(&layer, local.concat(inv), period, (taps, reach))
-                        } {
-                            let (w, h) = self.canvas.dimensions();
-                            self.canvas.shade_spans(
-                                [0, 0, w, h],
-                                |y| Some(tiling.row(y)),
-                                |row, x, dst| tiling.span(row, x, dst),
-                            );
-                        } else {
-                            self.canvas.shade(|[px, py]| {
-                                average(TAPS, px, |px| layer.at(cell(inv.map([px, py]))))
-                            })
-                        }
-                    }
-                }
+                self.carpet(id, d, &lattice)?;
             }
         }
         self.canvas.restore_clip(prior)?;
         Ok(())
+    }
+    /// Pinta el trazado con un patrón de sombreado, que no tiene celdas.
+    fn shading_pattern(&mut self, d: &Dict) -> Result<()> {
+        if self.plate.is_some() {
+            return Err(Error::Unsupported("patrón sombreado en plancha"));
+        }
+        let mat = d
+            .opt("Matrix")
+            .map(Value::numbers)
+            .transpose()?
+            .map_or(self.base, |a| self.base.concat(Matrix(a)));
+        if let Some(own) = d.opt("ExtGState") {
+            // El sombreado forma un grupo aislado. Su opacidad y su
+            // máscara se suman a las del objeto pintado (11.6.7).
+            let own = self.doc.resolve(own)?;
+            let saved = self.state.clone();
+            self.state.composite = Composite::default();
+            self.state.matrix = mat;
+            let result = self.parameters(own.dict()?, &Dict::new());
+            let own = std::mem::replace(&mut self.state, saved).composite;
+            result?;
+            let mut composite = self.state.composite.clone();
+            composite.opacity *= own.opacity;
+            composite.mask = product(&composite.mask, &own.mask);
+            composite.transfer = own.transfer.or(composite.transfer);
+            self.canvas.set_composite(composite)?;
+        }
+        self.paint_shading(d.req("Shading")?, mat, true)?;
+        self.canvas.set_composite(self.state.composite.clone())?;
+        Ok(())
+    }
+    /// La copia de la celda que se ve, cuando en el recorte solo asoma una.
+    /// Una celda que se ve una sola vez tampoco necesita una capa, que
+    /// tendría varias muestras por píxel aunque asome solo una parte.
+    fn lone(&mut self, lattice: &Lattice, [x0, y0, x1, y1]: [i64; 4]) -> Result<Option<[i64; 2]>> {
+        const SMALL: f64 = 128. * 128.;
+        let [pw, ph] = lattice.period;
+        let mut seen = Vec::new();
+        if lattice.copies == [1; 2] && x1 - x0 <= 2 && y1 - y0 <= 2 && pw * ph >= SMALL {
+            for (ix, iy) in (x0..=x1).flat_map(|ix| (y0..=y1).map(move |iy| (ix, iy))) {
+                let prior = self.canvas.save_clip();
+                let mut edge = Path::default();
+                edge.rect(lattice.cell(ix, iy), lattice.frame())?;
+                self.canvas.clip(&edge, false)?;
+                if !self.canvas.clip_is_empty() {
+                    seen.push([ix, iy]);
+                }
+                self.canvas.restore_clip(prior)?;
+            }
+        }
+        Ok(match seen[..] {
+            [only] => Some(only),
+            _ => None,
+        })
+    }
+    /// Interpreta sobre la página cada copia de la celda, de la primera a la
+    /// última, recortada a su caja y desde el estado del objeto pintado.
+    fn cells(
+        &mut self,
+        id: Id,
+        d: &Dict,
+        lattice: &Lattice,
+        [x0, y0, x1, y1]: [i64; 4],
+    ) -> Result<()> {
+        let res = self.doc.resolve(d.req("Resources")?)?;
+        let res = res.dict()?;
+        if self.active.len() >= 64 || !self.active.insert(id) {
+            return Err(Error::Limit("patrones"));
+        }
+        let saved = self.state.clone();
+        let base = self.base;
+        let stack = std::mem::take(&mut self.stack);
+        let path = std::mem::take(&mut self.path);
+        let clip = self.clip.take();
+        let bbox = lattice.frame();
+        let paint = |draw: &mut Self| -> Result<()> {
+            for ix in x0..=x1 {
+                for iy in y0..=y1 {
+                    let prev = draw.canvas.save_clip();
+                    draw.state = saved.clone();
+                    draw.base = lattice.cell(ix, iy);
+                    draw.state.matrix = draw.base;
+                    draw.state.enter_cell();
+                    draw.path.rect(draw.base, bbox)?;
+                    draw.canvas.clip(&draw.path, false)?;
+                    draw.path.clear();
+                    if !draw.canvas.clip_is_empty() {
+                        draw.execute(&[id], res)?
+                    }
+                    draw.stack.clear();
+                    draw.path.clear();
+                    draw.canvas.restore_clip(prev)?
+                }
+            }
+            Ok(())
+        };
+        let painted = paint(self);
+        self.state = saved;
+        self.base = base;
+        self.stack = stack;
+        self.path = path;
+        self.clip = clip;
+        self.active.remove(&id);
+        painted
+    }
+    /// Dibuja la celda en una capa. La cuadrícula de una celda oblicua no
+    /// coincide con la de la página: se afina solo la exterior, dejando
+    /// espacio a las hijas.
+    fn cell_layer(
+        &mut self,
+        id: Id,
+        d: &Dict,
+        lattice: &Lattice,
+        nested: bool,
+    ) -> Result<(Arc<Layer>, Matrix)> {
+        let [u, v, r, s, ..] = lattice.matrix.0;
+        let mut size = lattice.grid(f64::from(TAPS));
+        if !nested && (u * v != 0. || r * s != 0.) {
+            let [w, h] = lattice.grid(6.);
+            let available = self
+                .doc
+                .options()
+                .surface_bytes
+                .saturating_sub(self.layers.live);
+            if w * h * 4 * (self.layer_samples([w, h]) + 2) <= available / 2 {
+                size = [w, h];
+            }
+        }
+        self.pattern_depth += 1;
+        let (layer, local) = self.layer(id, d, (lattice.bbox, size), None, None)?;
+        self.pattern_depth -= 1;
+        Ok((layer, local))
+    }
+    /// Dibuja la celda en una capa y la reparte por el recorte.
+    fn carpet(&mut self, id: Id, d: &Dict, lattice: &Lattice) -> Result<()> {
+        let [x, y, a, b] = lattice.bbox;
+        let [dx, dy] = lattice.step;
+        let [pw, ph] = lattice.period;
+        let (inv, copies) = (lattice.inverse, lattice.copies);
+        let nested = self.pattern_depth > 0;
+        let (layer, local) = self.cell_layer(id, d, lattice, nested)?;
+        // En celdas anidadas de un solo muestreo, promediar evita
+        // que el giro amplifique el aliasing de períodos muy cortos.
+        if pw.max(ph) < if nested { 8. } else { 1. } {
+            let mut avg = layer.mean();
+            let cover = (a - x) * (b - y) / (dx * dy);
+            avg[3] = (avg[3] as f64 * cover).round().min(255.) as u8;
+            self.canvas.shade(|_| Some(avg))
+        } else {
+            if copies != [1, 1] {
+                self.canvas.shade(|[px, py]| {
+                    average(TAPS, px, |x0| {
+                        let [u, v] = inv.map([x0, py]);
+                        let p = [x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)];
+                        stacked(&layer, local, p, [dx, dy], copies)
+                    })
+                })
+            } else {
+                let cell = |[u, v]: Point| {
+                    local.map([x + (u - x).rem_euclid(dx), y + (v - y).rem_euclid(dy)])
+                };
+                if inv.0[1] == 0. && inv.0[2] == 0. {
+                    self.repeat(&layer, TAPS, |[px, py]| cell(inv.map([px, py])));
+                } else if let Some(tiling) = {
+                    // El giro cruza las muestras con los píxeles de la capa.
+                    let taps = if nested { 2 * TAPS } else { 4 * TAPS };
+                    let reach = 0.25 / self.canvas.samples() as f64;
+                    let period = [dx * local.0[0], dy * local.0[3].abs()];
+                    Tiling::new(&layer, local.concat(inv), period, (taps, reach))
+                } {
+                    let (w, h) = self.canvas.dimensions();
+                    self.canvas.shade_spans(
+                        [0, 0, w, h],
+                        |y| Some(tiling.row(y)),
+                        |row, x, dst| tiling.span(row, x, dst),
+                    );
+                } else {
+                    self.canvas
+                        .shade(|[px, py]| average(TAPS, px, |px| layer.at(cell(inv.map([px, py])))))
+                }
+            }
+        }
+        Ok(())
+    }
+}
+/// Muestras por píxel con que se reparte la capa de una celda.
+const TAPS: u32 = 4;
+/// Malla de un patrón de celdas: la caja de la celda, el paso con que se
+/// repite y su matriz, que parte del espacio del contenido que lo define.
+struct Lattice {
+    /// Caja de la celda, por sus dos esquinas.
+    bbox: [f64; 4],
+    step: [f64; 2],
+    /// Copias que coinciden en un punto, por eje. Una celda mayor que el paso
+    /// se solapa con las siguientes.
+    copies: [i64; 2],
+    matrix: Matrix,
+    inverse: Matrix,
+    /// Lo que mide un paso en píxeles, por eje.
+    period: [f64; 2],
+}
+impl Lattice {
+    /// Lee la malla del diccionario de la celda. Una caja vacía no tiene nada
+    /// que repetir.
+    fn read(d: &Dict, base: Matrix) -> Result<Option<Self>> {
+        let [x, y, a, b] = d.req("BBox")?.rectangle()?;
+        let (dx, dy) = (
+            d.req("XStep")?.number()?.abs(),
+            d.req("YStep")?.number()?.abs(),
+        );
+        if dx == 0. || dy == 0. {
+            return Err(Error::Pdf("celda de patrón"));
+        }
+        if a <= x || b <= y {
+            return Ok(None);
+        }
+        let copies = [(a - x) / dx, (b - y) / dy].map(|n| (n - 1e-9).ceil().max(1.));
+        if copies[0] * copies[1] > 1024. {
+            return Err(Error::Limit("celdas solapadas"));
+        }
+        let matrix = if let Some(v) = d.opt("Matrix") {
+            base.concat(Matrix(v.numbers()?))
+        } else {
+            base
+        };
+        let inverse = matrix.inverse().ok_or(Error::Pdf("matriz de patrón"))?;
+        let [u, v, r, s, ..] = matrix.0;
+        Ok(Some(Self {
+            bbox: [x, y, a, b],
+            step: [dx, dy],
+            copies: copies.map(|n| n as i64),
+            matrix,
+            inverse,
+            period: [u.hypot(v) * dx, r.hypot(s) * dy],
+        }))
+    }
+    /// Copias que tocan una ventana de píxeles: la primera y la última de cada
+    /// eje, como [x0, y0, x1, y1]. Cuentan las anteriores que se solapan con
+    /// la primera.
+    fn reach(&self, window: [usize; 4]) -> [i64; 4] {
+        let window = window.map(|v| v as f64);
+        let corners = [[0, 1], [2, 1], [0, 3], [2, 3]];
+        let corners = corners.map(|p| self.inverse.map(p.map(|k| window[k])));
+        let bounds = |i: usize| {
+            let low = corners.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
+            let high = corners
+                .iter()
+                .map(|p| p[i])
+                .fold(f64::NEG_INFINITY, f64::max);
+            (
+                ((low - self.bbox[i]) / self.step[i]).floor() as i64 - self.copies[i] + 1,
+                ((high - self.bbox[i]) / self.step[i]).floor() as i64,
+            )
+        };
+        let ((x0, x1), (y0, y1)) = (bounds(0), bounds(1));
+        [x0, y0, x1, y1]
+    }
+    /// Si la celda es grande y de ella se ven pocas copias: entonces cada una
+    /// se interpreta sobre la página.
+    fn few(&self, [x0, y0, x1, y1]: [i64; 4]) -> bool {
+        let [pw, ph] = self.period;
+        pw.max(ph) > 640.
+            && x1.abs_diff(x0) <= 3 * self.copies[0] as u64
+            && y1.abs_diff(y0) <= 3 * self.copies[1] as u64
+    }
+    /// Matriz de la copia que ocupa ese lugar de la malla.
+    fn cell(&self, ix: i64, iy: i64) -> Matrix {
+        let [dx, dy] = self.step;
+        self.matrix
+            .concat(Matrix([1., 0., 0., 1., ix as f64 * dx, iy as f64 * dy]))
+    }
+    /// La caja de la celda, por su esquina, su ancho y su alto.
+    fn frame(&self) -> [f64; 4] {
+        let [x, y, a, b] = self.bbox;
+        [x, y, a - x, b - y]
+    }
+    /// Tamaño de la capa de la celda con tantas muestras por píxel.
+    fn grid(&self, scale: f64) -> [usize; 2] {
+        let ([x, y, a, b], [dx, dy], [pw, ph]) = (self.bbox, self.step, self.period);
+        [pw * (a - x) / dx, ph * (b - y) / dy]
+            .map(|n| ((n * scale).round() as usize).clamp(64, 1600))
     }
 }
 impl Draw<'_> {

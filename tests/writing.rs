@@ -546,3 +546,6 @@ fn missing_eof_after_a_single_xref_stream_requires_the_exact_offset() {
         );
     }
 }
+
+#[path = "writing/history.rs"]
+mod history;

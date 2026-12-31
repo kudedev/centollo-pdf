@@ -254,3 +254,6 @@ fn a_colored_tile_ignores_the_underlying_color_space() {
     let image = render(resources, "/C cs /T scn 0 0 16 16 re f", &[tile]);
     assert_eq!((at(&image, 4, 8), at(&image, 12, 8)), (RED, GREEN));
 }
+
+#[path = "patterns/tiles.rs"]
+mod tiles;
