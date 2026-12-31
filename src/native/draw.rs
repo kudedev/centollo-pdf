@@ -4,6 +4,8 @@ mod colors;
 mod deferred;
 mod dots;
 mod flow;
+#[cfg(feature = "fonts")]
+pub(super) mod fonts;
 pub(super) mod forms;
 mod geometry;
 #[cfg(feature = "fonts")]
@@ -24,6 +26,52 @@ mod specks;
 mod tiling;
 #[cfg(feature = "fonts")]
 mod type3;
+/// Sin fuentes no hay texto: los mismos nombres que `draw/fonts.rs`, sin nada
+/// que hacer.
+#[cfg(not(feature = "fonts"))]
+mod fonts {
+    use super::*;
+    pub(super) const TEXT: bool = false;
+    #[derive(Clone, Default, PartialEq)]
+    pub(super) struct Text {}
+    impl Text {
+        pub(super) fn spacing(&self) -> f64 {
+            0.
+        }
+    }
+    pub(super) struct Names {}
+    #[derive(Default)]
+    pub(super) struct Fonts {}
+    impl Fonts {
+        pub(super) fn extracting(&self) -> bool {
+            false
+        }
+        pub(super) fn recall(&mut self, _: &mut forms::Forms) {}
+        pub(super) fn retire(
+            &mut self,
+            _: &Document,
+            _: &mut Stats,
+            _: &mut forms::Forms,
+            _: bool,
+        ) {
+        }
+        pub(super) fn enter(&mut self) -> Names {
+            Names {}
+        }
+        pub(super) fn leave(&mut self, _: Names) {}
+    }
+    impl Draw<'_> {
+        pub(super) fn labels(
+            &mut self,
+            _: &mut parallel::Pool,
+            _: &std::sync::Arc<Vec<u8>>,
+            _: usize,
+            _: &Dict,
+        ) -> Result<usize> {
+            Ok(0)
+        }
+    }
+}
 use super::color::{self, channel};
 use super::operands::nums;
 use super::{Document, Error, Result, Stats, filters, images, pages::Page, shade::Memory};
@@ -59,8 +107,7 @@ struct State {
     miter: f64,
     dash: Vec<f64>,
     phase: f64,
-    #[cfg(feature = "fonts")]
-    text: super::text::Text,
+    text: fonts::Text,
 }
 /// El reparto de series entre hilos: lo que el intérprete lleva de un
 /// operador a otro y de un bloque a otro para leer por adelantado, aplazar y
@@ -113,9 +160,8 @@ struct Draw<'a> {
     handoff: Handoff,
     clip: Option<bool>,
     active: BTreeSet<Id>,
-    #[cfg(feature = "fonts")]
-    fonts: super::text::Fonts,
-    #[cfg(feature = "fonts")]
+    fonts: fonts::Fonts,
+    /// Dentro de un glifo Type 3: si ya ha dado sus métricas, con d0 o d1.
     charproc: Option<bool>,
 }
 /// El bloque de contenido que lee una llamada a `feed`, con lo que hace falta
@@ -209,11 +255,7 @@ pub(super) fn page(
     }
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
-    #[cfg(feature = "fonts")]
-    {
-        draw.fonts.previous = std::mem::take(&mut draw.forms.fonts);
-        draw.forms.bytes -= draw.fonts.previous.bytes;
-    }
+    draw.fonts.recall(&mut draw.forms);
     parsers.trim(draw.canvas.workers().saturating_sub(1));
     let result = if let Some(cached) = list.as_ref().filter(|l| l.matches(&page.contents)) {
         cached.replay(&mut draw, &page.resources, parsers)
@@ -231,18 +273,7 @@ pub(super) fn page(
     };
     std::mem::swap(&mut draw.images, images);
     std::mem::swap(&mut draw.forms, forms);
-    #[cfg(feature = "fonts")]
-    {
-        draw.stats.recovered += draw.fonts.replaced;
-        draw.stats.font_hits += draw.fonts.hits;
-        // Los formularios tienen prioridad en su cuota. No guardar datos
-        // de una página cancelada o con sustituciones por daños.
-        if result.is_ok() && draw.fonts.replaced == 0 {
-            let spare = doc.options().form_capacity().saturating_sub(forms.bytes);
-            forms.fonts = draw.fonts.keep_fonts(spare);
-            forms.bytes += forms.fonts.bytes;
-        }
-    }
+    draw.fonts.retire(doc, draw.stats, forms, result.is_ok());
     // Una cancelación puede interrumpir el flujo antes de reducir el grupo.
     // Las anotaciones pueden necesitar todos los puestos de la superficie.
     if result.is_err() || !page.annotations.is_empty() {
@@ -327,7 +358,6 @@ fn setup<'a>(
             miter: 10.,
             dash: vec![],
             phase: 0.,
-            #[cfg(feature = "fonts")]
             text: Default::default(),
         },
         path: Path::default(),
@@ -335,54 +365,9 @@ fn setup<'a>(
         clip: None,
         stack: vec![],
         active: BTreeSet::new(),
-        #[cfg(feature = "fonts")]
         fonts: Default::default(),
-        #[cfg(feature = "fonts")]
         charproc: None,
     }
-}
-#[cfg(feature = "fonts")]
-pub(super) fn extract(doc: &Document, page: &Page, reading: bool) -> Result<super::TextPage> {
-    Ok(extract_with_images(doc, page, reading)?.0)
-}
-#[cfg(feature = "fonts")]
-pub(super) fn extract_with_images(
-    doc: &Document,
-    page: &Page,
-    reading: bool,
-) -> Result<(super::TextPage, f64)> {
-    extract_cached(doc, page, reading, None)
-}
-#[cfg(feature = "fonts")]
-pub(super) fn extract_cached(
-    doc: &Document,
-    page: &Page,
-    reading: bool,
-    mut cache: Option<&mut super::text::Reuse>,
-) -> Result<(super::TextPage, f64)> {
-    if doc.access().is_some_and(|p| !p.copy) {
-        return Err(Error::CopyRestricted);
-    }
-    let mut canvas = Canvas::new(1, 1, 1, 1024)?;
-    let mut stats = Stats::default();
-    let never: super::Cancel = std::sync::Arc::new(|| false);
-    let memory = Memory::default();
-    let mut draw = setup(doc, page.matrix, &mut canvas, &never, &mut stats, &memory);
-    if let Some(cache) = cache.as_deref_mut() {
-        draw.fonts.reuse = std::mem::take(cache);
-    }
-    draw.fonts.extracted = Some(Default::default());
-    draw.execute(&page.contents, &page.resources)?;
-    let text = draw.fonts.extracted.take().ok_or(Error::Render)?;
-    let ordered = if reading {
-        text.ordered(&draw.fonts.vertical_positions)
-    } else {
-        Ok(text)
-    }?;
-    if let Some(cache) = cache {
-        draw.fonts.retain_simple(cache);
-    }
-    Ok((ordered, draw.fonts.image_area))
 }
 fn only(args: &[Value]) -> Result<&Value> {
     if let [v] = args {
@@ -406,13 +391,9 @@ impl Draw<'_> {
     // Los formularios pueden volver a usar un nombre de la página. Restaurar
     // la tabla del padre incluso si se cancela el flujo o falla un recurso.
     fn resource_scope(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        #[cfg(feature = "fonts")]
-        let parent = self.fonts.local.replace(Default::default());
+        let names = self.fonts.enter();
         let result = run(self);
-        #[cfg(feature = "fonts")]
-        {
-            self.fonts.local = parent;
-        }
+        self.fonts.leave(names);
         self.settled(result)
     }
     fn read(&mut self, streams: &[Id], resources: &Dict, pool: &mut parallel::Pool) -> Result<()> {
@@ -659,7 +640,6 @@ impl Draw<'_> {
                 } else {
                     word
                 };
-                #[cfg(feature = "fonts")]
                 let word = if word == b"inf" && self.charproc == Some(false) && self.doc.preview() {
                     if !end && bytes.len() - pos < 256 {
                         return Ok(pos);
@@ -703,7 +683,6 @@ impl Draw<'_> {
                     self.curves(&mut cur)?;
                 }
                 self.series_behind(&mut block, &mut cur, word, pool)?;
-                #[cfg(feature = "fonts")]
                 if word == b"ET" && cur.rest().len() >= 4096 {
                     cur.pos += self.labels(pool, data, cur.pos, res)?;
                 }
@@ -783,12 +762,11 @@ impl Draw<'_> {
         let settled = |cur: &Cursor| tolerant && cur.rest().len() > 64;
         let val = match cur.operand() {
             Ok(v) => v,
-            #[cfg(feature = "fonts")]
             Err(centollo_syntax::Error::Invalid("número"))
-                if self.doc.preview() && c == b'[' && !self.extracting() =>
+                if fonts::TEXT && self.doc.preview() && c == b'[' && !self.extracting() =>
             {
                 let input = &bytes[pos..];
-                match recovery::text_array(input, self.state.text.spacing, end) {
+                match recovery::text_array(input, self.state.text.spacing(), end) {
                     Ok((array, used, repeated)) => {
                         // Contabilizar los Tc solo con el array completo.
                         for _ in 0..repeated {
@@ -1021,14 +999,7 @@ impl Draw<'_> {
         };
     }
     fn extracting(&self) -> bool {
-        #[cfg(feature = "fonts")]
-        {
-            self.fonts.extracted.is_some()
-        }
-        #[cfg(not(feature = "fonts"))]
-        {
-            false
-        }
+        self.fonts.extracting()
     }
     fn paint_shading(&mut self, v: &Value, m: Matrix, pattern: bool) -> Result<()> {
         let value = self.doc.resolve(v)?;
@@ -1133,7 +1104,6 @@ impl Draw<'_> {
         // En Type 3 los bordes de la máscara pertenecen al glifo. Expandir
         // cada letra a píxeles enteros engrosaría el texto independientemente
         // de su avance y de la posición fraccionaria de la línea base.
-        #[cfg(feature = "fonts")]
         if self.charproc.is_some() {
             return Ok(m);
         }

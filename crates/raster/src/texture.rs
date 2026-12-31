@@ -1109,4 +1109,70 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn shade_rows_prepares_once_per_subrow_across_bands() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let mut actual = Canvas::new(512, 192, 3, 1 << 22).unwrap();
+        actual.set_threads(4);
+        actual.shade_rows(
+            |y| {
+                count.fetch_add(1, Ordering::Relaxed);
+                y.floor() as u8
+            },
+            |&red, x| Some([red, (x as usize % 251) as u8, 17, 255]),
+        );
+        let pixels = actual.finish();
+        assert_eq!(count.load(Ordering::Relaxed), 192 * 3);
+        for (i, pixel) in pixels.iter().enumerate() {
+            assert_eq!(*pixel, [(i / 512) as u8, (i % 512 % 251) as u8, 17]);
+        }
+    }
+
+    #[test]
+    fn sampling_only_visits_the_rows_that_the_clip_keeps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (y, height, rows) in [(20., 8., 8), (0., 3.5, 4), (590.25, 40., 10), (300., 0., 0)] {
+            for threads in [1, 5] {
+                let mut canvas = Canvas::new(500, 600, 4, 16 << 20).unwrap();
+                canvas.set_threads(threads);
+                let mut path = Path::default();
+                path.rect(Matrix::default(), [100., y, 9., height]).unwrap();
+                canvas.clip(&path, false).unwrap();
+                let calls = AtomicUsize::new(0);
+                canvas.shade_lines(
+                    [0, 0, 500, 600],
+                    |y| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        y as u8
+                    },
+                    |&v, x| Some([v, x as u8, 0, 255]),
+                );
+                assert_eq!(calls.into_inner(), rows * 4, "{y} {height} {threads}");
+                let painted = canvas.finish().iter().filter(|c| c[2] == 0).count();
+                assert!(painted <= rows * 9, "{painted}");
+            }
+        }
+    }
+    #[test]
+    fn regional_sampling_preserves_absolute_coordinates_and_clip() {
+        let run = |limited| {
+            let mut canvas = Canvas::new(515, 513, 3, 1 << 25).unwrap();
+            canvas.set_threads(4);
+            let mut path = Path::default();
+            path.rect(Matrix::default(), [7.6, 20.8, 380.4, 425.7])
+                .unwrap();
+            canvas.clip(&path, false).unwrap();
+            let color = |x: f64, y: f64| [(x * 0.4) as u8, (y * 0.3) as u8, 188, 144];
+            if limited {
+                canvas.shade_region([21, 31, usize::MAX, 381], |y| y, |&y, x| Some(color(x, y)));
+                canvas.shade_region([0, 513, 10, usize::MAX], |_| panic!(), |_, _| None);
+            } else {
+                canvas
+                    .shade(|[x, y]| (x >= 21. && (31.0..381.0).contains(&y)).then(|| color(x, y)));
+            }
+            canvas.finish()
+        };
+        assert_eq!(run(true), run(false));
+    }
 }

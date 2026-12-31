@@ -627,7 +627,12 @@ fn a_font_is_kept_for_the_next_page_only_while_its_program_fits() {
         let first = renderer.render(1, 16).unwrap();
         assert_eq!(cells(&first), "#^#./..../..../....");
         assert!(renderer.render(2, 16).unwrap() == first);
-        renderer.stats().font_hits
+        let hits = renderer.stats().font_hits;
+        // Al volver a la primera, otras tantas: lo guardado no se cuenta dos
+        // veces. A otro tamaño, porque al mismo se repite sin pedir fuentes.
+        renderer.render(1, 32).unwrap();
+        assert_eq!(renderer.stats().font_hits, 2 * hits);
+        hits
     };
     // Lo que se guarda de una página a otra tiene un octavo de la caché, y
     // cada fuente cuenta el programa entero, también la que lo comparte. En
@@ -635,6 +640,85 @@ fn a_font_is_kept_for_the_next_page_only_while_its_program_fits() {
     assert_eq!(reused(9 << 20), 2);
     assert_eq!(reused(9 << 19), 1);
     assert_eq!(reused(7 << 19), 0);
+}
+
+#[test]
+fn only_a_whole_page_without_replaced_fonts_keeps_them_for_the_next() {
+    // Dos páginas que usan la misma fuente simple.
+    let show = "BT /F 4 Tf 0 12 Td (AB) Tj ET";
+    let turn = |open: fn(&[u8]) -> Document, font: &str, first: &str| {
+        let sheet = |contents: u32| {
+            format!("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 7 0 R >> >> /Contents {contents} 0 R >>")
+                .into_bytes()
+        };
+        let mut renderer = open(&pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
+            sheet(5),
+            sheet(6),
+            stream("", first.as_bytes()),
+            stream("", show.as_bytes()),
+            font.into(),
+        ]))
+        .renderer();
+        let whole = renderer.render(1, 16).is_ok();
+        renderer.render(2, 16).unwrap();
+        (
+            whole,
+            renderer.stats().font_hits,
+            renderer.stats().recovered,
+        )
+    };
+    assert_eq!(turn(strict, HELVETICA, show), (true, 1, 0));
+    // La primera se interrumpe después de usar la fuente.
+    let broken = format!("{show} /X Do");
+    assert_eq!(turn(strict, HELVETICA, &broken), (false, 0, 0));
+    // Una fuente ilegible se cambia por otra: cada página tiene que decirlo.
+    let nameless = "<< /Type /Font /Subtype /Type1 >>";
+    assert_eq!(turn(viewed, nameless, show), (true, 0, 2));
+}
+
+#[test]
+fn fonts_are_kept_only_in_what_the_cached_forms_leave() {
+    // De los 576 KiB de la cuota, la fuente ocupa más de 512 y el formulario,
+    // unos 240: caben por separado, pero no juntos.
+    let mut program = letters();
+    program.resize(512 << 10, 0);
+    let marks: String = (0..20)
+        .map(|n| format!("{} 0 .05 8 re ", f64::from(n) / 10.))
+        .collect();
+    // Aciertos de formularios y de fuentes en la segunda de dos páginas iguales.
+    let turn = |content: &str| {
+        let sheet = b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 6 0 R >> /XObject << /X 9 0 R >> >> /Contents 5 0 R >>";
+        let bytes = pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
+            sheet.to_vec(),
+            sheet.to_vec(),
+            stream("", content.as_bytes()),
+            boxes("").into(),
+            DESCRIPTOR.into(),
+            stream("", &program),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 16 16]",
+                format!("{marks} f").as_bytes(),
+            ),
+        ]);
+        let options = Options {
+            cache_bytes: 9 << 19,
+            ..Default::default()
+        };
+        let mut renderer = Document::from_bytes_with(bytes, options)
+            .unwrap()
+            .renderer();
+        for n in 1..=2 {
+            renderer.render(n, 256).unwrap();
+        }
+        (renderer.stats().form_hits, renderer.stats().font_hits)
+    };
+    assert_eq!(turn("BT /F 4 Tf 0 12 Td (A) Tj ET"), (0, 1));
+    assert_eq!(turn("/X Do"), (1, 0));
+    assert_eq!(turn("/X Do BT /F 4 Tf 0 12 Td (A) Tj ET"), (1, 0));
 }
 
 #[test]

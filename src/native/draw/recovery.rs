@@ -102,10 +102,8 @@ pub(super) fn after_image(bytes: &[u8], start: usize) -> usize {
     mark.map_or(bytes.len(), |i| start + i + 3)
 }
 
-#[cfg(feature = "fonts")]
 pub(super) const MAX_TJ: usize = 64 << 10;
 
-#[cfg(feature = "fonts")]
 /// Recuperar solo un array plano que termina en TJ. Un signo suelto entre
 /// cadenas no desplaza el texto. Algunos productores repiten el espaciado
 /// dentro del array. Se puede omitir si conserva exactamente el valor activo.
@@ -149,7 +147,6 @@ pub(super) fn text_array(input: &[u8], spacing: f64, end: bool) -> Result<(Value
     }
 }
 
-#[cfg(feature = "fonts")]
 /// Algunos generadores no inicializan la caja de un glifo sin contornos.
 /// Exigir un programa vacío antes de sustituir la caja. El avance se conserva.
 pub(super) fn empty_glyph(cur: &mut Cursor<'_>, args: &mut Vec<Value>, end: bool) -> Result<()> {

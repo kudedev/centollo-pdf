@@ -23,7 +23,7 @@ Un módulo sin opción indicada se compila siempre.
 4. `draw` interpreta el contenido operador a operador. Usa `text` para las fuentes, `images` para las imágenes, `shade` para los degradados y `filters` para descomprimir los flujos.
 5. Todo se pinta en un `Canvas` de `centollo-raster`, que devuelve los píxeles RGB.
 
-La extracción de texto recorre el mismo intérprete sin lienzo: `text` llama a `draw::extract_cached`. La escritura parte de un documento abierto y crea un archivo nuevo desde `write`.
+La extracción de texto recorre el mismo intérprete sin lienzo: `mod.rs` llama a `draw::fonts::extract`. La escritura parte de un documento abierto y crea un archivo nuevo desde `write`.
 
 ## Módulos de `src/`
 
@@ -99,7 +99,7 @@ Nada de `color` forma parte de la API pública.
 
 ### `draw`
 
-El intérprete de contenido. `draw.rs` contiene el estado gráfico (`State`), el intérprete (`Draw`) y el bucle de lectura (`Draw::feed`). El bucle avanza de un token a otro. La lectura de operandos e imágenes en línea y el reparto de series entre hilos están en métodos aparte, junto a él. Lo que ese reparto lleva de un operador a otro está en un solo campo de `Draw`, de tipo `Handoff`. El reparto por operador (`Draw::operator`) está en `operators`. Lo llaman el renderizador, con `draw::page`, y `text`, con `draw::extract_cached`. Usa `color`, `text`, `images`, `shade`, `filters`, `pages`, `interactive`, `operands` y `budget`.
+El intérprete de contenido. `draw.rs` contiene el estado gráfico (`State`), el intérprete (`Draw`) y el bucle de lectura (`Draw::feed`). El bucle avanza de un token a otro. La lectura de operandos e imágenes en línea y el reparto de series entre hilos están en métodos aparte, junto a él. Lo que ese reparto lleva de un operador a otro está en un solo campo de `Draw`, de tipo `Handoff`. El reparto por operador (`Draw::operator`) está en `operators`. Lo llaman el renderizador, con `draw::page`, y la entrada de la extracción de texto, con `draw::fonts::extract`. Usa `color`, `text`, `images`, `shade`, `filters`, `pages`, `interactive`, `operands` y `budget`.
 
 Los submódulos son de tres clases. Unos interpretan una parte del contenido:
 
@@ -113,6 +113,7 @@ Los submódulos son de tres clases. Unos interpretan una parte del contenido:
 | `patterns`, `tiling` | Patrones vectoriales, rectos y girados | |
 | `annotations` | Dibuja las anotaciones y los controles de formulario de la página | |
 | `markup` | Crea el aspecto de las anotaciones que no traen el suyo | |
+| `fonts` | Lo que el intérprete pide a las fuentes, y la extracción del texto. Sin la opción, un módulo de `draw.rs` ofrece los mismos nombres y no hace nada | `fonts` |
 | `type3` | Dibuja los caracteres de las fuentes Type 3 | `fonts` |
 | `plate` | Separación de una tinta plana: qué nombres valen y el dibujo de la plancha. La entrada, `Document::spot_plate`, está en `mod.rs` | |
 | `recovery` | Tolerancia a errores de sintaxis, solo en la vista de lectura | |
@@ -364,13 +365,20 @@ Por eso no hay un bucle común, y no conviene crearlo: unificar la cancelación,
 
 ## `crates/raster`
 
-Rasterizador en coordenadas de la superficie. No conoce tipos PDF. `lib.rs` contiene la matriz (`Matrix`), el trazado (`Path`), el cálculo de cruces y el lienzo (`Canvas`).
+Rasterizador en coordenadas de la superficie. No conoce tipos PDF. `lib.rs` contiene los tipos sueltos, el redondeo, los errores y el reparto entre hilos. El lienzo (`Canvas`) está en `canvas`, y cada operación suya, en el módulo que la hace, como otro bloque de métodos.
 
 | Módulo | Qué hace |
 |---|---|
+| `matrix`, `path` | Las transformaciones (`Matrix`) y los trazados (`Path`), con sus curvas ya partidas en segmentos |
+| `crossings` | Los cruces de un trazado con cada subfila y los intervalos que dejan dentro del recorte |
+| `canvas` | La superficie (`Canvas`): su tamaño, sus muestras y lo que guarda mientras se pinta |
+| `fill` | Rellenos, opacos y mezclados, y el pintado de un intervalo de una fila |
+| `dabs` | Marcas menores que un píxel, reducidas a su centro y su área |
+| `background` | El fondo pendiente y el acumulador que evita redondearlo cada vez que se recorta |
+| `finish` | La imagen final, a partir de las muestras de cada píxel |
 | `stroke` y sus submódulos | Trazos: uniones, extremos, guiones, líneas finas y puntos |
 | `blend` | Modos de mezcla |
-| `clip` | Zona visible. Casi todos los recortes son cajas |
+| `clip` | Zona visible: recortar, guardar y restaurar. Casi todos los recortes son cajas |
 | `texture` | Pinta por filas las imágenes, los grupos, los patrones y los degradados |
 | `mosaic` | Montaje de texturas giradas |
 | `runs`, `queue` | Rellenos opacos que se guardan en orden y se pintan juntos |

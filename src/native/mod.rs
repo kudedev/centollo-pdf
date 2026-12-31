@@ -509,19 +509,19 @@ impl Document {
     #[cfg(feature = "fonts")]
     pub fn is_scan(&self, n: usize) -> Result<bool> {
         let page = self.page(n)?;
-        let (text, area) = draw::extract_with_images(self, &page, false)?;
+        let (text, area) = draw::fonts::extract_with_images(self, &page, false)?;
         Ok(text.glyphs.is_empty() && area >= page.size[0] * page.size[1] * 0.45)
     }
     #[cfg(feature = "fonts")]
     pub fn text_page(&self, n: usize) -> Result<TextPage> {
-        draw::extract(self, &self.page(n)?, false)
+        draw::fonts::extract(self, &self.page(n)?, false)
     }
     /// Reconstruye líneas y espacios a partir de las posiciones en la página.
     /// Conserva los cuadriláteros para búsqueda y selección. Para obtener el
     /// orden original del flujo, utilice `text_page`.
     #[cfg(feature = "fonts")]
     pub fn reading_page(&self, n: usize) -> Result<TextPage> {
-        draw::extract(self, &self.page(n)?, true)
+        draw::fonts::extract(self, &self.page(n)?, true)
     }
     #[cfg(feature = "fonts")]
     pub fn text_reader(&self) -> TextReader {
@@ -574,7 +574,7 @@ impl TextReader {
     /// Número de página desde uno, tamaño en puntos y glifos en orden de contenido.
     pub fn page(&mut self, n: usize) -> Result<([f32; 2], TextPage)> {
         let page = self.doc.page(n)?;
-        let text = draw::extract_cached(&self.doc, &page, false, Some(&mut self.cache))?.0;
+        let text = draw::fonts::extract_cached(&self.doc, &page, false, Some(&mut self.cache))?.0;
         Ok((page.size.map(|x| x as f32), text))
     }
 }
