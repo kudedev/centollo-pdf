@@ -40,6 +40,23 @@ impl Fallback {
         })
     }
 
+    /// La fuente de reserva de una fuente sin programa, horizontal, cuyo
+    /// ToUnicode lleva letras árabes.
+    pub fn wanted(
+        embedded: bool,
+        cid: Option<&cmap::Cid>,
+        mapping: &cmap::Unicode,
+    ) -> Result<Option<Self>> {
+        if !embedded
+            && cid.is_none_or(|c| c.vertical.is_none())
+            && mapping.explicit.values().any(|s| mapped(s))
+        {
+            Ok(Some(Self::new()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn width(&self, text: &str) -> f64 {
         let map = self.scaler.font().charmap();
         let metrics = self.scaler.linear_glyph_metrics();

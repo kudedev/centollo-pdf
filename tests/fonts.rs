@@ -417,3 +417,8 @@ fn known_windows_fonts_are_read_by_glyph_number() {
         assert_ne!(substitute(font, cid, &descendant(300)), expected);
     }
 }
+
+#[path = "fonts/loading.rs"]
+mod loading;
+#[path = "fonts/showing.rs"]
+mod showing;

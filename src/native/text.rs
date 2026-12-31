@@ -177,6 +177,167 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<cmap::Unicode> {
         .rev()
         .try_fold(cmap::Unicode::default(), |map, data| cmap::parse(data, map))
 }
+/// Lo que una fuente compuesta dice antes de leer su descendiente.
+struct Composite {
+    /// El CMap de su codificación, si no es una de las dos identidades.
+    custom: Option<cmap::Encoding>,
+    vertical: bool,
+    /// El descendiente, ya resuelto.
+    child: Value,
+    /// El descendiente se perdió y, para mostrar la página, la fuente sigue
+    /// sin él.
+    lost: bool,
+}
+impl Composite {
+    /// `mapped` dice si la fuente trae ToUnicode: sin él no se puede seguir
+    /// sin el descendiente.
+    fn read(doc: &Document, d: &Dict, mapped: bool) -> Result<Self> {
+        let encoding = doc.resolve(d.req("Encoding")?)?;
+        let mut custom = None;
+        let vertical = if matches!(encoding, Value::Dict(_)) {
+            let map = cmap::Encoding::load(doc, d.req("Encoding")?.id()?)?;
+            custom.insert(map).vertical
+        } else {
+            match encoding.name()? {
+                b"Identity-H" => false,
+                b"Identity-V" => true,
+                name => custom.insert(cmap::Encoding::named(name)?).vertical,
+            }
+        };
+        let descendants = doc.resolve(d.req("DescendantFonts")?)?;
+        let [v] = descendants.array()? else {
+            return Err(Error::Pdf("descendiente CID"));
+        };
+        let child = doc.resolve(v)?;
+        let lost = doc.preview()
+            && matches!(child, Value::Null)
+            && mapped
+            && encoding.name().ok() == Some(b"Identity-H");
+        Ok(Self {
+            custom,
+            vertical,
+            child,
+            lost,
+        })
+    }
+}
+/// El programa de una fuente, el que nombra su descriptor.
+#[derive(Default)]
+struct Program<'a> {
+    /// Sus bytes, si no los cargó ya otra fuente.
+    data: Option<Vec<u8>>,
+    /// El objeto de un programa TrueType, que varias fuentes pueden compartir.
+    id: Option<Id>,
+    /// La fuente que ya lo cargó.
+    shared: Option<&'a Font>,
+    /// Solo se pudo leer en parte.
+    damaged: bool,
+}
+impl<'a> Program<'a> {
+    /// `d` es el diccionario que lleva el descriptor `fd`: la fuente simple o
+    /// el descendiente de una compuesta.
+    fn read(doc: &Document, d: &Dict, fd: &Dict, fonts: &'a Fonts) -> Result<Self> {
+        let mut program = Self::default();
+        let Some(file) = fd
+            .opt("FontFile2")
+            .or_else(|| fd.opt("FontFile3"))
+            .or_else(|| fd.opt("FontFile"))
+        else {
+            return Ok(program);
+        };
+        let id = file.id()?;
+        if fd.opt("FontFile2").is_some()
+            && matches!(
+                d.opt("Subtype").and_then(|v| v.name().ok()),
+                Some(b"CIDFontType2" | b"TrueType")
+            )
+        {
+            program.id = Some(id);
+            program.shared = fonts.program(id);
+        }
+        if program.shared.is_none() {
+            let obj = doc.object(id)?;
+            let src = &doc.stream(id, &obj, "archivo de fuente")?;
+            let dict = obj.value.dict()?;
+            program.data = Some(match filters::decode(dict, src, 32 << 20) {
+                // Aprovechar los contornos que se puedan leer.
+                Err(centollo_syntax::Error::Invalid(_) | centollo_syntax::Error::Incomplete)
+                    if doc.preview() =>
+                {
+                    program.damaged = true;
+                    let mut bytes = doc.decode(dict, src, 32 << 20)?;
+                    let whole = dict.opt("Length1").and_then(|v| v.uint().ok());
+                    let whole = whole.unwrap_or(0).min(32 << 20);
+                    bytes.resize(whole.max(bytes.len()), 0);
+                    bytes
+                }
+                result => result?,
+            });
+        }
+        if doc.preview()
+            && let Some(bytes) = program.data.as_mut()
+            && matches!(d.req("Subtype")?.name()?, b"CIDFontType2" | b"TrueType")
+        {
+            locations::restore(doc, bytes);
+        }
+        Ok(program)
+    }
+    /// La cara del programa, legible o no, y los bytes que ocupa. Dos
+    /// diccionarios pueden usar el mismo FontFile2 con distintos mapas,
+    /// anchuras o índices CID. Solo se comparten los bytes.
+    fn face(self) -> (usize, Option<Option<skrifa::Font>>) {
+        match self.shared {
+            Some(font) => (
+                font.program_bytes,
+                Some(skrifa::Font::new(font.scaler.font().source().clone(), 0)),
+            ),
+            None => (
+                self.data.as_ref().map_or(0, Vec::capacity),
+                self.data.map(|bytes| skrifa::Font::new(bytes, 0)),
+            ),
+        }
+    }
+}
+/// El glifo de cada CID, en pares de bytes, según el charset de un programa
+/// CFF con ROS: ahí el charset asocia cada GID a un CID. El programa puede ir
+/// suelto o dentro de un archivo OpenType.
+fn charset(bytes: &[u8]) -> Option<Vec<u8>> {
+    use skrifa::raw::{FontRef, ps::cff::CffFontRef, types::Tag};
+    let cff = FontRef::new(bytes)
+        .ok()
+        .and_then(|face| face.table_data(Tag::new(b"CFF ")))
+        .map(|table| table.as_bytes())
+        .unwrap_or(bytes);
+    let font = CffFontRef::new_cff(cff, 0, None).ok()?;
+    if !font.is_cid() {
+        return None;
+    }
+    let charset = font.charset()?;
+    let mut ids = Vec::new();
+    for (glyph, sid) in charset.iter().take(65536) {
+        let i = usize::from(sid.to_u16()) * 2;
+        if ids.len() < i + 2 {
+            ids.resize(i + 2, 0);
+        }
+        ids[i..i + 2].copy_from_slice(&(glyph.to_u32() as u16).to_be_bytes());
+    }
+    Some(ids)
+}
+/// El primer código y las anchuras de una fuente simple, en ems.
+fn declared_widths(doc: &Document, d: &Dict) -> Result<(usize, Vec<f64>)> {
+    let first = d
+        .opt("FirstChar")
+        .map(Value::uint)
+        .transpose()?
+        .unwrap_or(0);
+    let mut widths = Vec::new();
+    if let Some(v) = d.opt("Widths") {
+        for n in doc.resolve(v)?.array()? {
+            widths.push(n.number()? / 1000.)
+        }
+    }
+    Ok((first, widths))
+}
 impl Font {
     fn load(doc: &Document, d: &Dict, fonts: &Fonts) -> Result<Self> {
         // ToUnicode es independiente de los códigos que seleccionan los
@@ -193,27 +354,10 @@ impl Font {
         let mut collection = None;
         let (d, mut cid) = match d.req("Subtype")?.name()? {
             b"Type0" => {
-                let encoding = doc.resolve(d.req("Encoding")?)?;
-                let vertical = if matches!(encoding, Value::Dict(_)) {
-                    let map = cmap::Encoding::load(doc, d.req("Encoding")?.id()?)?;
-                    custom.insert(map).vertical
-                } else {
-                    match encoding.name()? {
-                        b"Identity-H" => false,
-                        b"Identity-V" => true,
-                        name => custom.insert(cmap::Encoding::named(name)?).vertical,
-                    }
-                };
-                let descendants = doc.resolve(d.req("DescendantFonts")?)?;
-                let [v] = descendants.array()? else {
-                    return Err(Error::Pdf("descendiente CID"));
-                };
-                child = doc.resolve(v)?;
-                if doc.preview()
-                    && matches!(child, Value::Null)
-                    && !mapping.is_empty()
-                    && encoding.name().ok() == Some(b"Identity-H")
-                {
+                let composite = Composite::read(doc, d, !mapping.is_empty())?;
+                custom = composite.custom;
+                child = composite.child;
+                if composite.lost {
                     // Se perdió el descendiente. ToUnicode conserva los códigos
                     // de dos bytes para la sustituta, sin métricas específicas.
                     (
@@ -229,16 +373,15 @@ impl Font {
                     {
                         collection = cjk::Collection::find(doc, child);
                     }
-                    (child, Some(cmap::Cid::load(doc, child, vertical)?))
+                    (
+                        child,
+                        Some(cmap::Cid::load(doc, child, composite.vertical)?),
+                    )
                 }
             }
             b"Type1" | b"TrueType" | b"MMType1" => (d, None),
             _ => return Err(Error::Unsupported("tipo de fuente")),
         };
-        let mut data = None;
-        let mut program_id = None;
-        let mut shared = None;
-        let mut damaged = false;
         let mut sfnt = false;
         let mut missing = d.opt("Widths").map(|_| 0.);
         let descriptor = d
@@ -246,101 +389,23 @@ impl Font {
             .map(|v| doc.resolve(v))
             .transpose()?;
         let descriptor = descriptor.as_ref().map(Value::dict).transpose()?;
+        let mut program = Program::default();
         if let Some(fd) = descriptor {
             sfnt = cid.is_none() && fd.opt("FontFile2").is_some();
             if let Some(width) = fd.opt("MissingWidth") {
                 missing = missing.and(Some(width.number()? / 1000.));
             }
-            if let Some(file) = fd
-                .opt("FontFile2")
-                .or_else(|| fd.opt("FontFile3"))
-                .or_else(|| fd.opt("FontFile"))
-            {
-                let id = file.id()?;
-                if fd.opt("FontFile2").is_some()
-                    && matches!(
-                        d.opt("Subtype").and_then(|v| v.name().ok()),
-                        Some(b"CIDFontType2" | b"TrueType")
-                    )
-                {
-                    program_id = Some(id);
-                    shared = fonts.program(id);
-                }
-                if shared.is_none() {
-                    let obj = doc.object(id)?;
-                    let src = &doc.stream(id, &obj, "archivo de fuente")?;
-                    let dict = obj.value.dict()?;
-                    data = Some(match filters::decode(dict, src, 32 << 20) {
-                        // Aprovechar los contornos que se puedan leer.
-                        Err(
-                            centollo_syntax::Error::Invalid(_) | centollo_syntax::Error::Incomplete,
-                        ) if doc.preview() => {
-                            damaged = true;
-                            let mut bytes = doc.decode(dict, src, 32 << 20)?;
-                            let whole = dict.opt("Length1").and_then(|v| v.uint().ok());
-                            let whole = whole.unwrap_or(0).min(32 << 20);
-                            bytes.resize(whole.max(bytes.len()), 0);
-                            bytes
-                        }
-                        result => result?,
-                    });
-                }
-            }
+            program = Program::read(doc, d, fd, fonts)?;
         }
-        if doc.preview()
-            && let Some(bytes) = data.as_mut()
-            && matches!(d.req("Subtype")?.name()?, b"CIDFontType2" | b"TrueType")
-        {
-            locations::restore(doc, bytes);
-        }
-        if let (Some(cid), Some(bytes)) = (&mut cid, data.as_deref())
+        if let (Some(cid), Some(bytes)) = (&mut cid, program.data.as_deref())
             && d.req("Subtype")?.name()? == b"CIDFontType0"
+            && let Some(ids) = charset(bytes)
         {
-            use skrifa::raw::{FontRef, ps::cff::CffFontRef, types::Tag};
-            let cff = FontRef::new(bytes)
-                .ok()
-                .and_then(|face| face.table_data(Tag::new(b"CFF ")))
-                .map(|table| table.as_bytes())
-                .unwrap_or(bytes);
-            // En una fuente CFF con ROS, el charset asocia cada GID a un CID.
-            if let Ok(font) = CffFontRef::new_cff(cff, 0, None)
-                && font.is_cid()
-                && let Some(charset) = font.charset()
-            {
-                let mut ids = Vec::new();
-                for (glyph, sid) in charset.iter().take(65536) {
-                    let i = usize::from(sid.to_u16()) * 2;
-                    if ids.len() < i + 2 {
-                        ids.resize(i + 2, 0);
-                    }
-                    ids[i..i + 2].copy_from_slice(&(glyph.to_u32() as u16).to_be_bytes());
-                }
-                cid.ids = Some(ids);
-            }
+            cid.ids = Some(ids);
         }
-        let mut first = d
-            .opt("FirstChar")
-            .map(Value::uint)
-            .transpose()?
-            .unwrap_or(0);
-        let mut widths = Vec::new();
-        if let Some(v) = d.opt("Widths") {
-            for n in doc.resolve(v)?.array()? {
-                widths.push(n.number()? / 1000.)
-            }
-        }
-        // Dos diccionarios pueden usar el mismo FontFile2 con distintos
-        // mapas, anchuras o índices CID. Solo se comparten los bytes.
-        let (program_bytes, mut face) = match shared {
-            Some(font) => (
-                font.program_bytes,
-                Some(skrifa::Font::new(font.scaler.font().source().clone(), 0)),
-            ),
-            None => (
-                data.as_ref().map_or(0, Vec::capacity),
-                data.map(|bytes| skrifa::Font::new(bytes, 0)),
-            ),
-        };
+        let (mut first, mut widths) = declared_widths(doc, d)?;
+        let (program_id, damaged) = (program.id, program.damaged);
+        let (program_bytes, mut face) = program.face();
         // Sin un programa legible quedan la codificación y las anchuras.
         if doc.preview() && matches!(face, Some(None)) {
             face = None;
@@ -351,33 +416,11 @@ impl Font {
             mapping.expand();
         }
         #[cfg(feature = "arabic")]
-        let arabic = if !embedded
-            && cid.as_ref().is_none_or(|c| c.vertical.is_none())
-            && mapping.explicit.values().any(|s| arabic::mapped(s))
-        {
-            Some(arabic::Fallback::new()?)
-        } else {
-            None
-        };
-        let substitute = || {
-            let name = match d.opt("BaseFont").map(Value::name) {
-                Some(Ok(name)) => name,
-                _ if doc.preview() => b"Helvetica",
-                _ => d.req("BaseFont")?.name()?,
-            };
-            let serif = custom.as_ref().is_some_and(|m| m.predefined);
-            #[cfg(feature = "cjk")]
-            let serif = serif || collection.is_some();
-            let bytes = if cid.is_none()
-                && d.req("Subtype")?.name()? == b"Type1"
-                && let Some(bytes) = substitute::standard_roman(name)
-            {
-                bytes
-            } else {
-                substitute::lookup(name, descriptor, serif)?
-            };
-            Result::Ok(skrifa::Font::new(bytes, 0))
-        };
+        let arabic = arabic::Fallback::wanted(embedded, cid.as_ref(), &mapping)?;
+        let serif = custom.as_ref().is_some_and(|m| m.predefined);
+        #[cfg(feature = "cjk")]
+        let serif = serif || collection.is_some();
+        let substitute = || substitute::face(d, descriptor, cid.is_none(), serif, doc.preview());
         let spare = match damaged && embedded && cid.is_none() {
             true => substitute()?.map(|face| ScalerFont::force_unhinted(face, None)),
             false => None,
@@ -499,6 +542,47 @@ impl Font {
             }
             None => true,
         }
+    }
+    /// Avance de un código al extraer el texto. Con Widths o W no hace falta
+    /// rasterizar el glifo.
+    fn measure(&mut self, item: &cmap::Code) -> Result<f64> {
+        if let Some(width) = self.width(item.cid) {
+            return Ok(width);
+        }
+        #[cfg(feature = "arabic")]
+        if let Some(width) = self.arabic_width(item.source) {
+            return Ok(width);
+        }
+        Ok(self.glyph(item.cid, None)?.advance)
+    }
+    /// Texto de un código: el de ToUnicode y, si no lo da, el de la colección
+    /// o el mapa Unicode de una fuente compuesta, o el carácter del código de
+    /// una simple. En el texto invisible de una fuente sin incrustar se
+    /// conservan el tabulador y los saltos de línea.
+    fn text<'a>(
+        &'a self,
+        item: &cmap::Code,
+        invisible: bool,
+        [buf, mapped]: &'a mut [[u8; 4]; 2],
+    ) -> &'a str {
+        match self.mapping.lookup(item.source, mapped) {
+            Some(text) => text,
+            None if self.cid.is_some() => self.unmapped(item, buf).unwrap_or("\u{fffd}"),
+            None => {
+                let code = item.cid;
+                let hidden = invisible && !self.embedded;
+                let ch = if hidden && matches!(code, 9 | 10 | 13) {
+                    char::from(code as u8)
+                } else {
+                    unicode(code as u8, self.embedded)
+                };
+                ch.encode_utf8(buf)
+            }
+        }
+    }
+    /// Una fuente simple sin incrustar que no dice qué texto llevan sus códigos.
+    fn lacks_text(&self) -> bool {
+        !self.embedded && self.cid.is_none() && (self.mapping.is_empty() || self.implicit_encoding)
     }
     /// Texto de un código compuesto sin entrada en ToUnicode (9.10.2).
     /// La colección normaliza los códigos de uso privado y los radicales.
@@ -1448,12 +1532,7 @@ impl Fonts {
             if !bytes.len().is_multiple_of(stride) {
                 return Err(Error::Pdf("cadena CID"));
             }
-            let mut label = if self.extracted.is_some()
-                && t.mode == 3
-                && !glyphs.embedded
-                && glyphs.cid.is_none()
-                && (glyphs.mapping.is_empty() || glyphs.implicit_encoding)
-            {
+            let mut label = if self.extracted.is_some() && t.mode == 3 && glyphs.lacks_text() {
                 Replacement::label(bytes)
             } else {
                 None
@@ -1480,40 +1559,12 @@ impl Fonts {
                 let [u, v] = base.map([x - vx * t.size * t.horizontal, y + t.rise - vy * t.size]);
                 let transform = Matrix([a, b, c, d, u, v]);
                 let advance = if let Some(text) = &mut self.extracted {
-                    // Con Widths o W la extracción no necesita rasterizar el glifo.
-                    let advance = match glyphs.width(code) {
-                        Some(w) => w,
-                        None => {
-                            #[cfg(feature = "arabic")]
-                            let arabic = glyphs.arabic_width(item.source);
-                            #[cfg(not(feature = "arabic"))]
-                            let arabic: Option<f64> = None;
-                            match arabic {
-                                Some(w) => w,
-                                None => glyphs.glyph(code, None)?.advance,
-                            }
-                        }
-                    };
+                    let advance = glyphs.measure(&item)?;
                     if visible {
                         let replacement =
                             self.marked.iter_mut().flatten().next().or(label.as_mut());
-                        let mut buf = [0; 4];
-                        let mut mapped = [0; 4];
-                        let value = match glyphs.mapping.lookup(item.source, &mut mapped) {
-                            Some(text) => text,
-                            None if glyphs.cid.is_some() => {
-                                glyphs.unmapped(&item, &mut buf).unwrap_or("\u{fffd}")
-                            }
-                            None => {
-                                let hidden = t.mode == 3 && !glyphs.embedded;
-                                let ch = if hidden && matches!(code, 9 | 10 | 13) {
-                                    char::from(code as u8)
-                                } else {
-                                    unicode(code as u8, glyphs.embedded)
-                                };
-                                ch.encode_utf8(&mut buf)
-                            }
-                        };
+                        let mut buffers = [[0; 4]; 2];
+                        let value = glyphs.text(&item, t.mode == 3, &mut buffers);
                         if vertical {
                             self.vertical_positions.push(text.glyphs.len());
                         }
@@ -1568,16 +1619,7 @@ impl Fonts {
                 && label.is_none()
                 && let Some(out) = &mut self.extracted
             {
-                // Invertir glifos completos conserva ligaduras, UTF-8 y sus cuadriláteros.
-                let mut logical = String::with_capacity(out.content.len() - offset);
-                out.glyphs[first..].reverse();
-                for glyph in &mut out.glyphs[first..] {
-                    let start = offset + logical.len();
-                    logical.push_str(&out.content[glyph.range.clone()]);
-                    glyph.range = start..offset + logical.len();
-                }
-                out.content.truncate(offset);
-                out.content.push_str(&logical);
+                out.reverse(offset, first);
             }
         }
         if t.mode.is_multiple_of(2) && self.path.current().is_ok() {
@@ -1640,6 +1682,21 @@ impl TextPage {
             quad: [[0., -0.2], [width, -0.2], [width, 0.8], [0., 0.8]].map(|pt| transform.map(pt)),
         });
         Ok(())
+    }
+
+    /// Deja en orden lógico los glifos anotados desde `first`, cuyo texto
+    /// empieza en `offset`. Invertir glifos completos conserva ligaduras,
+    /// UTF-8 y sus cuadriláteros.
+    fn reverse(&mut self, offset: usize, first: usize) {
+        let mut logical = String::with_capacity(self.content.len() - offset);
+        self.glyphs[first..].reverse();
+        for glyph in &mut self.glyphs[first..] {
+            let start = offset + logical.len();
+            logical.push_str(&self.content[glyph.range.clone()]);
+            glyph.range = start..offset + logical.len();
+        }
+        self.content.truncate(offset);
+        self.content.push_str(&logical);
     }
 
     /// Busca coincidencias literales y devuelve los intervalos UTF-8.
