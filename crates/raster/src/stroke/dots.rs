@@ -44,7 +44,6 @@ impl Edge {
 }
 struct Slice {
     line: usize,
-    clip: Span,
     edges: [Edge; 2],
 }
 impl Canvas {
@@ -56,12 +55,6 @@ impl Canvas {
         let sample = |y: f64| first_sample(y * samples).clamp(band.start, band.end);
         let [lo, hi] = [y - r, y + r].map(|v| sample(d * v + f));
         for line in lo.min(hi)..lo.max(hi) {
-            let Row::One(clip) = self.clip.0[line] else {
-                continue;
-            };
-            if clip[0] >= clip[1] {
-                continue;
-            }
             let mut edges = [Edge::default(); 2];
             let mut count = 0;
             let point = |[u, v]: Point| [r * u, d * (y + r * v) + f];
@@ -86,16 +79,37 @@ impl Canvas {
                 }
             }
             if count == 2 {
-                slices.push(Slice { line, clip, edges });
+                slices.push(Slice { line, edges });
+            }
+        }
+    }
+
+    /// Conserva el orden de las marcas incluso cuando hay huecos en la
+    /// subfila. Saltar en bloque los intervalos que terminan antes del trazo.
+    #[inline]
+    fn mark_span(&mut self, line: usize, [l, r]: Span, clip: &Row, color: Color) {
+        let spans = clip.spans();
+        let first = spans.partition_point(|s| s[1] <= l);
+        for &[a, b] in &spans[first..] {
+            if a >= r {
+                break;
+            }
+            let span = [a.max(l), b.min(r)];
+            if span[0] < span[1] {
+                self.paint_interval(line, span, color);
             }
         }
     }
 
     /// Comprueba si es posible reutilizar los cortes de un extremo redondo.
     pub fn can_stroke_dots(&self, m: Matrix, width: f64, cap: u8) -> bool {
+        self.clip.2 && self.can_stroke_marks(m, width, cap)
+    }
+
+    /// Los lotes de trazos admiten varios intervalos en una subfila.
+    pub fn can_stroke_marks(&self, m: Matrix, width: f64, cap: u8) -> bool {
         let [a, b, c, d, _, _] = m.0;
         self.simple()
-            && self.clip.2
             && b == 0.
             && c == 0.
             && cap <= 2
@@ -114,7 +128,7 @@ impl Canvas {
     }
     fn lay_dots(&mut self, points: &[Point], ink: Ink, s: &Stroke<'_>) -> bool {
         let (m, width) = (s.matrix, s.width);
-        if !self.can_stroke_dots(m, width, s.cap)
+        if !self.can_stroke_marks(m, width, s.cap)
             || points
                 .iter()
                 .flatten()
@@ -143,6 +157,7 @@ impl Canvas {
             self.commit_background();
         }
         let color = rounded(ink);
+        let clip = self.clip.clone();
         let mut slices = Vec::new();
         let mut centers = Vec::with_capacity(points.len());
         let mut rest = points;
@@ -156,7 +171,7 @@ impl Canvas {
             self.dot_slices(y, m, width * 0.5, &mut slices);
             // Cada subfila guarda su propio orden de pintura. Recorrer los
             // puntos dentro de ella no cambia el resultado.
-            for &Slice { line, edges, clip } in &slices {
+            for &Slice { line, edges } in &slices {
                 for block in centers.chunks(BLOCK) {
                     let mut ends = [[0.; BLOCK]; 2];
                     for (edge, out) in edges.iter().zip(&mut ends) {
@@ -164,10 +179,7 @@ impl Canvas {
                     }
                     let [first, second] = &ends;
                     for (l, r) in first.iter().zip(second).take(block.len()) {
-                        let span = [clip[0].max(l.min(*r)), clip[1].min(l.max(*r))];
-                        if span[0] < span[1] {
-                            self.paint_interval(line, span, color);
-                        }
+                        self.mark_span(line, [l.min(*r), l.max(*r)], &clip.0[line], color);
                     }
                 }
             }
@@ -185,7 +197,7 @@ impl Canvas {
     }
     fn lay_marks(&mut self, marks: &[[Point; 2]], ink: Ink, s: &Stroke<'_>) -> bool {
         let m = s.matrix;
-        if !self.can_stroke_dots(m, s.width, s.cap)
+        if !self.can_stroke_marks(m, s.width, s.cap)
             || !s.dash.is_empty()
             || marks.iter().any(|[p, q]| {
                 p.iter().chain(q).any(|x| !x.is_finite() || x.abs() > 1e12)
@@ -210,7 +222,7 @@ impl Canvas {
                     return false;
                 }
                 rest = &rest[centers.len()..];
-            } else if p[1] == q[1] {
+            } else if p[1] == q[1] && self.clip.2 {
                 let count = rest
                     .iter()
                     .take_while(|[a, b]| a != b && a[1] == p[1] && b[1] == p[1])
@@ -220,16 +232,19 @@ impl Canvas {
                 }
                 rest = &rest[count..];
             } else {
+                // Con varios intervalos el trazo horizontal también usa el
+                // contorno, tal como hace stroke_with para un trazo suelto.
+                let dx = q[0] - p[0];
                 let count = rest
                     .iter()
-                    .take_while(|[a, b]| a[1] == p[1] && b[1] == q[1])
+                    .take_while(|[a, b]| a[1] == p[1] && b[1] == q[1] && b[0] - a[0] == dx)
                     .count();
                 let (group, tail) = rest.split_at(count);
                 rest = tail;
                 // El eje de referencia queda dentro de la superficie aunque
                 // los primeros segmentos de la serie estén fuera del recorte.
                 let mut path = Path::default();
-                if path.begin([0., p[1]]).is_err() || path.line([0., q[1]]).is_err() {
+                if path.begin([0., p[1]]).is_err() || path.line([dx, q[1]]).is_err() {
                     return false;
                 }
                 let outline = match self.outline(&path, s) {
@@ -244,18 +259,12 @@ impl Canvas {
                     return false;
                 }
                 let full = Row::One([f64::NEG_INFINITY, f64::INFINITY]);
+                let clip = self.clip.clone();
                 for j in self.active.clone() {
                     let row = self.rows[j].intersect(&full, false);
-                    let Row::One([lo, hi]) = self.clip.0[j] else {
-                        unreachable!()
-                    };
                     for [p, _] in group {
                         for [a, b] in row.spans() {
-                            let l = lo.max(p[0] + a);
-                            let r = hi.min(p[0] + b);
-                            if l < r {
-                                self.paint_interval(j, [l, r], color);
-                            }
+                            self.mark_span(j, [p[0] + a, p[0] + b], &clip.0[j], color);
                         }
                     }
                 }
