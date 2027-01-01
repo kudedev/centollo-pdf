@@ -1,7 +1,6 @@
 """Contrasta contenido, compresión y OCR con QPDF, Poppler y Ghostscript."""
 import argparse
 from pathlib import Path
-import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 import zlib
@@ -9,14 +8,9 @@ import zlib
 import pikepdf as q
 from PIL import Image, ImageDraw, ImageFont
 
+from common import compare, run
+
 ASSETS = Path(__file__).resolve().parents[1] / "assets" / "liberation"
-
-
-def run(*cmd):
-    result = subprocess.run(cmd, capture_output=True, timeout=300)
-    if result.returncode:
-        raise RuntimeError(f"{cmd[0]} ({result.returncode}) {result.stderr.decode(errors='replace')}")
-    return result.stdout
 
 
 def scan(path, copies):
@@ -60,29 +54,6 @@ def scan(path, copies):
             page.Contents = doc.make_stream(b"q 592 0 0 768 0 0 cm /Scan Do Q\n")
         doc.docinfo["/Producer"] = "Prueba de archivo"
         doc.save(path, compress_streams=False, stream_decode_level=q.StreamDecodeLevel.none)
-
-
-def pixels(folder, source, reader):
-    with tempfile.TemporaryDirectory(dir=folder) as temp:
-        dest = Path(temp)
-        if reader == "Poppler":
-            run("pdftoppm", "-r", "96", source, dest / "p")
-        else:
-            run("gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=ppmraw", "-r96",
-                f"-sOutputFile={dest}/p-%d.ppm", source)
-        result = []
-        for p in sorted(dest.glob("*.ppm")):
-            with Image.open(p) as im:
-                result.append((im.size, im.tobytes()))
-        assert result
-        return result
-
-
-def compare(folder, source, outputs):
-    for reader in ["Poppler", "Ghostscript"]:
-        expected = pixels(folder, source, reader)
-        for out in outputs:
-            assert pixels(folder, out, reader) == expected, (reader, out.name)
 
 
 def verify(binary, folder, recognize):
