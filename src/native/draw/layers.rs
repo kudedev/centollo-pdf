@@ -165,6 +165,23 @@ impl Mean {
         let [r, g, b] = color.map(|c| ((c + alpha / 2) / alpha) as u8);
         [r, g, b, ((alpha + count / 2) / count) as u8]
     }
+    /// La de unas muestras que casi siempre son todas opacas, o ninguna. Ahí
+    /// todas pesan lo mismo y basta la media corriente, que es más barata.
+    #[inline]
+    fn of(samples: impl Iterator<Item = [u8; 4]> + Clone, count: u32) -> [u8; 4] {
+        let mut total = [0u32; 4];
+        for pixel in samples.clone() {
+            for (total, c) in total.iter_mut().zip(pixel) {
+                *total += u32::from(c);
+            }
+        }
+        if total[3] == 0 || total[3] == 255 * count {
+            return total.map(|c| ((c + count / 2) / count) as u8);
+        }
+        let mut mean = Self::default();
+        samples.for_each(|pixel| mean.add(pixel));
+        mean.finish(u64::from(count))
+    }
 }
 /// Media de varias muestras repartidas a lo ancho del píxel.
 fn average(taps: u32, center: f64, sample: impl Fn(f64) -> Option<[u8; 4]>) -> Option<[u8; 4]> {
@@ -290,11 +307,7 @@ impl Layer {
     }
     /// Color medio de la capa.
     fn mean(&self) -> [u8; 4] {
-        let mut mean = Mean::default();
-        for &pixel in self.data.iter() {
-            mean.add(pixel);
-        }
-        mean.finish(self.data.len() as u64)
+        Mean::of(self.data.iter().copied(), self.data.len() as u32)
     }
 }
 /// Mayor lado de una capa con cuadrícula propia.
@@ -1540,15 +1553,8 @@ impl Draw<'_> {
             .collect();
         let strip = |row: usize, line: &mut [[u8; 4]]| {
             let source = &layer.data[row * w..][..w];
-            let mean = |places: &[Option<usize>]| {
-                let mut mean = Mean::default();
-                for &place in places.iter().flatten() {
-                    mean.add(source[place]);
-                }
-                mean.finish(u64::from(taps))
-            };
             for (color, places) in line.iter_mut().zip(columns.chunks_exact(taps as usize)) {
-                *color = mean(places);
+                *color = Mean::of(places.iter().flatten().map(|&x| source[x]), taps);
             }
         };
         self.canvas.repeat_rows(
