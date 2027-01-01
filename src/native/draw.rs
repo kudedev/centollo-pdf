@@ -607,11 +607,16 @@ impl Draw<'_> {
         let mut cur = Cursor::new(bytes);
         cur.pos = offset;
         let mut block = Block::new(data, end);
+        // La extracción interpreta el estado y cuenta los operadores, pero
+        // nunca inicia lotes de geometría, curvas ni etiquetas de dibujo.
+        let extracting = self.extracting();
         loop {
-            match self.series_ahead(&mut block, &mut cur, args, res, pool)? {
-                Next::Go => {}
-                Next::Again => continue,
-                Next::Wait(at) => return Ok(at),
+            if !extracting {
+                match self.series_ahead(&mut block, &mut cur, args, res, pool)? {
+                    Next::Go => {}
+                    Next::Again => continue,
+                    Next::Wait(at) => return Ok(at),
+                }
             }
             let start = cur.pos;
             cur.skip();
@@ -691,13 +696,16 @@ impl Draw<'_> {
                         Next::Again => continue,
                         Next::Wait(at) => return Ok(at),
                     }
-                } else {
+                } else if !extracting || !operators::paint_only(word) {
                     self.apply(pool, word, args, res)?;
+                }
+                args.clear();
+                if extracting {
+                    continue;
                 }
                 block.after_fill = matches!(word, b"f" | b"F" | b"f*");
                 block.after_stroke = word == b"S";
-                args.clear();
-                if word == b"c" && !self.extracting() && self.plate.is_none() {
+                if word == b"c" && self.plate.is_none() {
                     self.curves(&mut cur)?;
                 }
                 self.series_behind(&mut block, &mut cur, word, pool)?;

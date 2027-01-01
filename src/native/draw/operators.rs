@@ -12,6 +12,33 @@ mod state;
 #[cfg(feature = "fonts")]
 mod text;
 
+/// Sin efecto sobre la extracción. El lector ya comprobó los operandos
+/// y descontó el operador del presupuesto antes de decidir si lo ejecuta.
+pub(super) fn paint_only(op: &[u8]) -> bool {
+    matches!(
+        op,
+        b"m" | b"l"
+            | b"re"
+            | b"h"
+            | b"c"
+            | b"v"
+            | b"y"
+            | b"f"
+            | b"F"
+            | b"f*"
+            | b"B"
+            | b"B*"
+            | b"b"
+            | b"b*"
+            | b"n"
+            | b"S"
+            | b"s"
+            | b"W"
+            | b"W*"
+            | b"sh"
+    )
+}
+
 impl Draw<'_> {
     pub(super) fn operator(&mut self, op: &[u8], a: &[Value], res: &Dict) -> Result<()> {
         // Sin efecto en un contenido que solo aporta la forma (ISO 32000-2,
@@ -39,32 +66,6 @@ impl Draw<'_> {
         }
         if let Some(plate) = self.plate.as_mut()
             && plate.process(self.doc, &mut self.state, op, a, res)?
-        {
-            return Ok(());
-        }
-        if self.extracting()
-            && matches!(
-                op,
-                b"m" | b"l"
-                    | b"re"
-                    | b"h"
-                    | b"c"
-                    | b"v"
-                    | b"y"
-                    | b"f"
-                    | b"F"
-                    | b"f*"
-                    | b"B"
-                    | b"B*"
-                    | b"b"
-                    | b"b*"
-                    | b"n"
-                    | b"S"
-                    | b"s"
-                    | b"W"
-                    | b"W*"
-                    | b"sh"
-            )
         {
             return Ok(());
         }
