@@ -1,13 +1,13 @@
 # Experimentos de rendimiento para la rama 2.2
 
-En el Gigapixel de la ronda 261626800 de PDF Arena, el motor tarda **1,44 s
+En el Gigapixel de la ronda 261626800 de PDF Arena, el motor tarda **1,38 s
 menos con ocho núcleos**. La ventaja depende de los bloques del flujo de imagen.
 La [tabla por sesión](optimizacion-2.2.csv) contiene los tiempos, los picos de
 memoria y el SHA-256 de cada imagen PPM.
 
 ## Cómo se midió
 
-Se comparó 2.1.0 (`fd810dd`) con `df7772a` en Linux x86-64, con un Intel
+Se comparó 2.1.0 (`fd810dd`) con `6ea9e3f` en Linux x86-64, con un Intel
 Core i9-14900K, Rust 1.97.0 y el perfil `release`. Se usó la CPU lógica 4
 para un núcleo y las ocho CPU pares de 0 a 14 para ocho núcleos. Cada
 combinación de corpus y tamaño se calibró con la base contra una copia.
@@ -19,29 +19,36 @@ de tiempo respecto a la base. Se exigió al menos un 92 % de reposo antes de
 cada ejecución. [performance.py](../checks/performance.py) mantuvo el margen
 mínimo del 1 %, el factor 1,5 sobre el ruido, el margen adicional de 2 MiB para
 memoria y la prueba de rangos con p < 0,01. Los tres bancos terminaron sin
-avisos ni regresiones confirmadas. Todas las imágenes comparadas coinciden.
+regresiones confirmadas. Hubo un aviso en la ronda nueva, detallado abajo.
+Todas las imágenes comparadas coinciden.
 
 ## Gigapixel
 
 | PDF y lado mayor | Núcleos | 2.1.0 | Rama | Ahorro | Pico de memoria de 2.1.0 → rama |
 |---|---:|---:|---:|---:|---:|
-| Ronda nueva, 992 px | 1 | 10,676 s | 10,339 s | 3,15 % | 29,7 → 27,0 MiB |
-| Ronda nueva, 992 px | 8 | 9,706 s | 8,271 s | 14,79 % | 58,9 → 58,3 MiB |
-| Control, 992 px | 1 | 9,838 s | 9,537 s | 3,06 % | 30,0 → 27,0 MiB |
-| Control, 992 px | 8 | 9,567 s | 1,345 s | 85,94 % | 109,1 → 100,7 MiB |
-| Histórico, 1.008 px | 1 | 10,192 s | 9,879 s | 3,07 % | 29,4 → 26,1 MiB |
-| Histórico, 1.008 px | 8 | 1,301 s | 1,335 s | −2,65 % | 122,9 → 92,5 MiB |
+| Ronda nueva, 992 px | 1 | 10,659 s | 10,368 s | 2,73 % | 29,9 → 27,1 MiB |
+| Ronda nueva, 992 px | 8 | 9,661 s | 8,281 s | 14,29 % | 58,0 → 58,4 MiB |
+| Control, 992 px | 1 | 9,841 s | 9,490 s | 3,57 % | 29,8 → 27,0 MiB |
+| Control, 992 px | 8 | 9,538 s | 1,313 s | 86,23 % | 109,1 → 110,5 MiB |
+| Histórico, 1.008 px | 1 | 10,209 s | 9,839 s | 3,62 % | 29,3 → 26,1 MiB |
+| Histórico, 1.008 px | 8 | 1,261 s | 1,240 s | 1,64 % | 121,3 → 103,0 MiB |
 
 En la ronda nueva faltan puntos de corte fiables. La descompresión y la
 reducción de filas se solapan con dos puestos aunque haya ocho disponibles.
-En ese caso el tiempo total de CPU pasa de 11,01 a 11,10 s. El control
-recomprime solo la imagen con zlib de nivel 1. Tiene suficientes cortes y
-permite aprovechar los demás puestos. Ambos producen la misma imagen. La
-mejora del control depende de esa compresión.
+En ese caso el tiempo total de CPU pasa de 11,00 a 11,13 s. El aumento del
+1,22 % generó un aviso. Al repetir los cinco bloques, el tiempo de CPU subió
+un 1,0 % y el tiempo del motor bajó un 14,7 %. El aviso quedó sin confirmar.
 
-En el PDF histórico con ocho núcleos la mediana sube 34,4 ms (p = 0,124)
-y el pico de memoria baja 30,4 MiB. Conviene conservar esa sesión como
-control al cambiar el reparto del trabajo.
+El control recomprime solo la imagen con zlib de nivel 1. Tiene suficientes
+cortes y permite aprovechar los demás puestos. Ambos producen la misma
+imagen. La mejora del control depende de esa compresión.
+
+En el PDF histórico se confirmó una pérdida del 1,8 % de tiempo de reloj
+con ocho núcleos al mantener diez segmentos en curso (`ccd9d1b`). Se probó
+con once segmentos y con diferentes tamaños de segmento y de búfer. La
+rama recupera la cola original de doce para ocho núcleos. El ahorro de
+tiempo del 1,64 % queda dentro del ruido de esa sesión (±2,6 %). El pico
+de memoria baja 18,3 MiB.
 
 ## Banco histórico
 
@@ -49,19 +56,20 @@ Suma de las medianas de cada sesión a 1.008 px.
 
 | Sesiones | Núcleos | 2.1.0 | Rama | Ahorro |
 |---|---:|---:|---:|---:|
-| Las 16 | 1 | 23,791 s | 23,389 s | 1,69 % |
-| Las 16 | 8 | 3,734 s | 3,761 s | −0,74 % |
-| Las 15 sin Gigapixel | 1 | 13,599 s | 13,510 s | 0,66 % |
-| Las 15 sin Gigapixel | 8 | 2,433 s | 2,426 s | 0,28 % |
+| Las 16 | 1 | 23,814 s | 23,344 s | 1,97 % |
+| Las 16 | 8 | 3,735 s | 3,673 s | 1,65 % |
+| Las 15 sin Gigapixel | 1 | 13,606 s | 13,506 s | 0,73 % |
+| Las 15 sin Gigapixel | 8 | 2,474 s | 2,433 s | 1,66 % |
 
 Enigma tardaba un 1,4 % más con un núcleo en la primera candidata
 (`02cc528`). Se confirmó al repetirla. Al procesar los vectores de muestras
-independientes de ocho en ocho, el tiempo bajó de 2.839,6 a 2.790,8 ms
-frente a 2.1.0 con un núcleo y de 403,1 a 395,8 ms con ocho.
+independientes de ocho en ocho, el tiempo de la versión final bajó de
+2.846,7 a 2.792,7 ms frente a 2.1.0 con un núcleo y de 406,5 a 395,1 ms
+con ocho.
 
 ## Clasificación de operadores de dibujo
 
-Se conserva el intérprete de `02cc528`. En una copia se probó a clasificar una
+Se conservó el reparto por familias. En una copia de `02cc528` se probó a clasificar una
 sola vez los 70 nombres de operador de `draw/operators.rs`. El despachador
 usaba una enumeración para seleccionar la familia y le entregaba los bytes
 originales. Se comparó con una segunda compilación del mismo árbol, en la
@@ -93,16 +101,16 @@ por binario, así que sus tiempos son orientativos.
 
 | Documento | Dibujo 2.1.0 | Dibujo rama | Pico de memoria de 2.1.0 → rama |
 |---|---:|---:|---:|
-| Cebolla original | 0,166 s | 0,166 s | 241,4 → 239,0 MiB |
-| Cebolla 1 | 2,164 s | 0,228 s | 87,4 → 101,8 MiB |
-| Cebolla 2 | 2,265 s | 0,343 s | 109,7 → 116,6 MiB |
-| Cebolla 3 | 0,167 s | 0,167 s | 240,0 → 245,1 MiB |
-| Helipuerto original | 0,227 s | 0,232 s | 178,3 → 172,7 MiB |
-| Helipuerto 1 | 16,629 s | 5,407 s | 260,2 → 250,7 MiB |
-| Helipuerto 2 | 15,265 s | 3,817 s | 129,8 → 116,1 MiB |
-| Helipuerto 3 | 16,912 s | 5,049 s | 1.299,8 → 1.298,1 MiB |
+| Cebolla original | 0,171 s | 0,168 s | 244,5 → 244,5 MiB |
+| Cebolla 1 | 2,167 s | 0,231 s | 87,6 → 101,6 MiB |
+| Cebolla 2 | 2,260 s | 0,340 s | 109,5 → 116,7 MiB |
+| Cebolla 3 | 0,163 s | 0,164 s | 243,8 → 238,8 MiB |
+| Helipuerto original | 0,223 s | 0,220 s | 173,6 → 177,1 MiB |
+| Helipuerto 1 | 16,496 s | 5,391 s | 259,6 → 250,4 MiB |
+| Helipuerto 2 | 15,052 s | 3,823 s | 115,2 → 117,4 MiB |
+| Helipuerto 3 | 16,403 s | 5,059 s | 1.298,8 → 1.298,0 MiB |
 
-Los dos casos lentos de Cebolla consumen 14,5 y 6,9 MiB más al procesar
+Los dos casos lentos de Cebolla consumen 13,9 y 7,2 MiB más al procesar
 los lotes de geometría dentro de los formularios. Helipuerto 3 conserva
 un pico próximo a 1,3 GiB. Son los principales costes de memoria que
 conviene vigilar en futuras pruebas.
@@ -115,8 +123,8 @@ de presupuesto de operaciones. Los tiempos incluyen la creación del proceso.
 
 | Caso | Resultado | Tiempo |
 |---|---|---:|
-| `mosaico_sin_paso` | Imagen | 4 ms |
-| `fuentes_miles` | Imagen | 112 ms |
+| `mosaico_sin_paso` | Imagen | 5 ms |
+| `fuentes_miles` | Imagen | 107 ms |
 | `forms_cuartos`, `forms_diez_veces`, `forms_curva`, `forms_fusion` | Límite de operaciones | 1–2 ms |
-| `patrones_dobles` | Límite de operaciones | 5 ms |
-| `tinta_repetida` | Límite de operaciones | 58 ms |
+| `patrones_dobles` | Límite de operaciones | 6 ms |
+| `tinta_repetida` | Límite de operaciones | 59 ms |
