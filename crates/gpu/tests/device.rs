@@ -483,6 +483,20 @@ fn an_unknown_adapter_is_reported() {
 
 #[test]
 fn a_device_of_the_host_is_shared_and_survives() {
+    // El anfitrión crea su propia instancia fuera del cerrojo de arranque
+    // del motor. Algunos controladores fallan al enumerar adaptadores en
+    // dos instancias a la vez. Aislar solo esta prueba conserva todas las
+    // llamadas concurrentes del anfitrión y del ejecutor sobre el dispositivo.
+    const HOST: &str = "CENTOLLO_TEST_HOST_PROCESS";
+    if std::env::var_os(HOST).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_device_of_the_host_is_shared_and_survives"])
+            .env(HOST, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "proceso del anfitrión: {status}");
+        return;
+    }
     let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
     options.backends = wgpu::Backends::PRIMARY;
     let instance = wgpu::Instance::new(options);
