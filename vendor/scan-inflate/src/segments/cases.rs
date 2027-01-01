@@ -92,5 +92,68 @@ fn a_compressible_strip_can_overflow_a_part_between_valid_cuts() {
     for index in 1..32 {
         assert!(locate(&data, data.len() * index / 32).is_some());
     }
-    assert!(!check(&data, &input, 8));
+    assert!(check(&data, &input, 8));
+}
+
+/// One fixed block with a long match run, followed by ordinary dynamic
+/// blocks. No dictionary is required at the join.
+fn long_block() -> (Vec<u8>, Vec<u8>) {
+    let mut plain = samples();
+    let matches = 20_000;
+    let end = 1 + 258 * matches;
+    plain[..end].fill(0);
+    let tail = compress(&plain[end..], 1, Strategy::Default);
+    let mut bytes = vec![0x78, 0x01];
+    let mut bit = 0;
+    let mut push = |value: u8, width: usize| {
+        for i in 0..width {
+            if bit == 0 {
+                bytes.push(0);
+            }
+            *bytes.last_mut().unwrap() |= ((value >> i) & 1) << bit;
+            bit = (bit + 1) % 8;
+        }
+    };
+    push(2, 3);
+    push(48u8.reverse_bits(), 8); // literal zero
+    for _ in 0..matches {
+        push(197u8.reverse_bits(), 8); // length 258
+        push(0, 5); // distance 1
+    }
+    push(0, 7); // end of block
+    push(0, 3); // empty stored block to align the next header
+    bytes.extend([0, 0, 255, 255]);
+    bytes.extend_from_slice(&tail[2..tail.len() - 4]);
+    bytes.extend(adler32(1, &plain).to_be_bytes());
+    (plain, bytes)
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "large stream")]
+fn a_long_block_is_streamed_and_the_verified_suffix_can_resume() {
+    let (input, mut data) = long_block();
+    let mut reference = vec![0; input.len() + 1];
+    let decoded = Decoder::new().unwrap().read(&data, &mut reference);
+    assert_eq!(decoded, Some((input.len(), true)));
+    assert!(input == reference[..input.len()]);
+    for workers in [4, 8] {
+        assert!(check(&data, &input, workers));
+    }
+    let reject = |_: usize, _: &mut [u8]| None;
+    let accept = |_: usize, _: &mut [u8]| Some(());
+    assert!(fold_at(&data, input.len(), 8, &reject, &accept).is_none());
+    assert!(fold_at(&data, input.len(), 8, &read(&data), &reject).is_none());
+    for expected in [input.len() - 1, input.len() + 1] {
+        assert!(
+            fold_at(&data, expected, 8, &read(&data), &|at, part| {
+                assert!(at + part.len() <= expected);
+                Some(())
+            })
+            .is_none()
+        );
+    }
+    let truncated = &data[..data.len() - 1];
+    assert!(fold_at(truncated, input.len(), 8, &read(truncated), &accept).is_none());
+    *data.last_mut().unwrap() ^= 1;
+    assert!(fold_at(&data, input.len(), 8, &read(&data), &accept).is_none());
 }

@@ -41,6 +41,8 @@ impl Prefix<'_> {
         let mut decoder = Decoder::raw(window, *self.bit % 8, dict)?;
         decoder.consumed += origin;
         let mut count = 0;
+        let mut checksum = 1;
+        let start = *self.placed;
         // Bound the overhead of Z_BLOCK on a chain of empty blocks.
         for _ in 0..4096 {
             let at = decoder.consumed;
@@ -54,9 +56,6 @@ impl Prefix<'_> {
             }
             let left = expected.checked_sub(*self.placed)?;
             let room = part.maximum.min(left.saturating_add(1));
-            if count == room {
-                return None;
-            }
             let dst = part.bytes.get_mut(count..room)?;
             let (_, n, last) =
                 decoder.pump_window(&window[at - origin..], dst, InflateFlush::Block)?;
@@ -64,27 +63,30 @@ impl Prefix<'_> {
             if count > left {
                 return None;
             }
-            if last {
+            let reached = if last {
                 if decoder.consumed.checked_add(4)? != input {
                     return None;
                 }
-                *self.bit = input * 8;
+                Some(input * 8)
             } else {
                 let (bit, boundary) = decoder.position()?;
-                if !boundary || bit < end || *self.placed + count < WINDOW {
-                    continue;
-                }
-                *self.bit = bit;
-            }
-            if count > 0 {
+                (boundary && bit >= end && *self.placed + count >= WINDOW).then_some(bit)
+            };
+            // A long block can cross many output windows. The predictor may
+            // mutate its input, so retain the original dictionary and sum first.
+            if count > 0 && (count == room || reached.is_some()) {
                 let bytes = &mut part.bytes[..count];
                 remember(self.history, bytes);
-                let checksum = adler32(1, bytes);
+                checksum = adler32(checksum, bytes);
                 finish(*self.placed, bytes)?;
                 *self.placed += count;
-                part.folded = Some((checksum, count));
+                count = 0;
             }
-            return Some(());
+            if let Some(bit) = reached {
+                *self.bit = bit;
+                part.folded = Some((checksum, *self.placed - start));
+                return Some(());
+            }
         }
         None
     }
