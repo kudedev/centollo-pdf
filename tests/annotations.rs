@@ -330,3 +330,31 @@ fn widget_without_border_color_keeps_the_underlying_paper() {
     assert!(checked.enumerate_pixels().any(|(_, _, p)| p.0 == [0; 3]));
     assert_eq!(checked[(23, 50)].0, PAPER);
 }
+
+#[test]
+fn repeated_ink_paths_count_against_the_remaining_operations() {
+    use centollo_pdf::native::Options;
+    let render = |paths: &str, operations| {
+        let doc = Document::from_bytes_with(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 100 100] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".to_vec(),
+            format!("<< /Type /Annot /Subtype /Ink /Rect [0 0 100 100] /C [1 0 0] /InkList [{paths}] >>").into_bytes(),
+            b"[10 10 90 90]".to_vec(),
+        ]), Options { operations, ..Default::default() }).unwrap();
+        let mut renderer = doc.renderer();
+        let image = renderer.render(1, 100)?;
+        Ok::<_, Error>((image, renderer.stats().operations))
+    };
+    let (a, count) = render("5 0 R 5 0 R", 100).unwrap();
+    let (b, _) = render("[10 10 90 90] [10 10 90 90]", count).unwrap();
+    assert_eq!(a, b);
+    assert!(matches!(
+        render("5 0 R 5 0 R", count - 1),
+        Err(Error::Limit("operaciones"))
+    ));
+    assert!(matches!(
+        render(&"5 0 R ".repeat(1000), 50),
+        Err(Error::Limit("operaciones"))
+    ));
+}
