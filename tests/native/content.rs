@@ -746,3 +746,29 @@ fn large_form_batches_preserve_the_outer_clip_and_operation_limit() {
     assert_eq!(sb.geometry_batches > 0, sb.max_workers >= 2);
     assert!(matches!(render(8, sa.operations - 1), Err(Error::Limit(_))));
 }
+
+#[test]
+#[cfg(feature = "fonts")]
+fn reusing_a_form_keeps_its_font_names_local_and_counts_each_visit() {
+    let calls = "/F Do ".repeat(128);
+    let mut names = String::new();
+    for i in 0..2048 {
+        names.push_str(&format!("/A{i} 6 0 R "));
+    }
+    let bytes = pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream("", format!("{calls}1 0 0 rg 0 0 16 8 re f").as_bytes()),
+        stream(
+            &format!("/Subtype /Form /BBox [0 0 9 9] /Resources << /Font << {names} >> >>"),
+            b"BT /A1 1 Tf /A2047 1 Tf ET",
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ]);
+    let mut renderer = Document::from_bytes(bytes).unwrap().renderer();
+    let image = renderer.render(1, 16).unwrap();
+    assert_eq!(renderer.stats().operations, 128 * 5 + 3);
+    assert_eq!(image[(8, 4)].0, [255, 0, 0]);
+}
