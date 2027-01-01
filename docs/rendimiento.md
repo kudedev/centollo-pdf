@@ -2,6 +2,8 @@
 
 El perfil `release` de este espacio de trabajo usa ThinLTO y una unidad de generación de código. Este ajuste aumenta el tiempo de compilación. Conserva las instrucciones estándar de cada plataforma. Al integrar la biblioteca se aplica el perfil del proyecto consumidor.
 
+Las [mediciones de la rama 2.2](../arena/optimizacion-2.2.md) comparan los tiempos y la memoria con 2.1.0 y distinguen los tres PDF de Gigapixel.
+
 ## JPEG y JPEG 2000
 
 Al activar `jpeg` y `simd`, `zune-jpeg` puede usar sus rutas x86 y NEON. El perfil `jpeg` aislado conserva la ruta escalar. Las imágenes se reducen por área a medida que las entrega el códec, con cualquier número de bits, paleta, perfil ICC o transformación de color. Las sumas se redondean una vez y las franjas se reparten entre un máximo de dieciséis hilos, que también convierten el color de su parte.
