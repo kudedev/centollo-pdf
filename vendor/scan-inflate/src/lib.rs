@@ -9,8 +9,8 @@ pub use blocks::Blocks;
 pub use pipeline::Gate;
 use segments::symbols::resolve_into;
 pub use segments::{
-    Part, ReadAt, append_stream, content_at, dense_at, dense_fold_at, fold_at, parallel,
-    parallel_at, pipeline_at,
+    Part, ReadAt, append_stream, content_at, dense_at, dense_fold_at, fold_at, fold_once_at,
+    parallel, parallel_at, pipeline_at, sparse,
 };
 
 mod c_api;

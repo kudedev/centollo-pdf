@@ -74,6 +74,7 @@ fn fixed_and_stored_blocks_have_no_dynamic_restart_points() {
         let data = compress(&input, level, strategy);
         assert_eq!((data[2] >> 1) & 3, kind);
         assert!(locate(&data, data.len() / 2).is_none());
+        assert_eq!(sparse(data.len(), input.len(), &read(&data)), Some(true));
         assert!(check(&data, &input, 4), "block type {kind}");
     }
 }
@@ -83,6 +84,17 @@ fn fixed_and_stored_blocks_have_no_dynamic_restart_points() {
 fn a_compressible_strip_can_overflow_a_part_between_valid_cuts() {
     let mut input = samples();
     let data = compress(&input, 6, Strategy::Default);
+    assert_eq!(sparse(data.len(), input.len(), &read(&data)), Some(false));
+    assert_eq!(sparse(data.len(), input.len(), &|_, _| None), None);
+    let total = std::sync::atomic::AtomicUsize::new(0);
+    fold_once_at(&data, input.len(), 8, &read(&data), &|at, part| {
+        assert!(input.get(at..at + part.len()) == Some(&*part));
+        total.fetch_add(part.len(), std::sync::atomic::Ordering::Relaxed);
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(total.into_inner(), input.len());
+    assert_eq!(sparse(12, input.len(), &|_, _| None), Some(true));
     for workers in [1, 2, 4, 8] {
         assert_eq!(check(&data, &input, workers), workers >= 4);
     }

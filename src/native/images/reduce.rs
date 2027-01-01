@@ -75,31 +75,34 @@ pub(super) fn preview(
         let parts = predictor.map_or(0, |_| threads * limits::REDUCER);
         let _reservation = doc.reserve(extra + parts).ok()?;
         let mut fold = fold::Fold::new(&grid, predictor);
-        let points = scan_inflate::fold_at(encoded, expected, threads, &read, &|at, bytes| {
+        let ordered = frame.is_some()
+            && (threads < 4 || scan_inflate::sparse(encoded.len(), expected, &read)?);
+        let finish = |at, bytes: &mut [u8]| {
             if cancelled() {
                 return None;
             }
             fold.part(at, bytes)
-        });
+        };
+        let points = if ordered {
+            None
+        } else if predictor.is_some() {
+            scan_inflate::fold_once_at(encoded, expected, threads, &read, &finish)
+                .map(|_| Vec::new())
+        } else {
+            scan_inflate::fold_at(encoded, expected, threads, &read, &finish)
+        };
         let points = match points {
             Some(points) => points,
             None if cancelled() => return None,
-            // Con pocos hilos, o sin fronteras que encontrar, en serie.
             None => {
                 let Input::Object(_, range) = input else {
                     return None;
                 };
                 frame?;
-                fold = fold::Fold::new(&grid, predictor);
-                let mut at = 0;
-                filters::window(doc, range.clone(), expected, |part| {
-                    let start = at;
-                    at += part.len();
-                    (!cancelled() && fold.part(start, part).is_some())
-                        .then_some(())
-                        .ok_or(centollo_syntax::Error::Incomplete)
-                })
-                .ok()?;
+                if !ordered {
+                    fold = fold::Fold::new(&grid, predictor);
+                }
+                fold.ordered(doc, range.clone(), expected, threads > 1, cancelled)?;
                 Vec::new()
             }
         };

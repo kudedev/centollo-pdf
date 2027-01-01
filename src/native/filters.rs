@@ -839,6 +839,49 @@ pub(super) fn window(
 ) -> Result<()> {
     blocks(doc, range, limit, BLOCK, consume)
 }
+
+/// Descomprime filas completas, con dos búferes si la reducción puede
+/// trabajar a la vez. El consumidor devuelve el bloque antes de reutilizarlo.
+#[cfg(feature = "flate")]
+pub(super) fn image_rows(
+    doc: &super::Document,
+    range: std::ops::Range<usize>,
+    expected: usize,
+    line: usize,
+    parallel: bool,
+    mut consume: impl FnMut(&mut [u8]) -> Option<()> + Send,
+) -> Option<()> {
+    let size = (BLOCK / line).max(1) * line;
+    if !parallel {
+        return blocks(doc, range, expected, size, |part| {
+            consume(part).ok_or(Incomplete)
+        })
+        .ok();
+    }
+    std::thread::scope(|scope| {
+        let (send, ready) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let (free, buffers) = std::sync::mpsc::sync_channel(2);
+        free.send(vec![0; size]).ok()?;
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                for mut part in ready {
+                    consume(&mut part)?;
+                    free.send(part).ok()?;
+                }
+                Some(())
+            })
+            .ok()?;
+        let result = blocks(doc, range, expected, size, |part| {
+            send.send(std::mem::take(part)).map_err(|_| Incomplete)?;
+            *part = buffers.recv().map_err(|_| Incomplete)?;
+            Ok(())
+        });
+        drop(send);
+        worker.join().unwrap()?;
+        result.ok()
+    })
+}
+
 #[cfg(feature = "flate")]
 fn blocks(
     doc: &super::Document,

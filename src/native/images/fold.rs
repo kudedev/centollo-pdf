@@ -217,27 +217,8 @@ impl<'a> Fold<'a> {
         let (head, rest) = bytes.split_at_mut(free - offset);
         let (rows, raw) = rest.split_at_mut(whole - free);
         let mut sums = self.sums();
-        // Tantas filas de una vez como quepan en la caché, para sumarlas
-        // mientras siguen ahí.
-        let group = if self.predictor.is_none() {
-            rows.len()
-        } else {
-            (limits::GROUP / line).clamp(1, 16) * line
-        };
-        let mut above: &[u8] = &[];
-        for (i, rows) in rows.chunks_mut(group.max(line)).enumerate() {
-            for at in (0..rows.len()).step_by(line) {
-                let (done, rest) = rows.split_at_mut(at);
-                let above = match at.checked_sub(line) {
-                    Some(last) => self.pixels(&done[last..]),
-                    None => above,
-                };
-                self.restore(&mut rest[..line], above)?;
-            }
-            let rows = &*rows;
-            self.add(&mut sums, (free + i * group) / line, rows)?;
-            above = self.pixels(&rows[rows.len() - line..]);
-        }
+        self.rows(&mut sums, free / line, rows, &[])?;
+        let above = self.pixels(&rows[rows.len() - line..]);
         self.finish(sums)?;
         self.meet(
             end,
@@ -254,6 +235,65 @@ impl<'a> Fold<'a> {
             }),
         )
     }
+
+    fn rows<'b>(
+        &self,
+        sums: &mut Sums,
+        first: usize,
+        rows: &'b mut [u8],
+        mut above: &'b [u8],
+    ) -> Option<()> {
+        let line = self.line;
+        // Tantas filas de una vez como quepan en la caché, para sumarlas
+        // mientras siguen ahí.
+        let group = if self.predictor.is_none() {
+            rows.len()
+        } else {
+            (limits::GROUP / line).clamp(1, 16) * line
+        };
+        for (i, rows) in rows.chunks_mut(group.max(line)).enumerate() {
+            for at in (0..rows.len()).step_by(line) {
+                let (done, rest) = rows.split_at_mut(at);
+                let above = match at.checked_sub(line) {
+                    Some(last) => self.pixels(&done[last..]),
+                    None => above,
+                };
+                self.restore(&mut rest[..line], above)?;
+            }
+            let rows = &*rows;
+            self.add(sums, first + i * (group / line), rows)?;
+            above = self.pixels(&rows[rows.len() - line..]);
+        }
+        Some(())
+    }
+
+    /// En orden se conocen todas las filas anteriores. Una sola suma por
+    /// columna persiste entre bloques y no hay costuras que reconstruir.
+    pub fn ordered(
+        &self,
+        doc: &Document,
+        range: std::ops::Range<usize>,
+        expected: usize,
+        parallel: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<()> {
+        let mut above = Vec::new();
+        let mut sums = self.sums();
+        let mut offset = 0;
+        filters::image_rows(doc, range, expected, self.line, parallel, |part| {
+            if cancelled() || part.is_empty() || !part.len().is_multiple_of(self.line) {
+                return None;
+            }
+            self.rows(&mut sums, offset / self.line, part, &above)?;
+            offset += part.len();
+            above.clear();
+            above.extend_from_slice(self.pixels(&part[part.len() - self.line..]));
+            Some(())
+        })?;
+        (offset == expected).then_some(())?;
+        self.finish(sums)
+    }
+
     fn finish(&self, mut sums: Sums) -> Option<()> {
         self.flush(&mut sums)?;
         self.spare.lock().ok()?.push(sums.columns);
@@ -430,6 +470,50 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ordered_rows_keep_the_predictor_and_reject_incomplete_images() {
+        mod support {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+        }
+        let (w, h) = (1031, 1061);
+        let grid = Grid::uniform([w, h, 31, 33]);
+        let predictor = Some(predictor(w));
+        let mut rows = Vec::new();
+        for y in 0..h {
+            rows.push((2 + y % 3) as u8);
+            rows.extend((0..3 * w).map(|x| (x ^ y) as u8));
+        }
+        let n = rows.len();
+        let mut data = support::stored(&rows);
+        let reference = Fold::new(&grid, predictor);
+        reference.part(0, &mut rows).unwrap();
+        let expected = reference.image().unwrap();
+        let load = |bytes: &[u8]| {
+            let pdf = support::scene(&[bytes, support::PAINT], true);
+            let start = pdf.windows(16).position(|w| w == &bytes[..16]).unwrap();
+            (
+                Document::from_bytes(pdf).unwrap(),
+                start..start + bytes.len(),
+            )
+        };
+        let (doc, range) = load(&data);
+        *data.last_mut().unwrap() ^= 1;
+        let (damaged, bad) = load(&data);
+        for parallel in [false, true] {
+            let run = |doc, range, size, cancel| {
+                let fold = Fold::new(&grid, predictor);
+                fold.ordered(doc, range, size, parallel, &|| cancel)?;
+                fold.image()
+            };
+            assert!(run(&doc, range.clone(), n, false).unwrap().data == expected.data);
+            assert!(run(&doc, range.clone(), n, true).is_none());
+            assert!(run(&doc, range.clone(), n - 1, false).is_none());
+            assert!(run(&doc, range.clone(), n + 1, false).is_none());
+            assert!(run(&doc, range.start..range.end - 1, n, false).is_none());
+            assert!(run(&damaged, bad.clone(), n, false).is_none());
         }
     }
 

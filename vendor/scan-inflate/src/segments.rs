@@ -520,6 +520,26 @@ pub fn pipeline_at(
     )
 }
 
+/// Sample a few possible restart windows before scheduling a large image.
+/// This only selects the schedule. Every actual restart must still be verified.
+pub fn sparse(input: usize, expected: usize, read: ReadAt<'_>) -> Option<bool> {
+    let count = expected.div_ceil(TARGET);
+    if count < 8 || input < MAX_SEARCH + VALIDATION || input > u32::MAX as usize {
+        return Some(true);
+    }
+    let mut sample = vec![0; MAX_SEARCH + VALIDATION];
+    for i in [1, 2, count / 8, count / 4, count / 2, count * 3 / 4] {
+        let at = (input as u128 * i as u128 / count as u128) as usize;
+        let size = (input - at).min(sample.len());
+        let bytes = &mut sample[..size];
+        read(at, bytes)?;
+        if locate(bytes, 0).is_none() {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// As in pipeline_at, but the workers also consume their own parts. Results
 /// stay provisional until this returns, as the trailer is checked last.
 pub fn fold_at(
@@ -538,6 +558,27 @@ pub fn fold_at(
         Runner::Own(Some(finish), None),
         |_, _| Some(()),
     )
+}
+
+/// Like fold_at for consumers that cannot reuse a DEFLATE dictionary alone
+/// to seek (e.g. PNG predictors also require the preceding unfiltered row).
+pub fn fold_once_at(
+    data: &[u8],
+    expected: usize,
+    threads: usize,
+    read_at: ReadAt<'_>,
+    finish: Finish<'_>,
+) -> Option<()> {
+    decode_batches(
+        data,
+        expected,
+        Stream::Once,
+        threads,
+        Some(read_at),
+        Runner::Own(Some(finish), None),
+        |_, _| Some(()),
+    )
+    .map(|_| ())
 }
 
 /// As in dense_at, but the workers consume their own parts, in any order. The
@@ -624,6 +665,7 @@ impl<F: FnMut(&mut Vec<u8>) -> Option<()>> Output for Blocked<'_, F> {
 #[derive(Clone, Copy, PartialEq)]
 enum Stream {
     Exact,
+    Once,
     Dense,
     Content,
 }
@@ -664,7 +706,7 @@ fn decode_into<O: Output>(
         Runner::Own(finish, _) => finish.is_none() && O::ORDERED,
     };
     let dense = kind == Stream::Dense;
-    let exact = kind == Stream::Exact;
+    let exact = matches!(kind, Stream::Exact | Stream::Once);
     let small = dense || exact && expected <= 64 * MIB;
     let per_lane = if small { 2 * MIB } else { 24 * MIB };
     let wide = exact && expected >= 512 * MIB && own && threads >= 25;
@@ -728,7 +770,15 @@ fn decode_into<O: Output>(
         && data.len().div_ceil(count) <= MIB.saturating_sub(PREFIX + MAX_SEARCH + VALIDATION);
     // Parts wait for the previous one to be linked. When nothing is emitted in
     // order, a few spare slots keep every worker busy meanwhile.
-    let slots = if ordered { lanes } else { lanes + lanes / 2 };
+    let slots = if ordered {
+        lanes
+    } else if kind == Stream::Once && !small {
+        // A window that crosses a long block can touch every page of the
+        // working set. Limit lookahead to a quarter of the worker count.
+        lanes + lanes / 4
+    } else {
+        lanes + lanes / 2
+    };
     let span = 2 * target
         + if wide || roomy {
             512 * KIB
@@ -826,7 +876,7 @@ fn decode_into<O: Output>(
         }
         bit = part.end;
         part.history[256..256 + WINDOW].copy_from_slice(&prev);
-        if exact && placed >= next {
+        if kind == Stream::Exact && placed >= next {
             next = placed.saturating_add(interval);
             points.push((placed, Decoder::raw(data, part.start, &prev)?));
         }
