@@ -1,10 +1,13 @@
 [package]
 name = "centollo-gpu"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.95"
+edition.workspace = true
+rust-version.workspace = true
 license = "Apache-2.0"
 publish = false
+
+[lints]
+workspace = true
 
 [features]
 # Sin ella solo están el formato de los lotes y el contrato del ejecutor.
@@ -16,13 +19,13 @@ noop = ["device", "wgpu/noop"]
 bytemuck = { version = "1.25", optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "metal"], optional = true }
+wgpu = { workspace = true, features = ["metal"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"], optional = true }
+wgpu = { workspace = true, features = ["dx12"], optional = true }
 
 [target.'cfg(not(any(windows, target_vendor = "apple")))'.dependencies]
-wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan"], optional = true }
+wgpu = { workspace = true, features = ["vulkan"], optional = true }
 
 [[example]]
 name = "gpu_probe"
