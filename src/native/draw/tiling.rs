@@ -120,15 +120,15 @@ impl<'a> Tiling<'a> {
                 let (i, j) = (u.index(at[0]), v.index(at[1]));
                 if full || (i < u.size && j < v.size) {
                     let place = j as usize * u.size as usize + i as usize;
-                    let pixel = u32::from_ne_bytes(self.layer.data[place]);
+                    let pixel = u32::from_le_bytes(self.layer.data[place]);
                     even += pixel & PAIR;
                     odd += pixel >> 8 & PAIR;
                 }
                 (at, other) = (other, self.next(at, 2));
             }
             let shift = taps.trailing_zeros();
-            *dst = ((even >> shift & PAIR) | (odd >> shift & PAIR) << 8).to_ne_bytes();
-            // Si todas las muestras son opacas, o ninguna tiene color, ya está.
+            *dst = ((even >> shift & PAIR) | (odd >> shift & PAIR) << 8).to_le_bytes();
+            // Con RGBA en orden little-endian el alfa está en el byte alto.
             let alpha = (odd >> 16) - taps / 2;
             if alpha != 0 && alpha != 255 * taps {
                 *dst = self.weighted(first, taps);
@@ -185,6 +185,23 @@ mod tests {
             mean.add(layer.at(at).unwrap_or_default());
         }
         mean.finish(u64::from(taps))
+    }
+
+    #[test]
+    fn transparent_half_preserves_the_green_of_a_rotated_cell() {
+        // Mitad verde y mitad sin pintar. El rojo es siempre cero, de modo
+        // que confundirlo con el alfa haría que se oscureciese el verde.
+        let layer = Layer {
+            size: [2, 1],
+            data: vec![[0, 255, 0, 255], [0, 0, 0, 0]].into(),
+        };
+        let m = Matrix([2., 0.25, 0., 1., 0., 0.]);
+        for taps in [4, 8, 16] {
+            let tiling = Tiling::new(&layer, m, [2., 1.], (taps, 0.0625)).unwrap();
+            let mut pixel = [[0; 4]; 1];
+            tiling.span(&tiling.row(0.25), 0, &mut pixel);
+            assert_eq!(pixel[0], [0, 255, 0, 128], "{taps} muestras");
+        }
     }
 
     #[test]
