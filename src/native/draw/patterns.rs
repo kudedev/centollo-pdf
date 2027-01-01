@@ -137,14 +137,15 @@ impl Draw<'_> {
         Ok(())
     }
     pub(super) fn rectangular(&mut self, id: Id) -> Result<bool> {
-        if self.layers.irregular.contains(&id) {
+        if self.layers.irregular.contains_key(&id) {
             return Ok(false);
         }
         let mut cache = BTreeMap::new();
-        let cell = match self.cell(id, &mut cache, 0) {
+        let mut repeated = None;
+        let cell = match self.cell(id, &mut cache, 0, &mut repeated) {
             Ok(cell) => cell,
             Err(Error::Unsupported("mosaico vectorial")) => {
-                self.layers.irregular.insert(id);
+                self.layers.irregular.insert(id, repeated);
                 return Ok(false);
             }
             Err(e) => return Err(e),
@@ -283,6 +284,7 @@ impl Draw<'_> {
         id: Id,
         cache: &mut BTreeMap<Id, Arc<Cell>>,
         depth: usize,
+        repeated: &mut Option<(Id, u64)>,
     ) -> Result<Arc<Cell>> {
         if let Some(cell) = cache.get(&id) {
             return Ok(cell.clone());
@@ -332,6 +334,19 @@ impl Draw<'_> {
             draw.execute(&[id], self.doc.resolve(d.req("Resources")?)?.dict()?)?;
             draw.recorded.take().ok_or(Error::Render)?
         };
+        // Dos rectángulos superpuestos no pueden ser contornos de la
+        // misma operación: record los habría rechazado. Si todas las
+        // operaciones cubren la misma celda con el mismo patrón, cada una
+        // volverá a llamar al hijo cuando falle la vía rectangular.
+        if depth == 0
+            && ops.len() > 1
+            && let Some(child) = ops[0].nested
+            && ops
+                .iter()
+                .all(|op| op.bounds == bounds && op.nested == Some(child))
+        {
+            *repeated = Some((child, ops.len() as u64));
+        }
         let split = |axis: usize, low: f64, high: f64| {
             let mut cuts = vec![high];
             for op in &ops {
@@ -363,7 +378,7 @@ impl Draw<'_> {
                     .find(|op| contains(op.bounds, p))
                     .ok_or(FALLBACK)?;
                 let (color, source) = if let Some(id) = paint.nested {
-                    let child = self.cell(id, cache, depth + 1)?;
+                    let child = self.cell(id, cache, depth + 1, repeated)?;
                     (child.mean, Paint::Nested(child))
                 } else {
                     (paint.color, Paint::Flat(paint.color))

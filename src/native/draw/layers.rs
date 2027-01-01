@@ -325,7 +325,10 @@ pub(super) struct Layers {
     /// Dónde se dibujó cada grupo la primera vez que hizo falta.
     placed: std::collections::HashMap<Id, (Matrix, [usize; 4])>,
     /// Patrones que no son una rejilla de rectángulos. Solo depende de su contenido.
-    pub(super) irregular: std::collections::HashSet<Id>,
+    pub(super) irregular: std::collections::HashMap<Id, Option<(Id, u64)>>,
+    // Hijo y número mínimo de visitas cuando todas las celdas superiores
+    // son repeticiones idénticas. Solo cuenta las llamadas que llegan a cells.
+    copies: Option<(Id, u64)>,
     mixing: super::mixing::Mixing,
 }
 impl Layers {
@@ -1329,6 +1332,17 @@ impl Draw<'_> {
         if self.active.len() >= 64 || !self.active.insert(id) {
             return Err(Error::Limit("patrones"));
         }
+        let parent = self.layers.copies;
+        let count = parent
+            .filter(|&(child, _)| child == id)
+            .map_or(1, |(_, n)| n);
+        self.layers.copies = self
+            .layers
+            .irregular
+            .get(&id)
+            .copied()
+            .flatten()
+            .map(|(child, n)| (child, count.saturating_mul(n)));
         let saved = self.state.clone();
         let base = self.base;
         let stack = std::mem::take(&mut self.stack);
@@ -1347,6 +1361,12 @@ impl Draw<'_> {
                     draw.canvas.clip(&draw.path, false)?;
                     draw.path.clear();
                     if !draw.canvas.clip_is_empty() {
+                        // Una capa en caché o un recorte vacío no alcanzan
+                        // este punto. Cada visita real al hijo requiere como
+                        // mínimo un operador en el padre.
+                        if count > draw.doc.options().operations {
+                            return Err(Error::Limit("operaciones"));
+                        }
                         draw.execute(&[id], res)?
                     }
                     draw.stack.clear();
@@ -1357,6 +1377,7 @@ impl Draw<'_> {
             Ok(())
         };
         let painted = paint(self);
+        self.layers.copies = parent;
         self.state = saved;
         self.base = base;
         self.stack = stack;

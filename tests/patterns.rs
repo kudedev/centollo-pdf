@@ -257,3 +257,53 @@ fn a_colored_tile_ignores_the_underlying_color_space() {
 
 #[path = "patterns/tiles.rs"]
 mod tiles;
+
+#[test]
+fn repeated_nested_tiles_apply_the_limit_only_when_the_child_is_repainted() {
+    use centollo_pdf::native::{Error, Options};
+    let draw = |depth: usize, leaf: &str, operations| {
+        let repeats = "/Pattern cs /P scn 0 0 16 16 re f /P scn 0 0 16 16 re f";
+        let entries =
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 16 16] /XStep 16 /YStep 16";
+        let mut tiles = Vec::new();
+        for i in 0..depth {
+            tiles.push(stream(
+                &format!("{entries} /Resources << /Pattern << /P {} 0 R >> >>", 6 + i),
+                repeats.as_bytes(),
+            ));
+        }
+        tiles.push(stream(
+            &format!("{entries} /Resources << >>"),
+            leaf.as_bytes(),
+        ));
+        let bytes = page(
+            [16, 16],
+            "/Pattern << /P 5 0 R >>",
+            repeats.as_bytes(),
+            &tiles,
+        );
+        let doc = Document::from_bytes_with(
+            bytes,
+            Options {
+                operations,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut r = doc.renderer();
+        let image = r.render(1, 672)?;
+        Ok::<_, Error>((image, r.stats().operations))
+    };
+    let part = "1 0 0 rg 0 0 8 16 re f";
+    let (a, n) = draw(3, part, 10_000).unwrap();
+    let (b, _) = draw(3, part, n).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(at(&a, 100, 100), RED);
+    assert_eq!(at(&a, 600, 100), WHITE);
+    assert!(matches!(
+        draw(24, part, 100_000),
+        Err(Error::Limit("operaciones"))
+    ));
+    // La vía rectangular resuelve la misma cadena sin repetir las visitas.
+    assert!(draw(24, "1 0 0 rg 0 0 16 16 re f", 100_000).is_ok());
+}
