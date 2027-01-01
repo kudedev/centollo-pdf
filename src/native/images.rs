@@ -1,7 +1,7 @@
-#[cfg(feature = "icc")]
 use super::color::icc;
 use super::color::{self, INKS, Space, palette};
 use super::{Document, Error, Result, Stats, filters};
+use crate::limits;
 use crate::trace::{Stage, stage};
 use centollo_raster::{Canvas, Matrix, byte64};
 use centollo_syntax::{Dict, Error as Syntax, Keys, Value};
@@ -637,7 +637,7 @@ impl Prepared {
 fn resumable(d: &Dict, predictor: Option<filters::Predictor>, [w, h]: [usize; 2]) -> bool {
     predictor.is_none()
         && filters::flate_only(d)
-        && w.saturating_mul(h).saturating_mul(3) >= 64 << 20
+        && w.saturating_mul(h).saturating_mul(3) >= limits::HUGE
 }
 
 /// Lo que dice de una imagen su diccionario y, con JPEG 2000, sus datos,
@@ -654,7 +654,6 @@ struct Described<'a> {
     frame: Option<&'a Frame>,
     grid: Option<[Vec<usize>; 2]>,
     palette: Option<Vec<[u8; 3]>>,
-    #[cfg(feature = "icc")]
     conversion: Option<icc::Conversion>,
     tones: Option<Space>,
     /// Rango de color transparente, en las unidades de las muestras leídas.
@@ -746,7 +745,7 @@ fn describe<'a>(
     doc: &Document,
     d: &Dict,
     _raw: &Input,
-    (size, frame, _intent): ([usize; 2], Option<&'a Frame>, color::Intent),
+    (size, frame, intent): ([usize; 2], Option<&'a Frame>, color::Intent),
     _cancelled: &super::Cancel,
     stats: &mut Stats,
     last: &mut color::LastProfile,
@@ -787,7 +786,6 @@ fn describe<'a>(
         return Err(Error::Unsupported("profundidad de imagen"));
     }
     let mut palette = None;
-    #[cfg(feature = "icc")]
     let mut conversion = None;
     let mut tones = None;
     let pred = filters::Predictor::image(d)?;
@@ -819,17 +817,9 @@ fn describe<'a>(
             if let [_, profile] = values.as_slice()
                 && kind.name()? == b"ICCBased"
             {
-                #[cfg(feature = "icc")]
-                {
-                    let profile = icc::Profile::load(doc, profile, stats)?;
-                    conversion = Some(profile.row(doc, tw, _intent)?);
-                    profile.channels()
-                }
-                #[cfg(not(feature = "icc"))]
-                {
-                    let _ = profile;
-                    return Err(Error::Unsupported("ICC"));
-                }
+                let profile = icc::Profile::load(doc, profile, stats)?;
+                conversion = Some(profile.row(doc, tw, intent)?);
+                profile.channels()
             } else if kind.name()? == b"Indexed" {
                 palette = Some(palette::indexed(doc, d, values, bits, stats, last)?);
                 1
@@ -843,24 +833,21 @@ fn describe<'a>(
                 b"DeviceGray" => 1,
                 b"DeviceRGB" => 3,
                 b"DeviceCMYK" => {
-                    #[cfg(feature = "icc")]
-                    {
-                        conversion = Some(icc::Profile::print()?.row(doc, tw, _intent)?);
-                    }
+                    conversion = icc::Profile::print_row(doc, tw, intent)?;
                     4
                 }
                 _ => return Err(Error::Unsupported("color de imagen")),
             }
         }
     };
-    #[cfg(all(feature = "jpeg2000", feature = "icc"))]
+    #[cfg(feature = "jpeg2000")]
     if let Some(profile) = jpx.as_ref().and_then(|j| j.profile.as_ref())
         && !stencil
         && d.opt("ColorSpace").is_none()
         && let Ok(profile) = icc::Profile::parse(profile, channels)
     {
         // Un perfil no compatible deja el espacio de dispositivo (7.4.9).
-        conversion = Some(profile.row(doc, tw, _intent)?);
+        conversion = Some(profile.row(doc, tw, intent)?);
     }
     let transparent = color_key(d, channels, bits)?;
     // Con una paleta, `Decode` ya se ha aplicado a sus índices.
@@ -878,7 +865,6 @@ fn describe<'a>(
         frame,
         grid,
         palette,
-        #[cfg(feature = "icc")]
         conversion,
         tones,
         transparent,
@@ -991,7 +977,6 @@ impl Described<'_> {
             bits: if self.depth.is_some() { 8 } else { self.bits },
             palette: self.palette.as_deref(),
             space: self.tones.as_ref(),
-            #[cfg(feature = "icc")]
             profile: self.conversion.as_ref(),
             ranges: &self.ranges,
             transparent: self.transparent.as_ref(),
@@ -1062,7 +1047,7 @@ impl Described<'_> {
         cancelled: &super::Cancel,
     ) -> Result<Option<Image>> {
         let [w, h, ..] = self.size;
-        if len >= 4 << 20
+        if len >= limits::ROWS
             && !kept
             && len <= limits.1
             && matches!(self.channels, 1 | 3)
@@ -1144,7 +1129,7 @@ fn read(
     doc: &Document,
     d: &Dict,
     raw: Input,
-    (size, frame, _intent): ([usize; 2], Option<&Frame>, color::Intent),
+    (size, frame, intent): ([usize; 2], Option<&Frame>, color::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
     (cache, last): (&mut Cache, &mut color::LastProfile),
@@ -1166,7 +1151,7 @@ fn read(
     } else {
         raw
     };
-    let mut seen = describe(doc, d, &raw, (size, frame, _intent), cancelled, stats, last)?;
+    let mut seen = describe(doc, d, &raw, (size, frame, intent), cancelled, stats, last)?;
     let room = seen.admit(doc, &raw, stats, cache)?;
     let Extent {
         packed,
@@ -1176,7 +1161,7 @@ fn read(
     } = room;
     if d.opt("Filter").is_none() && raw.data(doc).len() != packed {
         if doc.preview() {
-            let view = (size, seen.frame, _intent);
+            let view = (size, seen.frame, intent);
             return trimmed(doc, d, &raw, packed, view, cancelled, stats, (cache, last));
         }
         return Err(Error::Pdf("longitud de imagen"));
@@ -1231,7 +1216,7 @@ fn read(
     // Si ya eran las muestras justas, volver a leerlas daría el mismo error.
     let exact = d.opt("Filter").is_none() && raw.data(doc).len() == packed;
     if result.is_err() && doc.preview() && !exact && filters::is_plain(d) {
-        let view = (size, seen.frame, _intent);
+        let view = (size, seen.frame, intent);
         return trimmed(doc, d, &raw, packed, view, cancelled, stats, (cache, last));
     }
     #[cfg_attr(not(feature = "jpeg2000"), allow(unused_mut))]
@@ -1344,7 +1329,7 @@ fn visit_image(
             ))]
             if let crate::source::Bytes::Mapped(..) = &**doc.bytes()
                 && let Input::Object(_, range) = source
-                && range.len() >= 8 << 20
+                && range.len() >= limits::MAPPED
             {
                 return filters::window(doc, range.clone(), len, |part| push(part));
             }

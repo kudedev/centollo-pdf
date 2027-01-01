@@ -3,6 +3,7 @@
 pub use super::filters::decode;
 pub use super::pages::PageInfo;
 use super::{Document, Error, Result};
+use crate::limits;
 pub use centollo_syntax::{Cursor, Dict, Id, Keys, Object, Revision, Value, delimiter, space};
 
 /// Índice de objetos de una instantánea sin cifrar. El consumidor debe
@@ -93,7 +94,7 @@ impl<'a> Walk<'a> {
         Ok(Self {
             doc,
             left: doc.options().objects.min(250_000),
-            bytes: doc.options().surface_bytes.min(64 << 20),
+            bytes: doc.options().surface_bytes.min(limits::STRUCTURE),
             seen: BTreeSet::new(),
         })
     }

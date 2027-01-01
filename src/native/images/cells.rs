@@ -20,7 +20,6 @@ pub(super) struct Reading<'a> {
     pub bits: usize,
     pub palette: Option<&'a [[u8; 3]]>,
     pub space: Option<&'a Space>,
-    #[cfg(feature = "icc")]
     pub profile: Option<&'a icc::Conversion>,
     pub ranges: &'a [[f64; 2]; INKS],
     /// Rango de cada componente que no se pinta.
@@ -47,7 +46,6 @@ struct Lane {
     hidden: Vec<bool>,
     values: Vec<u8>,
     tones: Option<Tones>,
-    #[cfg(feature = "icc")]
     profile: Option<icc::Conversion>,
 }
 pub(super) struct Cells<'a> {
@@ -157,7 +155,6 @@ impl<'a> Cells<'a> {
             hidden: Vec::new(),
             values: Vec::new(),
             tones: reading.space.map(Tones::new),
-            #[cfg(feature = "icc")]
             profile: reading.profile.cloned(),
         };
         // Cada hilo guarda unas pocas filas. Que no se note en las muy largas.
@@ -278,9 +275,8 @@ impl<'a> Cells<'a> {
         let plain = self.reading.transparent.is_none()
             && self.reading.space.is_none()
             && self.scale != Scale::Other
-            && (self.reading.palette.is_none() || self.scale == Scale::Same);
-        #[cfg(feature = "icc")]
-        let plain = plain && self.reading.profile.is_none();
+            && (self.reading.palette.is_none() || self.scale == Scale::Same)
+            && self.reading.profile.is_none();
         let mono = plain && self.reading.bits == 1 && self.depth == 1;
         let direct = (mono || (plain && self.reading.bits == 8))
             && matches!(self.depth, 1 | 3)
@@ -294,7 +290,6 @@ impl<'a> Cells<'a> {
                 let bottom = top(first + i + 1);
                 // Una foto CMYK o ICC al tamaño original ya contiene los
                 // valores de entrada del perfil. Evitar la suma por celda.
-                #[cfg(feature = "icc")]
                 if w == tw
                     && h == self.reading.size[3]
                     && self.reading.bits == 8
@@ -717,7 +712,6 @@ impl<'a> Cells<'a> {
     }
     fn paint(&self, lane: &mut Lane, dst: &mut [[u8; 4]]) -> centollo_syntax::Result<()> {
         let values = &lane.values[..];
-        #[cfg(feature = "icc")]
         if let Some(profile) = &mut lane.profile {
             return profile.convert(values, dst);
         }
@@ -763,7 +757,6 @@ impl Lane {
             hidden: Vec::new(),
             values: Vec::new(),
             tones: self.tones.as_ref().map(|t| Tones::new(&t.space)),
-            #[cfg(feature = "icc")]
             profile: self.profile.clone(),
         }
     }
@@ -871,7 +864,6 @@ mod tests {
                 bits,
                 palette: None,
                 space: None,
-                #[cfg(feature = "icc")]
                 profile: None,
                 ranges: &[range; INKS],
                 transparent: None,
@@ -931,7 +923,6 @@ mod tests {
                 bits: 8,
                 palette: Some(&colors),
                 space: None,
-                #[cfg(feature = "icc")]
                 profile: None,
                 ranges: &[[0., 1.]; INKS],
                 transparent: None,
@@ -994,7 +985,6 @@ mod tests {
                 bits: 8,
                 palette: None,
                 space: None,
-                #[cfg(feature = "icc")]
                 profile: None,
                 ranges: &ranges,
                 transparent: None,

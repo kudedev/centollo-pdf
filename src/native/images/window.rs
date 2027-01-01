@@ -105,7 +105,7 @@ impl Scan {
         if points > limit.saturating_sub(stride * 3) / 4 || ys.len() > th / 2 {
             return Ok(false);
         }
-        let scratch = (512 << 10) + STATE + stride * 3;
+        let scratch = limits::WINDOW + STATE + stride * 3;
         let jobs = stats.max_workers.min((limit - points * 4) / scratch);
         if jobs == 0 {
             return Ok(false);
@@ -154,7 +154,7 @@ impl Scan {
          -> Result<()> {
             let mut row = vec![0; stride];
             let mut sums = vec![0u16; stride];
-            let mut window = vec![0; 512 << 10];
+            let mut window = vec![0; limits::WINDOW];
             let (mut start, mut available) = (0, 0);
             let mut pump = |mut dst: &mut [u8]| -> Result<()> {
                 while !dst.is_empty() {

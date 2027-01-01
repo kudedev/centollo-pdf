@@ -145,7 +145,7 @@ impl Control {
                     return Err(Error::Pdf("selección de campo"));
                 }
                 let mut values = BTreeSet::new();
-                let mut budget = 1usize << 20;
+                let mut budget = limits::CHOICES;
                 for choice in choices {
                     budget = budget
                         .checked_sub(choice.value.len() + choice.label.len())

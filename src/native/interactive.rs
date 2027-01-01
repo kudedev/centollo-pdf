@@ -3,6 +3,7 @@ pub(super) mod attachments;
 pub(super) mod fields;
 pub(super) mod trees;
 use super::{Document, Error, Result, pages::Page};
+use crate::limits;
 use centollo_raster::Matrix;
 use centollo_syntax::{Dict, Id, Keys, Value};
 use std::collections::{BTreeMap, BTreeSet};

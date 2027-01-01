@@ -173,7 +173,6 @@ impl Draw<'_> {
     }
     /// Si se pinta sin mezclas sobre la página, y nada más depende de cuándo.
     fn direct(&self) -> bool {
-        #[cfg(feature = "fonts")]
         if self.charproc.is_some() {
             return false;
         }
@@ -273,7 +272,7 @@ impl Draw<'_> {
         if self.handoff.deferred.queue.is_empty() {
             self.canvas.set_composite(Default::default())?;
         }
-        let budget = self.doc.options().surface_bytes.min(48 << 20) / QUEUE;
+        let budget = self.doc.options().surface_bytes.min(limits::APART) / QUEUE;
         let view = self.canvas.projection();
         let view = view.filter(|v| v.fits(&self.path, budget) && pool.ready(3));
         let Some(view) = view else {

@@ -1,4 +1,5 @@
 use super::{Document, Error, Result};
+use crate::limits;
 use centollo_syntax::{Dict, Keys, Value};
 use std::borrow::Cow;
 #[cfg(feature = "jpeg")]
@@ -70,7 +71,6 @@ pub(super) struct Jpx {
     pub alpha: Option<JpxAlpha>,
     pub channels: usize,
     pub depth: usize,
-    #[cfg_attr(not(feature = "icc"), allow(dead_code))]
     pub profile: Option<Vec<u8>>,
 }
 
@@ -263,7 +263,7 @@ pub(super) fn jpeg_rows(
     }
     // Varias filas de MCU por franja para repartir la conversión de color
     // entre hilos sin volver a copiar las muestras.
-    let rows = ((2 << 20) / stride / 16 * 16).max(16).min(h);
+    let rows = (limits::STRIPE / stride / 16 * 16).max(16).min(h);
     let mut block = vec![0; rows * stride];
     let mut next = 0;
     while next < h {

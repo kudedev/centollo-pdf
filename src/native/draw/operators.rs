@@ -42,8 +42,7 @@ impl Draw<'_> {
         {
             return Ok(());
         }
-        #[cfg(feature = "fonts")]
-        if self.fonts.extracted.is_some()
+        if self.extracting()
             && matches!(
                 op,
                 b"m" | b"l"
@@ -123,7 +122,6 @@ impl Draw<'_> {
             let composite = self.state.composite.clone();
             // La sobreimpresión depende del color actual. No afecta a imágenes,
             // formularios ni sombreados, que traen los suyos.
-            #[cfg(feature = "icc")]
             if !matches!(op, b"Do" | b"sh") {
                 self.print_ink(false);
                 if matches!(op, b"B" | b"B*" | b"b" | b"b*") {
@@ -136,7 +134,6 @@ impl Draw<'_> {
                 self.state.overprint.composite(composite, false)
             })?
         }
-        #[cfg(feature = "fonts")]
         if self.charproc == Some(false) {
             match op {
                 b"d0" => {

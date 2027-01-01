@@ -2,9 +2,7 @@ use super::super::shade::Pixels;
 use super::tiling::Tiling;
 use super::*;
 use centollo_raster::{Blend, Composite, Point, byte};
-use std::sync::Arc;
-#[cfg(feature = "icc")]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 // Las separaciones de proceso y el negro puro se simulan sobre el fondo en modo 1.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Overprint {
@@ -43,7 +41,6 @@ impl ProcessInk {
     }
 }
 
-#[cfg(feature = "icc")]
 impl Draw<'_> {
     /// Seleccionar K no obliga a descomprimir el destino PDF/X. Solo lo
     /// necesitamos al pintar con sobreimpresión activa, incluso si se activó
@@ -63,7 +60,7 @@ impl Draw<'_> {
             && let Some(curve) = self
                 .layers
                 .black
-                .get_or_init(|| color::print_black(self.doc, self.stats))
+                .get_or_init(|| color::icc::print_black(self.doc, self.stats))
         {
             *ink = Some(ProcessInk::Color(curve[k.round() as usize].map(f32::from)));
         }
@@ -282,7 +279,6 @@ impl Layer {
 const MAX_LAYER: f64 = 2048.;
 #[derive(Default)]
 pub(super) struct Layers {
-    #[cfg(feature = "icc")]
     black: OnceLock<Option<Box<[[u8; 3]; 256]>>>,
     cache: Vec<(Id, State, Arc<Layer>)>,
     /// Mallas recientes, de la más antigua a la última.

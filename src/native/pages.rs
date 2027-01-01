@@ -1,4 +1,5 @@
 use super::{Document, Error, Result};
+use crate::limits;
 use centollo_raster::Matrix;
 use centollo_syntax::{Dict, Error::Invalid, Id, Keys, Value};
 use leaves::{Leaves, Seen};
@@ -858,7 +859,7 @@ impl Compact {
             let mut workers = vec![];
             let scan = || -> Result<()> {
                 let mut nodes = Vec::new();
-                let mut scratch = vec![0; 64 << 10];
+                let mut scratch = vec![0; limits::NODES];
                 let mut children = Vec::new();
                 let mut attrs = HashMap::new();
                 while let Some(&block) = blocks.get(next.fetch_add(1, Ordering::Relaxed)) {

@@ -13,7 +13,6 @@ impl State {
             return Ok(());
         }
         self.intent = next;
-        #[cfg(feature = "icc")]
         for (space, ink, samples) in [
             (&self.fill_space, &mut self.fill, self.icc_samples[0]),
             (&self.stroke_space, &mut self.stroke, self.icc_samples[1]),
@@ -40,7 +39,6 @@ impl State {
         } else {
             &self.fill_space
         };
-        #[cfg(feature = "icc")]
         if let Some(space) = space
             && let Some(profile) = space.profile()
         {

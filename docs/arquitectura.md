@@ -34,6 +34,7 @@ La extracción de texto recorre el mismo intérprete sin lienzo: `mod.rs` llama 
 | `source` | Bytes del PDF durante toda la sesión: en memoria o como mapa del archivo | `native/mod.rs` | El mapa, con `mapped` |
 | `linux`, `macos` | Copia y mapa del archivo propios de cada sistema | `source` | `mapped` |
 | `workers` | Cupo de hilos activos que comparten las sesiones del proceso | El renderizador | |
+| `limits` | Umbrales de memoria y de tamaño que no salen de `Options`, con lo que limita cada uno | Todo el motor | |
 | `trace` | Cronómetro por etapas. Sin la opción, sus llamadas no hacen nada | Todo el motor | `trace` |
 | `bin/centollo-arena.rs` | Adaptador de línea de órdenes para PDF Arena y para los controles de `checks/` | | `arena` |
 
@@ -81,7 +82,7 @@ Dentro, cada pieza usa solo las de un orden menor:
 
 | Orden | Submódulo | Qué hace | Opción |
 |:---:|---|---|---|
-| 1 | `icc` | Transformaciones de perfiles ICC y caché de los perfiles de un documento | `icc` |
+| 1 | `icc` | Transformaciones de perfiles ICC, conversión de CMYK y caché de los perfiles de un documento. Sin la opción, un módulo de `color.rs` ofrece los mismos nombres: ningún perfil se lee y CMYK se convierte restando | `icc` |
 | 1 | `inks` | Conversión de CMYK a sRGB para perfiles de tabla en Lab | `icc` |
 | 2 | `function` | Funciones PDF de los tipos 0, 2, 3 y 4: su carga, su coste y su evaluación. También la lectura de su flujo, que usan las mallas de `shade` | |
 | 2 | `function/functions` | Funciones muestreadas, con interpolación multilineal, y funciones por tramos | |

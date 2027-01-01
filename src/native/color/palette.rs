@@ -54,10 +54,7 @@ pub(in crate::native) fn indexed(
             Ok(match channels {
                 1 => [values[0]; 3],
                 3 => [values[0], values[1], values[2]],
-                #[cfg(feature = "icc")]
-                _ => super::icc::Profile::print()?.single(values)?,
-                #[cfg(not(feature = "icc"))]
-                _ => [values[0], values[1], values[2]].map(|v| 255 - v.saturating_add(values[3])),
+                _ => super::icc::Profile::bytes(values)?,
             })
         })
         .collect::<Result<Vec<[u8; 3]>>>()?;

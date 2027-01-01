@@ -1,5 +1,6 @@
 mod paeth;
 
+use crate::limits;
 use crate::trace::{Stage, stage};
 use centollo_syntax::{Dict, Error::*, Keys, Result, Value, space};
 use std::borrow::Cow;
@@ -387,7 +388,7 @@ fn inflate_whole(src: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut filled = 0;
     // El texto de un documento suele ocupar menos de cuatro veces más.
-    let mut size = src.len().saturating_mul(4).clamp(FIRST, 1 << 20);
+    let mut size = src.len().saturating_mul(4).clamp(FIRST, limits::GUESS);
     loop {
         // Un byte de más distingue un flujo que llega justo al límite.
         size = size.min(limit.saturating_add(1));
@@ -906,14 +907,14 @@ pub(super) fn producers(
 ) -> (usize, Option<super::budget::Reservation>) {
     if !cfg!(feature = "flate")
         || doc.access().is_some()
-        || len < 512 << 10
+        || len < limits::CONTENT
         || workers < 4
         || !flate_only(d)
         || d.opt("F").is_some()
     {
         return (0, None);
     }
-    if (LONG..=1 << 30).contains(&len)
+    if (LONG..=limits::LONGEST).contains(&len)
         && workers >= 8
         && doc.options().surface_bytes >= SPACE
         && let Ok(space) = doc.reserve(SPACE)
@@ -1243,7 +1244,7 @@ pub(super) fn content(
     }
     let source = &doc.bytes()[range.clone()];
     #[cfg(feature = "flate")]
-    if doc.preview() && source.len() < 4 << 20 && sync_end(d, source) {
+    if doc.preview() && source.len() < limits::UNFINISHED && sync_end(d, source) {
         return inflate_stream(source, limit, true, |p| emit(Piece::Slice(p), busy));
     }
     if share.most == 0 {

@@ -34,7 +34,6 @@ impl Draw<'_> {
         {
             return None;
         }
-        #[cfg(feature = "fonts")]
         if self.charproc.is_some() {
             return None;
         }
@@ -89,14 +88,14 @@ impl Draw<'_> {
             return None;
         }
         let pixels = w.checked_mul(h)?;
-        if !(32768..=2 << 20).contains(&pixels) {
+        if !(32768..=limits::PICTURE).contains(&pixels) {
             return None;
         }
         let bytes = pixels * channels;
         let cost = pixels * 20 + (w + h) * 64;
         let options = self.doc.options();
         if cost + self.pictures.iter().map(|p| p.cost).sum::<usize>()
-            > options.surface_bytes.min(192 << 20)
+            > options.surface_bytes.min(limits::PICTURES)
             || (bytes + self.pictures.iter().map(|p| p.bytes).sum::<usize>()) as u64
                 > options
                     .decoded_bytes

@@ -4,6 +4,7 @@
 //! trabajando en la CPU, así que una página termina aunque este falte, falle o
 //! no responda. El resultado es el mismo byte a byte.
 use super::Renderer;
+use crate::limits;
 use centollo_gpu::{Executor, Failure, Info, Policy, Reason, Rounds, Status};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -174,7 +175,7 @@ impl Link {
         if self.mode == Acceleration::Cpu {
             return;
         }
-        let head = &program[..program.len().min(64 << 10)];
+        let head = &program[..program.len().min(limits::PROMISE)];
         let found = head.windows(3).filter(|w| w == b"mod").count();
         let length = found as f64 * (program.len() as f64 / head.len().max(1) as f64);
         let state = self.state();

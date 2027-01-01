@@ -3,6 +3,7 @@ use super::color::function::{Function, byte, rgb, stream};
 #[cfg(feature = "flate")]
 use super::filters;
 use super::{Document, Error, Result, Stats, calc::Program, color::Space};
+use crate::limits;
 use crate::trace::{Stage, stage};
 use centollo_raster::{Matrix, Point};
 use centollo_syntax::{Dict, Keys, Value};
@@ -48,7 +49,7 @@ fn streamed(
         .decoded_bytes
         .saturating_sub(stats.bytes_decoded)
         .min(opts.surface_bytes as u64 / 2) as usize;
-    let workers = stats.max_workers.min(opts.surface_bytes / (6 << 20));
+    let workers = stats.max_workers.min(opts.surface_bytes / limits::INFLATER);
     let mut output = vec![[0; 4]; w * h];
     let read = |pos: usize, buf: &mut [u8]| {
         if stop() {
@@ -162,8 +163,7 @@ impl<'a> Tone<'a> {
             (Some(space), _) => space.samples(value),
             (None, [v]) => Some([byte(*v); 4]),
             (None, &[r, g, b]) => Some([byte(r), byte(g), byte(b), 0]),
-            #[cfg(feature = "icc")]
-            (None, &[c, m, y, k]) => Some(super::color::icc::Profile::samples([c, m, y, k])),
+            (None, &[c, m, y, k]) => super::color::icc::Profile::samples([c, m, y, k]),
             _ => None,
         }
     }

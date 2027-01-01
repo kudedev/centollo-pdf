@@ -283,7 +283,7 @@ pub(super) fn draw<const N: usize, P: Sample<N>>(
     let entry = size_of::<Visible<N>>() + size_of::<usize>();
     let per_knot = 2 * size_of::<Vertex<N>>() + size_of::<(f64, [f64; 4])>();
     // Con poco espacio se mantiene la segunda lectura en serie.
-    let index_limit = spare.saturating_sub(129 * per_knot).min(8 << 20);
+    let index_limit = spare.saturating_sub(129 * per_knot).min(limits::PATCHES);
     let mut visible = Vec::new();
     let keep = capacity <= index_limit / entry && visible.try_reserve_exact(capacity).is_ok();
     // Una sola resolución mantiene idénticas las divisiones de aristas

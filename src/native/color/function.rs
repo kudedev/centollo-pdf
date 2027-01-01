@@ -288,13 +288,10 @@ pub(in crate::native) fn rgb(values: &[f64]) -> Result<[u8; 4]> {
     let [r, g, b] = match *values {
         [v] => [v; 3],
         [r, g, b] => [r, g, b],
-        #[cfg(feature = "icc")]
         [r, g, b, k] => {
             let [r, g, b] = super::icc::Profile::cmyk([r, g, b, k])?;
             return Ok([r, g, b, 255]);
         }
-        #[cfg(not(feature = "icc"))]
-        [r, g, b, k] => [r, g, b].map(|v| 1. - (v + k)),
         _ => return Err(Error::Pdf("componentes de color")),
     }
     .map(byte);
@@ -328,7 +325,9 @@ pub(in crate::native) fn stream(
     #[cfg(feature = "flate")]
     let decoded = if doc.access().is_none() && filters::flate_only(d) && d.opt("F").is_none() {
         // Hasta 2 MiB de salida y 1 MiB de entrada por trabajador.
-        let workers = stats.max_workers.min(opts.surface_bytes / (6 << 20));
+        let workers = stats
+            .max_workers
+            .min(opts.surface_bytes / crate::limits::INFLATER);
         let budget = (left as usize).min(opts.surface_bytes / 2);
         scan_inflate::dense_at(
             encoded,
@@ -354,7 +353,7 @@ pub(in crate::native) fn stream(
         Some(bytes) => bytes,
         #[cfg(feature = "flate")]
         None if doc.access().is_none()
-            && encoded.len() >= 4 << 20
+            && encoded.len() >= crate::limits::SHADING
             && filters::flate_only(d)
             && d.opt("F").is_none() =>
         {

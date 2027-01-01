@@ -402,7 +402,7 @@ impl Draw<'_> {
     ) -> Option<Sheet> {
         let bytes = &data[start..];
         let long = bytes.len() >= LONG;
-        let share = if long { 48 << 10 } else { SHARE };
+        let share = if long { limits::DENSE_SHARE } else { SHARE };
         if ahead && !(long && self.plain_fills()) || !long && !curved(bytes) {
             return None;
         }
@@ -426,7 +426,7 @@ impl Draw<'_> {
         let options = self.doc.options();
         let budget = options
             .surface_bytes
-            .min(if clips { 128 << 20 } else { 48 << 20 });
+            .min(if clips { limits::CLIPS } else { limits::APART });
         let budget = if ahead {
             budget / (flow::depth(clips) + 1)
         } else {
@@ -449,12 +449,12 @@ impl Draw<'_> {
         } else if ahead {
             usize::MAX
         } else {
-            2 << 20
+            limits::FILLS
         };
         // Los planos pueden alternar series largas de rellenos con trazos.
         // Si un corte cae en una zona sin rellenos, intentar repartir solo
         // el prefijo. Cada intento reduce a la mitad los bytes candidatos.
-        let mut size = bytes.len().min(most.max(minimum)).min(5 << 20);
+        let mut size = bytes.len().min(most.max(minimum)).min(limits::SERIES);
         let parts = loop {
             // Más fragmentos que hilos, para que uno lento no retrase al resto.
             let lanes = (3 * threads).min(size * 2 / share).max(1);

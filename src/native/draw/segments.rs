@@ -162,7 +162,7 @@ impl Draw<'_> {
         /// Puntos y rectángulos que se conservan en fragmentos.
         const HELD: usize = 128 << 20;
         let bytes = &data[start..];
-        let workers = self.lanes().min(bytes.len() / (64 << 10));
+        let workers = self.lanes().min(bytes.len() / limits::SHARE);
         if workers < 3 || !self.plain_path() || self.clip.is_some() {
             return Ok(0);
         }
@@ -278,7 +278,7 @@ impl Draw<'_> {
             && self.recording.is_none()
             && self.recorded.is_none()
             && self.pattern_depth == 0
-            && self.doc.options().surface_bytes >= 8 << 20
+            && self.doc.options().surface_bytes >= limits::PARSERS
     }
     pub(super) fn segments(
         &mut self,
@@ -287,7 +287,7 @@ impl Draw<'_> {
         start: usize,
     ) -> Result<usize> {
         let bytes = &data[start..];
-        let workers = self.lanes().min(10).min(bytes.len() / (64 << 10));
+        let workers = self.lanes().min(10).min(bytes.len() / limits::SHARE);
         if workers < 3 || !self.plain_path() {
             return Ok(0);
         }
@@ -351,7 +351,7 @@ pub(super) fn prefix(
     boundary: impl Fn(&[u8]) -> usize,
 ) -> Vec<std::ops::Range<usize>> {
     const WINDOW: usize = 512;
-    let end = bytes.len().min(4 << 20).saturating_sub(WINDOW);
+    let end = bytes.len().min(limits::SPREAD).saturating_sub(WINDOW);
     // Más fragmentos que hilos, para que uno lento no retrase a los demás.
     let count = (3 * workers).min(end >> 15).max(workers);
     let mut parts = Vec::with_capacity(count);
@@ -382,7 +382,7 @@ pub(super) fn partition<T: Send + 'static>(
     parse: impl Fn(&[u8]) -> Option<T> + Send + Clone + 'static,
 ) -> Option<(Vec<T>, usize)> {
     let bytes = &data[base..];
-    let end = bytes.len().min(4 << 20).checked_sub(256)?;
+    let end = bytes.len().min(limits::SPREAD).checked_sub(256)?;
     let mut start = 0;
     // Más fragmentos que hilos, para que uno lento no retrase a los demás.
     let count = (3 * workers).min(end >> 15).max(workers);

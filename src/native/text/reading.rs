@@ -3,6 +3,7 @@
 mod bidi;
 mod blocks;
 use super::{Error, Point, Result, TextPage, TextSpan};
+use crate::limits;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -480,7 +481,7 @@ impl TextPage {
                     out.content.push('\n');
                 }
                 let offset = out.content.len();
-                if offset + part.content.len() > 32 << 20 {
+                if offset + part.content.len() > limits::TEXT {
                     return Err(Error::Limit("texto de lectura"));
                 }
                 out.content.push_str(&part.content);
@@ -538,7 +539,7 @@ impl TextPage {
                 }
                 out.append(&self, run);
                 last = Some(run.spans.end - 1);
-                if out.content.len() >= 32 << 20 {
+                if out.content.len() >= limits::TEXT {
                     return Err(Error::Limit("texto de lectura"));
                 }
             }
@@ -564,7 +565,7 @@ impl TextPage {
                 }
                 out.append(&self, run);
             }
-            if out.content.len() >= 32 << 20 {
+            if out.content.len() >= limits::TEXT {
                 return Err(Error::Limit("texto de lectura"));
             }
             prev = line.last();
@@ -681,7 +682,7 @@ impl TextPage {
             for &(_, _, _, group) in &positions[start..i] {
                 out.append_group(&self, group);
             }
-            if out.content.len() >= 32 << 20 {
+            if out.content.len() >= limits::TEXT {
                 return Err(Error::Limit("texto de lectura"));
             }
             out.content.push('\n');

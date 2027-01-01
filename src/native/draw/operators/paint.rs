@@ -77,7 +77,7 @@ impl Draw<'_> {
                     .handoff
                     .share
                     .as_ref()
-                    .filter(|share| share.shared() && self.path.bytes() >= 1 << 20)
+                    .filter(|share| share.shared() && self.path.bytes() >= limits::PATH)
                     .map(|share| share.claim());
                 if let Some(seat) = &seat {
                     self.canvas.set_threads(1 + seat.1);

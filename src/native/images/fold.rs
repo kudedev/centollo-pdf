@@ -222,7 +222,7 @@ impl<'a> Fold<'a> {
         let group = if self.predictor.is_none() {
             rows.len()
         } else {
-            ((256 << 10) / line).clamp(1, 16) * line
+            (limits::GROUP / line).clamp(1, 16) * line
         };
         let mut above: &[u8] = &[];
         for (i, rows) in rows.chunks_mut(group.max(line)).enumerate() {

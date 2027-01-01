@@ -53,7 +53,7 @@ pub use tiles::{Direction, Request, Tile, Viewport};
 #[cfg(feature = "fonts")]
 mod text;
 use crate::{
-    MAX_FILE, MAX_PAGES, MAX_SIDE,
+    MAX_FILE, MAX_PAGES, MAX_SIDE, limits,
     source::{self, Bytes},
     trace::{Stage, stage},
 };
@@ -144,16 +144,16 @@ pub struct Options {
 }
 impl Options {
     fn form_capacity(&self) -> usize {
-        (self.cache_bytes / 8).min(8 << 20)
+        (self.cache_bytes / 8).min(limits::FORMS)
     }
     /// Funciones analizadas. Se descuenta de los píxeles solo lo que se usa.
     fn program_capacity(&self) -> usize {
-        (self.cache_bytes / 16).min(2 << 20)
+        (self.cache_bytes / 16).min(limits::PROGRAMS)
     }
     fn pixel_capacity(&self) -> usize {
         self.cache_bytes
             - self.cache_bytes / 3
-            - (self.cache_bytes / 8).min(1 << 20)
+            - (self.cache_bytes / 8).min(limits::LIST)
             - self.form_capacity()
     }
 }
@@ -300,7 +300,7 @@ impl Document {
     ) -> Result<Self> {
         let _stage = stage(Stage::Index);
         let read_index = |bytes: &Bytes| {
-            let recover = preview && bytes.len() <= 16 << 20;
+            let recover = preview && bytes.len() <= limits::REPAIR;
             let open = if recover {
                 Index::open_for_rendering
             } else {
@@ -312,14 +312,16 @@ impl Document {
                 options.objects,
                 |d: &centollo_syntax::Dict, src: &[u8], limit, _expected| {
                     #[cfg(feature = "flate")]
-                    if _expected >= 16 << 20
+                    if _expected >= limits::INDEX
                         && _expected <= options.surface_bytes / 2
                         && options.threads >= 4
                         && filters::flate_only(d)
                         && d.opt("F").is_none()
                     {
                         let quota = crate::workers::Workers::reserve(
-                            options.threads.min(options.surface_bytes / (6 << 20)),
+                            options
+                                .threads
+                                .min(options.surface_bytes / limits::INFLATER),
                         );
                         let mut out = Vec::new();
                         if out.try_reserve_exact(_expected).is_ok()
@@ -348,14 +350,16 @@ impl Document {
                 },
                 &|_dict, _range, _size, _emit| {
                     #[cfg(feature = "flate")]
-                    if _size >= 16 << 20
+                    if _size >= limits::INDEX
                         && _size <= options.surface_bytes / 2
                         && options.threads >= 8
                         && filters::flate_only(_dict)
                         && _dict.opt("F").is_none()
                     {
                         let quota = crate::workers::Workers::reserve(
-                            options.threads.min(options.surface_bytes / (6 << 20)),
+                            options
+                                .threads
+                                .min(options.surface_bytes / limits::INFLATER),
                         );
                         let start = _range.start;
                         return scan_inflate::fold_at(

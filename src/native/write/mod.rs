@@ -41,6 +41,7 @@ use super::structure::output::{name, number, numbers, put};
 use super::{
     Document, Error, FieldKind, Id, Keys, Matrix, Result, Value, interactive::fields::Edit,
 };
+use crate::limits;
 use centollo_syntax::Dict;
 use marks::Mark;
 pub use marks::{Image, Style};
@@ -354,7 +355,7 @@ fn publish_if<'a>(
         .prefix(".centollo-")
         .tempfile_in(parent)?;
     revision.write(
-        std::io::BufWriter::with_capacity(128 << 10, &mut temp),
+        std::io::BufWriter::with_capacity(limits::OUTPUT, &mut temp),
         mode,
         &cancel,
     )?;

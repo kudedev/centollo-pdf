@@ -293,7 +293,7 @@ impl Document {
             };
             boxes.push((span(0, x, w)?, span(1, y, h)?));
         }
-        let mut out = RasterPdf::new((self.options().file_bytes as usize).min(256 << 20))?;
+        let mut out = RasterPdf::new((self.options().file_bytes as usize).min(limits::RASTER))?;
         let mut renderer = self.renderer();
         for (i, (size, [w, h], boxes)) in pages.into_iter().enumerate() {
             let stride = w as usize * 3;

@@ -74,7 +74,7 @@ impl Pack {
         {
             return out.object(offsets, id, v, data);
         }
-        if self.count == 128 || self.body.len() >= 128 << 10 {
+        if self.count == 128 || self.body.len() >= limits::PACKED {
             self.flush(out, offsets)?;
         }
         if self.next + 1 >= self.limit {
@@ -82,7 +82,7 @@ impl Pack {
         }
         let offset = self.body.len();
         value(&mut self.body, v)?;
-        if self.body.len() - offset > 128 << 10 {
+        if self.body.len() - offset > limits::PACKED {
             self.body.truncate(offset);
             return out.object(offsets, id, v, None);
         }

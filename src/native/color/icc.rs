@@ -1,11 +1,16 @@
 //! Transformaciones de color compartidas por pintura y muestras de imagen.
 //! Solo las imágenes necesitan reservar espacio para filas.
 use super::{Intent, inks};
+use crate::limits;
 use crate::native::{Document, Error, Result, Stats};
+use centollo_raster::Ink as Color;
 use centollo_syntax::{Error as Syntax, Keys, Value};
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor};
 use moxcms::{RenderingIntent, TransformOptions};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
+/// Los perfiles del documento se leen.
+pub(in crate::native) const ENABLED: bool = true;
 
 struct Variants {
     profile: ColorProfile,
@@ -64,12 +69,29 @@ impl Profile {
         PRINT.as_ref().ok_or(Error::Unsupported("perfil CMYK"))
     }
 
-    /// Muestras de las que depende el color de unas tintas.
-    pub fn samples(ink: [f64; 4]) -> [u8; 4] {
+    fn quantized(ink: [f64; 4]) -> [u8; 4] {
         ink.map(|v| (v * 255.).round() as u8)
     }
+    /// Muestras de las que depende por completo el color de unas tintas. Nada si
+    /// no es así.
+    pub fn samples(ink: [f64; 4]) -> Option<[u8; 4]> {
+        Some(Self::quantized(ink))
+    }
+    /// Color de unas tintas de dispositivo, para pintar con él.
+    pub fn device(ink: [f64; 4]) -> Result<Color> {
+        Ok(Self::cmyk(ink)?.map(f32::from))
+    }
+    /// Color de unas tintas de dispositivo que ya vienen en bytes.
+    pub fn bytes(ink: &[u8]) -> Result<[u8; 3]> {
+        Self::print()?.single(ink)
+    }
+    /// La conversión de las filas de una imagen en `DeviceCMYK`. Nada si no hace
+    /// falta ninguna.
+    pub fn print_row(doc: &Document, width: usize, intent: Intent) -> Result<Option<Conversion>> {
+        Self::print()?.row(doc, width, intent).map(Some)
+    }
     pub fn cmyk(ink: [f64; 4]) -> Result<[u8; 3]> {
-        let values = Self::samples(ink);
+        let values = Self::quantized(ink);
         let (axis, value) = match values {
             [0, 0, 0, k] => (3, k),
             [c, 0, 0, 0] => (0, c),
@@ -137,7 +159,7 @@ impl Profile {
                     .options()
                     .decoded_bytes
                     .saturating_sub(stats.bytes_decoded)
-                    .min(8 << 20) as usize;
+                    .min(limits::PROFILE) as usize;
                 let bytes = doc.decode(d, &doc.stream(id, &obj, "perfil ICC")?, max)?;
                 stats.bytes_decoded += bytes.len() as u64;
                 let mut result = Self::parse(&bytes, n)?;
@@ -146,7 +168,11 @@ impl Profile {
             }
         };
         // Las tablas de un perfil CMYK ocupan unos pocos MB.
-        let cost = if n == 4 { 4 << 20 } else { 512 << 10 };
+        let cost = if n == 4 {
+            limits::CMYK_TABLES
+        } else {
+            limits::PROFILE_TABLES
+        };
         if let Ok(charge) = doc.reserve(cost) {
             saved.truncate(SAVED - 1);
             saved.insert(
@@ -351,6 +377,35 @@ impl Conversion {
         }
         Ok(())
     }
+}
+
+/// Solo se conserva la respuesta de la tinta negra. Un destino opcional,
+/// ausente o ilegible deja disponible la simulación habitual de DeviceCMYK.
+pub(in crate::native) fn print_black(
+    doc: &Document,
+    stats: &mut Stats,
+) -> Option<Box<[[u8; 3]; 256]>> {
+    let root = doc.object(doc.index().root).ok()?;
+    let intents = doc
+        .resolve(root.value.dict().ok()?.opt("OutputIntents")?)
+        .ok()?;
+    for item in intents.array().ok()?.iter().take(16) {
+        let intent = doc.resolve(item).ok()?;
+        let d = intent.dict().ok()?;
+        if d.opt("S").and_then(|v| v.name().ok()) != Some(b"GTS_PDFX") {
+            continue;
+        }
+        let profile = Profile::load(doc, d.opt("DestOutputProfile")?, stats).ok()?;
+        if profile.channels() != 4 {
+            return None;
+        }
+        let mut curve = Box::new([[255; 3]; 256]);
+        for (k, rgb) in curve.iter_mut().enumerate().skip(1) {
+            *rgb = profile.single(&[0, 0, 0, k as u8]).ok()?;
+        }
+        return Some(curve);
+    }
+    None
 }
 
 #[cfg(test)]

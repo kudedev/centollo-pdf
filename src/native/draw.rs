@@ -75,18 +75,15 @@ mod fonts {
 use super::color::{self, channel};
 use super::operands::nums;
 use super::{Document, Error, Result, Stats, filters, images, pages::Page, shade::Memory};
+use crate::limits;
 use crate::trace::{Stage, stage};
 use centollo_raster::{Canvas, Clip, Ink as Color, Matrix, Path};
 use centollo_syntax::{Cursor, Dict, Id, Keys, Value};
 use std::collections::BTreeSet;
 
-/// Memoria máxima de la lista de operaciones de una página.
-const LIST: usize = 1 << 20;
-
 #[derive(Clone, PartialEq)]
 struct State {
     intent: color::Intent,
-    #[cfg(feature = "icc")]
     icc_samples: [[u8; 4]; 2],
     matrix: Matrix,
     fill: Color,
@@ -261,7 +258,10 @@ pub(super) fn page(
         cached.replay(&mut draw, &page.resources, parsers)
     } else {
         *list = None;
-        draw.recording = list::List::new(&page.contents, (doc.options().cache_bytes / 8).min(LIST));
+        draw.recording = list::List::new(
+            &page.contents,
+            (doc.options().cache_bytes / 8).min(limits::LIST),
+        );
         let res = draw.execute_in(&page.contents, &page.resources, parsers);
         if res.is_ok() {
             *list = draw.recording.take();
@@ -339,7 +339,6 @@ fn setup<'a>(
         base: matrix,
         state: State {
             intent: Default::default(),
-            #[cfg(feature = "icc")]
             icc_samples: [[0; 4]; 2],
             composite: Default::default(),
             stroke_opacity: 1.,
@@ -428,7 +427,7 @@ impl Draw<'_> {
             let length = range.len();
             // Un contenido así no cabe en la lista que se conserva, y grabar su
             // principio retrasa el reparto.
-            if length > LIST {
+            if length > limits::LIST {
                 self.recording = None;
             }
             let (producers, _space) = filters::producers(dict, self.doc, range.len(), workers);
@@ -490,7 +489,7 @@ impl Draw<'_> {
                     .index()
                     .stream_data(doc.bytes(), *id, dict, range, max)?;
                 let whole = self.doc.decode(dict, &source, max)?;
-                for part in whole.get(received..).unwrap_or(&[]).chunks(64 << 10) {
+                for part in whole.get(received..).unwrap_or(&[]).chunks(limits::PIECE) {
                     let part = filters::Piece::Slice(part);
                     self.receive(part, &mut tail, &mut args, resources, pool)?;
                 }
@@ -547,7 +546,7 @@ impl Draw<'_> {
         }
         let consumed = self.feed(tail, start, args, resources, false, pool)?;
         std::sync::Arc::make_mut(tail).drain(..consumed);
-        while tail.len() > 1 << 20 {
+        while tail.len() > limits::OPERAND {
             if !self.tolerant() {
                 return Err(Error::Limit("operando"));
             }
@@ -923,7 +922,7 @@ impl Draw<'_> {
         }
         if self.plate.is_none()
             && matches!(word, b"h" | b"re")
-            && cur.rest().len() >= 192 << 10
+            && cur.rest().len() >= limits::LINES
             && cur.pos >= block.lines
         {
             let read = match self.pieces(pool, data, cur.pos)? {
@@ -932,7 +931,7 @@ impl Draw<'_> {
             };
             cur.pos += read;
             if read == 0 {
-                block.lines = cur.pos + (128 << 10)
+                block.lines = cur.pos + limits::PAUSE
             }
         }
         Ok(())
@@ -1191,7 +1190,6 @@ impl Draw<'_> {
         result
     }
     fn stroke_composite(&mut self) -> Result<()> {
-        #[cfg(feature = "icc")]
         self.print_ink(true);
         self.canvas.set_composite(centollo_raster::Composite {
             opacity: self.state.stroke_opacity,

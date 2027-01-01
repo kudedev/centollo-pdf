@@ -79,13 +79,13 @@ pub(super) fn deflate(
     }
     let mut codec = Deflate::new(6, true, 15);
     let mut out = Vec::new();
-    let mut scratch = vec![0; 64 << 10];
+    let mut scratch = vec![0; limits::DEFLATED];
     loop {
         if stop() {
             return Err(Error::Cancelled);
         }
         let start = codec.total_in() as usize;
-        let end = (start + (256 << 10)).min(input.len());
+        let end = (start + limits::STEP).min(input.len());
         let flush = if end == input.len() {
             DeflateFlush::Finish
         } else {
@@ -178,7 +178,7 @@ fn compress(
         bytes
     } else if filters::flate_only(d) && bytes.len() <= limit / 4 {
         // Evitar expandir sin límite una imagen que ya está comprimida.
-        let Ok(plain) = filters::decode(d, bytes, (limit / 4).min(32 << 20)) else {
+        let Ok(plain) = filters::decode(d, bytes, (limit / 4).min(limits::RECODED)) else {
             return Ok(None);
         };
         decoded = plain;
@@ -265,7 +265,7 @@ impl Revision<'_> {
     fn comparable(&self, id: Id, aliases: &Aliases) -> Result<(Value, Option<Cow<'_, [u8]>>)> {
         let (v, raw) = self.source_object(id)?;
         let mut attrs = normalized(v, aliases);
-        let max = (self.document.options().surface_bytes / 4).min(32 << 20);
+        let max = (self.document.options().surface_bytes / 4).min(limits::RECODED);
         if let (Value::Dict(d), Some(bytes)) = (&mut attrs, raw)
             && bytes.len() <= max
             && filters::flate_only(d)
@@ -290,7 +290,7 @@ impl Revision<'_> {
                 encode::value(&mut descriptor, &attrs)?;
                 hash.write(&descriptor);
                 if let Some(bytes) = &data {
-                    for block in bytes.chunks(256 << 10) {
+                    for block in bytes.chunks(limits::STEP) {
                         if stop() {
                             return Err(Error::Cancelled);
                         }

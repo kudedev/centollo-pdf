@@ -119,7 +119,7 @@ impl Document {
             return Err(Error::Limit("anotaciones"));
         }
         let mut fields = Vec::new();
-        let mut budget = 16usize << 20;
+        let mut budget = limits::FIELDS;
         for (i, item) in page.annotations.iter().enumerate() {
             let v = self.resolve(item)?;
             let d = v.dict()?;
@@ -219,7 +219,7 @@ impl Document {
                     let object = self.object(*id)?;
                     if object.stream.is_some() {
                         let stream = self.stream(*id, &object, "texto del campo")?;
-                        let max = self.options().surface_bytes.min(16 << 20);
+                        let max = self.options().surface_bytes.min(limits::FIELDS);
                         return Ok(Value::Bytes(crate::native::filters::decode(
                             object.value.dict()?,
                             &stream,

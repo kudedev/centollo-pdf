@@ -2,7 +2,6 @@
 //! los sombreados, las paletas y las muestras de imagen.
 use super::function::Function;
 use super::{INKS, palette};
-#[cfg(feature = "icc")]
 use super::{Intent, icc};
 use crate::native::operands::nums;
 use crate::native::{Document, Error, Result, Stats};
@@ -21,14 +20,12 @@ impl PartialEq for Space {
 
 impl Space {
     /// El perfil ICC de un espacio `ICCBased`.
-    #[cfg(feature = "icc")]
     pub(in crate::native) fn profile(&self) -> Option<&icc::Profile> {
         match self.0.as_ref() {
             Conversion::Icc(profile) => Some(profile),
             _ => None,
         }
     }
-    #[cfg(feature = "icc")]
     pub(in crate::native) fn initial(&self, intent: Intent, fallback: Color) -> Result<Color> {
         if intent != Intent::Relative
             && let Conversion::Icc(profile) = self.0.as_ref()
@@ -90,7 +87,6 @@ impl Space {
     pub(in crate::native) fn channels(&self) -> usize {
         match self.0.as_ref() {
             Conversion::Pattern(n, _) | Conversion::Tint(n, ..) => *n,
-            #[cfg(feature = "icc")]
             Conversion::Icc(profile) => profile.channels(),
             Conversion::Indexed(_) | Conversion::Gray { .. } => 1,
             Conversion::Rgb { .. } | Conversion::Lab { .. } => 3,
@@ -112,19 +108,17 @@ impl Space {
                 _ => [range[2], range[3]],
             },
             Conversion::Indexed(_) => [0., 255.],
-            #[cfg(feature = "icc")]
             Conversion::Icc(profile) => profile.range(channel),
             _ => [0., 1.],
         }
     }
     /// Muestras de ocho bits de las que depende por completo el color. Cada una
     /// sale de un solo componente, sin decrecer. Nada si no es así.
-    pub(in crate::native) fn samples(&self, _input: &[f64]) -> Option<[u8; 4]> {
+    pub(in crate::native) fn samples(&self, input: &[f64]) -> Option<[u8; 4]> {
         match self.0.as_ref() {
-            #[cfg(feature = "icc")]
             Conversion::Icc(_) => {
                 let mut samples = [0; 4];
-                for (dst, v) in samples.iter_mut().zip(_input) {
+                for (dst, v) in samples.iter_mut().zip(input) {
                     *dst = channel(*v).round() as u8;
                 }
                 Some(samples)
@@ -150,7 +144,6 @@ impl Space {
             return Err(Error::Pdf("componentes de color"));
         }
         match self.0.as_ref() {
-            #[cfg(feature = "icc")]
             Conversion::Icc(profile) => {
                 let samples = self.samples(input).ok_or(Error::Pdf("ICC"))?;
                 Ok(profile.single(&samples[..input.len()])?.map(f32::from))
@@ -224,7 +217,6 @@ struct TintTransform {
 }
 enum Conversion {
     Pattern(usize, Option<Space>),
-    #[cfg(feature = "icc")]
     Icc(Arc<icc::Profile>),
     Indexed(Vec<[u8; 3]>),
     Tint(usize, TintTransform, Plate),
@@ -254,9 +246,8 @@ fn components(key: &[u8]) -> Result<usize> {
 
 fn device_initial(key: &[u8]) -> Result<(Option<Space>, Color, bool)> {
     let black_ink = components(key)? == 4;
-    #[cfg(feature = "icc")]
     if black_ink {
-        return Ok((None, device_cmyk([0., 0., 0., 1.])?, true));
+        return Ok((None, icc::Profile::device([0., 0., 0., 1.])?, true));
     }
     Ok((None, [0.; 3], black_ink))
 }
@@ -264,36 +255,6 @@ fn device_initial(key: &[u8]) -> Result<(Option<Space>, Color, bool)> {
 // Una única entrada por intérprete. La misma referencia puede aparecer con
 // nombres locales distintos, tanto en el trazo como en el relleno.
 pub(in crate::native) type LastProfile = Option<(Id, Space, Color)>;
-
-/// Solo se conserva la respuesta de la tinta negra. Un destino opcional,
-/// ausente o ilegible deja disponible la simulación habitual de DeviceCMYK.
-#[cfg(feature = "icc")]
-pub(in crate::native) fn print_black(
-    doc: &Document,
-    stats: &mut Stats,
-) -> Option<Box<[[u8; 3]; 256]>> {
-    let root = doc.object(doc.index().root).ok()?;
-    let intents = doc
-        .resolve(root.value.dict().ok()?.opt("OutputIntents")?)
-        .ok()?;
-    for item in intents.array().ok()?.iter().take(16) {
-        let intent = doc.resolve(item).ok()?;
-        let d = intent.dict().ok()?;
-        if d.opt("S").and_then(|v| v.name().ok()) != Some(b"GTS_PDFX") {
-            continue;
-        }
-        let profile = icc::Profile::load(doc, d.opt("DestOutputProfile")?, stats).ok()?;
-        if profile.channels() != 4 {
-            return None;
-        }
-        let mut curve = Box::new([[255; 3]; 256]);
-        for (k, rgb) in curve.iter_mut().enumerate().skip(1) {
-            *rgb = profile.single(&[0, 0, 0, k as u8]).ok()?;
-        }
-        return Some(curve);
-    }
-    None
-}
 
 pub(in crate::native) fn select(
     doc: &Document,
@@ -354,8 +315,6 @@ fn resolved(
     stats: &mut Stats,
     last: &mut LastProfile,
 ) -> Result<(Option<Space>, Color, bool)> {
-    #[cfg(not(feature = "icc"))]
-    let _ = &last;
     if let Value::Name(name) = &value {
         return device_initial(name);
     }
@@ -369,7 +328,8 @@ fn resolved(
         .name()?;
     let (conv, initial) = match (kind, items) {
         (b"CalCMYK", _) => return device_initial(b"DeviceCMYK"),
-        #[cfg(feature = "icc")]
+        // Sin la opción, el error es el mismo aunque el espacio esté mal escrito.
+        (b"ICCBased", _) if !icc::ENABLED => return Err(Error::Unsupported("ICC")),
         (b"ICCBased", [_, profile]) => {
             let id = profile.id()?;
             if let Some((prev, space, initial)) = last.as_ref()
@@ -415,8 +375,6 @@ fn resolved(
             *last = Some((id, space.clone(), initial));
             return Ok((Some(space), initial, false));
         }
-        #[cfg(not(feature = "icc"))]
-        (b"ICCBased", _) => return Err(Error::Unsupported("ICC")),
         (b"Pattern", [_, base]) => {
             let (count, space) = nested(doc, base, stats, last, SPECIAL)?;
             (Conversion::Pattern(count, space), [0.; 3])
@@ -677,13 +635,7 @@ pub(in crate::native) fn device(args: &[Value]) -> Result<Color> {
     Ok(match args.len() {
         1 => [channel(args[0].number()?); 3],
         3 => nums(args)?.map(channel),
-        #[cfg(feature = "icc")]
-        4 => device_cmyk(nums(args)?)?,
-        #[cfg(not(feature = "icc"))]
-        4 => {
-            let [c, m, y, k] = nums(args)?;
-            [c, m, y].map(|v| channel(1. - (v + k).min(1.)))
-        }
+        4 => icc::Profile::device(nums(args)?)?,
         _ => return Err(Error::Pdf("color")),
     })
 }
@@ -740,7 +692,16 @@ fn adapted(xyz: [f64; 3], white: [f64; 3]) -> Result<Color> {
     }))
 }
 
-#[cfg(feature = "icc")]
-fn device_cmyk(ink: [f64; 4]) -> Result<Color> {
-    Ok(icc::Profile::cmyk(ink)?.map(f32::from))
+#[cfg(all(test, not(feature = "icc")))]
+mod tests {
+    use super::*;
+
+    /// Los rellenos densos y las motas de texto usan el color sin redondear.
+    #[test]
+    fn device_cmyk_is_not_rounded_without_icc() {
+        let ink = |values: [f64; 4]| device(&values.map(Value::Num)).unwrap();
+        assert_eq!(ink([0.1, 0.2, 0.9, 0.1])[1], 178.5);
+        assert_eq!(ink([0.5, 0., 0., 0.25]), [63.75, 191.25, 191.25]);
+        assert_eq!(ink([0., 0.9, 1., 0.9])[1..], [0., 0.]);
+    }
 }

@@ -13,6 +13,7 @@ mod substitute;
 mod symbols;
 pub(super) mod type3;
 use super::{Document, Error, Result, filters};
+use crate::limits;
 use centollo_raster::{Canvas, Dab, Ink, Matrix, Outline as Contour, Path, Point};
 use centollo_syntax::{Dict, Id, Keys, Value};
 use skrifa::{DrawMemory, GlyphId, PathSink, ScalerFont};
@@ -169,7 +170,7 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<cmap::Unicode> {
         if chain.len() == 8 {
             return Err(Error::Limit("CMap heredados"));
         }
-        chain.push(doc.decode(d, &doc.stream(id, &o, "ToUnicode")?, 8 << 20)?);
+        chain.push(doc.decode(d, &doc.stream(id, &o, "ToUnicode")?, limits::CMAP)?);
         next = d.opt("UseCMap").cloned();
     }
     chain
@@ -259,15 +260,15 @@ impl<'a> Program<'a> {
             let obj = doc.object(id)?;
             let src = &doc.stream(id, &obj, "archivo de fuente")?;
             let dict = obj.value.dict()?;
-            program.data = Some(match filters::decode(dict, src, 32 << 20) {
+            program.data = Some(match filters::decode(dict, src, limits::FONT) {
                 // Aprovechar los contornos que se puedan leer.
                 Err(centollo_syntax::Error::Invalid(_) | centollo_syntax::Error::Incomplete)
                     if doc.preview() =>
                 {
                     program.damaged = true;
-                    let mut bytes = doc.decode(dict, src, 32 << 20)?;
+                    let mut bytes = doc.decode(dict, src, limits::FONT)?;
                     let whole = dict.opt("Length1").and_then(|v| v.uint().ok());
-                    let whole = whole.unwrap_or(0).min(32 << 20);
+                    let whole = whole.unwrap_or(0).min(limits::FONT);
                     bytes.resize(whole.max(bytes.len()), 0);
                     bytes
                 }
@@ -1666,7 +1667,7 @@ impl TextPage {
             other => {
                 let value = other.as_ref().map_or(text, |r| r.text.as_str());
                 let start = self.content.len();
-                if start + value.len() > 32 << 20 {
+                if start + value.len() > limits::TEXT {
                     return Err(Error::Limit("texto extraído"));
                 }
                 self.content.push_str(value);

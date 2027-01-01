@@ -390,7 +390,7 @@ impl<'a> Engine<'a> {
             return Ok(());
         };
         let store = doc.resolve(store)?;
-        let mut budget = 64 << 20;
+        let mut budget = limits::RECORDS;
         for key in ["Certs", "CRLs", "OCSPs"] {
             let Some(list) = store.dict()?.opt(key) else {
                 continue;
@@ -1073,7 +1073,7 @@ fn stored(doc: &Document, id: Id, object: &centollo_syntax::Object) -> Result<Ve
     Ok(super::super::super::filters::decode(
         object.value.dict()?,
         &raw,
-        32 << 20,
+        limits::RECORD,
     )?)
 }
 

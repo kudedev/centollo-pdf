@@ -112,11 +112,7 @@ impl Draw<'_> {
         } else {
             select(self.doc, res, key, self.stats, &mut self.last_profile)?
         };
-        #[cfg(feature = "icc")]
-        {
-            self.state.icc_samples[usize::from(op == b"CS")] = [0; 4];
-        }
-        #[cfg(feature = "icc")]
+        self.state.icc_samples[usize::from(op == b"CS")] = [0; 4];
         let c = match &space {
             Some(s) => s.initial(self.state.intent, c)?,
             None => c,

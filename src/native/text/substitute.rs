@@ -39,7 +39,7 @@ macro_rules! style {
                             $style,
                             ".ttf.z"
                         ));
-                        super::filters::decode(&d, bytes, 512 << 10).ok()
+                        super::filters::decode(&d, bytes, crate::limits::FACE).ok()
                     });
                 DATA.as_deref().ok_or(Error::Pdf("estilo de fuente"))
             }

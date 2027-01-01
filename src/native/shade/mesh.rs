@@ -611,7 +611,7 @@ fn lattice<const N: usize, P: Sample<N>>(
     let jobs = workers
         .min(12)
         .min(available)
-        .min(bytes.len().div_ceil(2 << 20))
+        .min(bytes.len().div_ceil(limits::MESH))
         .min(pairs)
         .max(1);
     if jobs == 1 {

@@ -203,7 +203,7 @@ impl Draw<'_> {
             size: [width, height],
             ink: self.state.fill,
             view,
-            budget: self.doc.options().surface_bytes.min(48 << 20) / parts,
+            budget: self.doc.options().surface_bytes.min(limits::APART) / parts,
         }))
     }
     /// Pinta en orden las etiquetas compuestas por los hilos.
@@ -264,8 +264,8 @@ impl Draw<'_> {
         let mut blank = None;
         let mut cached = None;
         let mut text = Value::Bytes(Vec::new());
-        let workers = self.lanes().min(10).min(bytes.len() / (64 << 10));
-        let first = (workers >= 3 && self.doc.options().surface_bytes >= 8 << 20)
+        let workers = self.lanes().min(10).min(bytes.len() / limits::SHARE);
+        let first = (workers >= 3 && self.doc.options().surface_bytes >= limits::PARSERS)
             .then(|| label(bytes, false))
             .flatten();
         let parsed = match first {

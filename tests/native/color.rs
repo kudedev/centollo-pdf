@@ -62,6 +62,175 @@ fn icc_requires_feature() {
     ));
 }
 
+/// Sin la opción no se lee ningún perfil: el error es siempre el mismo, también
+/// si el espacio está mal escrito y con `icc` daría otro.
+#[test]
+#[cfg(not(feature = "icc"))]
+fn without_icc_every_profile_space_gives_the_same_error() {
+    for space in [
+        "[/ICCBased 5 0 R]",
+        "[/ICCBased 7]",
+        "[/ICCBased 5 0 R /De-mas]",
+        "[/Separation /Ink [/ICCBased 5 0 R] 6 0 R]",
+        "[/Indexed [/ICCBased 5 0 R] 0 <00>]",
+    ] {
+        let doc = resources(
+            &format!("/ColorSpace << /C {space} >>"),
+            b"/C cs 0 0 16 8 re f",
+            &[
+                stream("/N 1", b"no es un perfil"),
+                b"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>".to_vec(),
+            ],
+        );
+        let result = doc.renderer().render(1, 16);
+        assert!(
+            matches!(result, Err(Error::Unsupported("ICC"))),
+            "{space}: {:?}",
+            result.err()
+        );
+    }
+}
+
+/// Sin la opción, CMYK se convierte restando: cada camino redondea donde lo ha
+/// hecho siempre.
+#[test]
+#[cfg(not(feature = "icc"))]
+fn without_icc_cmyk_is_a_plain_subtraction() {
+    let ink = [25u8, 51, 230, 26];
+    let image = |space: &str, data: &[u8]| {
+        let head = "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace";
+        stream(&format!("{head} {space}"), data)
+    };
+    let shading = b"<< /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 16 0] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.1 0.2 0.9 0.1] /C1 [0.1 0.2 0.9 0.1] /N 1 >> >>";
+    let draw = |body: &str| {
+        let doc = resources(
+            "/XObject << /I 5 0 R /P 6 0 R >> /Shading << /S 7 0 R >> /ColorSpace << /T [/Separation /Ink /DeviceCMYK 8 0 R] >>",
+            body.as_bytes(),
+            &[
+                image("/DeviceCMYK", &ink),
+                image("[/Indexed /DeviceCMYK 0 <1933E61A>]", &[0]),
+                shading.to_vec(),
+                b"<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0.1 0.2 0.9 0.1] /N 1 >>"
+                    .to_vec(),
+            ],
+        );
+        doc.renderer().render(1, 16).unwrap()[(8, 4)].0
+    };
+    let whole = "0 0 16 8 re f";
+    assert_eq!(draw("16 0 0 8 0 0 cm /I Do"), [204, 178, 0]);
+    assert_eq!(draw("16 0 0 8 0 0 cm /P Do"), [204, 178, 0]);
+    assert_eq!(draw("/S sh"), [204, 179, 0]);
+    assert_eq!(draw(&format!("/T cs 1 scn {whole}")), [204, 179, 0]);
+    assert_eq!(draw(&format!("0.1 0.2 0.9 0.1 k {whole}")), [204, 179, 0]);
+    // Negro: todas las tintas, solo la negra y el color inicial de DeviceCMYK.
+    for black in ["1 1 1 1 k", "0 0 0 1 k", "/DeviceCMYK cs"] {
+        assert_eq!(draw(&format!("{black} {whole}")), [0; 3], "{black}");
+    }
+}
+
+/// Sin la opción, el color de unas tintas no depende solo de sus bytes: un
+/// degradado grande no puede dar por igual un tramo que no lo es.
+#[test]
+#[cfg(not(feature = "icc"))]
+fn without_icc_every_pixel_of_a_cmyk_gradient_is_evaluated() {
+    let doc = resources(
+        "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 16 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0.3 0.61 0 0.17] /N 1 >> >> >>",
+        b"/S sh",
+        &[],
+    );
+    let width = 1024;
+    let page = doc.renderer().render(1, width).unwrap();
+    for x in 0..width {
+        let t = (f64::from(x) + 0.5) / f64::from(width);
+        let expected = [0.3, 0.61, 0.].map(|v| ((1. - (v * t + 0.17 * t)) * 255.).round() as u8);
+        assert_eq!(page[(x, 200)].0, expected, "columna {x}");
+    }
+}
+
+/// Una imagen reducida promedia sus muestras y después las convierte: el atajo
+/// de las celdas pequeñas es solo para las que no tienen perfil.
+#[test]
+#[cfg(feature = "icc")]
+fn a_reduced_icc_image_is_converted_after_averaging() {
+    let gray = moxcms::ColorProfile::new_gray_with_gamma(1.)
+        .encode()
+        .unwrap();
+    let draw = |[w, h]: [usize; 2], samples: &[u8]| {
+        let head =
+            "/Type /XObject /Subtype /Image /BitsPerComponent 8 /ColorSpace [/ICCBased 6 0 R]";
+        let image = stream(&format!("{head} /Width {w} /Height {h}"), samples);
+        resources(
+            "/XObject << /I 5 0 R >>",
+            b"16 0 0 8 0 0 cm /I Do",
+            &[image, stream("/N 1", &gray)],
+        )
+        .renderer()
+        .render(1, 16)
+        .unwrap()[(5, 3)]
+    };
+    let expected = draw([16, 8], &[128; 128]);
+    assert!(expected.0[0] > 180);
+    assert_eq!(draw([32, 8], &[100, 156].repeat(128)), expected);
+    assert_eq!(draw([32, 16], &[100, 156].repeat(256)), expected);
+}
+
+/// `cs` deja el color inicial, y un cambio de intención posterior parte de él y
+/// no de los componentes que se eligieron antes.
+#[test]
+#[cfg(feature = "icc")]
+fn choosing_a_space_forgets_the_previous_components() {
+    let gray = moxcms::ColorProfile::new_gray_with_gamma(1.)
+        .encode()
+        .unwrap();
+    for body in [
+        "/A cs 1 sc /A cs /Perceptual ri 0 0 16 8 re f",
+        "/A CS 1 SC /A CS /Perceptual ri 8 w 0 4 m 16 4 l S",
+    ] {
+        let doc = resources(
+            "/ColorSpace << /A [/ICCBased 5 0 R] >>",
+            body.as_bytes(),
+            &[stream("/N 1", &gray)],
+        );
+        assert_eq!(
+            doc.renderer().render(1, 16).unwrap()[(8, 4)].0,
+            [0; 3],
+            "{body}"
+        );
+    }
+}
+
+/// Sin `ColorSpace`, cuenta el perfil que trae la propia imagen.
+#[test]
+#[cfg(all(feature = "icc", feature = "jpeg2000"))]
+fn the_profile_inside_a_jpeg2000_image_is_used() {
+    let plain = include_bytes!("../data/rgb.jp2");
+    let profile = moxcms::ColorProfile::new_adobe_rgb().encode().unwrap();
+    // La caja `colr` es la última de `jp2h`: del byte 62 al 77.
+    let mut color = (11 + profile.len() as u32).to_be_bytes().to_vec();
+    color.extend(b"colr\x02\0\0");
+    color.extend(&profile);
+    let header = (30 + color.len() as u32).to_be_bytes();
+    let own = [&plain[..32], &header, &plain[36..62], &color, &plain[77..]].concat();
+    let draw = |space: &str, data: &[u8]| {
+        let head = "/Type /XObject /Subtype /Image /Width 4 /Height 3 /Filter /JPXDecode";
+        resources(
+            "/XObject << /I 5 0 R >>",
+            b"16 0 0 8 0 0 cm /I Do",
+            &[
+                stream(&format!("{head} {space}"), data),
+                stream("/N 3", &profile),
+            ],
+        )
+        .renderer()
+        .render(1, 16)
+        .unwrap()[(8, 4)]
+    };
+    let expected = draw("/ColorSpace [/ICCBased 6 0 R]", plain);
+    assert_ne!(draw("", plain), expected);
+    assert_eq!(draw("", &own), expected);
+    assert_eq!(draw("/ColorSpace /DeviceRGB", &own), draw("", plain));
+}
+
 #[test]
 fn overprint_of_process_black_respects_mode_and_save_restore() {
     let states = "/ExtGState << /Ink << /OP true /OPM 1 >> /Outline << /OP true /op false >> >>";

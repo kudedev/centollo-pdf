@@ -115,7 +115,7 @@ impl<W: Write> Output<'_, W> {
         Ok(())
     }
     pub fn copy(&mut self, bytes: &[u8]) -> Result<()> {
-        for part in bytes.chunks(256 << 10) {
+        for part in bytes.chunks(limits::STEP) {
             self.check()?;
             self.write_all(part)?;
         }

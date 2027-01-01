@@ -67,7 +67,7 @@ impl Draw<'_> {
     ) -> Result<usize> {
         let s = &self.state;
         if self.plate.is_some()
-            || self.doc.options().surface_bytes < 4 << 20
+            || self.doc.options().surface_bytes < limits::DOTS
             || self.recording.is_some()
             || self.recorded.is_some()
             || !self.active.is_empty()
@@ -102,7 +102,11 @@ impl Draw<'_> {
                 return Ok(0);
             }
         }
-        let workers = self.canvas.workers().min(8).min(bytes.len() / (48 << 10));
+        let workers = self
+            .canvas
+            .workers()
+            .min(8)
+            .min(bytes.len() / limits::DENSE_SHARE);
         let batches = if workers > 1 {
             super::segments::partition(
                 pool,

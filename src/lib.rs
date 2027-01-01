@@ -27,6 +27,17 @@ pub use native::{Document, Error, Renderer, RgbImage};
 pub mod native;
 #[cfg(feature = "write")]
 pub use native::write;
+// Cada perfil usa los de sus opciones. Con todas no puede sobrar ninguno.
+#[cfg_attr(
+    not(all(
+        feature = "codecs",
+        feature = "verification",
+        feature = "offload",
+        target_os = "linux"
+    )),
+    allow(dead_code)
+)]
+mod limits;
 mod source;
 #[cfg(feature = "trace")]
 pub mod trace;
