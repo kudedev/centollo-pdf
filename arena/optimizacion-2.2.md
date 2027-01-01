@@ -81,3 +81,42 @@ tardó un 2,2 % más en el primer ensayo y un 1,7 % más al repetirlo
 (2.314,7 frente a 2.354,6 ms, p = 0,0002). Esa regresión descarta el
 prototipo. La comparación mide el efecto de cambiar el ejecutable completo
 y no permite atribuirlo a una instrucción concreta.
+
+## Escrituras alternativas de PDF Arena
+
+Se comparó la misma página de cada PDF de la ronda 261626800 a 992 px y con
+ocho núcleos. Cada par de ejecutables produjo los mismos píxeles y el mismo
+recuento de operaciones. Esta prueba complementaria mide solo el dibujo.
+Se usaron cinco bloques alternados para Cebolla y los originales. Las tres
+variantes de Helipuerto tienen un bloque por variante, con dos ejecuciones
+por binario, así que sus tiempos son orientativos.
+
+| Documento | Dibujo 2.1.0 | Dibujo rama | Pico de memoria de 2.1.0 → rama |
+|---|---:|---:|---:|
+| Cebolla original | 0,166 s | 0,166 s | 241,4 → 239,0 MiB |
+| Cebolla 1 | 2,164 s | 0,228 s | 87,4 → 101,8 MiB |
+| Cebolla 2 | 2,265 s | 0,343 s | 109,7 → 116,6 MiB |
+| Cebolla 3 | 0,167 s | 0,167 s | 240,0 → 245,1 MiB |
+| Helipuerto original | 0,227 s | 0,232 s | 178,3 → 172,7 MiB |
+| Helipuerto 1 | 16,629 s | 5,407 s | 260,2 → 250,7 MiB |
+| Helipuerto 2 | 15,265 s | 3,817 s | 129,8 → 116,1 MiB |
+| Helipuerto 3 | 16,912 s | 5,049 s | 1.299,8 → 1.298,1 MiB |
+
+Los dos casos lentos de Cebolla consumen 14,5 y 6,9 MiB más al procesar
+los lotes de geometría dentro de los formularios. Helipuerto 3 conserva
+un pico próximo a 1,3 GiB. Son los principales costes de memoria que
+conviene vigilar en futuras pruebas.
+
+## Documentos que superaban los 45 segundos
+
+Se volvieron a ejecutar los ocho casos de la ronda nueva con el mismo límite
+de tiempo. Dos producen una imagen. Los seis restantes devuelven el error
+de presupuesto de operaciones. Los tiempos incluyen la creación del proceso.
+
+| Caso | Resultado | Tiempo |
+|---|---|---:|
+| `mosaico_sin_paso` | Imagen | 4 ms |
+| `fuentes_miles` | Imagen | 112 ms |
+| `forms_cuartos`, `forms_diez_veces`, `forms_curva`, `forms_fusion` | Límite de operaciones | 1–2 ms |
+| `patrones_dobles` | Límite de operaciones | 5 ms |
+| `tinta_repetida` | Límite de operaciones | 58 ms |
