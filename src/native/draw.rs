@@ -414,10 +414,10 @@ impl Draw<'_> {
         let mut tail = std::sync::Arc::new(Vec::new());
         let mut args = Vec::new();
         for id in streams {
-            // Do ya leyó el formulario. Los flujos de la página, en cambio,
-            // pueden ser miles de objetos de un solo uso y expulsar de la
-            // caché los recursos que sí vuelven a aparecer.
-            let object = if self.active.contains(id) {
+            // Un formulario o una capa se puede leer más de una vez.
+            // Una lista de Contents, en cambio, puede expulsar de la caché
+            // todos los recursos compartidos con objetos de un solo uso.
+            let object = if streams.len() == 1 || self.active.contains(id) {
                 self.memory.object(self.doc, *id)
             } else {
                 self.doc.object(*id).map(std::sync::Arc::new)
