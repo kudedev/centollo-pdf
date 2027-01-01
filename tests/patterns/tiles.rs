@@ -45,6 +45,18 @@ fn wedge(entries: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_thin_lattice_spanning_both_integer_limits_uses_a_layer() {
+    // Un intervalo con más de 2^64 celdas no se puede recorrer copia a copia.
+    let tile = cell(
+        "/PaintType 1 /Matrix [1 0 0 1 8 8] /XStep 0.0000000000000000001 /YStep 1000000000000000000000000
+         /BBox [0 0 0.0000000000000000001 1000000000000000000000000]",
+        "1 0 0 rg 0 0 m 1 1 2 2 3 0 c f",
+    );
+    let page = sheet(16, FILL, &[tile]);
+    assert_eq!(picture(&page, 16).width(), 16);
+}
+
+#[test]
 fn a_cell_is_rejected_by_what_its_dictionary_lacks_or_gets_wrong() {
     let good = wedge("/BBox [0 0 8 8] /XStep 8 /YStep 8");
     let image = picture(&sheet(16, FILL, &[good]), 16);

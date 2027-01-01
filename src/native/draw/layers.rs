@@ -1292,7 +1292,13 @@ impl Draw<'_> {
         const SMALL: f64 = 128. * 128.;
         let [pw, ph] = lattice.period;
         let mut seen = Vec::new();
-        if lattice.copies == [1; 2] && x1 - x0 <= 2 && y1 - y0 <= 2 && pw * ph >= SMALL {
+        // Los índices de una celda subpíxel pueden saturar ambos extremos
+        // de i64. Una resta con signo podría convertir la distancia en -1.
+        if lattice.copies == [1; 2]
+            && x1.abs_diff(x0) <= 2
+            && y1.abs_diff(y0) <= 2
+            && pw * ph >= SMALL
+        {
             for (ix, iy) in (x0..=x1).flat_map(|ix| (y0..=y1).map(move |iy| (ix, iy))) {
                 let prior = self.canvas.save_clip();
                 let mut edge = Path::default();
@@ -1504,7 +1510,8 @@ impl Lattice {
                 .map(|p| p[i])
                 .fold(f64::NEG_INFINITY, f64::max);
             (
-                ((low - self.bbox[i]) / self.step[i]).floor() as i64 - self.copies[i] + 1,
+                (((low - self.bbox[i]) / self.step[i]).floor() as i64)
+                    .saturating_sub(self.copies[i] - 1),
                 ((high - self.bbox[i]) / self.step[i]).floor() as i64,
             )
         };
