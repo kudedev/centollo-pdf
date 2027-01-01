@@ -770,15 +770,7 @@ fn decode_into<O: Output>(
         && data.len().div_ceil(count) <= MIB.saturating_sub(PREFIX + MAX_SEARCH + VALIDATION);
     // Parts wait for the previous one to be linked. When nothing is emitted in
     // order, a few spare slots keep every worker busy meanwhile.
-    let slots = if ordered {
-        lanes
-    } else if kind == Stream::Once && !small {
-        // A window that crosses a long block can touch every page of the
-        // working set. Limit lookahead to a quarter of the worker count.
-        lanes + lanes / 4
-    } else {
-        lanes + lanes / 2
-    };
+    let slots = if ordered { lanes } else { lanes + lanes / 2 };
     let span = 2 * target
         + if wide || roomy {
             512 * KIB
