@@ -414,9 +414,15 @@ impl Draw<'_> {
         let mut tail = std::sync::Arc::new(Vec::new());
         let mut args = Vec::new();
         for id in streams {
-            // Do ya leyó el diccionario del formulario. Reutilizar ese
-            // objeto evita volver a analizar todos sus recursos en cada llamada.
-            let found = self.memory.object(self.doc, *id).and_then(|obj| {
+            // Do ya leyó el formulario. Los flujos de la página, en cambio,
+            // pueden ser miles de objetos de un solo uso y expulsar de la
+            // caché los recursos que sí vuelven a aparecer.
+            let object = if self.active.contains(id) {
+                self.memory.object(self.doc, *id)
+            } else {
+                self.doc.object(*id).map(std::sync::Arc::new)
+            };
+            let found = object.and_then(|obj| {
                 let range = obj.stream.clone().ok_or(Error::Pdf("contenido"))?;
                 Ok((obj, range))
             });
