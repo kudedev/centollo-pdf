@@ -70,11 +70,11 @@ fn check(data: &[u8], input: &[u8], threads: usize) -> bool {
 #[cfg_attr(miri, ignore = "large stream")]
 fn fixed_and_stored_blocks_have_no_dynamic_restart_points() {
     let input = samples();
-    for (level, strategy, kind) in [(0, Strategy::Default, 0), (1, Strategy::Fixed, 1)] {
+    for (level, strategy, kind) in [(0, Strategy::Default, 0), (6, Strategy::Fixed, 1)] {
         let data = compress(&input, level, strategy);
         assert_eq!((data[2] >> 1) & 3, kind);
         assert!(locate(&data, data.len() / 2).is_none());
-        assert!(!check(&data, &input, 4));
+        assert!(check(&data, &input, 4), "block type {kind}");
     }
 }
 

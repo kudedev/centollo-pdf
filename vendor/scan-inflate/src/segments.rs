@@ -9,6 +9,7 @@
 //! Fall back to the normal decoder on any mismatch.
 #[cfg(test)]
 mod cases;
+mod recover;
 pub(crate) mod symbols;
 use super::{Decoder, InflateFlush, adler32, adler32_combine};
 use crate::blocks::{Blocks, Filler, Targets};
@@ -51,6 +52,8 @@ pub struct Part {
     /// Position in the uncompressed stream, known once connected.
     offset: usize,
     rejected: bool,
+    /// Checksum and length already consumed when a fold crossed a gap.
+    folded: Option<(u32, usize)>,
     /// Where the final bytes go, if the output is assembled in blocks.
     pub(super) targets: Targets,
 }
@@ -246,7 +249,10 @@ impl Part {
                     .try_reserve_exact(len.saturating_sub(window.len()))
                     .ok()?;
                 window.resize(len, 0);
-                load(origin + available, &mut window[available..])?;
+                if load(origin + available, &mut window[available..]).is_none() {
+                    self.rejected = true;
+                    return None;
+                }
                 available = len;
                 window.as_slice()
             } else {
@@ -778,6 +784,8 @@ fn decode_into<O: Output>(
             p.len = 0;
             return;
         }
+        p.folded = None;
+        p.rejected = false;
         let mut window = std::mem::take(&mut p.window);
         p.len = p
             .expand_range(
@@ -794,9 +802,27 @@ fn decode_into<O: Output>(
     // These two operations are ordered in both scheduling strategies. The
     // coordinator runs them one at a time.
     let output = std::cell::RefCell::new(output);
+    let mut index = 0;
     let mut connect = |part: &mut Part| {
-        if part.len < WINDOW || bit != part.start {
+        index += 1;
+        if part.rejected || part.history.is_empty() {
             return None;
+        }
+        if part.len < WINDOW || bit != part.start {
+            // Ordered consumers and unknown lengths keep the existing fallback.
+            let (true, Runner::Own(Some(finish), _)) = (exact, &run) else {
+                return None;
+            };
+            let end = found[index]
+                .get()
+                .copied()
+                .unwrap_or_else(|| offset(index) * 8);
+            return recover::Prefix {
+                bit: &mut bit,
+                placed: &mut placed,
+                history: &mut prev,
+            }
+            .bridge(part, end, data.len(), expected, read_at?, *finish);
         }
         bit = part.end;
         part.history[256..256 + WINDOW].copy_from_slice(&prev);
@@ -806,6 +832,9 @@ fn decode_into<O: Output>(
         }
         part.offset = placed;
         placed = placed.checked_add(part.len)?;
+        if exact && placed > expected {
+            return None;
+        }
         output.borrow_mut().place(part)?;
         // Once bytes are final, so is the last window.
         if part.symbolic.is_some_and(|output| output.symbols.is_some()) {
@@ -831,8 +860,9 @@ fn decode_into<O: Output>(
     let mut emit = |index: usize, batch: &[Part]| {
         if !ordered {
             let part = &batch[0];
-            checksums[index] = (part.checksum, part.len as u64);
-            done += part.len;
+            let (sum, len) = part.folded.unwrap_or((part.checksum, part.len));
+            checksums[index] = (sum, len as u64);
+            done = done.checked_add(len)?;
             if part.rejected || exact && done > expected {
                 return None;
             }
@@ -864,6 +894,9 @@ fn decode_into<O: Output>(
         }
         Runner::Own(finish, gate) => {
             let repair = |part: &mut Part| {
+                if part.folded.is_some() {
+                    return;
+                }
                 part.settle();
                 if let Some(finish) = finish {
                     let (offset, range) = (part.offset, part.base..part.base + part.len);
@@ -878,7 +911,8 @@ fn decode_into<O: Output>(
     for (part, len) in checksums {
         checksum = adler32_combine(checksum, part, len);
     }
-    ((!exact || done == expected) && checksum.to_be_bytes() == data[data.len() - 4..])
+    ((!exact || done == expected && bit == data.len() * 8)
+        && checksum.to_be_bytes() == data[data.len() - 4..])
         .then_some(points)
 }
 
