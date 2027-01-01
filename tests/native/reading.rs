@@ -176,3 +176,45 @@ fn rotation_and_superscript_use_the_local_baseline() {
     let doc = page(b"BT /F 1 Tf 0 3 Td (A) Tj 0.4 Ts /F 0.6 Tf (2) Tj 0 Ts /F 1 Tf (B) Tj ET");
     assert_eq!(doc.reading_page(1).unwrap().content, "A2B\n");
 }
+
+#[test]
+fn extraction_counts_paint_operators_and_keeps_text_state_across_streams() {
+    // Comprobar el presupuesto exacto, incluidos los trazados que no aportan
+    // texto. Los operandos de la línea y el estado de texto cruzan flujos.
+    let open = |operations, copies| {
+        let path = b"1 0 l 1 1 l h f 0 0 m ".repeat(copies);
+        let mut content = b"q 1 0 0 1 3 2 cm 0 0 m ".to_vec();
+        content.extend_from_slice(&path);
+        content.extend_from_slice(b"3 ");
+        let bytes = pdf(&[
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 64 64]>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/Resources<</Font<</F 7 0 R>>>>/Contents[4 0 R 5 0 R 6 0 R]>>".to_vec(),
+            stream("", &content),
+            stream("", b"4 l S BT /F 1 Tf 0 1 Td (A) Tj"),
+            stream("", b"(B) Tj ET Q"),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec(),
+        ]);
+        Document::from_bytes_with(
+            bytes,
+            Options {
+                operations,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let exact = 3 + 8192 * 5 + 6 + 3;
+    let text = open(exact, 8192).text_page(1).unwrap();
+    let expected = open(exact, 0).text_page(1).unwrap();
+    assert_eq!(text.content, "AB\n");
+    assert_eq!(text.content, expected.content);
+    assert_eq!(text.glyphs.len(), 2);
+    for (a, b) in text.glyphs.iter().zip(&expected.glyphs) {
+        assert_eq!(a.quad, b.quad);
+    }
+    assert!(matches!(
+        open(exact - 1, 8192).text(1),
+        Err(Error::Limit("operaciones"))
+    ));
+}
