@@ -128,3 +128,43 @@ de presupuesto de operaciones. Los tiempos incluyen la creación del proceso.
 | `forms_cuartos`, `forms_diez_veces`, `forms_curva`, `forms_fusion` | Límite de operaciones | 1–2 ms |
 | `patrones_dobles` | Límite de operaciones | 6 ms |
 | `tinta_repetida` | Límite de operaciones | 59 ms |
+
+## Interactividad
+
+PDF Arena repitió cinco veces las 696 acciones de la ronda 261626800.
+Las huellas de los píxeles y los veredictos de la primera ronda coinciden.
+La puntuación de interactividad pasó de 99,49 a 99,51 sobre 100. Las
+diferencias son pequeñas. La tabla suma las medianas de cada acción.
+
+| Acción | Casos | 2.1.0 | Rama |
+|---|---:|---:|---:|
+| Paso de página | 576 | 2.109,2 ms | 2.112,9 ms |
+| Apertura | 60 | 487,6 ms | 483,5 ms |
+| Zoom | 60 | 725,1 ms | 722,9 ms |
+
+## Extracción de texto
+
+Se midió `text_pages --raw` en los 1.161 documentos con una extracción
+de al menos 5 ms en el informe de la base. Se alternaron los ejecutables en
+la CPU lógica 4 durante cinco rondas, con nombres de igual longitud para
+ambos y variando la longitud de la ruta de salida entre rondas. Se sumó la
+mediana de CPU por documento. Los estados de salida y los textos coinciden.
+
+| Documentos | 2.1.0 | Rama | Ahorro de CPU |
+|---|---:|---:|---:|
+| 1.100 con extracción completa | 22,584 s | 21,074 s | 6,68 % |
+| 61 con error en ambas versiones | 19,521 s | 17,686 s | 9,40 % |
+| Los 1.161 | 42,104 s | 38,760 s | 7,94 % |
+
+Fractal tarda casi 19 s en llegar al límite de texto en la base. De ahí que
+convenga separar las extracciones completadas del tiempo hasta el error. El
+pico de memoria de las completadas pasa de 183,3 a 183,5 MiB.
+
+En una compilación aparte con la característica `trace`, la interpretación
+representó el 48,9 % del tiempo interno de las extracciones completas, la
+descompresión el 38,2 % y la etapa de texto que incluye `Fonts::show` el
+3,8 %. La mejora se centró en el intérprete. Se evita preparar series de
+dibujo durante la extracción y llenar la caché con largas listas de flujos
+de página. El lector conserva el recuento de operadores y el estado del
+texto entre flujos. Helipuerto pasó de 2,693 a 1,810 s de CPU y
+`contenidos_miles` de 170,4 a 163,3 ms.
