@@ -772,3 +772,52 @@ fn reusing_a_form_keeps_its_font_names_local_and_counts_each_visit() {
     assert_eq!(renderer.stats().operations, 128 * 5 + 3);
     assert_eq!(image[(8, 4)].0, [255, 0, 0]);
 }
+
+#[test]
+fn aliases_of_a_form_count_every_actual_call_but_unused_resources_cost_nothing() {
+    fn open(levels: usize, calls: &str, operations: u64) -> Document {
+        let mut objects=vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", b"/F Do"),
+        ];
+        for i in 0..levels {
+            let next = 6 + i;
+            let dict = format!(
+                "/Subtype /Form /BBox [0 0 16 8] /Resources << /XObject << /A {next} 0 R /B {next} 0 R >> >>"
+            );
+            objects.push(stream(&dict, calls.as_bytes()));
+        }
+        objects.push(stream(
+            "/Subtype /Form /BBox [0 0 16 8] /Resources << >>",
+            b"0 0 16 8 re f",
+        ));
+        Document::from_bytes_with(
+            pdf(&objects),
+            Options {
+                operations,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+    let calls = "q .5 0 0 .5 0 0 cm /A Do Q q .5 0 0 .5 8 0 cm /B Do Q";
+    let count = 1 + 8 * 7 + 2 * 8;
+    let mut exact = open(3, calls, count).renderer();
+    exact.render(1, 16).unwrap();
+    assert_eq!(exact.stats().operations, count);
+    assert!(matches!(
+        open(3, calls, count - 1).renderer().render(1, 16),
+        Err(Error::Limit("operaciones"))
+    ));
+    assert!(matches!(
+        open(12, "/A Do /B Do /A Do /B Do", 10_000_000)
+            .renderer()
+            .render(1, 16),
+        Err(Error::Limit("operaciones"))
+    ));
+    let mut unused = open(12, "/A Do", 15).renderer();
+    unused.render(1, 16).unwrap();
+    assert_eq!(unused.stats().operations, 15);
+}

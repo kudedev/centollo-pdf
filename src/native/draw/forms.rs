@@ -35,6 +35,7 @@ impl Entry {
 #[derive(Default)]
 pub(crate) struct Forms {
     items: VecDeque<Entry>,
+    checked: Option<Id>,
     pub(crate) bytes: usize,
     #[cfg(feature = "fonts")]
     pub(super) fonts: super::super::text::FontCache,
@@ -46,6 +47,19 @@ impl Draw<'_> {
     }
 
     pub(super) fn form(&mut self, id: Id, resources: &Dict) -> Result<()> {
+        if self.active.len() == 1
+            && self.forms.checked != Some(id)
+            && self.recorded.is_none()
+            && self.pattern_depth == 0
+            && !self.extracting()
+            && self.visible()
+            && self.state.composite == Default::default()
+            && self.state.stroke_opacity == 1.
+            && resources.opt("XObject").is_some()
+        {
+            self.check_copies(id)?;
+            self.forms.checked = Some(id);
+        }
         let max = self.doc.options().form_capacity();
         if self.handoff.form
             || max < 4 * size_of::<Entry>()

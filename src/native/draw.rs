@@ -21,6 +21,7 @@ mod patterns;
 mod pictures;
 pub(super) mod plate;
 mod recovery;
+mod repeats;
 mod segments;
 mod specks;
 mod tiling;
