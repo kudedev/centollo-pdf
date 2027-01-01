@@ -177,21 +177,30 @@ macro_rules! rounds {
         };
         let [mut a, mut b] = [load(&$state[0]), load(&$state[1])];
         let ($m, $i, $q) = ($splat($c.modulus), $splat($c.inverse), $splat($c.ratio));
-        // El tipo de cada ronda no se puede predecir. Con muchas muestras por
-        // vuelta, ese salto apenas cuesta.
+        // Cada grupo de vectores contiene muestras independientes. Al
+        // recorrerlas juntas se solapan sus operaciones y se hacen menos
+        // saltos. El tipo de la ronda se consulta una vez por bloque.
+        const WIDTH: usize = 8;
+        const { assert!(N.is_multiple_of(WIDTH)) };
         macro_rules! step {
             ($to:ident, $from:ident, $round:ident) => {{
                 let $k = $splat($round.offset);
+                let out = $to.as_chunks_mut::<WIDTH>().0;
+                let input = $from.as_chunks::<WIDTH>().0;
                 if $round.factor == 0 {
-                    for (to, &$y) in $to.iter_mut().zip(&$from) {
-                        let $x = *to;
-                        *to = $square;
+                    for (dst, src) in out.iter_mut().zip(input) {
+                        for (to, &$y) in dst.iter_mut().zip(src) {
+                            let $x = *to;
+                            *to = $square;
+                        }
                     }
                 } else {
                     let ($f, $h) = ($splat($round.factor), $splat($round.ratio));
-                    for (to, &$y) in $to.iter_mut().zip(&$from) {
-                        let $x = *to;
-                        *to = $linear;
+                    for (dst, src) in out.iter_mut().zip(input) {
+                        for (to, &$y) in dst.iter_mut().zip(src) {
+                            let $x = *to;
+                            *to = $linear;
+                        }
                     }
                 }
             }};
