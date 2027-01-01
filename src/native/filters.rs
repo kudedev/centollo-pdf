@@ -92,7 +92,7 @@ pub(super) fn decode_prefix(d: &Dict, source: &[u8], len: usize) -> Result<Vec<u
 }
 fn collect(d: &Dict, source: &[u8], limit: usize, how: Reading) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    chain(d, source, limit, how, |part| {
+    chain(d, source, limit, how, 65536, |part| {
         out.try_reserve(part.len()).map_err(|_| Limit("flujo"))?;
         out.extend_from_slice(part);
         Ok(())
@@ -137,13 +137,14 @@ pub fn visit(
     limit: usize,
     emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    chain(d, source, limit, Reading::Strict, emit)
+    chain(d, source, limit, Reading::Strict, 65536, emit)
 }
 fn chain(
     d: &Dict,
     source: &[u8],
     limit: usize,
     how: Reading,
+    chunk: usize,
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let _stage = stage(Stage::Inflate);
@@ -198,7 +199,7 @@ fn chain(
     if buf.len() > limit {
         return Err(Limit("flujo"));
     }
-    for b in buf.chunks(65536) {
+    for b in buf.chunks(chunk) {
         emit(b)?
     }
     Ok(())
@@ -1276,6 +1277,7 @@ pub(super) fn content(
     (id, range): (centollo_syntax::Id, std::ops::Range<usize>),
     limit: usize,
     share: &Share,
+    form: bool,
     mut emit: impl FnMut(Piece<'_>, usize) -> Result<()>,
 ) -> Result<()> {
     let busy = share.most;
@@ -1305,7 +1307,19 @@ pub(super) fn content(
                 .chunks(block(source.len()))
                 .try_for_each(|part| emit(Piece::Slice(part), busy));
         }
-        return visit(d, source, limit, |part| emit(Piece::Slice(part), busy));
+        if !form {
+            return visit(d, source, limit, |p| emit(Piece::Slice(p), busy));
+        }
+        // Una cadena de filtros ya tiene el flujo entero en memoria. Entregar
+        // bloques como los de Flate permite repartir también estas series.
+        return chain(
+            d,
+            source,
+            limit,
+            Reading::Strict,
+            block(source.len()),
+            |part| emit(Piece::Slice(part), busy),
+        );
     }
     #[cfg(not(feature = "flate"))]
     return visit(d, source, limit, |part| emit(Piece::Slice(part), busy));
@@ -1457,6 +1471,30 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn content_batches_chained_filters_without_changing_the_stream_limit() {
+        let filter = Cursor::new(b"<</Filter [/ASCIIHexDecode /ASCIIHexDecode]>>")
+            .value()
+            .unwrap();
+        let dict = filter.dict().unwrap();
+        let bytes = b"3431".repeat(BLOCK + 13);
+        let mut lengths = vec![];
+        chain(
+            dict,
+            &bytes,
+            bytes.len(),
+            Reading::Strict,
+            block(bytes.len()),
+            |part| {
+                assert!(part.iter().all(|&b| b == b'A'));
+                lengths.push(part.len());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(lengths, [BLOCK + 13]);
+        assert!(chain(dict, &bytes, BLOCK, Reading::Strict, BLOCK, |_| Ok(())).is_err());
     }
     #[test]
     fn chains() {

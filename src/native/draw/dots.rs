@@ -70,7 +70,7 @@ impl Draw<'_> {
             || self.doc.options().surface_bytes < limits::DOTS
             || self.recording.is_some()
             || self.recorded.is_some()
-            || !self.active.is_empty()
+            || !self.can_batch()
             || self.pattern_depth != 0
             || !self.visible()
             || self.extracting()
@@ -91,7 +91,14 @@ impl Draw<'_> {
             return Ok(0);
         }
         let m = s.matrix;
-        if !self.canvas.can_stroke_dots(m, s.width, s.cap) {
+        // En bloques que pueden usar la máscara de marcas, conservar sus
+        // límites de agrupación: la máscara redondea una vez por serie.
+        let allowed = if self.handoff.form || data.len() < specks::LONG {
+            self.canvas.can_stroke_marks(m, s.width, s.cap)
+        } else {
+            self.canvas.can_stroke_dots(m, s.width, s.cap)
+        };
+        if !allowed {
             return Ok(0);
         }
         let segments = s.cap == 1 && s.width * m.0[0].abs().max(m.0[3].abs()) <= 2.;

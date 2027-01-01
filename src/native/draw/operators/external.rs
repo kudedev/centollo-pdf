@@ -108,7 +108,25 @@ impl Draw<'_> {
                 let clip = self.clip.take();
                 let prev = self.canvas.save_clip();
                 let parent = self.base;
+                // El formulario no puede dejar trabajo pendiente en el flujo
+                // padre, ni tomar prestadas sus marcas o su recorte. Conservar
+                // la pila de objetos activos para detectar llamadas cíclicas.
+                let separate = self.active.len() == 1
+                    && self.charproc.is_none()
+                    && self.pattern_depth == 0
+                    && self.plate.is_none()
+                    && self.recorded.is_none()
+                    && !self.extracting()
+                    && object
+                        .stream
+                        .as_ref()
+                        .is_some_and(|s| s.len() > limits::LIST);
+                let outer =
+                    separate.then(|| std::mem::replace(&mut self.handoff, Handoff::new(true)));
                 let drawn = self.form_content(id, d, res);
+                if let Some(parent) = outer {
+                    self.handoff = parent;
+                }
                 self.base = parent;
                 self.canvas.restore_clip(prev)?;
                 self.path = path;

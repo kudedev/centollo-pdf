@@ -41,9 +41,14 @@ pub(crate) struct Forms {
 }
 
 impl Draw<'_> {
+    pub(super) fn can_batch(&self) -> bool {
+        self.active.is_empty() || (self.handoff.form && self.active.len() == 1)
+    }
+
     pub(super) fn form(&mut self, id: Id, resources: &Dict) -> Result<()> {
         let max = self.doc.options().form_capacity();
-        if max < 4 * size_of::<Entry>()
+        if self.handoff.form
+            || max < 4 * size_of::<Entry>()
             || self.active.len() != 1
             || self.extracting()
             || self.recorded.is_some()

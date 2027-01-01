@@ -80,6 +80,8 @@ pub(crate) const INFLATER: usize = 6 * MIB;
 /// que conservan sus puntos hasta que se aplican.
 pub(crate) const APART: usize = 48 * MIB;
 pub(crate) const CLIPS: usize = 128 * MIB;
+/// Un lote de geometría dentro de un formulario, con la página aún abierta.
+pub(crate) const FORM_BATCH: usize = 6 * MIB;
 /// Las imágenes que se leen mientras sigue el dibujo.
 pub(crate) const PICTURES: usize = 192 * MIB;
 /// El índice de los parches visibles de una malla.

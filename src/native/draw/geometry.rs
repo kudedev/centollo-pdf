@@ -380,7 +380,7 @@ impl Draw<'_> {
             || self.visibility.len() >= 256
             || self.extracting()
             || !self.visible()
-            || !self.active.is_empty()
+            || !self.can_batch()
             || self.recording.is_some()
             || self.recorded.is_some()
             || self.pattern_depth != 0
@@ -403,7 +403,9 @@ impl Draw<'_> {
         let bytes = &data[start..];
         let long = bytes.len() >= LONG;
         let share = if long { limits::DENSE_SHARE } else { SHARE };
-        if ahead && !(long && self.plain_fills()) || !long && !curved(bytes) {
+        // El padre aún conserva su lote mientras se ejecuta un formulario.
+        // Limitar las colas secundarias al lote en curso.
+        if ahead && (self.handoff.form || !long || !self.plain_fills()) || !long && !curved(bytes) {
             return None;
         }
         // El indicio solo determina el reparto. parse valida todos los
@@ -414,6 +416,7 @@ impl Draw<'_> {
         let threads = self
             .lanes()
             .min(match (long, clips) {
+                _ if self.handoff.form => 2,
                 (false, _) => 4,
                 (true, true) => 12,
                 (true, false) => 10,
@@ -427,6 +430,11 @@ impl Draw<'_> {
         let budget = options
             .surface_bytes
             .min(if clips { limits::CLIPS } else { limits::APART });
+        let budget = if self.handoff.form {
+            budget.min(limits::FORM_BATCH)
+        } else {
+            budget
+        };
         let budget = if ahead {
             budget / (flow::depth(clips) + 1)
         } else {

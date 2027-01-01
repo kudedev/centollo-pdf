@@ -714,3 +714,35 @@ fn uncolored_cells_reuse_geometry_but_keep_fill_and_stroke_tints_local() {
         );
     }
 }
+
+#[test]
+fn large_form_batches_preserve_the_outer_clip_and_operation_limit() {
+    // Mismo contenido con y sin los lotes de un formulario. El padre cambia
+    // el fondo y el recorte, y el hijo mantiene su propia pila gráfica.
+    let mut scene = b"q 0 0 12 8 re W n\n".to_vec();
+    let fill = b"/DeviceRGB cs .3 .7 .9 scn 1.1 2 m 1.3 2.3 1.6 2.2 1.8 2.6 c 1.3 2.9 l h f\n";
+    for _ in 0..18000 {
+        scene.extend_from_slice(fill);
+    }
+    scene.extend_from_slice(b"Q 5 1 1 1 re f");
+    let render = |threads, operations| {
+        let doc = shared_forms(
+            &scene,
+            Options {
+                threads,
+                operations,
+                ..Default::default()
+            },
+        );
+        let mut r = doc.renderer();
+        let image = r.render(5, 64)?;
+        Ok::<_, Error>((image, r.stats()))
+    };
+    let (a, sa) = render(1, 200_000).unwrap();
+    let (b, sb) = render(8, sa.operations).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(sa.operations, sb.operations);
+    assert_eq!(sa.bytes_decoded, sb.bytes_decoded);
+    assert_eq!(sb.geometry_batches > 0, sb.max_workers >= 2);
+    assert!(matches!(render(8, sa.operations - 1), Err(Error::Limit(_))));
+}

@@ -110,6 +110,8 @@ struct State {
 /// operador a otro y de un bloque a otro para leer por adelantado, aplazar y
 /// pintar por lotes. Solo lo tocan los archivos de cada serie.
 struct Handoff {
+    /// Flujo de un formulario grande, con su propio reparto de trabajo.
+    form: bool,
     /// Contornos anteriores a `path` del mismo trazado, leídos por fragmentos.
     pieces: Vec<Path>,
     deferred: deferred::Deferred,
@@ -125,6 +127,22 @@ struct Handoff {
     /// Máscara vacía de la última serie de marcas.
     mask: Option<(std::sync::Arc<centollo_raster::Specks>, specks::Disk)>,
 }
+impl Handoff {
+    fn new(form: bool) -> Self {
+        Self {
+            form,
+            pieces: Vec::new(),
+            deferred: Default::default(),
+            lost: 0,
+            share: None,
+            flow: Default::default(),
+            spread: 24.,
+            series: None,
+            mask: None,
+        }
+    }
+}
+
 struct Draw<'a> {
     doc: &'a Document,
     canvas: &'a mut Canvas,
@@ -323,16 +341,7 @@ fn setup<'a>(
         pattern_depth: 0,
         page_objects: None,
         bx_depth: 0,
-        handoff: Handoff {
-            pieces: Vec::new(),
-            deferred: Default::default(),
-            lost: 0,
-            share: None,
-            flow: Default::default(),
-            spread: 24.,
-            series: None,
-            mask: None,
-        },
+        handoff: Handoff::new(false),
         visibility: vec![],
         recorded: None,
         paper: false,
@@ -449,6 +458,7 @@ impl Draw<'_> {
                     (*id, range.clone()),
                     usize::try_from(max).unwrap_or(usize::MAX),
                     &share,
+                    draw.handoff.form && draw.active.len() == 1,
                     |part, busy| {
                         if (draw.cancelled)() {
                             failed = Some(Error::Cancelled);
@@ -912,7 +922,8 @@ impl Draw<'_> {
         pool: &mut parallel::Pool,
     ) -> Result<()> {
         let data = block.data;
-        let specks = cur.rest().len() >= specks::LONG && cur.pos >= block.specks;
+        let specks =
+            !self.handoff.form && cur.rest().len() >= specks::LONG && cur.pos >= block.specks;
         if word == b"S" && !specks && cur.pos >= block.dots && cur.rest().len() >= 2048 {
             let consumed = self.dots(pool, data, cur.pos)?;
             cur.pos += consumed;
