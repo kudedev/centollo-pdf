@@ -192,3 +192,21 @@ En los guardados se normaliza el segundo identificador del tráiler de la
 El banco ISO conserva los 7.046 veredictos originales y los 7.104 ampliados
 de la referencia histórica 2.0.0. El banco original mantiene 373 de 379
 apartados y el ampliado, 379 de 379. RustPDF compila con el motor local.
+
+## Comprobación local de la rama
+
+Se recompilaron los tres ejecutables de la prueba de identidad y se comprobó
+que coincidían byte a byte con los medidos. Se ejecutaron las 36 órdenes
+de [local.py](../checks/local.py) en cuatro grupos y se contrastó la lista
+completa al terminar. No faltó ni se duplicó ninguna orden.
+
+- Pasaron los 13 perfiles de compilación y los 13 programas consumidores.
+  El perfil por defecto ejecutó 685 pruebas. La instalación de prueba del
+  adaptador generó la imagen esperada.
+- Las pruebas de capacidad con 2.816 MiB y de permanencia con vistas en
+  paralelo se ejecutaron aparte con el perfil por defecto. Ambas pasaron.
+- Clippy pasó en los 13 perfiles. Las 89 pruebas de Python de los
+  comprobadores también pasaron.
+- La validación local de GPU usó Vulkan con llvmpipe. Los tiempos de
+  dibujo de este informe se midieron en CPU. No se midió el rendimiento
+  de GPU física ni el de otros procesadores.
