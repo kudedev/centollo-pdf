@@ -139,16 +139,41 @@ pub(super) fn inert(key: &[u8]) -> bool {
             | b"UseBlackPtComp"
     )
 }
+/// Media de varias muestras de una capa. Cada color pesa lo que su opacidad:
+/// una muestra sin pintar deja ver el fondo, no oscurece a las demás.
+#[derive(Default)]
+pub(super) struct Mean {
+    color: [u64; 3],
+    alpha: u64,
+}
+impl Mean {
+    #[inline]
+    pub(super) fn add(&mut self, [r, g, b, a]: [u8; 4]) {
+        let a = u64::from(a);
+        for (total, c) in self.color.iter_mut().zip([r, g, b]) {
+            *total += u64::from(c) * a;
+        }
+        self.alpha += a;
+    }
+    /// `count` son todas las muestras, también las que no se sumaron.
+    #[inline]
+    pub(super) fn finish(self, count: u64) -> [u8; 4] {
+        let Self { color, alpha } = self;
+        if alpha == 0 {
+            return [0; 4];
+        }
+        let [r, g, b] = color.map(|c| ((c + alpha / 2) / alpha) as u8);
+        [r, g, b, ((alpha + count / 2) / count) as u8]
+    }
+}
 /// Media de varias muestras repartidas a lo ancho del píxel.
 fn average(taps: u32, center: f64, sample: impl Fn(f64) -> Option<[u8; 4]>) -> Option<[u8; 4]> {
-    let mut total = [0u32; 4];
+    let mut mean = Mean::default();
     for i in 0..taps {
         let x = center - 0.5 + (f64::from(i) + 0.5) / f64::from(taps);
-        for (t, c) in total.iter_mut().zip(sample(x).unwrap_or_default()) {
-            *t += u32::from(c)
-        }
+        mean.add(sample(x).unwrap_or_default());
     }
-    Some(total.map(|c| ((c + taps / 2) / taps) as u8))
+    Some(mean.finish(u64::from(taps)))
 }
 struct Group {
     layer: Arc<Layer>,
@@ -265,14 +290,11 @@ impl Layer {
     }
     /// Color medio de la capa.
     fn mean(&self) -> [u8; 4] {
-        let mut total = [0u64; 4];
-        for pixel in self.data.iter() {
-            for (ch, v) in total.iter_mut().zip(pixel) {
-                *ch += *v as u64
-            }
+        let mut mean = Mean::default();
+        for &pixel in self.data.iter() {
+            mean.add(pixel);
         }
-        let n = self.data.len() as f64;
-        total.map(|t| (t as f64 / n).round() as u8)
+        mean.finish(self.data.len() as u64)
     }
 }
 /// Mayor lado de una capa con cuadrícula propia.
@@ -1519,13 +1541,11 @@ impl Draw<'_> {
         let strip = |row: usize, line: &mut [[u8; 4]]| {
             let source = &layer.data[row * w..][..w];
             let mean = |places: &[Option<usize>]| {
-                let mut total = [taps / 2; 4];
+                let mut mean = Mean::default();
                 for &place in places.iter().flatten() {
-                    for (total, c) in total.iter_mut().zip(source[place]) {
-                        *total += u32::from(c)
-                    }
+                    mean.add(source[place]);
                 }
-                total.map(|c| (c / taps) as u8)
+                mean.finish(u64::from(taps))
             };
             for (color, places) in line.iter_mut().zip(columns.chunks_exact(taps as usize)) {
                 *color = mean(places);

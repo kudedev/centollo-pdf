@@ -3,7 +3,7 @@
 //! La posición dentro de la celda se guarda como fracción del período en 64 bits.
 //! Al pasar de una celda a otra la suma desborda y vuelve a empezar: no hay que
 //! dividir en cada muestra.
-use super::layers::Layer;
+use super::layers::{Layer, Mean};
 use centollo_raster::{Matrix, Point};
 
 /// Fracción de un período, en unidades de 2^-64.
@@ -114,6 +114,7 @@ impl<'a> Tiling<'a> {
         let [mut at, mut other] = row.map(|at| self.next(at, first));
         let half = taps / 2 * 0x0001_0001;
         for dst in pixels {
+            let first = (at, other);
             let (mut even, mut odd) = (half, half);
             for _ in 0..taps {
                 let (i, j) = (u.index(at[0]), v.index(at[1]));
@@ -127,7 +128,26 @@ impl<'a> Tiling<'a> {
             }
             let shift = taps.trailing_zeros();
             *dst = ((even >> shift & PAIR) | (odd >> shift & PAIR) << 8).to_ne_bytes();
+            // Si todas las muestras son opacas, o ninguna tiene color, ya está.
+            let alpha = (odd >> 16) - taps / 2;
+            if alpha != 0 && alpha != 255 * taps {
+                *dst = self.weighted(first, taps);
+            }
         }
+    }
+    /// Media de las muestras de un píxel donde la celda deja ver el fondo.
+    #[cold]
+    fn weighted(&self, (mut at, mut other): ([u64; 2], [u64; 2]), taps: u32) -> [u8; 4] {
+        let [u, v] = &self.axes;
+        let mut mean = Mean::default();
+        for _ in 0..taps {
+            let (i, j) = (u.index(at[0]), v.index(at[1]));
+            if i < u.size && j < v.size {
+                mean.add(self.layer.data[j as usize * u.size as usize + i as usize]);
+            }
+            (at, other) = (other, self.next(at, 2));
+        }
+        mean.finish(u64::from(taps))
     }
 }
 
@@ -153,7 +173,7 @@ mod tests {
         (taps, reach): (u32, f64),
         [x, y]: Point,
     ) -> [u8; 4] {
-        let mut total = [0u32; 4];
+        let mut mean = Mean::default();
         for i in 0..taps {
             let side = match i % 2 {
                 _ if taps == 1 => 0.,
@@ -162,11 +182,9 @@ mod tests {
             };
             let p = m.map([x + (f64::from(i) + 0.5) / f64::from(taps), y + side]);
             let at = [p[0].rem_euclid(period[0]), p[1].rem_euclid(period[1])];
-            for (t, c) in total.iter_mut().zip(layer.at(at).unwrap_or_default()) {
-                *t += u32::from(c)
-            }
+            mean.add(layer.at(at).unwrap_or_default());
         }
-        total.map(|c| ((c + taps / 2) / taps) as u8)
+        mean.finish(u64::from(taps))
     }
 
     #[test]

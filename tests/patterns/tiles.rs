@@ -496,6 +496,62 @@ fn a_cell_smaller_than_a_pixel_is_painted_with_its_mean_color() {
 }
 
 #[test]
+fn a_cell_that_shows_the_background_does_not_darken_its_edges() {
+    // Una barra de color sin nada pintado al lado, sobre una página blanca.
+    // Donde la barra cubre parte del píxel, el rojo se mezcla con el blanco y
+    // no pasa por el negro: la componente roja es siempre 255.
+    let bar = |entries: &str, width: f64, height: f64| {
+        cell(
+            &format!("/PaintType 1 {entries}"),
+            &format!("1 0 0 rg 0 0 m {width} 0 l {width} {height} l 0 {height} l f"),
+        )
+    };
+    let tiny = bar("/BBox [0 0 0.3 0.3] /XStep 0.3 /YStep 0.3", 0.15, 0.3);
+    let image = picture(&sheet(16, FILL, &[tiny]), 16);
+    for (x, y) in (0..16).flat_map(|x| (0..16).map(move |y| (x, y))) {
+        assert_eq!(at(&image, x, y), [255, 127, 127], "{x} {y}");
+    }
+    let plain = bar("/BBox [0 0 4 4] /XStep 4 /YStep 4", 1.5, 4.);
+    let overlapped = bar("/BBox [0 0 6 4] /XStep 4 /YStep 4", 1.5, 4.);
+    // Una caja más estrecha que el paso: fuera de ella tampoco hay color.
+    let spaced = bar("/BBox [0 0 1.5 4] /XStep 4 /YStep 4", 1.5, 4.);
+    for tile in [plain, overlapped, spaced] {
+        let image = picture(&sheet(16, FILL, &[tile]), 16);
+        for x in 0..16 {
+            let color = [RED, [255, 127, 127], WHITE, WHITE][x as usize % 4];
+            assert_eq!(at(&image, x, 7), color, "{x}");
+        }
+    }
+    // Girada, también si las copias se solapan: dos repartos distintos.
+    for width in [4, 6] {
+        let turned = bar(
+            &format!("/BBox [0 0 {width} 4] /XStep 4 /YStep 4 /Matrix [0.8 0.6 -0.6 0.8 0 0]"),
+            1.5,
+            4.,
+        );
+        let image = picture(&sheet(16, FILL, &[turned]), 16);
+        let mut mixed = 0;
+        for (x, y) in (0..16).flat_map(|x| (0..16).map(move |y| (x, y))) {
+            let [r, g, b] = at(&image, x, y);
+            assert_eq!((r, g), (255, b), "{width} {x} {y}");
+            mixed += usize::from(g != 0 && g != 255);
+        }
+        assert!(mixed > 64, "{width} {mixed}");
+    }
+    // Dos colores en un píxel, uno a medio cubrir: pesa lo que se ve de cada uno.
+    let pair = cell(
+        "/PaintType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2",
+        "1 0 0 rg 0 0 m 0.5 0 l 0.5 2 l 0 2 l f 0 0 1 rg 0.5 0 m 0.75 0 l 0.75 2 l 0.5 2 l f",
+    );
+    let image = picture(&sheet(16, FILL, &[pair]), 16);
+    let [r, g, b] = at(&image, 0, 7);
+    assert!(
+        r.abs_diff(191) <= 1 && g.abs_diff(64) <= 1 && b.abs_diff(128) <= 1,
+        "{r} {g} {b}"
+    );
+}
+
+#[test]
 fn a_cell_on_a_layer_keeps_its_origin_its_turn_and_its_overlaps() {
     // La marca de la esquina de arriba de una caja que no empieza en el
     // origen cae en las tres copias siguientes.
