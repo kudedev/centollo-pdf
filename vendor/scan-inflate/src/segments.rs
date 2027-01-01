@@ -7,6 +7,8 @@
 //! produces equal bytes and a reference produces a unique pair of unequal
 //! bytes. Resolve the last window in order, then all other bytes in parallel.
 //! Fall back to the normal decoder on any mismatch.
+#[cfg(test)]
+mod cases;
 pub(crate) mod symbols;
 use super::{Decoder, InflateFlush, adler32, adler32_combine};
 use crate::blocks::{Blocks, Filler, Targets};

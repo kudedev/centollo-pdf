@@ -434,6 +434,38 @@ mod tests {
     }
 
     #[test]
+    fn png_rows_split_between_workers_match_the_serial_image() {
+        let (w, h) = (127, 263);
+        let grid = Grid::uniform([w, h, 9, 17]);
+        let predictor = predictor(w);
+        let mut stream = Vec::new();
+        for y in 0..h {
+            stream.push((y % 5) as u8);
+            stream.extend((0..3 * w).map(|x| (x ^ y) as u8));
+        }
+        let serial = Fold::new(&grid, Some(predictor));
+        serial.part(0, &mut stream.clone()).unwrap();
+        let expected = serial.image().unwrap();
+        for workers in [1, 2, 4, 8] {
+            let fold = Fold::new(&grid, Some(predictor));
+            let size = 4093;
+            std::thread::scope(|scope| {
+                for lane in 0..workers {
+                    let (fold, stream) = (&fold, &stream);
+                    scope.spawn(move || {
+                        for (i, chunk) in
+                            stream.chunks(size).enumerate().skip(lane).step_by(workers)
+                        {
+                            fold.part(i * size, &mut chunk.to_vec()).unwrap();
+                        }
+                    });
+                }
+            });
+            assert!(fold.image().unwrap().data == expected.data);
+        }
+    }
+
+    #[test]
     fn incomplete_or_invalid_rows_give_no_image() {
         let grid = Grid::uniform([2, 3, 1, 1]);
         let fold = Fold::new(&grid, None);
