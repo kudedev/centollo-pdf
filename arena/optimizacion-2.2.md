@@ -168,3 +168,27 @@ dibujo durante la extracción y llenar la caché con largas listas de flujos
 de página. El lector conserva el recuento de operadores y el estado del
 texto entre flujos. Helipuerto pasó de 2,693 a 1,810 s de CPU y
 `contenidos_miles` de 170,4 a 163,3 ms.
+
+## Edición y guardado
+
+Se repitió `identity_probe edits` en la CPU lógica 4, con el mismo criterio
+de 5 ms, cinco rondas y rutas de longitud equivalente. En 1.495 documentos
+coinciden los estados de salida y los nombres de los archivos. Completaron
+la edición 1.474 en ambas versiones. La comparación del contenido se hizo por
+separado con el manifiesto completo de identidad.
+
+La suma de medianas de CPU pasó de 76,447 a 76,343 s. La diferencia del
+0,14 % es menor que la variación de la base entre rondas, de hasta el 0,84 %.
+El máximo de las medianas de memoria pasó de 315,2 a 315,3 MiB.
+
+## Identidad y compatibilidad
+
+[identity.py](../checks/identity.py) comparó la rama con 2.1.0 en dos pasadas,
+una con un hilo y otra con ocho. En cada una hubo cero avisos para 1.709
+documentos, 11.968 páginas, 34.662 textos y 15.264 archivos de edición.
+En los guardados se normaliza el segundo identificador del tráiler de la
+última revisión.
+
+El banco ISO conserva los 7.046 veredictos originales y los 7.104 ampliados
+de la referencia histórica 2.0.0. El banco original mantiene 373 de 379
+apartados y el ampliado, 379 de 379. RustPDF compila con el motor local.
