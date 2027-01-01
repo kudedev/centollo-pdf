@@ -86,7 +86,7 @@ Con `passwords`, `Document::open` y `Document::from_bytes` prueban la contraseñ
 
 El motor conserva los bytes de entrada y descifra las cadenas y los flujos que necesita durante la lectura. `read_at` devuelve los bytes originales. Se han probado los casos estándar R4 y R6 de [las pruebas de apertura](../tests/protected.rs). El adaptador de Arena sigue usando la apertura ordinaria.
 
-Con `write` y `passwords` se pueden [crear copias protegidas](compatibilidad-1.1.md#recuperación-y-permisos) desde una revisión íntegra sin cifrar.
+Con `write` y `passwords` se pueden [crear copias protegidas](compatibilidad.md#recuperación-y-permisos) desde una revisión íntegra sin cifrar.
 
 Para editar un PDF ya protegido, abre una sesión autenticada y conserva la misma contraseña al verificar el resultado.
 

@@ -6,7 +6,7 @@ Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página 
 
 [API](docs/API.md) · [Guardar una copia](docs/escritura.md) · [Escritura avanzada](docs/escritura-avanzada.md) · [Editar objetos](docs/edicion.md) · [Organizar páginas](docs/paginas.md) · [Formularios y adjuntos](docs/formularios.md) · [Formatos y límites](docs/formatos.md) · [Rendimiento](docs/rendimiento.md) · [Uso de la GPU](docs/gpu.md) · [PDF Arena](arena/README.md) · [Licencia Apache 2.0](LICENSE)
 
-[Lectura, recuperación y copias rasterizadas en 1.1](docs/compatibilidad-1.1.md)
+[Lectura, recuperación y copias rasterizadas en 1.1](docs/compatibilidad.md)
 
 ## Motor nativo
 
@@ -35,7 +35,7 @@ El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se 
 
 - CCITT, JBIG2 y JPEG 2000 se mantienen en el repositorio a partir del [código de Hayro y sus licencias originales](vendor/README.md). Cargo resuelve los tres códecs por ruta local. Se conservan las opciones `ccitt`, `jbig2`, `jpeg2000` y `simd`.
 - Las imágenes CCITT y JBIG2 mantienen un bit por píxel hasta procesar cada fila. JPEG 2000 reconstruye las imágenes por filas, evita copias de canales completos y convierte la opacidad solo cuando el PDF la usa.
-- [Comparación con 1.7.0 y pruebas de compatibilidad](docs/codecs-1.8.md).
+- [Comparación con 1.7.0 y pruebas de compatibilidad](docs/codecs.md).
 
 ## Novedades de 1.7.0
 
@@ -106,7 +106,7 @@ Centollo permite crear y editar PDF con el propio motor. La opción `write` incl
 
 La versión **1.1.0** incorpora perfiles ICC en trazos y rellenos, un perfil común para CMYK y sustitutos tipográficos para fuentes latinas sin incrustar. Admite diccionarios de fuentes directos e indirectos. El perfil completo permite abrir PDF con contraseña y usar mapas asiáticos horizontales y verticales. La búsqueda Unicode y la selección por posición se pueden usar con `fonts`. El perfil completo añade composición contextual de árabe en fuentes de sustitución. El editor admite recomposición con subconjuntos de fuentes, columnas verticales, selección múltiple y texto enriquecido de una línea. La lectura permite separar una tinta directa en páginas de trazados compatibles. El motor devuelve imágenes de tipo `centollo_pdf::RgbImage`. Los resultados de Arena corresponden a las revisiones indicadas en cada informe.
 
-[Formularios, composición y planos](docs/validacion-formularios.md) · [Pruebas de lectura y documentos protegidos](docs/validacion-lectura.md) · [Validación inicial durante el desarrollo de 1.1.0](docs/validacion-1.1.md) · [Comparativa de 1.0.0 con 0.2.0](arena/lectura-1.0.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
+[Formularios, composición y planos](docs/validacion-formularios.md) · [Pruebas de lectura y documentos protegidos](docs/validacion-lectura.md) · [Validación inicial durante el desarrollo de 1.1.0](docs/validacion.md) · [Comparativa de 1.0.0 con 0.2.0](arena/lectura-1.0.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
 
 [Pruebas multiplataforma, comparación RGB y mediciones SIMD](docs/plataformas.md)
 
@@ -197,7 +197,7 @@ cargo test --release --locked --test large_document -- --ignored --nocapture
 
 ## Alcance y límites
 
-La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Con `signatures` se puede [firmar una copia con un certificado](docs/firmas.md) cuya clave guarda otro programa, y con `verification` [comprobar sus firmas](docs/firmas.md#comprobar-firmas). Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
+La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Con `signatures` se puede [firmar una copia con un certificado](docs/firmas.md) cuya clave guarda otro programa, y con `verification` [comprobar sus firmas](docs/firmas.md#comprobar-firmas). Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
 
 - Hasta 2816 MiB de entrada y 1 000 000 de páginas, según la memoria disponible.
 - De 1 a 4096 píxeles por lado de salida. La región debe empezar dentro de la página.

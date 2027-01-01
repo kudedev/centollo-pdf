@@ -1,6 +1,6 @@
 # Lectura y documentos protegidos en 1.1.0-alpha.1
 
-Prueba local del 21 de diciembre de 2026 con Linux x86-64, Intel Core i9-14900K y Rust 1.97.0. Se comparan dos estados de la misma rama experimental. La base incluye las mejoras de color y fuentes de la [primera validación](validacion-1.1.md). La segunda medición incorpora el acceso con contraseña, los mapas CJK y las mejoras de extracción y búsqueda.
+Prueba local del 21 de diciembre de 2026 con Linux x86-64, Intel Core i9-14900K y Rust 1.97.0. Se comparan dos estados de la misma rama experimental. La base incluye las mejoras de color y fuentes de la [primera validación](validacion.md). La segunda medición incorpora el acceso con contraseña, los mapas CJK y las mejoras de extracción y búsqueda.
 
 ## Documentos reales
 

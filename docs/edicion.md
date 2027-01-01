@@ -76,7 +76,7 @@ Las [pruebas de edición](../tests/editing.rs) verifican el orden del texto, el 
 
 Las anotaciones se consultan mediante `documento.annotations(n)` y se identifican por su índice original desde cero. `set_note` modifica el comentario de una nota de tipo `Text`. `move_annotation` traslada el rectángulo y, en su caso, los cuadriláteros y puntos de tinta. `remove_annotation` retira una anotación compatible de la página. Los controles de formulario, las anotaciones bloqueadas y las que tienen respuestas o ventanas asociadas quedan protegidos de estas operaciones.
 
-**Eliminar una aparición no garantiza borrar sus datos.** Los recursos compartidos o las revisiones anteriores pueden conservarlos. Para ocultar píxeles y descartar el historial se puede crear una [copia rasterizada](compatibilidad-1.1.md#crear-una-copia-rasterizada).
+**Eliminar una aparición no garantiza borrar sus datos.** Los recursos compartidos o las revisiones anteriores pueden conservarlos. Para ocultar píxeles y descartar el historial se puede crear una [copia rasterizada](compatibilidad.md#crear-una-copia-rasterizada).
 
 ## Ejemplo desde terminal
 
