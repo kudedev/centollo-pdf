@@ -489,43 +489,54 @@ fn lzw(src: &[u8], out: &mut Vec<u8>, early: usize, limit: usize) -> Result<()> 
     if early > 1 {
         return Err(Invalid("EarlyChange"));
     }
-    let mut table: Vec<Vec<u8>> = (0..=255).map(|x| vec![x]).collect();
-    table.resize(258, vec![]);
-    let (mut width, mut bit) = (9, 0);
-    let mut last: Option<usize> = None;
+    const FIRST: usize = 258;
+    // Cada entrada es una palabra ya escrita más el primer byte de la
+    // siguiente. Bastan dos posiciones consecutivas, incluso si crece out.
+    let mut starts = Vec::new();
+    let mut input = src.iter();
+    let (mut width, mut available, mut bits) = (9, 0, 0usize);
     loop {
-        let mut code = 0;
-        for _ in 0..width {
-            code =
-                (code << 1) | ((src.get(bit / 8).ok_or(Incomplete)? >> (7 - bit % 8)) & 1) as usize;
-            bit += 1;
+        while available < width {
+            bits = bits << 8 | usize::from(*input.next().ok_or(Incomplete)?);
+            available += 8;
         }
+        available -= width;
+        let code = (bits >> available) & ((1 << width) - 1);
         match code {
             256 => {
-                table.truncate(258);
-                last = None;
+                starts.clear();
                 width = 9;
                 continue;
             }
             257 => return Ok(()),
             _ => {}
         }
-        if code > table.len() {
-            return Err(Invalid("LZW"));
-        }
-        if let Some(prev) = last
-            && table.len() < 4096
-        {
-            let mut s = table[prev].clone();
-            let first = table.get(code).map_or(s[0], |t| t[0]);
-            s.push(first);
-            table.push(s);
-            if width < 12 && table.len() + early == (1 << width) {
+        // Para las 4096 - FIRST entradas se guarda un inicio más.
+        if starts.len() <= 4096 - FIRST {
+            starts
+                .try_reserve(1)
+                .map_err(|_| Limit("diccionario LZW"))?;
+            starts.push(out.len());
+            if width < 12 && FIRST + starts.len() - 1 + early == 1 << width {
                 width += 1
             }
         }
-        extend(out, table.get(code).ok_or(Invalid("LZW"))?, limit)?;
-        last = Some(code);
+        if code < 256 {
+            extend(out, &[code as u8], limit)?;
+            continue;
+        }
+        let i = code - FIRST;
+        let Some(&[start, end]) = starts.get(i..i + 2) else {
+            return Err(Invalid("LZW"));
+        };
+        // Si el código nombra la entrada que estamos formando, el byte
+        // siguiente aún no existe y coincide con el primero de la palabra.
+        let last = out.get(end).copied().unwrap_or(out[start]);
+        let fit = (end - start).min(limit.saturating_sub(out.len()));
+        out.try_reserve(fit)
+            .map_err(|_| Limit("bytes decodificados"))?;
+        out.extend_from_within(start..start + fit);
+        extend(out, &[last], limit)?;
     }
 }
 // Una fila del predictor puede tener una anchura distinta de la fila de
@@ -1371,6 +1382,86 @@ pub(super) fn content(
 mod tests {
     use super::*;
     use centollo_syntax::Cursor;
+
+    #[test]
+    fn lzw_reuses_output_and_preserves_partial_words() {
+        // Borrar, A, B, AB, ABA (la entrada que se está creando), fin.
+        let data = b"\x80\x10\x48\x50\x28\x24\x04";
+        let expected = b"ABABABA";
+        for limit in 0..=expected.len() {
+            let mut out = Vec::new();
+            let result = lzw(data, &mut out, 1, limit);
+            assert_eq!(out, expected[..limit]);
+            if limit < expected.len() {
+                assert_eq!(result, Err(Limit("bytes decodificados")));
+            } else {
+                result.unwrap();
+            }
+        }
+        let filter = Cursor::new(b"<</Filter /LZWDecode>>").value().unwrap();
+        let d = filter.dict().unwrap();
+        let truncated = &data[..6];
+        assert_eq!(decode(d, truncated, 7), Err(Incomplete));
+        assert_eq!(decode_view(d, truncated, 7).unwrap(), expected);
+        assert_eq!(decode_prefix(d, data, 5).unwrap(), b"ABABA");
+        assert_eq!(decode_view(d, data, 6), Err(Limit("bytes decodificados")));
+    }
+
+    #[test]
+    fn lzw_clear_discards_old_entries() {
+        // A, AA, borrar, 258. No hay palabra anterior tras el borrado.
+        let mut out = Vec::new();
+        assert_eq!(
+            lzw(b"\x20\xc0\xa0\x10\x20", &mut out, 1, 10),
+            Err(Invalid("LZW"))
+        );
+        assert_eq!(out, b"AAA");
+        // Borrar, A, 259. Se ha saltado la entrada 258.
+        assert_eq!(
+            lzw(b"\x80\x10\x60\x60", &mut out, 1, 10),
+            Err(Invalid("LZW"))
+        );
+        assert_eq!(out, b"AAAA");
+        assert_eq!(lzw(&[], &mut out, 2, 10), Err(Invalid("EarlyChange")));
+    }
+
+    #[test]
+    fn lzw_widths_full_dictionary_and_reset() {
+        for early in [0, 1] {
+            let mut data = Vec::new();
+            let mut bit = 0usize;
+            let mut put = |code: usize, width| {
+                for shift in (0..width).rev() {
+                    if bit.is_multiple_of(8) {
+                        data.push(0u8);
+                    }
+                    data[bit / 8] |= (((code >> shift) & 1) as u8) << (7 - bit % 8);
+                    bit += 1;
+                }
+            };
+            let mut expected = Vec::new();
+            for i in 0..4000 {
+                let width = match i + early {
+                    0..=254 => 9,
+                    255..=766 => 10,
+                    767..=1790 => 11,
+                    _ => 12,
+                };
+                put(i % 256, width);
+                expected.push(i as u8);
+            }
+            put(4095, 12);
+            expected.extend_from_within(3837..3839);
+            put(256, 12);
+            for code in [90, 258, 259, 257] {
+                put(code, 9);
+            }
+            expected.extend_from_slice(b"ZZZZZZ");
+            let mut out = Vec::new();
+            lzw(&data, &mut out, early, expected.len()).unwrap();
+            assert_eq!(out, expected);
+        }
+    }
 
     #[test]
     fn paeth_thresholds_match_distances_and_ties() {

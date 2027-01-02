@@ -43,6 +43,22 @@ python3 -B checks/consumer.py codecs,arena
 
 La biblioteca y la herramienta de Arena utilizan el mismo motor. El perfil por defecto es `codecs,arena`.
 
+### Opciones para un visor
+
+Para leer texto y renderizar con todos los códecs de imagen puedes prescindir de la escritura, las firmas y el adaptador de Arena. Esta combinación usa las opciones existentes. `cjk` activa también `fonts` y `flate`.
+
+```toml
+[dependencies.centollo-pdf]
+path = "../centollo-pdf"
+default-features = false
+features = [
+    "ccitt", "jbig2", "jpeg2000", "jpeg", "icc", "cjk", "arabic",
+    "font-styles", "simd", "brotli", "passwords",
+]
+```
+
+Si controlas la entrada y sabes que los documentos carecen de cifrado, puedes quitar `passwords`. Algunos PDF cifrados se abren con contraseña vacía y también necesitan esa opción. Al abrir desde una ruta, esta configuración lee el archivo en memoria. Para documentos grandes en Linux o macOS considera añadir `mapped`, que permite usar una instantánea privada mapeada.
+
 ## Abrir, dibujar y leer texto
 
 ```rust

@@ -1,4 +1,5 @@
 use super::{Document, Error, Result};
+#[cfg(feature = "jpeg")]
 use crate::limits;
 use centollo_syntax::{Dict, Keys, Value};
 use std::borrow::Cow;

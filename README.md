@@ -170,6 +170,19 @@ fn main() -> Result<(), centollo_pdf::Error> {
 
 La primera página es la **1**. `render` ajusta el lado mayor y conserva las proporciones. `render_region` recibe una escala en píxeles por punto PDF y un rectángulo `[x, y, ancho, alto]` en píxeles desde la esquina superior izquierda de la página escalada. `as_raw()` da acceso a los bytes RGB de cada imagen. Para abrir datos ya disponibles en memoria puedes usar `Document::from_bytes(Vec<u8>)`.
 
+### Biblioteca sin paquetes externos
+
+Si controlas los formatos de entrada, puedes usar el perfil mínimo con `default-features = false`. También puedes activar los tres [códecs locales](vendor/README.md) sin descargar paquetes de crates.io.
+
+```toml
+[dependencies]
+centollo-pdf = { path = "../centollo-pdf", default-features = false, features = ["ccitt", "jbig2", "jpeg2000"] }
+```
+
+Ambas configuraciones incluyen LZW, ASCII85, ASCIIHex y RunLength. Quedan fuera Flate, JPEG convencional, las fuentes de `fonts` y la edición. Muchos PDF usan Flate incluso para describir la página. Para documentos de procedencia diversa conviene mantener el perfil predeterminado o elegir las [opciones para un visor](docs/API.md#opciones-para-un-visor).
+
+`python3 -B checks/consumer.py minimal` y `python3 -B checks/consumer.py ccitt,jbig2,jpeg2000` prueban la biblioteca desde una aplicación externa con la caché de Cargo vacía y Cargo en modo sin conexión. El espacio de trabajo completo incluye dependencias adicionales para desarrollo y pruebas.
+
 ## Pruebas y distribución
 
 Las [pruebas de PDF Arena](arena/README.md) documentan la revisión, las entradas, los tiempos y la memoria. Los informes antiguos corresponden a su propia revisión. Para verificar también los consumidores externos y preparar un archivo reproducible de fuentes se requiere Python 3.11 o posterior.

@@ -38,7 +38,7 @@ def main():
             "--features", features, "-p", "centollo-pdf", "--no-deps")
     target = os.environ.get("CARGO_TARGET_DIR", ROOT / "target")
     os.environ["CARGO_TARGET_DIR"] = str(Path(target).resolve())
-    for profile in PROFILES:
+    for profile in (*PROFILES, "ccitt,jbig2,jpeg2000"):
         run(sys.executable, "-B", "checks/consumer.py", profile)
     with tempfile.TemporaryDirectory(prefix="centollo-install-") as directory:
         run("cargo", "install", "--path", ".", "--root", directory, "--no-default-features",
