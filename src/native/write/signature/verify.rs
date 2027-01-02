@@ -385,12 +385,12 @@ impl<'a> Engine<'a> {
     /// Lee el almacén DSS del documento (ISO 32000-2, 12.8.4.3).
     fn store(&mut self) -> Result<()> {
         let doc = self.doc;
-        let root = doc.object(doc.0.index.root)?;
+        let root = doc.object(doc.index().root)?;
         let Some(store) = root.value.dict()?.opt("DSS") else {
             return Ok(());
         };
         let store = doc.resolve(store)?;
-        let mut budget = 64 << 20;
+        let mut budget = limits::RECORDS;
         for key in ["Certs", "CRLs", "OCSPs"] {
             let Some(list) = store.dict()?.opt(key) else {
                 continue;
@@ -482,7 +482,7 @@ impl<'a> Engine<'a> {
             if let Err(fault) = located.and_then(|id| self.locate(&mut case, id)) {
                 case.report.verdict = Fault::Other(fault).verdict();
                 // Las posiciones de un archivo reparado no son las originales.
-                if self.doc.0.repaired {
+                if self.doc.inner.repaired {
                     case.report.verdict = Verdict::Unknown(Reason::Unsupported);
                 }
             }
@@ -494,7 +494,7 @@ impl<'a> Engine<'a> {
     /// Contents. Cualquier otro hueco permitiría añadir datos sin firmar.
     fn locate(&self, case: &mut Case, holder: Id) -> Result<()> {
         const WRONG: Error = Error::Pdf("ByteRange de la firma");
-        let bytes: &[u8] = &self.doc.0.bytes;
+        let bytes: &[u8] = self.doc.bytes();
         let range = self.doc.resolve(case.dict.req("ByteRange")?)?;
         let range = range.array()?;
         let [zero, before, after, rest] = range else {
@@ -539,8 +539,8 @@ impl<'a> Engine<'a> {
         }
         #[cfg(feature = "passwords")]
         {
-            let index = &self.doc.0.index;
-            let raw = index.encrypted_object(&self.doc.0.bytes, _holder)?;
+            let index = self.doc.index();
+            let raw = index.encrypted_object(self.doc.bytes(), _holder)?;
             Ok(raw.value.dict()?.req("Contents")?.clone())
         }
         #[cfg(not(feature = "passwords"))]
@@ -550,16 +550,16 @@ impl<'a> Engine<'a> {
     fn compare(&mut self, case: &mut Case) -> Result<()> {
         let value = &case.value;
         let end = case.report.covered;
-        let whole = end == self.doc.0.bytes.len();
+        let whole = end == self.doc.bytes().len();
         let old = if whole {
             self.doc.clone()
-        } else if self.doc.0.repaired || self.doc.access().is_some() {
+        } else if self.doc.inner.repaired || self.doc.access().is_some() {
             return Err(Error::Unsupported("revisión firmada"));
         } else {
-            let prefix = Prefix(self.doc.0.bytes.clone(), end);
-            let old = Document::from_snapshot(prefix, self.doc.0.options.clone())
+            let prefix = Prefix(self.doc.bytes().clone(), end);
+            let old = Document::from_snapshot(prefix, self.doc.options().clone())
                 .map_err(|_| Error::Unsupported("revisión firmada"))?;
-            if old.0.repaired || old.0.index.revision().repaired {
+            if old.inner.repaired || old.index().revision().repaired {
                 return Err(Error::Unsupported("revisión firmada"));
             }
             old
@@ -593,7 +593,7 @@ impl<'a> Engine<'a> {
     /// Comprueba el contenido y el valor de la firma.
     fn message(&mut self, case: &mut Case) -> std::result::Result<Message, Fault> {
         const WRONG: Error = Error::Pdf("mensaje de la firma");
-        let bytes: &[u8] = &self.doc.0.bytes;
+        let bytes: &[u8] = self.doc.bytes();
         let parts = [
             &bytes[..case.gap.start],
             &bytes[case.gap.end..case.report.covered],
@@ -1073,13 +1073,13 @@ fn stored(doc: &Document, id: Id, object: &centollo_syntax::Object) -> Result<Ve
     Ok(super::super::super::filters::decode(
         object.value.dict()?,
         &raw,
-        32 << 20,
+        limits::RECORD,
     )?)
 }
 
 /// La certificación es la firma que el catálogo cita en Perms.
 fn kind(doc: &Document, value: &Value) -> Result<Kind> {
-    let root = doc.object(doc.0.index.root)?;
+    let root = doc.object(doc.index().root)?;
     let certifies = match root.value.dict()?.opt("Perms") {
         Some(permissions) => doc.resolve(permissions)?.dict()?.opt("DocMDP") == Some(value),
         None => false,

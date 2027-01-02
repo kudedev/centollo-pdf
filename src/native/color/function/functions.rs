@@ -68,7 +68,7 @@ impl Table {
             .and_then(|n| n.checked_mul(bits * range.len()))
             .ok_or(Error::TooLarge)?
             .div_ceil(8);
-        if bytes > doc.0.options.surface_bytes {
+        if bytes > doc.options().surface_bytes {
             return Err(Error::Limit("tabla de función"));
         }
         let encode = if let Some(v) = d.opt("Encode") {

@@ -1,18 +1,15 @@
 """Verifica el formulario y los adjuntos con QPDF, Poppler y Ghostscript."""
 import argparse
+from functools import partial
 from pathlib import Path
-import subprocess
 import tempfile
 
 import pikepdf as q
 from PIL import Image, ImageChops
 
+from common import run as execute
 
-def run(*args, success=True):
-    process = subprocess.run(args, capture_output=True, timeout=90)
-    if (process.returncode == 0) != success:
-        raise RuntimeError(f"{args[0]} ({process.returncode}) {process.stderr!r}")
-    return process.stdout
+run = partial(execute, timeout=90)
 
 
 def render(doc, reader, folder):

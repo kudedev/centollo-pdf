@@ -67,10 +67,10 @@ impl Draw<'_> {
     ) -> Result<usize> {
         let s = &self.state;
         if self.plate.is_some()
-            || self.doc.0.options.surface_bytes < 4 << 20
+            || self.doc.options().surface_bytes < limits::DOTS
             || self.recording.is_some()
             || self.recorded.is_some()
-            || !self.active.is_empty()
+            || !self.can_batch()
             || self.pattern_depth != 0
             || !self.visible()
             || self.extracting()
@@ -79,7 +79,7 @@ impl Draw<'_> {
             || s.stroke_pattern.is_some()
             || s.stroke_space
                 .as_ref()
-                .is_some_and(colors::Space::non_marking)
+                .is_some_and(color::Space::non_marking)
             || !s.dash.is_empty()
             || s.join > 2
             || s.cap > 2
@@ -91,7 +91,14 @@ impl Draw<'_> {
             return Ok(0);
         }
         let m = s.matrix;
-        if !self.canvas.can_stroke_dots(m, s.width, s.cap) {
+        // En bloques que pueden usar la máscara de marcas, conservar sus
+        // límites de agrupación: la máscara redondea una vez por serie.
+        let allowed = if self.handoff.form || data.len() < specks::LONG {
+            self.canvas.can_stroke_marks(m, s.width, s.cap)
+        } else {
+            self.canvas.can_stroke_dots(m, s.width, s.cap)
+        };
+        if !allowed {
             return Ok(0);
         }
         let segments = s.cap == 1 && s.width * m.0[0].abs().max(m.0[3].abs()) <= 2.;
@@ -102,7 +109,11 @@ impl Draw<'_> {
                 return Ok(0);
             }
         }
-        let workers = self.canvas.workers().min(8).min(bytes.len() / (48 << 10));
+        let workers = self
+            .canvas
+            .workers()
+            .min(8)
+            .min(bytes.len() / limits::DENSE_SHARE);
         let batches = if workers > 1 {
             super::segments::partition(
                 pool,
@@ -140,7 +151,7 @@ impl Draw<'_> {
                     return Err(Error::Cancelled);
                 }
                 let cost = 3 * part.len() as u64;
-                if self.stats.operations + cost > self.doc.0.options.operations {
+                if self.stats.operations + cost > self.doc.options().operations {
                     return Err(Error::Limit("operaciones"));
                 }
                 if !self.canvas.stroke_marks(part, s.stroke, &style) {

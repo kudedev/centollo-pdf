@@ -1,18 +1,36 @@
 # CENTOLLO PDF
 
-**2.0.0 experimental** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Medir la lectura y el zoom](docs/rendimiento.md#medir-la-lectura-y-el-zoom)
+**2.2.0 final** · [Novedades](#novedades-de-220) · [Pruebas ISO 32000-2](checks/iso/README.md) · [Medir la lectura y el zoom](docs/rendimiento.md#medir-la-lectura-y-el-zoom)
 
 Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos. De forma opcional, reparte con la GPU los sombreados con miles de operaciones por píxel, con el mismo resultado byte a byte.
 
 [API](docs/API.md) · [Guardar una copia](docs/escritura.md) · [Escritura avanzada](docs/escritura-avanzada.md) · [Editar objetos](docs/edicion.md) · [Organizar páginas](docs/paginas.md) · [Formularios y adjuntos](docs/formularios.md) · [Formatos y límites](docs/formatos.md) · [Rendimiento](docs/rendimiento.md) · [Uso de la GPU](docs/gpu.md) · [PDF Arena](arena/README.md) · [Licencia Apache 2.0](LICENSE)
 
-[Lectura, recuperación y copias rasterizadas en 1.1](docs/compatibilidad-1.1.md)
+[Lectura, recuperación y copias rasterizadas en 1.1](docs/compatibilidad.md)
 
 ## Motor nativo
 
 El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
 
-## Novedades de 2.0.0 experimental
+## Novedades de 2.2.0
+
+- **Dibujo de texto.** El motor respeta la fuente que selecciona `ExtGState` aunque coincidan nombres de recursos. Corrige la posición de los acentos en glifos compuestos Type 1 y el color en la unión de dos rellenos contiguos en letras Type 3.
+- **Extracción de texto.** En los [mapas de caracteres](docs/formatos.md#mapas-de-caracteres) de longitud variable, `ToUnicode` distingue códigos como `<01>` y `<0001>`. Al extraer texto, el intérprete evita preparar operaciones de dibujo.
+- **Caché de fuentes.** El motor lee los nombres de los glifos TrueType solo cuando los necesita y libera espacio sobrante de las fuentes descomprimidas. Así puede [reutilizar más fuentes entre páginas](docs/rendimiento.md#reutilización-entre-páginas) sin ampliar la caché.
+- **Imágenes y planos.** La descompresión Flate y la reducción de imágenes grandes pueden avanzar en paralelo incluso cuando faltan puntos de corte fiables. También se acelera la lectura de flujos LZW y se reparte entre hilos el dibujo de formularios vectoriales grandes.
+- **Contenido repetido.** El motor detecta antes cuándo un formulario, un mosaico o una anotación de tinta va a superar el [límite de operaciones](docs/rendimiento.md#flujos-de-dibujo-e-índices-grandes). Así evita procesar miles de repeticiones antes de devolver el error.
+
+En [cinco rondas locales de PDF Arena Texto](arena/README.md#texto-en-centollo-pdf-220), la versión final superó las 177 páginas de cada ronda, incluidas las 31 de Unicode.
+
+Las [mediciones durante el desarrollo](arena/optimizacion-2.2.md) comparan la revisión `6ea9e3f` con 2.1.0. En la ronda 261626800, el tiempo de apertura y dibujo de Gigapixel a 992 px con ocho núcleos pasó de 9,66 a 8,28 s. En 1.100 PDF con extracción completa de texto, el tiempo de CPU bajó un 6,68 %.
+
+## Novedades de 2.1.0 experimental
+
+- Los patrones en color que dejan ver el fondo ya no tienen un cerco oscuro en los bordes. Cada muestra de la celda cuenta según su opacidad, también en las celdas menores que un píxel, giradas o solapadas.
+- El código se reparte en módulos más pequeños, con las dependencias en una sola dirección. El [mapa del motor](docs/arquitectura.md) explica qué hace cada uno. La API pública no cambia.
+- Dos controles nuevos [comparan dos compilaciones](docs/rendimiento.md#medir-la-lectura-y-el-zoom) en píxeles, texto, archivos guardados y velocidad. En un corpus de 1.709 PDF, lo único que cambia respecto a 2.0.0 son los bordes de esos patrones, en 91 de 11.968 páginas.
+
+## Novedades de 2.0.0
 
 - Al ampliar la página, el rasterizador ajusta la altura de las franjas para recorrer menos veces los mismos contornos. El texto que solo lleva relleno puede entregar el trazado a la cola de dibujo sin copiarlo.
 - Las páginas que usan una sola tinta CMYK, como el negro de imprenta, aprovechan una tabla de 3 KiB que se genera al compilar con el perfil ICC de impresión.
@@ -29,7 +47,7 @@ El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se 
 
 - CCITT, JBIG2 y JPEG 2000 se mantienen en el repositorio a partir del [código de Hayro y sus licencias originales](vendor/README.md). Cargo resuelve los tres códecs por ruta local. Se conservan las opciones `ccitt`, `jbig2`, `jpeg2000` y `simd`.
 - Las imágenes CCITT y JBIG2 mantienen un bit por píxel hasta procesar cada fila. JPEG 2000 reconstruye las imágenes por filas, evita copias de canales completos y convierte la opacidad solo cuando el PDF la usa.
-- [Comparación con 1.7.0 y pruebas de compatibilidad](docs/codecs-1.8.md).
+- [Comparación con 1.7.0 y pruebas de compatibilidad](docs/codecs.md).
 
 ## Novedades de 1.7.0
 
@@ -100,7 +118,7 @@ Centollo permite crear y editar PDF con el propio motor. La opción `write` incl
 
 La versión **1.1.0** incorpora perfiles ICC en trazos y rellenos, un perfil común para CMYK y sustitutos tipográficos para fuentes latinas sin incrustar. Admite diccionarios de fuentes directos e indirectos. El perfil completo permite abrir PDF con contraseña y usar mapas asiáticos horizontales y verticales. La búsqueda Unicode y la selección por posición se pueden usar con `fonts`. El perfil completo añade composición contextual de árabe en fuentes de sustitución. El editor admite recomposición con subconjuntos de fuentes, columnas verticales, selección múltiple y texto enriquecido de una línea. La lectura permite separar una tinta directa en páginas de trazados compatibles. El motor devuelve imágenes de tipo `centollo_pdf::RgbImage`. Los resultados de Arena corresponden a las revisiones indicadas en cada informe.
 
-[Formularios, composición y planos](docs/validacion-formularios.md) · [Pruebas de lectura y documentos protegidos](docs/validacion-lectura.md) · [Validación inicial durante el desarrollo de 1.1.0](docs/validacion-1.1.md) · [Comparativa de 1.0.0 con 0.2.0](arena/lectura-1.0.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
+[Formularios, composición y planos](docs/validacion-formularios.md) · [Pruebas de lectura y documentos protegidos](docs/validacion-lectura.md) · [Validación inicial durante el desarrollo de 1.1.0](docs/validacion.md) · [Comparativa de 1.0.0 con 0.2.0](arena/lectura-1.0.md) · [Planos, bloques y zoom](arena/planos.md) · [Fidelidad de texto y dibujo](arena/fidelidad.md) · [Controles locales](checks/local.py)
 
 [Pruebas multiplataforma, comparación RGB y mediciones SIMD](docs/plataformas.md)
 
@@ -164,6 +182,19 @@ fn main() -> Result<(), centollo_pdf::Error> {
 
 La primera página es la **1**. `render` ajusta el lado mayor y conserva las proporciones. `render_region` recibe una escala en píxeles por punto PDF y un rectángulo `[x, y, ancho, alto]` en píxeles desde la esquina superior izquierda de la página escalada. `as_raw()` da acceso a los bytes RGB de cada imagen. Para abrir datos ya disponibles en memoria puedes usar `Document::from_bytes(Vec<u8>)`.
 
+### Biblioteca sin paquetes externos
+
+Si controlas los formatos de entrada, puedes usar el perfil mínimo con `default-features = false`. También puedes activar los tres [códecs locales](vendor/README.md) sin descargar paquetes de crates.io.
+
+```toml
+[dependencies]
+centollo-pdf = { path = "../centollo-pdf", default-features = false, features = ["ccitt", "jbig2", "jpeg2000"] }
+```
+
+Ambas configuraciones incluyen LZW, ASCII85, ASCIIHex y RunLength. Quedan fuera Flate, JPEG convencional, las fuentes de `fonts` y la edición. Muchos PDF usan Flate incluso para describir la página. Para documentos de procedencia diversa conviene mantener el perfil predeterminado o elegir las [opciones para un visor](docs/API.md#opciones-para-un-visor).
+
+`python3 -B checks/consumer.py minimal` y `python3 -B checks/consumer.py ccitt,jbig2,jpeg2000` prueban la biblioteca desde una aplicación externa con la caché de Cargo vacía y Cargo en modo sin conexión. El espacio de trabajo completo incluye dependencias adicionales para desarrollo y pruebas.
+
 ## Pruebas y distribución
 
 Las [pruebas de PDF Arena](arena/README.md) documentan la revisión, las entradas, los tiempos y la memoria. Los informes antiguos corresponden a su propia revisión. Para verificar también los consumidores externos y preparar un archivo reproducible de fuentes se requiere Python 3.11 o posterior.
@@ -191,7 +222,7 @@ cargo test --release --locked --test large_document -- --ignored --nocapture
 
 ## Alcance y límites
 
-La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad-1.1.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Con `signatures` se puede [firmar una copia con un certificado](docs/firmas.md) cuya clave guarda otro programa, y con `verification` [comprobar sus firmas](docs/firmas.md#comprobar-firmas). Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
+La escritura es experimental. Permite [crear una copia protegida](docs/compatibilidad.md#recuperación-y-permisos) desde un original sin cifrar. Para conservar el cifrado en un PDF que ya tiene contraseña, utiliza [`edit_protected`](docs/API.md#documentos-protegidos). Esta vía comprueba los permisos de cada operación. La edición ordinaria exige un destino nuevo y excluye documentos cifrados, campos de firma, XFA y reparaciones detectadas. Con `signatures` se puede [firmar una copia con un certificado](docs/firmas.md) cuya clave guarda otro programa, y con `verification` [comprobar sus firmas](docs/firmas.md#comprobar-firmas). Los [datos XFA](docs/formularios.md#datos-xfa) cuentan con una vía específica de consulta y copia para formularios híbridos estáticos y una exportación paginada de plantillas compatibles con flujo vertical o campos posicionados. El índice diferido ahorra trabajo al recorrer las páginas, aunque el primer salto a una página lejana puede recorrer hojas anteriores.
 
 - Hasta 2816 MiB de entrada y 1 000 000 de páginas, según la memoria disponible.
 - De 1 a 4096 píxeles por lado de salida. La región debe empezar dentro de la página.

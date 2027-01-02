@@ -279,7 +279,7 @@ impl<'a> Flow<'a> {
 impl Document {
     fn flow_lines(&self) -> Result<(usize, Vec<Line>)> {
         revision::check_form(self, true)?;
-        if !self.3.is_empty() {
+        if !self.edits.is_empty() {
             return Err(UNSUPPORTED);
         }
         let packet = self.data_packet()?.ok_or(UNSUPPORTED)?;
@@ -291,7 +291,7 @@ impl Document {
             .ok_or(UNSUPPORTED)?;
         let storage;
         let template = if packet.index.is_some() {
-            let catalog = self.object(self.0.index.root)?;
+            let catalog = self.object(self.index().root)?;
             let form = self.resolve(catalog.value.dict()?.req("AcroForm")?)?;
             let packets = self.resolve(form.dict()?.req("XFA")?)?;
             let mut target = None;

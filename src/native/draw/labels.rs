@@ -203,7 +203,7 @@ impl Draw<'_> {
             size: [width, height],
             ink: self.state.fill,
             view,
-            budget: self.doc.0.options.surface_bytes.min(48 << 20) / parts,
+            budget: self.doc.options().surface_bytes.min(limits::APART) / parts,
         }))
     }
     /// Pinta en orden las etiquetas compuestas por los hilos.
@@ -216,7 +216,7 @@ impl Draw<'_> {
         let (mut dabs, mut shapes) = (Vec::new(), Vec::new());
         for group in drawn.drain(..) {
             self.stats.operations += 5 * group.count;
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             self.state.text = group.text;
@@ -264,8 +264,8 @@ impl Draw<'_> {
         let mut blank = None;
         let mut cached = None;
         let mut text = Value::Bytes(Vec::new());
-        let workers = self.lanes().min(10).min(bytes.len() / (64 << 10));
-        let first = (workers >= 3 && self.doc.0.options.surface_bytes >= 8 << 20)
+        let workers = self.lanes().min(10).min(bytes.len() / limits::SHARE);
+        let first = (workers >= 3 && self.doc.options().surface_bytes >= limits::PARSERS)
             .then(|| label(bytes, false))
             .flatten();
         let parsed = match first {
@@ -339,7 +339,7 @@ impl Draw<'_> {
                 self.canvas.set_composite(self.state.composite.clone())?;
             }
             self.stats.operations += 5;
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             if self.stats.operations % 4096 < 5 && (self.cancelled)() {

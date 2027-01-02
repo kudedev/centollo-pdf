@@ -120,8 +120,8 @@ impl Encoding {
             .map(|v| parent(doc, v, depth))
             .transpose()?;
         let mode = d.opt("WMode").map(Value::uint).transpose()?;
-        let data = doc.decode(d, &doc.stream(id, &o, "CMap")?, 8 << 20)?;
-        Self::parse(&data, mode, base, doc.0.preview)
+        let data = doc.decode(d, &doc.stream(id, &o, "CMap")?, limits::CMAP)?;
+        Self::parse(&data, mode, base, doc.preview())
     }
 
     /// Mapa predefinido (tabla 116).

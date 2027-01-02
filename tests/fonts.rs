@@ -5,6 +5,10 @@ use centollo_pdf::native::{Document, RgbImage};
 #[allow(dead_code)]
 mod support;
 use support::{pdf, stream};
+#[allow(dead_code)]
+#[path = "support/drawing.rs"]
+mod drawing;
+use drawing::{at, page};
 
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
@@ -96,21 +100,17 @@ fn truetype(tables: &[Subtable], names: [&str; 2]) -> Vec<u8> {
     font
 }
 fn render(font: &str, content: &str, extra: &[Vec<u8>]) -> RgbImage {
-    let mut objects = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>"
-            .to_vec(),
-        stream("", content.as_bytes()),
-        font.as_bytes().to_vec(),
-    ];
+    // La fuente es el objeto 5 y los demás van detrás.
+    let mut objects = vec![font.as_bytes().to_vec()];
     objects.extend_from_slice(extra);
-    let doc = Document::from_bytes(pdf(&objects)).unwrap();
+    let bytes = page(
+        [16, 16],
+        "/Font << /F 5 0 R >>",
+        content.as_bytes(),
+        &objects,
+    );
+    let doc = Document::from_bytes(bytes).unwrap();
     doc.renderer().render(1, 16).unwrap()
-}
-// Píxel en coordenadas del PDF, con el origen abajo.
-fn at(image: &RgbImage, x: u32, y: u32) -> [u8; 3] {
-    image[(x, 15 - y)].0
 }
 #[derive(Debug, PartialEq)]
 enum Shape {
@@ -168,6 +168,21 @@ fn names_reach_unicode_roman_and_post_tables_in_that_order() {
     assert_eq!(simple(&own, NONSYMBOLIC, changes, 66), Shape::Top);
     // cmap prevalece sobre post, que asigna B al otro glifo.
     assert_eq!(simple(&own, NONSYMBOLIC, changes, 67), Shape::Top);
+}
+
+#[test]
+fn post_fills_only_missing_codes_before_symbol_fallback() {
+    let font = truetype(
+        &[(3, 0, &[(0xf042, 1), (0xf043, 1)]), (3, 1, &[(0x41, 2)])],
+        ["A", "B"],
+    );
+    // A viene de cmap, B de post y C de la tabla de símbolos.
+    assert_eq!(simple(&font, NONSYMBOLIC, WIN, b'A'), Shape::Top);
+    assert_eq!(simple(&font, NONSYMBOLIC, WIN, b'B'), Shape::Top);
+    assert_eq!(simple(&font, NONSYMBOLIC, WIN, b'C'), Shape::Full);
+    // Con dos nombres iguales sigue prevaleciendo el último glifo.
+    let repeated = truetype(&[], ["B", "B"]);
+    assert_eq!(simple(&repeated, NONSYMBOLIC, WIN, b'B'), Shape::Top);
 }
 
 #[test]
@@ -417,3 +432,8 @@ fn known_windows_fonts_are_read_by_glyph_number() {
         assert_ne!(substitute(font, cid, &descendant(300)), expected);
     }
 }
+
+#[path = "fonts/loading.rs"]
+mod loading;
+#[path = "fonts/showing.rs"]
+mod showing;

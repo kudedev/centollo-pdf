@@ -43,14 +43,81 @@ pub(super) fn expert(code: u8) -> Option<&'static str> {
         .filter(|name| *name != "-")
 }
 
+#[derive(Default)]
+pub(super) struct Simple {
+    // Los códigos de una fuente simple ocupan un byte. Dejar vacía
+    // la tabla cuando basta la codificación de la propia fuente.
+    ids: Vec<Option<GlyphId>>,
+    // Códigos sin nombre explícito ni entrada en cmap, en orden creciente.
+    // Hasta consultar post, ids contiene la alternativa de cada uno.
+    post: Vec<(u8, char)>,
+    /// La primera llamada a `glyph_by_name` crea un índice en la cara,
+    /// incluso si no encuentra el nombre. Recorrer `glyph_names` no lo crea.
+    pub(super) name_index: bool,
+}
+
+impl Simple {
+    fn by_name(&mut self, face: &skrifa::Font, name: &str) -> Option<GlyphId> {
+        self.name_index = true;
+        face.glyph_by_name(name)
+    }
+
+    pub fn insert(&mut self, code: u8, id: GlyphId) {
+        if self.ids.is_empty() {
+            self.ids.resize(256, None);
+        }
+        self.ids[usize::from(code)] = Some(id);
+    }
+
+    pub fn get(&self, code: u8) -> Option<GlyphId> {
+        self.ids.get(usize::from(code)).copied().flatten()
+    }
+
+    pub fn glyph(&mut self, face: &skrifa::Font, code: u16) -> Option<GlyphId> {
+        let code = u8::try_from(code).ok()?;
+        // En muchas fuentes faltan códigos de control que nadie dibuja.
+        // Solo recorrer los nombres si se pide un código pendiente.
+        if !self.post.is_empty() && self.post.binary_search_by_key(&code, |p| p.0).is_ok() {
+            // Una sola pasada para todos los pendientes. Guardar a lo sumo
+            // 256 resultados, aunque la fuente tenga miles de nombres.
+            let mut named: HashMap<_, _> = self
+                .post
+                .iter()
+                .map(|&(_, ch)| (ch, GlyphId::NOTDEF))
+                .collect();
+            for (id, name) in face.glyph_names() {
+                if id != GlyphId::NOTDEF
+                    && let Some(ch) = agl::name_to_char(name.as_str())
+                    && let Some(found) = named.get_mut(&ch)
+                {
+                    *found = id;
+                }
+            }
+            for (key, ch) in std::mem::take(&mut self.post) {
+                if let Some(&id) = named.get(&ch)
+                    && id != GlyphId::NOTDEF
+                {
+                    self.insert(key, id);
+                }
+            }
+        }
+        self.get(code)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.ids.capacity() * size_of::<Option<GlyphId>>()
+            + self.post.capacity() * size_of::<(u8, char)>()
+    }
+}
+
 pub(super) fn simple(
     doc: &Document,
     d: &Dict,
     face: &skrifa::Font,
     embedded: bool,
-    unicode_map: &mut HashMap<u32, String>,
-) -> Result<HashMap<u16, GlyphId>> {
-    let mut ids = HashMap::new();
+    unicode_map: &mut HashMap<u64, String>,
+) -> Result<Simple> {
+    let mut ids = Simple::default();
     let enc = d.opt("Encoding").map(|v| doc.resolve(v)).transpose()?;
     let (base, changes) = match &enc {
         None => (None, None),
@@ -70,7 +137,7 @@ pub(super) fn simple(
         || base.is_none() && !embedded && !symbolic(doc, d)?;
     let cmap = face.charmap();
     let mut builtin_text = HashMap::new();
-    let mut names = HashMap::<u16, String>::new();
+    let mut names = HashMap::<u8, String>::new();
     match base.map(Value::name).transpose()? {
         Some(b"WinAnsiEncoding") => {
             // WinAnsi no asigna el código cero. Para una Type 1 de base
@@ -100,14 +167,14 @@ pub(super) fn simple(
                     MacRomanMapping.decode(code)
                 };
                 let key = u16::from(code);
-                ids.insert(key, cmap.map_unicode(ch).unwrap_or(GlyphId::NOTDEF));
+                ids.insert(code, cmap.map_unicode(ch).unwrap_or(GlyphId::NOTDEF));
                 builtin_text.insert(key, ch.to_string());
             }
         }
         Some(b"MacExpertEncoding") => {
             for code in 32..=255 {
                 if let Some(name) = expert(code) {
-                    names.insert(u16::from(code), name.to_owned());
+                    names.insert(code, name.to_owned());
                 }
             }
         }
@@ -115,7 +182,7 @@ pub(super) fn simple(
             for code in 0..=255 {
                 let name = PredefinedEncoding::Standard.name(code);
                 if name != ".notdef" && !name.is_empty() {
-                    names.insert(u16::from(code), name.to_owned());
+                    names.insert(code, name.to_owned());
                 }
             }
         }
@@ -135,7 +202,7 @@ pub(super) fn simple(
                 if enc.kind() == EncodingKind::AdobeStandard {
                     for code in 0..=255u8 {
                         if PredefinedEncoding::Standard.name(code) == ".notdef" {
-                            ids.insert(u16::from(code), GlyphId::NOTDEF);
+                            ids.insert(code, GlyphId::NOTDEF);
                         }
                     }
                 }
@@ -144,7 +211,7 @@ pub(super) fn simple(
                         continue;
                     }
                     let code = key as u16;
-                    ids.insert(code, id);
+                    ids.insert(code as u8, id);
                     if let Some(name) = face.glyph_name(id) {
                         let text: String = agl::name_to_chars(name.as_str()).collect();
                         if !text.is_empty() {
@@ -167,7 +234,7 @@ pub(super) fn simple(
                 }
                 let name =
                     std::str::from_utf8(item.name()?).map_err(|_| Error::Pdf("nombre de glifo"))?;
-                names.insert(code as u16, name.to_owned());
+                names.insert(code as u8, name.to_owned());
                 code += 1;
             }
         }
@@ -184,19 +251,19 @@ pub(super) fn simple(
                 .or_insert_with(|| chars.clone());
         }
         if sfnt.is_none() {
-            let id = face
-                .glyph_by_name(name)
+            let id = ids
+                .by_name(face, name)
                 .or_else(|| chars.chars().next().and_then(|ch| cmap.map_unicode(ch)));
             ids.insert(code, id.unwrap_or(GlyphId::NOTDEF));
         }
     }
-    if let Some(flags) = sfnt {
-        ids = truetype(face, enc.as_ref(), &names, flags)?;
-    }
     for (code, text) in builtin_text {
         unicode_map.entry(code.into()).or_insert(text);
     }
-    Ok(ids)
+    match sfnt {
+        Some(flags) => truetype(face, enc.as_ref(), &names, flags),
+        None => Ok(ids),
+    }
 }
 
 /// Si una fuente usa sus propios códigos en vez de los del alfabeto latino. Lo
@@ -245,9 +312,9 @@ fn numbered(name: &str, face: &skrifa::Font) -> Option<GlyphId> {
 fn truetype(
     face: &skrifa::Font,
     encoding: Option<&Value>,
-    names: &HashMap<u16, String>,
+    names: &HashMap<u8, String>,
     flags: usize,
-) -> Result<HashMap<u16, GlyphId>> {
+) -> Result<Simple> {
     use skrifa::raw::tables::name::MacRomanMapping;
     let cmap = face.charmap();
     let table = |ids| cmap.encodings().find(|e| e.sfnt_ids() == Some(ids));
@@ -289,20 +356,7 @@ fn truetype(
     } else {
         encoding.is_some() || flags & 32 != 0
     };
-    // Glifo de cada carácter según post. Recorrer sus nombres una vez es mucho
-    // más rápido que buscar los de cada código.
-    let post = std::cell::OnceCell::new();
-    let post = || {
-        post.get_or_init(|| {
-            let named = face.glyph_names();
-            let named = named.filter_map(|(id, name)| {
-                let ch = agl::name_to_char(name.as_str())?;
-                Some((ch, known(id)?))
-            });
-            named.collect::<HashMap<_, _>>()
-        })
-    };
-    let mut ids = HashMap::new();
+    let mut ids = Simple::default();
     for code in 0..=255u8 {
         let key = u16::from(code);
         let fill = match base {
@@ -313,21 +367,24 @@ fn truetype(
             }
             _ => unicode(code, true),
         };
-        let through_name = || match names.get(&key) {
+        let mut through_name = || match names.get(&code) {
             Some(name) => agl::name_to_chars(name)
                 .next()
                 .and_then(by_char)
-                .or_else(|| face.glyph_by_name(name))
+                .or_else(|| ids.by_name(face, name))
                 .or_else(|| numbered(name, face))
                 // Un espacio que la fuente no trae no es otro carácter.
                 .or_else(|| (name == "space").then_some(GlyphId::NOTDEF)),
-            None => by_char(fill).or_else(|| post().get(&fill).copied()),
+            None => by_char(fill).or_else(|| {
+                ids.post.push((code, fill));
+                None
+            }),
         };
         let id = if by_name {
             through_name().or_else(|| raw(key))
         } else {
             raw(key)
-                .or_else(|| names.get(&key).and_then(|_| through_name()))
+                .or_else(|| names.get(&code).and_then(|_| through_name()))
                 .or_else(|| alone(key).or_else(|| by_char(fill)))
         };
         // WinAnsi repite el espacio y el guion en otros dos códigos (D.2).
@@ -336,7 +393,50 @@ fn truetype(
             '\u{ad}' => by_char('-'),
             _ => None,
         };
-        ids.insert(key, id.or_else(twin).unwrap_or(GlyphId::NOTDEF));
+        ids.insert(code, id.or_else(twin).unwrap_or(GlyphId::NOTDEF));
     }
     Ok(ids)
+}
+
+#[test]
+fn post_is_read_only_when_a_missing_code_is_requested() {
+    let face =
+        skrifa::Font::new(substitute::lookup(b"Helvetica", None, false).unwrap(), 0).unwrap();
+    let win = Value::Name(b"WinAnsiEncoding".to_vec());
+    let mut codes = truetype(&face, Some(&win), &HashMap::new(), 32).unwrap();
+    let pending = codes.bytes();
+    assert!(pending > 0);
+    assert_eq!(codes.glyph(&face, 65), face.charmap().map_unicode('A'));
+    assert_eq!(codes.bytes(), pending);
+    let key = u16::from(codes.post[0].0);
+    let glyph = codes.glyph(&face, key);
+    assert!(codes.post.is_empty());
+    assert!(!codes.name_index);
+    assert!(codes.bytes() < pending);
+    assert_eq!(codes.glyph(&face, key), glyph);
+}
+
+#[test]
+fn only_a_name_lookup_builds_the_index_even_if_the_name_is_missing() {
+    let face =
+        skrifa::Font::new(substitute::lookup(b"Helvetica", None, false).unwrap(), 0).unwrap();
+    let win = Value::Name(b"WinAnsiEncoding".to_vec());
+    let mut names = HashMap::from([(65, "A".to_owned())]);
+    // La tabla Unicode ya tiene la A. No hace falta buscarla por nombre.
+    let mapped = truetype(&face, Some(&win), &names, 32).unwrap();
+    assert!(!mapped.name_index);
+    names.insert(65, "NombreInexistente".to_owned());
+    let missing = truetype(&face, Some(&win), &names, 32).unwrap();
+    assert!(missing.name_index);
+}
+
+#[test]
+fn simple_codes_keep_missing_entries_distinct_from_notdef() {
+    let mut codes = Simple::default();
+    assert_eq!(codes.bytes(), 0);
+    codes.insert(0, GlyphId::NOTDEF);
+    codes.insert(255, GlyphId::new(9));
+    assert_eq!(codes.get(0), Some(GlyphId::NOTDEF));
+    assert_eq!(codes.get(1), None);
+    assert_eq!(codes.get(255), Some(GlyphId::new(9)));
 }

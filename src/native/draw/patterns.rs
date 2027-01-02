@@ -137,14 +137,15 @@ impl Draw<'_> {
         Ok(())
     }
     pub(super) fn rectangular(&mut self, id: Id) -> Result<bool> {
-        if self.layers.irregular.contains(&id) {
+        if self.layers.irregular.contains_key(&id) {
             return Ok(false);
         }
         let mut cache = BTreeMap::new();
-        let cell = match self.cell(id, &mut cache, 0) {
+        let mut repeated = None;
+        let cell = match self.cell(id, &mut cache, 0, &mut repeated) {
             Ok(cell) => cell,
             Err(Error::Unsupported("mosaico vectorial")) => {
-                self.layers.irregular.insert(id);
+                self.layers.irregular.insert(id, repeated);
                 return Ok(false);
             }
             Err(e) => return Err(e),
@@ -193,7 +194,7 @@ impl Draw<'_> {
             transform = next;
             resolution = size
         }
-        let taps = self.doc.0.options.samples.clamp(1, 8);
+        let taps = self.doc.options().samples.clamp(1, 8);
         // En patrones alineados se repite la misma proyección de columna
         // para todas las subfilas. Separar también las dos posibilidades
         // de ajuste, ya que el original envuelve ambos ejes si uno sale.
@@ -203,7 +204,7 @@ impl Draw<'_> {
             && node.inverse.0[1] == 0.
             && node.inverse.0[2] == 0.
             && size * node.period >= 2.
-            && w * taps * size_of::<Axis>() <= self.doc.0.options.cache_bytes / 8
+            && w * taps * size_of::<Axis>() <= self.doc.options().cache_bytes / 8
         {
             let [l, t, a, b] = node.bounds;
             let axis = |p| node.inverse.map(transform.map(p));
@@ -213,7 +214,7 @@ impl Draw<'_> {
                     Axis::new(axis([x, 0.])[0], l, a, &node.columns, &node.x)
                 })
                 .collect();
-            let spare = (self.doc.0.options.cache_bytes / 8)
+            let spare = (self.doc.options().cache_bytes / 8)
                 .saturating_sub(size_of_val(columns.as_slice()));
             let (slots, count) = projected_columns(&columns, spare, self.canvas.workers());
             self.canvas.shade_rows(
@@ -283,6 +284,7 @@ impl Draw<'_> {
         id: Id,
         cache: &mut BTreeMap<Id, Arc<Cell>>,
         depth: usize,
+        repeated: &mut Option<(Id, u64)>,
     ) -> Result<Arc<Cell>> {
         if let Some(cell) = cache.get(&id) {
             return Ok(cell.clone());
@@ -292,7 +294,7 @@ impl Draw<'_> {
         }
         let obj = self.doc.object(id)?;
         let d = obj.value.dict()?;
-        if self.doc.0.preview && incomplete_tile(d) {
+        if self.doc.preview() && incomplete_tile(d) {
             return Err(FALLBACK);
         }
         if d.req("PatternType")?.uint()? != 1 || d.req("PaintType")?.uint()? != 1 {
@@ -332,6 +334,19 @@ impl Draw<'_> {
             draw.execute(&[id], self.doc.resolve(d.req("Resources")?)?.dict()?)?;
             draw.recorded.take().ok_or(Error::Render)?
         };
+        // Dos rectángulos superpuestos no pueden ser contornos de la
+        // misma operación: record los habría rechazado. Si todas las
+        // operaciones cubren la misma celda con el mismo patrón, cada una
+        // volverá a llamar al hijo cuando falle la vía rectangular.
+        if depth == 0
+            && ops.len() > 1
+            && let Some(child) = ops[0].nested
+            && ops
+                .iter()
+                .all(|op| op.bounds == bounds && op.nested == Some(child))
+        {
+            *repeated = Some((child, ops.len() as u64));
+        }
         let split = |axis: usize, low: f64, high: f64| {
             let mut cuts = vec![high];
             for op in &ops {
@@ -363,7 +378,7 @@ impl Draw<'_> {
                     .find(|op| contains(op.bounds, p))
                     .ok_or(FALLBACK)?;
                 let (color, source) = if let Some(id) = paint.nested {
-                    let child = self.cell(id, cache, depth + 1)?;
+                    let child = self.cell(id, cache, depth + 1, repeated)?;
                     (child.mean, Paint::Nested(child))
                 } else {
                     (paint.color, Paint::Flat(paint.color))

@@ -6,7 +6,10 @@ mod reflow;
 mod scan;
 #[cfg(feature = "fonts")]
 mod text;
-use super::super::{Inner, filters, pages::Page};
+use super::super::{
+    Inner,
+    pages::{Page, content::decoded},
+};
 use super::marks::Pictures;
 use super::*;
 use std::{io::Write, ops::Range, sync::Weak};
@@ -204,54 +207,6 @@ impl Document {
     }
 }
 
-/// Los operandos pueden estar repartidos entre varios flujos de Contents.
-pub(in crate::native) fn decoded(
-    doc: &Document,
-    page: &Page,
-    cancel: &dyn Fn() -> bool,
-) -> Result<Vec<u8>> {
-    let opts = &doc.0.options;
-    let limit = opts
-        .surface_bytes
-        .min(usize::try_from(opts.decoded_bytes).unwrap_or(usize::MAX));
-    let mut bytes = Vec::new();
-    for &id in &page.contents {
-        if cancel() {
-            return Err(Error::Cancelled);
-        }
-        // La unión de dos flujos equivale a un blanco, igual que al dibujar.
-        if !bytes.is_empty() {
-            bytes.push(b'\n');
-        }
-        let obj = doc.object(id)?;
-        let dict = obj.value.dict()?;
-        if dict.opt("F").is_some() || dict.opt("UseCMap").is_some() {
-            return Err(Error::Unsupported("flujo de página externo"));
-        }
-        let raw = doc.stream(id, &obj, "contenido")?;
-        let mut stopped = false;
-        let result = filters::visit(dict, &raw, limit.saturating_sub(bytes.len()), |part| {
-            stopped = cancel();
-            if stopped {
-                return Err(centollo_syntax::Error::Incomplete);
-            }
-            if part.len() > limit.saturating_sub(bytes.len()) {
-                return Err(centollo_syntax::Error::Limit("contenido editable"));
-            }
-            bytes
-                .try_reserve(part.len())
-                .map_err(|_| centollo_syntax::Error::Limit("contenido editable"))?;
-            bytes.extend_from_slice(part);
-            Ok(())
-        });
-        if stopped {
-            return Err(Error::Cancelled);
-        }
-        result?;
-    }
-    Ok(bytes)
-}
-
 pub(super) enum Action {
     Transform {
         offset: [f64; 2],
@@ -268,7 +223,7 @@ pub(super) enum Action {
 
 impl Editor {
     fn check_target<K>(&self, obj: &PageObject<K>) -> Result<()> {
-        if !obj.0.source.ptr_eq(&Arc::downgrade(&self.view.0)) {
+        if !obj.0.source.ptr_eq(&Arc::downgrade(&self.view.inner)) {
             return Err(Error::Pdf("selección de otra revisión"));
         }
         if self.history[..self.cursor].iter().any(|change| {

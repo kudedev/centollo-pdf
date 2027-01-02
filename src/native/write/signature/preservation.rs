@@ -101,7 +101,7 @@ impl Document {
             return Ok(None);
         }
         let mut revision = Revision::new(self)?;
-        let root = self.0.index.root;
+        let root = self.index().root;
         let link = revision.update(root)?.opt("DSS").cloned();
         let mut store = match &link {
             Some(v) => self.resolve(v)?.dict()?.clone(),
@@ -131,7 +131,7 @@ impl Document {
     }
     /// Los cambios de formulario de la vista se perderían sin avisar.
     fn settled(&self) -> Result<()> {
-        if self.3.is_empty() {
+        if self.edits.is_empty() {
             Ok(())
         } else {
             Err(Error::Unsupported("cambios de formulario sin guardar"))

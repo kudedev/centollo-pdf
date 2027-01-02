@@ -3,7 +3,11 @@
 use centollo_pdf::native::{Document, Error, RgbImage};
 #[allow(dead_code)]
 mod support;
-use support::{pdf, stream};
+use support::stream;
+#[allow(dead_code)]
+#[path = "support/drawing.rs"]
+mod drawing;
+use drawing::page;
 
 const D65: &str = "/WhitePoint [0.9505 1 1.089]";
 const D50: &str = "/WhitePoint [0.9642 1 0.8249]";
@@ -105,21 +109,14 @@ fn list(values: &[f64]) -> String {
     values.iter().map(|v| format!("{v} ")).collect()
 }
 fn document(resources: &str, content: &str, support: &[u8], extra: &[Vec<u8>]) -> Document {
-    let none = b"null".to_vec();
-    let mut objects = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 8] >>".to_vec(),
-        format!("<< /Type /Page /Parent 2 0 R /Resources << {resources} >> /Contents 4 0 R >>")
-            .into_bytes(),
-        stream("", content.as_bytes()),
-        if support.is_empty() {
-            none
-        } else {
-            support.to_vec()
-        },
-    ];
+    // El objeto 5 es el apoyo del espacio, o nulo si no lo necesita.
+    let mut objects = vec![if support.is_empty() {
+        b"null".to_vec()
+    } else {
+        support.to_vec()
+    }];
     objects.extend_from_slice(extra);
-    Document::from_bytes(pdf(&objects)).unwrap()
+    Document::from_bytes(page([16, 8], resources, content.as_bytes(), &objects)).unwrap()
 }
 fn pixel(image: &RgbImage) -> [u8; 3] {
     image[(5, 3)].0

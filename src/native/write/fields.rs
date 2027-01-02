@@ -2,6 +2,7 @@
 //! y sus apariencias de pulsación y de paso del puntero.
 #[cfg(feature = "fonts")]
 use super::super::Choice;
+use super::super::interactive::fields::Widget;
 use super::*;
 
 pub(super) fn form(w: f64, h: f64, resources: Dict) -> Dict {
@@ -45,35 +46,40 @@ pub(super) fn text_commands(text: &str, size: f64, x: f64, y: f64) -> Result<Vec
     Ok(ops)
 }
 
+/// Un control del campo que se guarda: la hoja que lleva la apariencia.
+struct Leaf<'a> {
+    /// El campo al que pertenece.
+    key: Id,
+    id: Id,
+    dict: &'a Dict,
+    widget: Widget,
+    width: f64,
+    height: f64,
+}
+#[cfg(feature = "fonts")]
+impl Leaf<'_> {
+    /// El giro del control, con su ancho y su alto vistos sin girar.
+    fn upright(&self, doc: &Document) -> Result<(i32, f64, f64)> {
+        let rotation = doc.widget_rotation(self.dict)?;
+        Ok(if rotation % 180 == 0 {
+            (rotation, self.width, self.height)
+        } else {
+            (rotation, self.height, self.width)
+        })
+    }
+}
+
 impl Revision<'_> {
     pub fn fields(&mut self, cancel: &dyn Fn() -> bool) -> Result<()> {
         let doc = self.document;
-        if doc.3.is_empty() {
+        if doc.edits.is_empty() {
             return Ok(());
         }
-        for (&key, change) in doc.3.iter() {
+        for (&key, change) in doc.edits.iter() {
             if cancel() {
                 return Err(Error::Cancelled);
             }
-            let target = match change {
-                Edit::Button { widget, .. } => *widget,
-                #[cfg(feature = "fonts")]
-                Edit::Text { widget, .. }
-                | Edit::Multi { widget, .. }
-                | Edit::Rich { widget, .. } => *widget,
-            };
-            let owner = doc.object(key)?;
-            let d = owner.value.dict()?;
-            let mut ids = BTreeSet::from([target]);
-            if let Some(kids) = d.opt("Kids") {
-                let kids = doc.resolve(kids)?;
-                if kids.array()?.len() > 65536 {
-                    return Err(Error::Limit("controles de campo"));
-                }
-                for child in kids.array()? {
-                    ids.insert(child.id()?);
-                }
-            }
+            let ids = self.controls(key, change)?;
             let value = match change {
                 Edit::Button { name, .. } => Value::Name(name.clone()),
                 #[cfg(feature = "fonts")]
@@ -88,143 +94,202 @@ impl Revision<'_> {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                let original = doc.object(id)?;
-                let widget = original.value.dict()?;
-                if widget.req("Subtype")?.name()? != b"Widget" {
-                    return Err(Error::Unsupported("hijo de campo sin control"));
-                }
-                let w = doc.field_widget(Some(id), 0, Matrix::default(), widget)?;
-                if w.key != Some(key) || w.field.read_only {
-                    return Err(Error::Unsupported("campo compartido incompatible"));
-                }
-                if id != key && widget.opt("V").is_some() {
-                    put(self.update(id)?, "V", value.clone());
-                }
-                let [x, y, a, b] = w.field.bounds;
-                let (width, height) = (a - x, b - y);
-                if width <= 0. || height <= 0. {
-                    return Err(Error::Pdf("rectángulo del control"));
-                }
-                let mut ap = if let Some(v) = widget.opt("AP") {
-                    doc.resolve(v)?.dict()?.clone()
-                } else {
-                    Dict::new()
-                };
-                match change {
-                    Edit::Button { .. } => {
-                        let state = w.state.as_ref().ok_or(Error::Pdf("estado de botón"))?;
-                        // Un flujo único no define los dos estados del botón.
-                        let mut normal = match ap.opt("N") {
-                            None => Dict::new(),
-                            Some(Value::Ref(n)) if doc.object(*n)?.stream.is_some() => Dict::new(),
-                            Some(v) => doc.resolve(v)?.dict()?.clone(),
-                        };
-                        for (label, checked) in
-                            [(b"Off".as_slice(), false), (w.on.as_slice(), true)]
-                        {
-                            if !normal.contains_key(label) {
-                                let data = button(
-                                    width,
-                                    height,
-                                    w.field.kind == FieldKind::Radio,
-                                    checked,
-                                );
-                                let appearance =
-                                    self.add(form(width, height, Dict::new()), Some(data))?;
-                                normal.insert(label.to_vec(), Value::Ref(appearance));
-                            }
-                        }
-                        put(&mut ap, "N", Value::Dict(normal));
-                        put(self.update(id)?, "AS", Value::Name(state.clone()));
-                    }
-                    #[cfg(feature = "fonts")]
-                    Edit::Multi {
-                        positions, values, ..
-                    } => {
-                        if w.field.kind != FieldKind::List
-                            || w.flags & (1 << 21) == 0
-                            || positions
-                                .iter()
-                                .zip(values)
-                                .any(|(&n, v)| w.field.choices.get(n).is_none_or(|c| &c.value != v))
-                        {
-                            return Err(Error::Unsupported("opciones incompatibles"));
-                        }
-                        let indices = Value::Array(positions.iter().copied().map(number).collect());
-                        put(self.update(key)?, "I", indices.clone());
-                        if id != key && widget.opt("I").is_some() {
-                            put(self.update(id)?, "I", indices)
-                        }
-                        let rotation = doc.widget_rotation(widget)?;
-                        let (width, height) = if rotation % 180 == 0 {
-                            (width, height)
-                        } else {
-                            (height, width)
-                        };
-                        let appearance = self.label(
-                            width,
-                            height,
-                            "",
-                            rotation,
-                            Some((&w.field.choices, positions)),
-                        )?;
-                        put(&mut ap, "N", Value::Ref(appearance));
-                    }
-                    #[cfg(feature = "fonts")]
-                    Edit::Rich { runs, .. } => {
-                        let rich = styled::xhtml(runs);
-                        put(self.update(key)?, "RV", string(&rich));
-                        if id != key && widget.opt("RV").is_some() {
-                            put(self.update(id)?, "RV", string(&rich))
-                        }
-                        let rotation = doc.widget_rotation(widget)?;
-                        let (width, height) = if rotation % 180 == 0 {
-                            (width, height)
-                        } else {
-                            (height, width)
-                        };
-                        let appearance =
-                            self.rich_label(width, height, rotation, runs, w.field.multiline)?;
-                        put(&mut ap, "N", Value::Ref(appearance));
-                    }
-                    #[cfg(feature = "fonts")]
-                    Edit::Text { value, .. } => {
-                        if w.field.password || (!w.field.multiline && value.contains('\n')) {
-                            return Err(Error::Unsupported("apariencia de campo"));
-                        }
-                        let indices;
-                        let mut list = None;
-                        let label = if matches!(w.field.kind, FieldKind::List | FieldKind::Combo) {
-                            let (pos, choice) = w
-                                .field
-                                .choices
-                                .iter()
-                                .enumerate()
-                                .find(|(_, c)| &c.value == value)
-                                .ok_or(Error::Pdf("opción desconocida"))?;
-                            put(self.update(key)?, "I", Value::Array(vec![number(pos)]));
-                            if w.field.kind == FieldKind::List {
-                                indices = [pos];
-                                list = Some((w.field.choices.as_slice(), indices.as_slice()));
-                            }
-                            &choice.label
-                        } else {
-                            value
-                        };
-                        let rotation = doc.widget_rotation(widget)?;
-                        let (width, height) = if rotation % 180 == 0 {
-                            (width, height)
-                        } else {
-                            (height, width)
-                        };
-                        let appearance = self.label(width, height, label, rotation, list)?;
-                        put(&mut ap, "N", Value::Ref(appearance));
-                    }
-                }
-                put(self.update(id)?, "AP", Value::Dict(ap));
+                self.control(key, id, change, &value)?;
             }
         }
-        let root = doc.0.index.root;
+        self.settle_appearances(cancel)
+    }
+
+    /// Los controles de un campo cambiado: el que se tocó y los demás hijos
+    /// del campo, que muestran el mismo valor.
+    fn controls(&self, key: Id, change: &Edit) -> Result<BTreeSet<Id>> {
+        let doc = self.document;
+        let target = match change {
+            Edit::Button { widget, .. } => *widget,
+            #[cfg(feature = "fonts")]
+            Edit::Text { widget, .. } | Edit::Multi { widget, .. } | Edit::Rich { widget, .. } => {
+                *widget
+            }
+        };
+        let owner = doc.object(key)?;
+        let d = owner.value.dict()?;
+        let mut ids = BTreeSet::from([target]);
+        if let Some(kids) = d.opt("Kids") {
+            let kids = doc.resolve(kids)?;
+            if kids.array()?.len() > 65536 {
+                return Err(Error::Limit("controles de campo"));
+            }
+            for child in kids.array()? {
+                ids.insert(child.id()?);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Rehace un control del campo: su valor propio, si lo guarda, y la
+    /// apariencia normal, que muestra el cambio. Las de pulsación y de paso
+    /// del puntero se conservan.
+    fn control(&mut self, key: Id, id: Id, change: &Edit, value: &Value) -> Result<()> {
+        let doc = self.document;
+        let original = doc.object(id)?;
+        let dict = original.value.dict()?;
+        if dict.req("Subtype")?.name()? != b"Widget" {
+            return Err(Error::Unsupported("hijo de campo sin control"));
+        }
+        let widget = doc.field_widget(Some(id), 0, Matrix::default(), dict)?;
+        if widget.key != Some(key) || widget.field.read_only {
+            return Err(Error::Unsupported("campo compartido incompatible"));
+        }
+        let [x, y, a, b] = widget.field.bounds;
+        let leaf = Leaf {
+            key,
+            id,
+            dict,
+            widget,
+            width: a - x,
+            height: b - y,
+        };
+        self.echo(&leaf, "V", value)?;
+        if leaf.width <= 0. || leaf.height <= 0. {
+            return Err(Error::Pdf("rectángulo del control"));
+        }
+        let mut ap = if let Some(v) = dict.opt("AP") {
+            doc.resolve(v)?.dict()?.clone()
+        } else {
+            Dict::new()
+        };
+        let normal = match change {
+            Edit::Button { .. } => Value::Dict(self.button_look(&leaf, &ap)?),
+            #[cfg(feature = "fonts")]
+            Edit::Multi {
+                positions, values, ..
+            } => Value::Ref(self.selection_look(&leaf, positions, values)?),
+            #[cfg(feature = "fonts")]
+            Edit::Rich { runs, .. } => Value::Ref(self.rich_look(&leaf, runs)?),
+            #[cfg(feature = "fonts")]
+            Edit::Text { value, .. } => Value::Ref(self.text_look(&leaf, value)?),
+        };
+        put(&mut ap, "N", normal);
+        put(self.update(id)?, "AP", Value::Dict(ap));
+        Ok(())
+    }
+
+    /// Escribe también en el control un atributo del campo, si el control
+    /// guarda uno propio.
+    fn echo(&mut self, leaf: &Leaf<'_>, name: &str, value: &Value) -> Result<()> {
+        if leaf.id != leaf.key && leaf.dict.opt(name).is_some() {
+            put(self.update(leaf.id)?, name, value.clone());
+        }
+        Ok(())
+    }
+
+    /// Los estados de un botón, con las apariencias de los que le falten.
+    /// Anota además en el control el estado que el cambio le deja.
+    fn button_look(&mut self, leaf: &Leaf<'_>, ap: &Dict) -> Result<Dict> {
+        let doc = self.document;
+        let w = &leaf.widget;
+        let state = w.state.as_ref().ok_or(Error::Pdf("estado de botón"))?;
+        // Un flujo único no define los dos estados del botón.
+        let mut normal = match ap.opt("N") {
+            None => Dict::new(),
+            Some(Value::Ref(n)) if doc.object(*n)?.stream.is_some() => Dict::new(),
+            Some(v) => doc.resolve(v)?.dict()?.clone(),
+        };
+        for (label, checked) in [(b"Off".as_slice(), false), (w.on.as_slice(), true)] {
+            if !normal.contains_key(label) {
+                let data = button(
+                    leaf.width,
+                    leaf.height,
+                    w.field.kind == FieldKind::Radio,
+                    checked,
+                );
+                let appearance =
+                    self.add(form(leaf.width, leaf.height, Dict::new()), Some(data))?;
+                normal.insert(label.to_vec(), Value::Ref(appearance));
+            }
+        }
+        put(self.update(leaf.id)?, "AS", Value::Name(state.clone()));
+        Ok(normal)
+    }
+
+    /// La apariencia de una lista con varias opciones elegidas. Anota además
+    /// sus posiciones en el campo.
+    #[cfg(feature = "fonts")]
+    fn selection_look(
+        &mut self,
+        leaf: &Leaf<'_>,
+        positions: &[usize],
+        values: &[String],
+    ) -> Result<Id> {
+        let w = &leaf.widget;
+        if w.field.kind != FieldKind::List
+            || w.flags & (1 << 21) == 0
+            || positions
+                .iter()
+                .zip(values)
+                .any(|(&n, v)| w.field.choices.get(n).is_none_or(|c| &c.value != v))
+        {
+            return Err(Error::Unsupported("opciones incompatibles"));
+        }
+        let indices = Value::Array(positions.iter().copied().map(number).collect());
+        put(self.update(leaf.key)?, "I", indices.clone());
+        self.echo(leaf, "I", &indices)?;
+        let (rotation, width, height) = leaf.upright(self.document)?;
+        self.label(
+            width,
+            height,
+            "",
+            rotation,
+            Some((&w.field.choices, positions)),
+        )
+    }
+
+    /// La apariencia de un texto enriquecido. Anota además su marcado en el
+    /// campo.
+    #[cfg(feature = "fonts")]
+    fn rich_look(&mut self, leaf: &Leaf<'_>, runs: &[RichRun]) -> Result<Id> {
+        let rich = styled::xhtml(runs);
+        put(self.update(leaf.key)?, "RV", string(&rich));
+        self.echo(leaf, "RV", &string(&rich))?;
+        let (rotation, width, height) = leaf.upright(self.document)?;
+        self.rich_label(width, height, rotation, runs, leaf.widget.field.multiline)
+    }
+
+    /// La apariencia de un texto, o de la opción elegida en una lista o en un
+    /// desplegable, cuya posición anota además en el campo.
+    #[cfg(feature = "fonts")]
+    fn text_look(&mut self, leaf: &Leaf<'_>, value: &str) -> Result<Id> {
+        let w = &leaf.widget;
+        if w.field.password || (!w.field.multiline && value.contains('\n')) {
+            return Err(Error::Unsupported("apariencia de campo"));
+        }
+        let indices;
+        let mut list = None;
+        let label = if matches!(w.field.kind, FieldKind::List | FieldKind::Combo) {
+            let (pos, choice) = w
+                .field
+                .choices
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.value == value)
+                .ok_or(Error::Pdf("opción desconocida"))?;
+            put(self.update(leaf.key)?, "I", Value::Array(vec![number(pos)]));
+            if w.field.kind == FieldKind::List {
+                indices = [pos];
+                list = Some((w.field.choices.as_slice(), indices.as_slice()));
+            }
+            choice.label.as_str()
+        } else {
+            value
+        };
+        let (rotation, width, height) = leaf.upright(self.document)?;
+        self.label(width, height, label, rotation, list)
+    }
+
+    /// Apaga NeedAppearances cuando ningún campo queda sin apariencia.
+    fn settle_appearances(&mut self, cancel: &dyn Fn() -> bool) -> Result<()> {
+        let doc = self.document;
+        let root = doc.index().root;
         let catalog = doc.object(root)?;
         if let Some(ac) = catalog.value.dict()?.opt("AcroForm") {
             let mut form = doc.resolve(ac)?.dict()?.clone();

@@ -17,9 +17,9 @@ impl Document {
         if !(access.modify || access.annotate || access.fill_forms) {
             return Err(Error::CopyRestricted);
         }
-        self.0.index.encryption_reference()?;
+        self.index().encryption_reference()?;
         let field_count = revision::check_structure(self, false)?;
-        if !self.3.is_empty() && !access.fill_forms {
+        if !self.edits.is_empty() && !access.fill_forms {
             return Err(Error::CopyRestricted);
         }
         let inner = Editor {
@@ -148,7 +148,7 @@ impl ProtectedEditor {
         let reopened = Document::from_snapshot_with_password(
             SharedBytes(owned.clone()),
             password,
-            revision.document.0.options.clone(),
+            revision.document.options().clone(),
         )?;
         if reopened.access() != Some(self.access) {
             return Err(Error::CopyRestricted);

@@ -315,3 +315,9 @@ fn rich_text_lines_keep_styles_and_widget_flags() {
         assert!(red < blue);
     }
 }
+
+#[path = "forms/reading.rs"]
+mod reading;
+#[cfg(feature = "write")]
+#[path = "forms/saving.rs"]
+mod saving;

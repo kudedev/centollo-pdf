@@ -138,21 +138,21 @@ impl Work {
     }
     /// Lee un objeto y cuenta también los flujos que obligue a descomprimir.
     fn read(&mut self, doc: &Document, id: Id) -> Result<Object> {
-        let before = doc.0.index.decoded();
+        let before = doc.index().decoded();
         let object = raw(doc, id);
-        self.spend(ITEM + doc.0.index.decoded().saturating_sub(before))?;
+        self.spend(ITEM + doc.index().decoded().saturating_sub(before))?;
         object
     }
 }
 
 fn raw(doc: &Document, id: Id) -> Result<Object> {
-    Ok(doc.0.index.get(&doc.0.bytes, id)?)
+    Ok(doc.index().get(doc.bytes(), id)?)
 }
 fn kind<'a>(d: &'a Dict, key: &str) -> Option<&'a [u8]> {
     d.opt(key).and_then(|v| v.name().ok())
 }
 fn data<'a>(doc: &'a Document, object: &Object) -> Option<&'a [u8]> {
-    object.stream.clone().map(|range| &doc.0.bytes[range])
+    object.stream.clone().map(|range| &doc.bytes()[range])
 }
 /// Lista de anotaciones. Una lista con otros valores puede ser un color.
 fn annotations(list: &[Value]) -> bool {
@@ -215,10 +215,10 @@ impl Map {
         work: &mut Work,
         mut f: impl FnMut(Id, Option<(&Object, bool)>) -> Result<()>,
     ) -> Result<()> {
-        let index = &doc.0.index;
+        let index = doc.index();
         for id in index.stored() {
             let before = index.decoded();
-            let object = index.examine(&doc.0.bytes, id);
+            let object = index.examine(doc.bytes(), id);
             work.spend(ITEM + index.decoded().saturating_sub(before))?;
             f(
                 id,
@@ -237,7 +237,7 @@ impl Map {
             };
             self.scan(&object.value, Some(id), b"", targets, &mut left)
         })?;
-        let index = &doc.0.index;
+        let index = doc.index();
         for (key, value) in &index.revision().trailer {
             self.scan(value, None, key, targets, &mut left)?;
         }
@@ -345,18 +345,18 @@ fn store(doc: &Document, catalog: &Dict) -> Result<BTreeMap<Id, Shelf>> {
 /// Compara una revisión con el documento que la continúa. Los bytes de `old`
 /// son el principio de los de `new`.
 pub(super) fn compare(old: &Document, new: &Document, work: &mut Work) -> Result<Difference> {
-    let end = old.0.bytes.len();
-    work.spend((new.0.bytes.len() - end) as u64)?;
-    let added = &new.0.bytes[end..];
+    let end = old.bytes().len();
+    work.spend((new.bytes().len() - end) as u64)?;
+    let added = &new.bytes()[end..];
     let blank = added.iter().all(|&b| matches!(b, 10 | 13));
     // Si la revisión firmada ya admite dos lecturas, lo añadido puede cambiar
     // cuál de ellas se ve.
-    if !blank && !old.0.index.revision().exact {
+    if !blank && !old.index().revision().exact {
         return Err(Error::Unsupported("cierre de la revisión firmada"));
     }
     let mut changed = BTreeSet::new();
     let mut created = BTreeSet::new();
-    for (before, after) in old.0.index.moved(&new.0.index) {
+    for (before, after) in old.index().moved(new.index()) {
         if let Some(id) = before {
             // Algunos programas repiten un objeto sin modificarlo.
             if after == Some(id)
@@ -381,20 +381,20 @@ pub(super) fn compare(old: &Document, new: &Document, work: &mut Work) -> Result
     };
     // Otro programa no debe poder ver en lo añadido objetos que esta
     // comparación no ve.
-    if !new.0.index.extends(&old.0.index, &new.0.bytes, end)?
+    if !new.index().extends(old.index(), new.bytes(), end)?
         || old.access().is_some() != new.access().is_some()
-        || old.0.index.root != new.0.index.root
+        || old.index().root != new.index().root
     {
         result.level = Changes::Other;
         return Ok(result);
     }
-    if old.0.index.info != new.0.index.info {
+    if old.index().info != new.index().info {
         result.level = Changes::Validation;
     }
     if changed.is_empty() && created.is_empty() {
         return Ok(result);
     }
-    let root = old.0.index.root;
+    let root = old.index().root;
     let catalog = raw(old, root)?.value.dict()?.clone();
     let form = form::form(old)?.unwrap_or_default();
     let fields = form::read(old, &form)?;
@@ -503,7 +503,7 @@ impl Compare<'_> {
         }
     }
     fn root(&mut self) -> Result<()> {
-        let new = raw(self.new, self.old.0.index.root)?.value;
+        let new = raw(self.new, self.old.index().root)?.value;
         let new = new.dict()?;
         for key in Self::keys(&self.catalog, new) {
             match key.as_slice() {
@@ -663,7 +663,7 @@ impl Compare<'_> {
         if let Some(&kept) = self.kept.get(&id) {
             return kept;
         }
-        let root = self.old.0.index.root;
+        let root = self.old.index().root;
         let sources = self.map.sources.get(&id).cloned().unwrap_or_default();
         let mut kept = depth < 8 && !sources.is_empty();
         for (from, key) in sources {
@@ -704,7 +704,7 @@ impl Compare<'_> {
             match key.as_slice() {
                 b"" | b"Fields" | b"Kids" | b"Parent" | b"Annots" | b"CO" => true,
                 b"K" | b"Obj" | b"Nums" | b"ParentTree" => true,
-                b"AcroForm" => *from == self.old.0.index.root,
+                b"AcroForm" => *from == self.old.index().root,
                 b"A" | b"AA" | b"Next" | b"T" => !action,
                 _ => false,
             }
@@ -715,7 +715,7 @@ impl Compare<'_> {
             // Nada de lo firmado llega hasta aquí.
             return Ok(());
         };
-        let root = self.old.0.index.root;
+        let root = self.old.index().root;
         self.spend(sources.len())?;
         let before = self.work.read(self.old, id)?;
         let after = self.work.read(self.new, id).ok();

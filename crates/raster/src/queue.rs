@@ -36,7 +36,7 @@ struct Piece {
     color: Color,
 }
 enum Shape {
-    Fill(Path, bool),
+    Fill(Path, bool, Option<Split>),
     Rule(Rule),
 }
 /// Segmentos horizontales a la misma altura.
@@ -97,28 +97,104 @@ pub(super) fn shade(row: &mut [Color], [l, r]: Span, color: Color, weight: f32) 
         mix(pixel, color, weight * (r.min(x + 1.) - l.max(x)));
     }
 }
+/// Dos rellenos opacos del mismo contorno con recortes rectangulares
+/// contiguos. En la columna compartida hay que integrar las dos tintas antes
+/// de aplicar la cobertura, o se transparenta el fondo entre las dos.
+struct Split {
+    x: f64,
+    right: Color,
+}
+
+impl Split {
+    fn draw(&self, [a, b]: Span, left: Color, mut put: impl FnMut(Span, Color)) {
+        if b <= self.x {
+            return put([a, b], left);
+        }
+        if a >= self.x {
+            return put([a, b], self.right);
+        }
+        let l = a.max(self.x.floor());
+        let r = b.min(self.x.ceil());
+        if a < l {
+            put([a, l], left);
+        }
+        let mut ink = left;
+        mix(&mut ink, self.right, (r - self.x) / (r - l));
+        put([l, r], ink);
+        if r < b {
+            put([r, b], self.right);
+        }
+    }
+}
+
 impl Piece {
+    fn join_clips(
+        &mut self,
+        next: &Path,
+        odd: bool,
+        clip: &Clip,
+        lines: &Range<usize>,
+        color: Color,
+    ) -> bool {
+        let Shape::Fill(path, prior_odd, split) = &mut self.shape else {
+            return false;
+        };
+        if self.multiply
+            || split.is_some()
+            || self.lines != *lines
+            || *prior_odd != odd
+            || self.clip.same(clip)
+            || !self.clip.compact()
+            || !clip.compact()
+        {
+            return false;
+        }
+        let (Some([a, b]), Some([l, r])) = (self.clip.span(), clip.span()) else {
+            return false;
+        };
+        let (span, x, left, right) = if b == l {
+            ([a, r], l, self.color, color)
+        } else if a == r {
+            ([l, b], r, color, self.color)
+        } else {
+            return false;
+        };
+        if x == x.floor() || path != next {
+            return false;
+        }
+        self.clip = Clip::even(span, lines.clone(), clip.0.len());
+        self.color = left;
+        *split = Some(Split { x, right });
+        true
+    }
+
     /// Pasa a `put` los tramos visibles de la pieza en las filas de `band`.
     fn draw(
         &self,
         (samples, height): (usize, usize),
         band: &Range<usize>,
         lane: &mut Lane,
-        mut put: impl FnMut(usize, Span, f32),
+        mut put: impl FnMut(usize, Span, Color, f32),
     ) {
         let lines = self.lines.start.max(band.start)..self.lines.end.min(band.end);
         if lines.is_empty() {
             return;
         }
         let clip = &self.clip.0;
-        let (path, odd) = match &self.shape {
-            Shape::Fill(path, odd) => (path, *odd),
+        let (path, odd, split) = match &self.shape {
+            Shape::Fill(path, odd, split) => (path, *odd, split),
             Shape::Rule(rule) => {
                 for line in lines {
-                    rule.draw(line, &clip[line], |span, weight| put(line, span, weight));
+                    rule.draw(line, &clip[line], |span, weight| {
+                        put(line, span, self.color, weight)
+                    });
                 }
                 return;
             }
+        };
+        let mut emit = |line, span| match split {
+            Some(parts) => parts.draw(span, self.color, |s, ink| put(line, s, ink, 1.)),
+            None => put(line, span, self.color, 1.),
         };
         let limit = batch::CROSSINGS;
         let rows = &mut lane.rows;
@@ -130,11 +206,11 @@ impl Piece {
             let row = &mut rows[line - band.start];
             let row = row.intersect_in(&clip[line], odd, &mut lane.spans);
             match row {
-                Row::One([a, b]) if a < b => put(line, [a, b], 1.),
+                Row::One([a, b]) if a < b => emit(line, [a, b]),
                 Row::One(_) => {}
                 Row::Many(_) => {
                     for span in row.covered() {
-                        put(line, span, 1.);
+                        emit(line, span);
                     }
                     if let Row::Many(buffer) = row {
                         lane.spans = buffer;
@@ -164,7 +240,7 @@ impl Queue {
         let mut cost = self.pieces.len() * height.div_ceil(rows);
         for p in &self.pieces {
             let n = match &p.shape {
-                Shape::Fill(path, _) => path.points.len() + 4 * path.boxes.len(),
+                Shape::Fill(path, _, _) => path.points.len() + 4 * path.boxes.len(),
                 Shape::Rule(rule) => rule.segments.len(),
             };
             cost += n * (1 + p.lines.len().div_ceil(4 * rows));
@@ -193,9 +269,9 @@ impl Queue {
             let start = 4 * first;
             let band = start..start + pixels.len() / width;
             for piece in &self.pieces {
-                piece.draw((4, height), &band, &mut lane, |y, span, weight| {
+                piece.draw((4, height), &band, &mut lane, |y, span, color, weight| {
                     let row = &mut pixels[(y - start) * width..][..width];
-                    runs::Mark::new(y, span, piece.color, weight)
+                    runs::Mark::new(y, span, color, weight)
                         .with_multiply(piece.multiply)
                         .paint(row);
                 });
@@ -249,7 +325,7 @@ impl Canvas {
         {
             return;
         }
-        let Shape::Fill(path, _) = &mut previous.shape else {
+        let Shape::Fill(path, _, None) = &mut previous.shape else {
             return;
         };
         if !path.boxes.is_empty() || !path.deferred.is_empty() {
@@ -288,9 +364,15 @@ impl Canvas {
         if lines.is_empty() {
             return true;
         }
+        if self.composite.blend == Blend::Normal
+            && let Some(previous) = self.queue.pieces.last_mut()
+            && previous.join_clips(path, odd, &self.clip, &lines, color)
+        {
+            return true;
+        }
         let mut copy = self.queue.spare.pop().unwrap_or_default();
         copy.clone_from(path);
-        self.join(Shape::Fill(copy, odd), lines, color, work, sides);
+        self.join(Shape::Fill(copy, odd, None), lines, color, work, sides);
         true
     }
     /// Entrega el trazado de un relleno de texto a la cola. A diferencia
@@ -308,7 +390,13 @@ impl Canvas {
                 let mut spare = self.queue.spare.pop().unwrap_or_default();
                 spare.clear();
                 let owned = std::mem::replace(path, spare);
-                self.join(Shape::Fill(owned, false), lines, rounded(ink), work, sides);
+                self.join(
+                    Shape::Fill(owned, false, None),
+                    lines,
+                    rounded(ink),
+                    work,
+                    sides,
+                );
             }
         } else {
             self.fill_ink(path, ink, false)?;
@@ -451,9 +539,9 @@ impl Canvas {
                     let start = (first + k * height) * samples;
                     let band = start..start + pixels.len() / width;
                     for piece in &pieces[done.get(k).copied().unwrap_or(0)..] {
-                        piece.draw(size, &band, &mut lane, |line, span, weight| {
+                        piece.draw(size, &band, &mut lane, |line, span, color, weight| {
                             let row = &mut pixels[(line - start) * width..][..width];
-                            runs::Mark::new(line, span, piece.color, weight)
+                            runs::Mark::new(line, span, color, weight)
                                 .with_multiply(piece.multiply)
                                 .paint(row);
                         });
@@ -464,7 +552,7 @@ impl Canvas {
         }
         queue.lanes = lanes.into_inner().unwrap_or_default();
         for piece in queue.pieces.drain(..) {
-            if let Shape::Fill(path, _) = piece.shape
+            if let Shape::Fill(path, _, _) = piece.shape
                 && queue.spare.len() < 64
                 && path.points.capacity() < 1 << 14
             {
@@ -507,13 +595,13 @@ impl Canvas {
                     }
                     touched.clear();
                     let mut fits = true;
-                    piece.draw(size, &band, &mut lane, |line, span, weight| {
+                    piece.draw(size, &band, &mut lane, |line, span, color, weight| {
                         let i = (line - start) / samples;
                         let row = &mut rows[i];
                         if touched.last().is_none_or(|last| last.0 != i) {
                             touched.push((i, row.len()));
                         }
-                        let mark = runs::Mark::new(line, span, piece.color, weight)
+                        let mark = runs::Mark::new(line, span, color, weight)
                             .with_multiply(piece.multiply);
                         fits = fits && room.push(row, mark, &left);
                     });
@@ -556,6 +644,41 @@ mod tests {
         assert_eq!(draw(false, 0.), [64, 0, 191]);
         assert_eq!(draw(true, 0.), [64, 0, 191]);
         assert!(draw(false, 0.25)[1] > 0);
+    }
+
+    #[test]
+    fn two_clips_of_one_shape_share_the_column_without_showing_paper() {
+        let draw = |reverse: bool, gap: f64, inset: f64| {
+            let mut canvas = Canvas::new(40, 30, 4, 1 << 20).unwrap();
+            let full = canvas.save_clip();
+            let mut path = Path::default();
+            path.rect(Matrix::default(), [10. + inset, 3., 12., 20.])
+                .unwrap();
+            let mut parts = [(0., 10.75, [255, 0, 0]), (10.75 + gap, 25., [0, 0, 255])];
+            if reverse {
+                parts.reverse();
+            }
+            for (x, w, color) in parts {
+                let mut clip = Path::default();
+                clip.rect(Matrix::default(), [x, 0., w, 30.]).unwrap();
+                canvas.clip(&clip, false).unwrap();
+                canvas.fill(&path, color, false).unwrap();
+                canvas.restore_clip(full.clone()).unwrap();
+            }
+            canvas.finish()[12 * 40 + 10]
+        };
+        for reverse in [false, true] {
+            assert_eq!(draw(reverse, 0., 0.), [191, 0, 64]);
+            // La mezcla y luego la cobertura se redondean por separado.
+            let partial = draw(reverse, 0., 0.5);
+            assert!(
+                partial
+                    .into_iter()
+                    .zip([191, 128, 191])
+                    .all(|(a, b)| a.abs_diff(b) <= 1)
+            );
+            assert!(draw(reverse, 0.125, 0.)[1] > 0);
+        }
     }
 
     #[test]

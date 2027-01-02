@@ -96,8 +96,8 @@ impl Draw<'_> {
         pool: &mut parallel::Pool,
     ) -> Result<bool> {
         loop {
-            let fills = std::mem::take(&mut self.flow.open);
-            if !(fills || self.series.is_some()) || !args.is_empty() {
+            let fills = std::mem::take(&mut self.handoff.flow.open);
+            if !(fills || self.handoff.series.is_some()) || !args.is_empty() {
                 return Ok(false);
             }
             let task = if fills {
@@ -109,19 +109,19 @@ impl Draw<'_> {
                 self.catch_up(tail, start, args, res, pool)?;
                 return Ok(false);
             };
-            let mut rest = self.flow.spare.pop().unwrap_or_default();
+            let mut rest = self.handoff.flow.spare.pop().unwrap_or_default();
             rest.clear();
             rest.extend_from_slice(&tail[task.end()..]);
             *tail = Arc::new(rest);
             *start = 0;
             let depth = task.depth();
-            self.flow.pending.push_back(task);
-            self.flow.open = fills;
-            if self.flow.pending.len() > depth {
+            self.handoff.flow.pending.push_back(task);
+            self.handoff.flow.open = fills;
+            if self.handoff.flow.pending.len() > depth {
                 self.settle_task(tail, start, args, res, pool)?;
             }
             // Lo que falta para otra parte llega con el bloque siguiente.
-            if !self.flow.open || tail.len() < LEFT {
+            if !self.handoff.flow.open || tail.len() < LEFT {
                 return Ok(true);
             }
         }
@@ -135,11 +135,11 @@ impl Draw<'_> {
         res: &Dict,
         pool: &mut parallel::Pool,
     ) -> Result<()> {
-        while !self.flow.pending.is_empty() {
+        while !self.handoff.flow.pending.is_empty() {
             self.settle_task(tail, start, args, res, pool)?;
         }
-        self.flow.open = false;
-        self.flow.spare.clear();
+        self.handoff.flow.open = false;
+        self.handoff.flow.spare.clear();
         Ok(())
     }
     fn settle_task(
@@ -150,14 +150,14 @@ impl Draw<'_> {
         res: &Dict,
         pool: &mut parallel::Pool,
     ) -> Result<()> {
-        let Some(mut task) = self.flow.pending.pop_front() else {
+        let Some(mut task) = self.handoff.flow.pending.pop_front() else {
             return Ok(());
         };
         let mut from = task.start()
             + match &mut task {
                 Task::Fills(sheet) => {
                     let batch = self.paint_sheet(pool, sheet);
-                    if let Some(share) = &self.share {
+                    if let Some(share) = &self.handoff.share {
                         // Por si no llegó a pintar nada.
                         share.release();
                     }
@@ -167,16 +167,16 @@ impl Draw<'_> {
             };
         if from == task.end() {
             if let Ok(data) = Arc::try_unwrap(task.data())
-                && self.flow.spare.len() < DEPTH
+                && self.handoff.flow.spare.len() < DEPTH
             {
-                self.flow.spare.push(data);
+                self.handoff.flow.spare.push(data);
             }
             return Ok(());
         }
         // Lo que ya se había repartido se interpreta en su orden, cada bloque
         // hasta donde empieza el siguiente.
-        self.flow.breaks += u32::from(matches!(task, Task::Fills(_)));
-        let later: Vec<_> = self.flow.pending.drain(..).collect();
+        self.handoff.flow.breaks += u32::from(matches!(task, Task::Fills(_)));
+        let later: Vec<_> = self.handoff.flow.pending.drain(..).collect();
         later.iter().for_each(Task::stop);
         let mut carry = Vec::new();
         for (i, task) in std::iter::once(task).chain(later).enumerate() {
@@ -194,7 +194,7 @@ impl Draw<'_> {
             let read = self.feed(&data, 0, args, res, false, pool)?;
             carry.extend_from_slice(&data[read.min(end)..end]);
         }
-        self.flow.open = false;
+        self.handoff.flow.open = false;
         if !carry.is_empty() {
             carry.extend_from_slice(&tail[*start..]);
             *tail = Arc::new(carry);

@@ -1,5 +1,6 @@
 mod paeth;
 
+use crate::limits;
 use crate::trace::{Stage, stage};
 use centollo_syntax::{Dict, Error::*, Keys, Result, Value, space};
 use std::borrow::Cow;
@@ -91,7 +92,7 @@ pub(super) fn decode_prefix(d: &Dict, source: &[u8], len: usize) -> Result<Vec<u
 }
 fn collect(d: &Dict, source: &[u8], limit: usize, how: Reading) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    chain(d, source, limit, how, |part| {
+    chain(d, source, limit, how, 65536, |part| {
         out.try_reserve(part.len()).map_err(|_| Limit("flujo"))?;
         out.extend_from_slice(part);
         Ok(())
@@ -136,13 +137,14 @@ pub fn visit(
     limit: usize,
     emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    chain(d, source, limit, Reading::Strict, emit)
+    chain(d, source, limit, Reading::Strict, 65536, emit)
 }
 fn chain(
     d: &Dict,
     source: &[u8],
     limit: usize,
     how: Reading,
+    chunk: usize,
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let _stage = stage(Stage::Inflate);
@@ -197,7 +199,7 @@ fn chain(
     if buf.len() > limit {
         return Err(Limit("flujo"));
     }
-    for b in buf.chunks(65536) {
+    for b in buf.chunks(chunk) {
         emit(b)?
     }
     Ok(())
@@ -381,13 +383,20 @@ pub(super) fn inflate(
 /// Descomprime sobre el propio resultado, sin pasar por un bloque intermedio.
 #[cfg(feature = "flate")]
 fn inflate_whole(src: &[u8], limit: usize) -> Result<Vec<u8>> {
+    const SMALL: usize = 4 << 10;
     const FIRST: usize = 64 << 10;
     let _stage = stage(Stage::Inflate);
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
     let mut out = Vec::new();
     let mut filled = 0;
-    // El texto de un documento suele ocupar menos de cuatro veces más.
-    let mut size = src.len().saturating_mul(4).clamp(FIRST, 1 << 20);
+    // El texto suele ocupar menos de cuatro veces su tamaño comprimido.
+    // Evita que cada flujo corto conserve un bloque de 64 KiB.
+    let estimate = src.len().saturating_mul(4);
+    let mut size = if estimate <= SMALL {
+        SMALL
+    } else {
+        estimate.clamp(FIRST, limits::GUESS)
+    };
     loop {
         // Un byte de más distingue un flujo que llega justo al límite.
         size = size.min(limit.saturating_add(1));
@@ -410,7 +419,15 @@ fn inflate_whole(src: &[u8], limit: usize) -> Result<Vec<u8>> {
             return Err(Incomplete);
         }
         if filled == size {
-            size = size.saturating_mul(2);
+            // Si el primer bloque se llena justo al agotarse la entrada,
+            // otra lectura sin datos puede convertir un corte en Invalid.
+            // Resuelve ese caso ambiguo con el tamaño original.
+            if size == SMALL && decoder.input_offset() == src.len() {
+                decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
+                out.clear();
+                filled = 0;
+            }
+            size = size.saturating_mul(2).max(FIRST);
         }
     }
 }
@@ -487,43 +504,54 @@ fn lzw(src: &[u8], out: &mut Vec<u8>, early: usize, limit: usize) -> Result<()> 
     if early > 1 {
         return Err(Invalid("EarlyChange"));
     }
-    let mut table: Vec<Vec<u8>> = (0..=255).map(|x| vec![x]).collect();
-    table.resize(258, vec![]);
-    let (mut width, mut bit) = (9, 0);
-    let mut last: Option<usize> = None;
+    const FIRST: usize = 258;
+    // Cada entrada es una palabra ya escrita más el primer byte de la
+    // siguiente. Bastan dos posiciones consecutivas, incluso si crece out.
+    let mut starts = Vec::new();
+    let mut input = src.iter();
+    let (mut width, mut available, mut bits) = (9, 0, 0usize);
     loop {
-        let mut code = 0;
-        for _ in 0..width {
-            code =
-                (code << 1) | ((src.get(bit / 8).ok_or(Incomplete)? >> (7 - bit % 8)) & 1) as usize;
-            bit += 1;
+        while available < width {
+            bits = bits << 8 | usize::from(*input.next().ok_or(Incomplete)?);
+            available += 8;
         }
+        available -= width;
+        let code = (bits >> available) & ((1 << width) - 1);
         match code {
             256 => {
-                table.truncate(258);
-                last = None;
+                starts.clear();
                 width = 9;
                 continue;
             }
             257 => return Ok(()),
             _ => {}
         }
-        if code > table.len() {
-            return Err(Invalid("LZW"));
-        }
-        if let Some(prev) = last
-            && table.len() < 4096
-        {
-            let mut s = table[prev].clone();
-            let first = table.get(code).map_or(s[0], |t| t[0]);
-            s.push(first);
-            table.push(s);
-            if width < 12 && table.len() + early == (1 << width) {
+        // Para las 4096 - FIRST entradas se guarda un inicio más.
+        if starts.len() <= 4096 - FIRST {
+            starts
+                .try_reserve(1)
+                .map_err(|_| Limit("diccionario LZW"))?;
+            starts.push(out.len());
+            if width < 12 && FIRST + starts.len() - 1 + early == 1 << width {
                 width += 1
             }
         }
-        extend(out, table.get(code).ok_or(Invalid("LZW"))?, limit)?;
-        last = Some(code);
+        if code < 256 {
+            extend(out, &[code as u8], limit)?;
+            continue;
+        }
+        let i = code - FIRST;
+        let Some(&[start, end]) = starts.get(i..i + 2) else {
+            return Err(Invalid("LZW"));
+        };
+        // Si el código nombra la entrada que estamos formando, el byte
+        // siguiente aún no existe y coincide con el primero de la palabra.
+        let last = out.get(end).copied().unwrap_or(out[start]);
+        let fit = (end - start).min(limit.saturating_sub(out.len()));
+        out.try_reserve(fit)
+            .map_err(|_| Limit("bytes decodificados"))?;
+        out.extend_from_within(start..start + fit);
+        extend(out, &[last], limit)?;
     }
 }
 // Una fila del predictor puede tener una anchura distinta de la fila de
@@ -838,6 +866,49 @@ pub(super) fn window(
 ) -> Result<()> {
     blocks(doc, range, limit, BLOCK, consume)
 }
+
+/// Descomprime filas completas, con dos búferes si la reducción puede
+/// trabajar a la vez. El consumidor devuelve el bloque antes de reutilizarlo.
+#[cfg(feature = "flate")]
+pub(super) fn image_rows(
+    doc: &super::Document,
+    range: std::ops::Range<usize>,
+    expected: usize,
+    line: usize,
+    parallel: bool,
+    mut consume: impl FnMut(&mut [u8]) -> Option<()> + Send,
+) -> Option<()> {
+    let size = (BLOCK / line).max(1) * line;
+    if !parallel {
+        return blocks(doc, range, expected, size, |part| {
+            consume(part).ok_or(Incomplete)
+        })
+        .ok();
+    }
+    std::thread::scope(|scope| {
+        let (send, ready) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let (free, buffers) = std::sync::mpsc::sync_channel(2);
+        free.send(vec![0; size]).ok()?;
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                for mut part in ready {
+                    consume(&mut part)?;
+                    free.send(part).ok()?;
+                }
+                Some(())
+            })
+            .ok()?;
+        let result = blocks(doc, range, expected, size, |part| {
+            send.send(std::mem::take(part)).map_err(|_| Incomplete)?;
+            *part = buffers.recv().map_err(|_| Incomplete)?;
+            Ok(())
+        });
+        drop(send);
+        worker.join().unwrap()?;
+        result.ok()
+    })
+}
+
 #[cfg(feature = "flate")]
 fn blocks(
     doc: &super::Document,
@@ -856,8 +927,7 @@ fn blocks(
     loop {
         if cursor == available && offset < range.end {
             available = input.len().min(range.end - offset);
-            doc.0
-                .bytes
+            doc.bytes()
                 .read_exact_at(&mut input[..available], offset as u64)
                 .map_err(|_| Incomplete)?;
             offset += available;
@@ -907,16 +977,16 @@ pub(super) fn producers(
 ) -> (usize, Option<super::budget::Reservation>) {
     if !cfg!(feature = "flate")
         || doc.access().is_some()
-        || len < 512 << 10
+        || len < limits::CONTENT
         || workers < 4
         || !flate_only(d)
         || d.opt("F").is_some()
     {
         return (0, None);
     }
-    if (LONG..=1 << 30).contains(&len)
+    if (LONG..=limits::LONGEST).contains(&len)
         && workers >= 8
-        && doc.0.options.surface_bytes >= SPACE
+        && doc.options().surface_bytes >= SPACE
         && let Ok(space) = doc.reserve(SPACE)
     {
         // El decodificador paralelo necesita al menos cuatro puestos.
@@ -1148,12 +1218,11 @@ fn produce(
     let size = block(range.len());
     if share.most > 1 {
         let read = |offset: usize, buf: &mut [u8]| {
-            doc.0
-                .bytes
+            doc.bytes()
                 .read_exact_at(buf, (range.start + offset) as u64)
                 .ok()
         };
-        let data = &doc.0.bytes[range.clone()];
+        let data = &doc.bytes()[range.clone()];
         // Reservar el prefijo para lo que el intérprete deje por leer. El lector
         // puede quedarse con este bloque sin desplazar su contenido.
         let prefix = 64 + (size >> 5);
@@ -1234,19 +1303,19 @@ pub(super) fn content(
     (id, range): (centollo_syntax::Id, std::ops::Range<usize>),
     limit: usize,
     share: &Share,
+    form: bool,
     mut emit: impl FnMut(Piece<'_>, usize) -> Result<()>,
 ) -> Result<()> {
     let busy = share.most;
     if doc.access().is_some() {
         let clear =
-            doc.0
-                .index
-                .stream_data(&doc.0.bytes, id, d, range, doc.0.options.surface_bytes)?;
+            doc.index()
+                .stream_data(doc.bytes(), id, d, range, doc.options().surface_bytes)?;
         return visit(d, &clear, limit, |p| emit(Piece::Slice(p), busy));
     }
-    let source = &doc.0.bytes[range.clone()];
+    let source = &doc.bytes()[range.clone()];
     #[cfg(feature = "flate")]
-    if doc.0.preview && source.len() < 4 << 20 && sync_end(d, source) {
+    if doc.preview() && source.len() < limits::UNFINISHED && sync_end(d, source) {
         return inflate_stream(source, limit, true, |p| emit(Piece::Slice(p), busy));
     }
     if share.most == 0 {
@@ -1264,7 +1333,19 @@ pub(super) fn content(
                 .chunks(block(source.len()))
                 .try_for_each(|part| emit(Piece::Slice(part), busy));
         }
-        return visit(d, source, limit, |part| emit(Piece::Slice(part), busy));
+        if !form {
+            return visit(d, source, limit, |p| emit(Piece::Slice(p), busy));
+        }
+        // Una cadena de filtros ya tiene el flujo entero en memoria. Entregar
+        // bloques como los de Flate permite repartir también estas series.
+        return chain(
+            d,
+            source,
+            limit,
+            Reading::Strict,
+            block(source.len()),
+            |part| emit(Piece::Slice(part), busy),
+        );
     }
     #[cfg(not(feature = "flate"))]
     return visit(d, source, limit, |part| emit(Piece::Slice(part), busy));
@@ -1316,6 +1397,119 @@ pub(super) fn content(
 mod tests {
     use super::*;
     use centollo_syntax::Cursor;
+
+    #[cfg(feature = "flate")]
+    #[test]
+    fn short_flate_streams_keep_limits_and_errors_at_the_buffer_boundary() {
+        use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
+        for len in [0, 1, 4095, 4096, 4097, 8192, 131072] {
+            let raw = vec![b'x'; len];
+            let mut storage = vec![0; compress_bound(len)];
+            let (src, status) = compress_slice(&mut storage, &raw, DeflateConfig::new(6));
+            assert_eq!(status, ReturnCode::Ok);
+            assert!(src.len() <= 1024);
+            let result = inflate_whole(src, usize::MAX).unwrap();
+            assert_eq!(result, raw);
+            if len <= 4096 {
+                assert!(result.capacity() <= 4096);
+            }
+            assert_eq!(inflate_whole(src, len).unwrap(), raw);
+            if len != 0 {
+                assert_eq!(
+                    inflate_whole(src, len - 1),
+                    Err(Limit("bytes decodificados"))
+                );
+            }
+            if len <= 8192 {
+                assert_eq!(
+                    inflate_whole(&src[..src.len() - 2], usize::MAX),
+                    Err(Incomplete)
+                );
+            }
+            *src.last_mut().unwrap() ^= 1;
+            assert_eq!(inflate_whole(src, usize::MAX), Err(Invalid("Flate")));
+        }
+    }
+
+    #[test]
+    fn lzw_reuses_output_and_preserves_partial_words() {
+        // Borrar, A, B, AB, ABA (la entrada que se está creando), fin.
+        let data = b"\x80\x10\x48\x50\x28\x24\x04";
+        let expected = b"ABABABA";
+        for limit in 0..=expected.len() {
+            let mut out = Vec::new();
+            let result = lzw(data, &mut out, 1, limit);
+            assert_eq!(out, expected[..limit]);
+            if limit < expected.len() {
+                assert_eq!(result, Err(Limit("bytes decodificados")));
+            } else {
+                result.unwrap();
+            }
+        }
+        let filter = Cursor::new(b"<</Filter /LZWDecode>>").value().unwrap();
+        let d = filter.dict().unwrap();
+        let truncated = &data[..6];
+        assert_eq!(decode(d, truncated, 7), Err(Incomplete));
+        assert_eq!(decode_view(d, truncated, 7).unwrap(), expected);
+        assert_eq!(decode_prefix(d, data, 5).unwrap(), b"ABABA");
+        assert_eq!(decode_view(d, data, 6), Err(Limit("bytes decodificados")));
+    }
+
+    #[test]
+    fn lzw_clear_discards_old_entries() {
+        // A, AA, borrar, 258. No hay palabra anterior tras el borrado.
+        let mut out = Vec::new();
+        assert_eq!(
+            lzw(b"\x20\xc0\xa0\x10\x20", &mut out, 1, 10),
+            Err(Invalid("LZW"))
+        );
+        assert_eq!(out, b"AAA");
+        // Borrar, A, 259. Se ha saltado la entrada 258.
+        assert_eq!(
+            lzw(b"\x80\x10\x60\x60", &mut out, 1, 10),
+            Err(Invalid("LZW"))
+        );
+        assert_eq!(out, b"AAAA");
+        assert_eq!(lzw(&[], &mut out, 2, 10), Err(Invalid("EarlyChange")));
+    }
+
+    #[test]
+    fn lzw_widths_full_dictionary_and_reset() {
+        for early in [0, 1] {
+            let mut data = Vec::new();
+            let mut bit = 0usize;
+            let mut put = |code: usize, width| {
+                for shift in (0..width).rev() {
+                    if bit.is_multiple_of(8) {
+                        data.push(0u8);
+                    }
+                    data[bit / 8] |= (((code >> shift) & 1) as u8) << (7 - bit % 8);
+                    bit += 1;
+                }
+            };
+            let mut expected = Vec::new();
+            for i in 0..4000 {
+                let width = match i + early {
+                    0..=254 => 9,
+                    255..=766 => 10,
+                    767..=1790 => 11,
+                    _ => 12,
+                };
+                put(i % 256, width);
+                expected.push(i as u8);
+            }
+            put(4095, 12);
+            expected.extend_from_within(3837..3839);
+            put(256, 12);
+            for code in [90, 258, 259, 257] {
+                put(code, 9);
+            }
+            expected.extend_from_slice(b"ZZZZZZ");
+            let mut out = Vec::new();
+            lzw(&data, &mut out, early, expected.len()).unwrap();
+            assert_eq!(out, expected);
+        }
+    }
 
     #[test]
     fn paeth_thresholds_match_distances_and_ties() {
@@ -1416,6 +1610,30 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn content_batches_chained_filters_without_changing_the_stream_limit() {
+        let filter = Cursor::new(b"<</Filter [/ASCIIHexDecode /ASCIIHexDecode]>>")
+            .value()
+            .unwrap();
+        let dict = filter.dict().unwrap();
+        let bytes = b"3431".repeat(BLOCK + 13);
+        let mut lengths = vec![];
+        chain(
+            dict,
+            &bytes,
+            bytes.len(),
+            Reading::Strict,
+            block(bytes.len()),
+            |part| {
+                assert!(part.iter().all(|&b| b == b'A'));
+                lengths.push(part.len());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(lengths, [BLOCK + 13]);
+        assert!(chain(dict, &bytes, BLOCK, Reading::Strict, BLOCK, |_| Ok(())).is_err());
     }
     #[test]
     fn chains() {

@@ -81,7 +81,7 @@ impl Document {
         if self.access().is_some_and(|a| !a.copy) {
             return Err(Error::CopyRestricted);
         }
-        let catalog = self.object(self.0.index.root)?;
+        let catalog = self.object(self.index().root)?;
         let Some(v) = catalog.value.dict()?.opt("Metadata") else {
             return Ok(None);
         };
@@ -94,7 +94,7 @@ impl Document {
         Ok(Some(super::super::filters::decode(
             obj.value.dict()?,
             &data,
-            MAX.min(self.0.options.surface_bytes),
+            MAX.min(self.options().surface_bytes),
         )?))
     }
 }
@@ -311,7 +311,7 @@ impl Revision<'_> {
                 let bytes = sync(packet.as_deref().unwrap_or(HEADER.as_bytes()), &edits)?;
                 let attrs = dict([("Type", name("Metadata")), ("Subtype", name("XML"))]);
                 let id = self.add(attrs, Some(bytes))?;
-                put(self.update(doc.0.index.root)?, "Metadata", Value::Ref(id));
+                put(self.update(doc.index().root)?, "Metadata", Value::Ref(id));
             }
         }
         Ok(())

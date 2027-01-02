@@ -1,10 +1,16 @@
 //! Transformaciones de color compartidas por pintura y muestras de imagen.
 //! Solo las imágenes necesitan reservar espacio para filas.
-use super::colors::Intent;
-use super::*;
+use super::{Intent, inks};
+use crate::limits;
+use crate::native::{Document, Error, Result, Stats};
+use centollo_raster::Ink as Color;
+use centollo_syntax::{Error as Syntax, Keys, Value};
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor};
 use moxcms::{RenderingIntent, TransformOptions};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
+/// Los perfiles del documento se leen.
+pub(in crate::native) const ENABLED: bool = true;
 
 struct Variants {
     profile: ColorProfile,
@@ -63,12 +69,29 @@ impl Profile {
         PRINT.as_ref().ok_or(Error::Unsupported("perfil CMYK"))
     }
 
-    /// Muestras de las que depende el color de unas tintas.
-    pub fn samples(ink: [f64; 4]) -> [u8; 4] {
+    fn quantized(ink: [f64; 4]) -> [u8; 4] {
         ink.map(|v| (v * 255.).round() as u8)
     }
+    /// Muestras de las que depende por completo el color de unas tintas. Nada si
+    /// no es así.
+    pub fn samples(ink: [f64; 4]) -> Option<[u8; 4]> {
+        Some(Self::quantized(ink))
+    }
+    /// Color de unas tintas de dispositivo, para pintar con él.
+    pub fn device(ink: [f64; 4]) -> Result<Color> {
+        Ok(Self::cmyk(ink)?.map(f32::from))
+    }
+    /// Color de unas tintas de dispositivo que ya vienen en bytes.
+    pub fn bytes(ink: &[u8]) -> Result<[u8; 3]> {
+        Self::print()?.single(ink)
+    }
+    /// La conversión de las filas de una imagen en `DeviceCMYK`. Nada si no hace
+    /// falta ninguna.
+    pub fn print_row(doc: &Document, width: usize, intent: Intent) -> Result<Option<Conversion>> {
+        Self::print()?.row(doc, width, intent).map(Some)
+    }
     pub fn cmyk(ink: [f64; 4]) -> Result<[u8; 3]> {
-        let values = Self::samples(ink);
+        let values = Self::quantized(ink);
         let (axis, value) = match values {
             [0, 0, 0, k] => (3, k),
             [c, 0, 0, 0] => (0, c),
@@ -85,7 +108,12 @@ impl Profile {
         const SAVED: usize = 8;
         let id = profile.id()?;
         // Quien pida el mismo perfil desde otro hilo espera a que esté.
-        let mut saved = doc.0.profiles.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = doc
+            .inner
+            .profiles
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(i) = saved.iter().position(|s| s.id == id) {
             saved[..=i].rotate_right(1);
             return Ok(saved[0].profile.clone());
@@ -122,17 +150,16 @@ impl Profile {
         let twin = saved
             .iter()
             .filter(|_| doc.access().is_none())
-            .find(|s| s.source.same(&source, &doc.0.bytes))
+            .find(|s| s.source.same(&source, doc.bytes()))
             .map(|s| s.profile.clone());
         let profile = match twin {
             Some(profile) => profile,
             None => {
                 let max = doc
-                    .0
-                    .options
+                    .options()
                     .decoded_bytes
                     .saturating_sub(stats.bytes_decoded)
-                    .min(8 << 20) as usize;
+                    .min(limits::PROFILE) as usize;
                 let bytes = doc.decode(d, &doc.stream(id, &obj, "perfil ICC")?, max)?;
                 stats.bytes_decoded += bytes.len() as u64;
                 let mut result = Self::parse(&bytes, n)?;
@@ -141,7 +168,11 @@ impl Profile {
             }
         };
         // Las tablas de un perfil CMYK ocupan unos pocos MB.
-        let cost = if n == 4 { 4 << 20 } else { 512 << 10 };
+        let cost = if n == 4 {
+            limits::CMYK_TABLES
+        } else {
+            limits::PROFILE_TABLES
+        };
         if let Ok(charge) = doc.reserve(cost) {
             saved.truncate(SAVED - 1);
             saved.insert(
@@ -158,7 +189,7 @@ impl Profile {
     }
 
     /// Perfil suelto, como el que puede traer una imagen JPEG 2000.
-    pub(super) fn parse(bytes: &[u8], channels: usize) -> Result<Self> {
+    pub(in crate::native) fn parse(bytes: &[u8], channels: usize) -> Result<Self> {
         let (space, layout) = match channels {
             1 => (DataColorSpace::Gray, Layout::Gray),
             3 => (DataColorSpace::Rgb, Layout::Rgb),
@@ -265,9 +296,14 @@ impl Profile {
         self.limits[channel].map(|v| f64::from(v) / 255.)
     }
 
-    pub(super) fn row(&self, doc: &Document, width: usize, intent: Intent) -> Result<Conversion> {
+    pub(in crate::native) fn row(
+        &self,
+        doc: &Document,
+        width: usize,
+        intent: Intent,
+    ) -> Result<Conversion> {
         let n = self.channels;
-        if width > doc.0.options.surface_bytes / (n + 3) {
+        if width > doc.options().surface_bytes / (n + 3) {
             return Err(Error::Limit("fila ICC"));
         }
         Ok(Conversion {
@@ -281,7 +317,7 @@ impl Profile {
 }
 
 #[derive(Clone)]
-pub(super) struct Conversion {
+pub(in crate::native) struct Conversion {
     transform: Arc<Transform8BitExecutor>,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -341,6 +377,35 @@ impl Conversion {
         }
         Ok(())
     }
+}
+
+/// Solo se conserva la respuesta de la tinta negra. Un destino opcional,
+/// ausente o ilegible deja disponible la simulación habitual de DeviceCMYK.
+pub(in crate::native) fn print_black(
+    doc: &Document,
+    stats: &mut Stats,
+) -> Option<Box<[[u8; 3]; 256]>> {
+    let root = doc.object(doc.index().root).ok()?;
+    let intents = doc
+        .resolve(root.value.dict().ok()?.opt("OutputIntents")?)
+        .ok()?;
+    for item in intents.array().ok()?.iter().take(16) {
+        let intent = doc.resolve(item).ok()?;
+        let d = intent.dict().ok()?;
+        if d.opt("S").and_then(|v| v.name().ok()) != Some(b"GTS_PDFX") {
+            continue;
+        }
+        let profile = Profile::load(doc, d.opt("DestOutputProfile")?, stats).ok()?;
+        if profile.channels() != 4 {
+            return None;
+        }
+        let mut curve = Box::new([[255; 3]; 256]);
+        for (k, rgb) in curve.iter_mut().enumerate().skip(1) {
+            *rgb = profile.single(&[0, 0, 0, k as u8]).ok()?;
+        }
+        return Some(curve);
+    }
+    None
 }
 
 #[cfg(test)]

@@ -4,6 +4,10 @@ use centollo_pdf::native::{Document, RgbImage};
 #[allow(dead_code)]
 mod support;
 use support::{pdf, stream};
+#[allow(dead_code)]
+#[path = "support/drawing.rs"]
+mod drawing;
+use drawing::{at, page};
 
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
@@ -22,20 +26,10 @@ fn full(bits: usize) -> u64 {
     (1 << bits) - 1
 }
 fn render(entries: &str, data: &[u8]) -> RgbImage {
-    let doc = Document::from_bytes(pdf(&[
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /Resources << /Shading << /S 5 0 R >> >> /Contents 4 0 R >>"
-            .to_vec(),
-        stream("", b"/S sh"),
-        stream(entries, data),
-    ]))
-    .unwrap();
+    let shading = [stream(entries, data)];
+    let bytes = page([16, 16], "/Shading << /S 5 0 R >>", b"/S sh", &shading);
+    let doc = Document::from_bytes(bytes).unwrap();
     doc.renderer().render(1, 16).unwrap()
-}
-// Píxel en coordenadas del PDF, con el origen abajo.
-fn at(image: &RgbImage, x: u32, y: u32) -> [u8; 3] {
-    image[(x, 15 - y)].0
 }
 fn header(
     kind: u8,

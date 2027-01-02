@@ -21,6 +21,16 @@ pub struct Choice {
     pub label: String,
 }
 
+/// Tramo de texto enriquecido de un campo. Es público en `write`.
+#[cfg(all(feature = "fonts", feature = "write"))]
+#[derive(Clone, Debug, Default)]
+pub struct RichRun {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: [u8; 3],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormField {
     /// Índice en Document::annotations para esta página, desde cero.
@@ -54,7 +64,7 @@ pub(crate) enum Edit {
     Rich {
         widget: Id,
         value: String,
-        runs: Vec<crate::write::RichRun>,
+        runs: Vec<RichRun>,
     },
     Button {
         widget: Id,
@@ -75,6 +85,17 @@ pub(crate) struct Widget {
     pub(crate) key: Option<Id>,
     pub(crate) flags: usize,
     pub(crate) on: Vec<u8>,
+}
+
+/// Lo que un control recibe de su cadena de padres.
+struct Lineage {
+    /// Atributos del campo: los del control o, si no, los del padre más
+    /// cercano que los tenga.
+    props: Dict,
+    /// Nombre completo, de la raíz al control.
+    name: String,
+    /// El campo que guarda el valor: el control o, si no tiene nombre, su padre.
+    key: Option<Id>,
 }
 
 fn kind(ty: &[u8], flags: usize) -> FieldKind {
@@ -98,7 +119,7 @@ impl Document {
             return Err(Error::Limit("anotaciones"));
         }
         let mut fields = Vec::new();
-        let mut budget = 16usize << 20;
+        let mut budget = limits::FIELDS;
         for (i, item) in page.annotations.iter().enumerate() {
             let v = self.resolve(item)?;
             let d = v.dict()?;
@@ -142,15 +163,10 @@ impl Document {
         self.field_widget(page.annotations[index].id().ok(), index, page.matrix, d)
     }
 
-    pub(crate) fn field_widget(
-        &self,
-        id: Option<Id>,
-        index: usize,
-        matrix: Matrix,
-        d: &Dict,
-    ) -> Result<Widget> {
-        // Los atributos heredados se resuelven desde la hoja. Los nombres se
-        // componen desde la raíz y cada cadena de padres tiene un límite propio.
+    /// Sube por los padres de un control. Los atributos heredados se resuelven
+    /// desde la hoja. Los nombres se componen desde la raíz y cada cadena de
+    /// padres tiene un límite propio.
+    fn lineage(&self, id: Option<Id>, d: &Dict) -> Result<Lineage> {
         let mut props = Dict::new();
         let mut names = Vec::new();
         let mut seen = BTreeSet::new();
@@ -185,28 +201,106 @@ impl Document {
             current = parent.value.dict()?;
         }
         names.reverse();
-        let get = |k| {
-            props
-                .opt(k)
-                .map(|v| {
-                    if k == "V"
-                        && let Value::Ref(id) = v
-                    {
-                        let object = self.object(*id)?;
-                        if object.stream.is_some() {
-                            let stream = self.stream(*id, &object, "texto del campo")?;
-                            let max = self.0.options.surface_bytes.min(16 << 20);
-                            return Ok(Value::Bytes(crate::native::filters::decode(
-                                object.value.dict()?,
-                                &stream,
-                                max,
-                            )?));
-                        }
+        Ok(Lineage {
+            props,
+            name: names.join("."),
+            key,
+        })
+    }
+
+    /// Un atributo del campo, resuelto. El valor puede estar en un flujo.
+    fn inherited(&self, props: &Dict, k: &str) -> Result<Option<Value>> {
+        props
+            .opt(k)
+            .map(|v| {
+                if k == "V"
+                    && let Value::Ref(id) = v
+                {
+                    let object = self.object(*id)?;
+                    if object.stream.is_some() {
+                        let stream = self.stream(*id, &object, "texto del campo")?;
+                        let max = self.options().surface_bytes.min(limits::FIELDS);
+                        return Ok(Value::Bytes(crate::native::filters::decode(
+                            object.value.dict()?,
+                            &stream,
+                            max,
+                        )?));
                     }
-                    self.resolve(v)
-                })
-                .transpose()
-        };
+                }
+                self.resolve(v)
+            })
+            .transpose()
+    }
+
+    /// Las opciones de una lista o de un desplegable: el valor que se exporta
+    /// y la etiqueta que se muestra, que son el mismo si la opción es un texto.
+    fn choices(&self, opts: &Value) -> Result<Vec<Choice>> {
+        let mut choices = Vec::new();
+        let opts = opts.array()?;
+        if opts.len() > 16384 {
+            return Err(Error::Limit("opciones del formulario"));
+        }
+        for v in opts {
+            let v = self.resolve(v)?;
+            let (value, label) = match &v {
+                Value::Array(a) if a.len() == 2 => (
+                    string(&self.resolve(&a[0])?)?,
+                    string(&self.resolve(&a[1])?)?,
+                ),
+                v => {
+                    let s = string(v)?;
+                    (s.clone(), s)
+                }
+            };
+            choices.push(Choice { value, label });
+        }
+        Ok(choices)
+    }
+
+    /// Los valores que el documento guarda del campo. En un botón sin estado
+    /// de apariencia, el valor dice además si el control es el elegido.
+    fn stored(
+        &self,
+        value: &Value,
+        button: bool,
+        on: &[u8],
+        state: &mut Option<Vec<u8>>,
+    ) -> Result<Vec<String>> {
+        let mut values = Vec::new();
+        match value {
+            Value::Null => {}
+            Value::Array(a) => {
+                if a.len() > 16384 {
+                    return Err(Error::Limit("valores del formulario"));
+                }
+                for v in a {
+                    values.push(string(&self.resolve(v)?)?);
+                }
+            }
+            Value::Name(name) if button => {
+                if state.is_none() {
+                    *state = Some(if name == on {
+                        on.to_vec()
+                    } else {
+                        b"Off".to_vec()
+                    });
+                }
+                values.push(string(value)?);
+            }
+            _ => values.push(string(value)?),
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn field_widget(
+        &self,
+        id: Option<Id>,
+        index: usize,
+        matrix: Matrix,
+        d: &Dict,
+    ) -> Result<Widget> {
+        let line = self.lineage(id, d)?;
+        let get = |k| self.inherited(&line.props, k);
         let flags = get("Ff")?
             .as_ref()
             .map(Value::uint)
@@ -227,26 +321,9 @@ impl Document {
             && matches!(kind, FieldKind::List | FieldKind::Combo)
             && let Some(opts) = get("Opt")?
         {
-            let opts = opts.array()?;
-            if opts.len() > 16384 {
-                return Err(Error::Limit("opciones del formulario"));
-            }
-            for v in opts {
-                let v = self.resolve(v)?;
-                let (value, label) = match &v {
-                    Value::Array(a) if a.len() == 2 => (
-                        string(&self.resolve(&a[0])?)?,
-                        string(&self.resolve(&a[1])?)?,
-                    ),
-                    v => {
-                        let s = string(v)?;
-                        (s.clone(), s)
-                    }
-                };
-                choices.push(Choice { value, label });
-            }
+            choices = self.choices(&opts)?;
         }
-        let edit = key.and_then(|key| self.3.get(&key));
+        let edit = line.key.and_then(|key| self.edits.get(&key));
         let button = matches!(kind, FieldKind::Checkbox | FieldKind::Radio);
         let on = if !button {
             Vec::new()
@@ -292,28 +369,7 @@ impl Document {
                     && kind != FieldKind::Signature
                     && let Some(value) = get("V")?
                 {
-                    match &value {
-                        Value::Null => {}
-                        Value::Array(a) => {
-                            if a.len() > 16384 {
-                                return Err(Error::Limit("valores del formulario"));
-                            }
-                            for v in a {
-                                values.push(string(&self.resolve(v)?)?);
-                            }
-                        }
-                        Value::Name(name) if button => {
-                            if state.is_none() {
-                                state = Some(if name == &on {
-                                    on.clone()
-                                } else {
-                                    b"Off".to_vec()
-                                });
-                            }
-                            values.push(string(&value)?);
-                        }
-                        _ => values.push(string(&value)?),
-                    }
+                    values = self.stored(&value, button, &on, &mut state)?;
                 }
             }
         }
@@ -323,7 +379,7 @@ impl Document {
         let field = FormField {
             annotation: index,
             kind,
-            name: names.join("."),
+            name: line.name,
             bounds: bounds(matrix, self.resolve(d.req("Rect")?)?.numbers()?),
             visible: visible(d)? && self.object_visible(d)?,
             read_only: flags & 1 != 0 || self.access().is_some_and(|a| !a.fill_forms),
@@ -344,7 +400,7 @@ impl Document {
         Ok(Widget {
             field,
             state,
-            key,
+            key: line.key,
             flags,
             on,
             edited: edit.is_some(),
@@ -376,12 +432,12 @@ impl Document {
             .ok_or(Error::Unsupported("campo directo sin identificador"))?;
         let change = edit(w, item.id()?)?;
         let mut result = self.clone();
-        let edits = Arc::make_mut(&mut result.3);
+        let edits = Arc::make_mut(&mut result.edits);
         if edits.len() >= 4096 && !edits.contains_key(&key) {
             return Err(Error::Limit("campos modificados"));
         }
         edits.insert(key, change);
-        result.2 = Default::default();
+        result.shared = Default::default();
         Ok(result)
     }
 

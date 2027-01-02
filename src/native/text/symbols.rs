@@ -23,8 +23,8 @@ pub(super) fn apply(
     d: &Dict,
     face: &skrifa::Font,
     widths: &mut Vec<f64>,
-    mapping: &mut HashMap<u32, String>,
-    ids: &mut HashMap<u16, skrifa::GlyphId>,
+    mapping: &mut HashMap<u64, String>,
+    ids: &mut encoding::Simple,
 ) -> Result<()> {
     let Some(table) = family(d.req("BaseFont")?.name()?) else {
         return Ok(());
@@ -35,7 +35,7 @@ pub(super) fn apply(
     }
     let cmap = face.charmap();
     for (i, &(ch, width)) in table.iter().enumerate() {
-        let n = (32 + i) as u16;
+        let n = (32 + i) as u8;
         if default {
             widths[usize::from(n)] = f64::from(width) / 1000.;
         }
@@ -43,7 +43,7 @@ pub(super) fn apply(
             continue;
         }
         mapping.entry(n.into()).or_insert_with(|| ch.to_string());
-        if !ids.contains_key(&n)
+        if ids.get(n).is_none()
             && let Some(id) = cmap.map_unicode(ch)
         {
             ids.insert(n, id);

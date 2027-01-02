@@ -1,5 +1,6 @@
 //! Analiza operandos PDF con el mismo lector léxico que el intérprete. Los
 //! comentarios y los operadores escritos dentro de cadenas quedan intactos.
+use super::super::super::pages::content::operands;
 #[cfg(feature = "fonts")]
 use super::super::super::text::Fonts;
 use super::*;
@@ -144,7 +145,7 @@ pub(super) fn objects(
     content: bool,
     mut graphics: Option<&mut Vec<GraphicObject>>,
 ) -> Result<Vec<PageObject>> {
-    let source = Arc::downgrade(&doc.0);
+    let source = Arc::downgrade(&doc.inner);
     let mut out = Vec::new();
     let mut cur = Cursor::new(bytes);
     let mut args = Vec::new();
@@ -159,7 +160,6 @@ pub(super) fn objects(
     let mut in_text = false;
     let mut marked = 0usize;
     let mut operations = 0u64;
-    let mut start = 0;
     let xobjects = page
         .resources
         .opt("XObject")
@@ -172,30 +172,13 @@ pub(super) fn objects(
     let mut lines = text::Lines::default();
     #[cfg(feature = "fonts")]
     let mut pending: Option<PageObject> = None;
-    loop {
-        cur.skip();
-        let Some(&c) = cur.rest().first() else {
-            break;
-        };
-        if args.is_empty() {
-            start = cur.pos;
-        }
-        if matches!(
-            c,
-            b'0'..=b'9' | b'+' | b'-' | b'.' | b'/' | b'(' | b'[' | b'<'
-        ) {
-            if args.len() >= 1024 {
-                return Err(Error::Limit("operandos"));
-            }
-            args.push(cur.operand()?);
-            continue;
-        }
+    while let Some(start) = operands(&mut cur, &mut args)? {
         let op = cur.word()?;
         if operations.is_multiple_of(512) && cancel() {
             return Err(Error::Cancelled);
         }
         operations += 1;
-        if operations > doc.0.options.operations
+        if operations > doc.options().operations
             || out.len() >= 65536
             || graphics.as_ref().is_some_and(|g| g.len() >= 65536)
         {

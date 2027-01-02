@@ -1,8 +1,9 @@
 //! Acceso de bajo nivel para editores que conservan las referencias originales.
 //! Un índice se refiere siempre a una sola instantánea inmutable.
 pub use super::filters::decode;
-pub use super::write::encode::ObjectWriter;
+pub use super::pages::PageInfo;
 use super::{Document, Error, Result};
+use crate::limits;
 pub use centollo_syntax::{Cursor, Dict, Id, Keys, Object, Revision, Value, delimiter, space};
 
 /// Índice de objetos de una instantánea sin cifrar. El consumidor debe
@@ -31,18 +32,11 @@ impl<'a> Objects<'a> {
     }
 }
 pub fn encode(out: &mut impl std::io::Write, value: &Value) -> Result<()> {
-    super::write::encode::value(out, value)
+    output::value(out, value)
 }
 /// Texto PDF según PDFDocEncoding o su marcador Unicode.
 pub fn decode_string(bytes: &[u8]) -> Result<String> {
     super::interactive::string(&Value::Bytes(bytes.to_vec()))
-}
-pub struct PageInfo {
-    pub id: Id,
-    pub unit: f64,
-    pub matrix: [f64; 6],
-    pub size: [f64; 2],
-    pub rotation: i32,
 }
 impl Document {
     /// Acceso para editores solo sobre una revisión íntegra sin cifrar.
@@ -54,14 +48,14 @@ impl Document {
             return Err(Error::Unsupported("revisión reparada"));
         }
         Ok(Objects {
-            bytes: &self.0.bytes,
-            index: &self.0.index,
+            bytes: self.bytes(),
+            index: self.index(),
         })
     }
     /// Consulta la geometría y la referencia de la hoja sin cargar contenidos,
     /// anotaciones ni recursos indirectos. Se validan al usar la página.
     pub fn page_info(&self, n: usize) -> Result<PageInfo> {
-        self.0
+        self.inner
             .tree
             .lock()
             .map_err(|_| Error::Render)?
@@ -69,7 +63,7 @@ impl Document {
     }
     /// El modo de recuperación nunca habilita cambios.
     pub fn is_repaired(&self) -> bool {
-        self.0.repaired || self.0.index.revision().repaired
+        self.inner.repaired || self.index().revision().repaired
     }
 }
 
@@ -79,6 +73,8 @@ mod tagged;
 pub use tagged::{Attribute, ContentItem, DocumentPart, StructureElement};
 mod files;
 pub use files::{AssociatedFile, FileOwner, RelatedFile};
+pub(in crate::native) mod output;
+pub use output::ObjectWriter;
 
 use super::interactive::string;
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,8 +93,8 @@ impl<'a> Walk<'a> {
         }
         Ok(Self {
             doc,
-            left: doc.0.options.objects.min(250_000),
-            bytes: doc.0.options.surface_bytes.min(64 << 20),
+            left: doc.options().objects.min(250_000),
+            bytes: doc.options().surface_bytes.min(limits::STRUCTURE),
             seen: BTreeSet::new(),
         })
     }

@@ -63,13 +63,13 @@ pub(super) fn draw(
     let input = pred.map_or(Ok(len), |p| p.input_len(len))?;
     let extra = pred.map_or(0, |p| p.scratch());
     let scratch = stride + xs.len() * std::mem::size_of::<[u64; 3]>() + extra;
-    if pixels > doc.0.options.surface_bytes.saturating_sub(scratch) / 4 {
+    if pixels > doc.options().surface_bytes.saturating_sub(scratch) / 4 {
         return Ok(false);
     }
     stats.bytes_decoded = stats
         .bytes_decoded
         .checked_add(input as u64)
-        .filter(|&n| n <= doc.0.options.decoded_bytes)
+        .filter(|&n| n <= doc.options().decoded_bytes)
         .ok_or(Error::Limit("imagen decodificada"))?;
     let cut = |axis: usize, i: usize, n: usize, cells: usize| match &grid {
         Some((cuts, _)) => cuts[axis][i],

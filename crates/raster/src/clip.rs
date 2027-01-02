@@ -29,6 +29,25 @@ fn clipping_paper_keeps_deferred_rows_only_when_the_backdrop_is_clear() {
     assert!(scene(false) == scene(true));
 }
 
+#[test]
+fn clip_bounds_include_partial_pixels_and_restore_after_empty_intersections() {
+    let mut canvas = Canvas::new(32, 16, 4, 1 << 20).unwrap();
+    assert_eq!(canvas.clip_bounds(), Some([0, 0, 32, 16]));
+    let mut path = Path::default();
+    path.rect(Matrix::default(), [5.75, 4.75, 0.5, 0.5])
+        .unwrap();
+    path.rect(Matrix::default(), [11., 4., 1.25, 2.]).unwrap();
+    canvas.clip(&path, false).unwrap();
+    assert_eq!(canvas.clip_bounds(), Some([5, 4, 13, 6]));
+    let saved = canvas.save_clip();
+    let mut gap = Path::default();
+    gap.rect(Matrix::default(), [8., 4., 1., 1.]).unwrap();
+    canvas.clip(&gap, false).unwrap();
+    assert_eq!(canvas.clip_bounds(), None);
+    canvas.restore_clip(saved).unwrap();
+    assert_eq!(canvas.clip_bounds(), Some([5, 4, 13, 6]));
+}
+
 static EMPTY: Row = Row::One([0.; 2]);
 
 /// Intervalos visibles de cada subfila. Fuera de `lines` están vacías.
@@ -95,7 +114,7 @@ impl Clip {
         Self::even([0., width as f64], 0..count, count)
     }
     /// El mismo intervalo en todas las filas de `lines`.
-    fn even(span: Span, lines: Range<usize>, count: usize) -> Self {
+    pub(super) fn even(span: Span, lines: Range<usize>, count: usize) -> Self {
         let band = match span[0] < span[1] {
             true => lines.clone(),
             false => lines.start..lines.start,
@@ -207,6 +226,64 @@ impl Row {
 }
 
 impl Canvas {
+    pub fn clip_is_empty(&self) -> bool {
+        self.clip.is_empty()
+    }
+    /// Caja de píxeles que toca el recorte, con los extremos derecho e inferior
+    /// excluidos. Se incluyen las columnas y filas con cobertura parcial.
+    pub fn clip_bounds(&self) -> Option<[usize; 4]> {
+        let band = &self.clip.1;
+        let (mut left, mut right) = (self.width, 0);
+        for row in self.clip.distinct_rows() {
+            for &[l, r] in row.spans() {
+                if l < r {
+                    left = left.min(l as usize);
+                    right = right.max(r.ceil() as usize);
+                }
+            }
+            if left == 0 && right == self.width {
+                break;
+            }
+        }
+        let right = right.min(self.width);
+        (left < right).then_some([
+            left,
+            band.start / self.samples,
+            right,
+            band.end.div_ceil(self.samples),
+        ])
+    }
+    pub fn save_clip(&mut self) -> Clip {
+        // Materializar antes de capturar los intervalos de un formulario.
+        self.both(|canvas| {
+            if canvas.pending.is_some() {
+                canvas.commit_background();
+            }
+        });
+        self.snapshot_clip()
+    }
+    /// Copia lógica para guardar el estado gráfico sin cerrar el relleno en curso.
+    pub fn snapshot_clip(&self) -> Clip {
+        // El recorte usa copia en escritura. Guardarlo no cambia la cobertura
+        // y no requiere redondear prematuramente el fondo pendiente.
+        self.clip.clone()
+    }
+    pub fn restore_clip(&mut self, clip: Clip) -> Result<()> {
+        self.both(|canvas| canvas.reopen(clip.clone()))
+    }
+    fn reopen(&mut self, clip: Clip) -> Result<()> {
+        if clip.same(&self.clip) {
+            return Ok(());
+        }
+        if clip.0.len() != self.height * self.samples {
+            return Err(Geometry);
+        }
+        if self.pending.is_some() {
+            self.commit_background();
+        }
+        self.clip = clip;
+        Ok(())
+    }
     pub fn clip(&mut self, path: &Path, odd: bool) -> Result<()> {
         // Las dos superficies de una página aislada tienen siempre el mismo
         // recorte. Sin un relleno a medias basta calcularlo una vez.

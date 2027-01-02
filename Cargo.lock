@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "centollo-pdf"
-version = "2.0.0"
+version = "2.2.0"
 dependencies = [
  "brotli-decompressor",
  "centollo-ccitt",

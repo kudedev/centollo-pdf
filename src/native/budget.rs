@@ -1,6 +1,7 @@
 //! Admisión por reservas. Varias ventanas pueden compartir un presupuesto
 //! sin bloquearse entre sí ni cambiar los límites de un documento abierto.
 use super::{Arc, AtomicU64, Bytes, Document, Error, Options, Ordering, Path, Result, source};
+use crate::limits;
 struct State {
     limit: u64,
     live: AtomicU64,
@@ -63,7 +64,7 @@ impl MemoryBudget {
         let index = (options.objects as u64)
             .checked_mul(16)
             .and_then(|v| v.checked_add(24 * options.pages.min(super::MAX_PAGES) as u64))
-            .and_then(|v| v.checked_add(64 << 20))
+            .and_then(|v| v.checked_add(limits::OBJECTS))
             .and_then(|v| v.checked_add(file))
             .ok_or(Error::Limit("memoria compartida"))?;
         self.charge(index)
@@ -109,7 +110,7 @@ impl MemoryBudget {
 }
 impl Document {
     pub(super) fn reserve(&self, bytes: usize) -> Result<Option<Reservation>> {
-        self.0
+        self.inner
             .allocation
             .as_ref()
             .map(|funds| funds.pool.charge(bytes as u64))

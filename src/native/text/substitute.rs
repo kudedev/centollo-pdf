@@ -2,7 +2,7 @@
 //! No se consulta el sistema de fuentes del dispositivo.
 #[cfg(all(feature = "font-styles", feature = "flate"))]
 use super::Error;
-use super::{Dict, Keys, Result};
+use super::{Dict, Keys, Result, Value};
 
 #[cfg(feature = "font-styles")]
 type Style = fn() -> Result<&'static [u8]>;
@@ -39,7 +39,7 @@ macro_rules! style {
                             $style,
                             ".ttf.z"
                         ));
-                        super::filters::decode(&d, bytes, 512 << 10).ok()
+                        super::filters::decode(&d, bytes, crate::limits::FACE).ok()
                     });
                 DATA.as_deref().ok_or(Error::Pdf("estilo de fuente"))
             }
@@ -151,6 +151,32 @@ pub(super) fn is_standard(name: &[u8]) -> bool {
             b"Bold" | b"Italic" | b"Oblique" | b"BoldItalic" | b"BoldOblique"
         )
     })
+}
+
+/// La cara que suple a una fuente sin programa, por su nombre. Sin nombre,
+/// para mostrar la página vale Helvetica. Una Type 1 simple con el nombre de
+/// una romana estándar lleva la suya; las demás, la de su familia.
+pub(super) fn face(
+    d: &Dict,
+    descriptor: Option<&Dict>,
+    simple: bool,
+    serif: bool,
+    preview: bool,
+) -> Result<Option<skrifa::Font>> {
+    let name = match d.opt("BaseFont").map(Value::name) {
+        Some(Ok(name)) => name,
+        _ if preview => b"Helvetica",
+        _ => d.req("BaseFont")?.name()?,
+    };
+    let bytes = if simple
+        && d.req("Subtype")?.name()? == b"Type1"
+        && let Some(bytes) = standard_roman(name)
+    {
+        bytes
+    } else {
+        lookup(name, descriptor, serif)?
+    };
+    Ok(skrifa::Font::new(bytes, 0))
 }
 
 pub(super) fn lookup(

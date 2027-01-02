@@ -14,10 +14,10 @@ pub(super) fn check_form(doc: &Document, synchronized_xfa: bool) -> Result<usize
 
 /// Formulario del documento si se le puede añadir una revisión.
 pub(super) fn check_catalog(doc: &Document, synchronized_xfa: bool) -> Result<Option<Dict>> {
-    if doc.0.repaired || doc.0.index.revision().repaired {
+    if doc.inner.repaired || doc.index().revision().repaired {
         return Err(Error::Unsupported("escritura tras reparación"));
     }
-    let root = doc.object(doc.0.index.root)?;
+    let root = doc.object(doc.index().root)?;
     let catalog = root.value.dict()?;
     let Some(value) = catalog.opt("AcroForm") else {
         return Ok(None);
@@ -31,7 +31,7 @@ pub(super) fn check_catalog(doc: &Document, synchronized_xfa: bool) -> Result<Op
 
 pub(super) fn check_structure(doc: &Document, synchronized_xfa: bool) -> Result<usize> {
     let form = check_catalog(doc, synchronized_xfa)?;
-    let root = doc.object(doc.0.index.root)?;
+    let root = doc.object(doc.index().root)?;
     if root.value.dict()?.opt("Perms").is_some() {
         return Err(Error::Unsupported("permisos o firma de documento"));
     }
@@ -106,9 +106,9 @@ pub(super) struct Revision<'a> {
 }
 impl<'a> Revision<'a> {
     pub fn new(document: &'a Document) -> Result<Self> {
-        let index = &document.0.index;
+        let index = document.index();
         let next = index.revision().size.max(index.capacity());
-        if next > document.0.options.objects.min(8_000_000) {
+        if next > document.options().objects.min(8_000_000) {
             return Err(Error::Limit("tabla de referencias"));
         }
         Ok(Self {
@@ -124,10 +124,9 @@ impl<'a> Revision<'a> {
             pdf2: encode::header_version(document) == Some(b"2.0"),
             images: BTreeMap::new(),
             stream_budget: document
-                .0
-                .options
+                .options()
                 .surface_bytes
-                .min(document.0.options.file_bytes.min(crate::MAX_FILE) as usize),
+                .min(document.options().file_bytes.min(crate::MAX_FILE) as usize),
             #[cfg(feature = "fonts")]
             font: None,
         })
@@ -160,7 +159,7 @@ impl<'a> Revision<'a> {
         Ok(id)
     }
     pub fn reserve(&mut self) -> Result<Id> {
-        if self.next as usize >= self.document.0.options.objects.min(8_000_000) {
+        if self.next as usize >= self.document.options().objects.min(8_000_000) {
             return Err(Error::Limit("objetos de salida"));
         }
         let id = Id(self.next, 0);
@@ -219,7 +218,7 @@ impl<'a> Revision<'a> {
         } else {
             self.layout.len()
         };
-        if reopened.page_count() != count || reopened.0.index.root != self.document.0.index.root {
+        if reopened.page_count() != count || reopened.index().root != self.document.index().root {
             return Err(Error::Pdf("catálogo de la copia"));
         }
         for (&id, pending) in &self.objects {

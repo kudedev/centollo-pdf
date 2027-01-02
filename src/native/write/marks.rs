@@ -79,7 +79,7 @@ impl Image {
 
 impl Image {
     pub(super) fn check_replacement(&self, doc: &Document) -> Result<()> {
-        if self.pixels.len() > doc.0.options.surface_bytes {
+        if self.pixels.len() > doc.options().surface_bytes {
             return Err(Error::Limit("imagen de salida"));
         }
         if self.crop != [0., 0., 1., 1.] {
@@ -183,7 +183,7 @@ impl Editor {
         if !valid(rect) || !degrees.is_finite() {
             return Err(Error::Size);
         }
-        if image.pixels.len() > self.view.0.options.surface_bytes {
+        if image.pixels.len() > self.view.options().surface_bytes {
             return Err(Error::Limit("imagen de salida"));
         }
         self.page_change(n, Mark::Image(rect, image, degrees.rem_euclid(360.)))

@@ -50,7 +50,7 @@ impl Programs {
             }
             _ => Some(enc.name()?),
         };
-        let map = unicode_mapping(doc, d)?;
+        let map = unicode_mapping(doc, d, false)?;
         let listed = listed(procedures);
         let mut chars = Vec::with_capacity(256);
         for code in 0..=255u8 {
@@ -79,7 +79,7 @@ impl Programs {
                 .map(Value::id)
                 .transpose()?;
             let text = map
-                .lookup(u32::from(code), &mut [0; 4])
+                .lookup(u64::from(code), &mut [0; 4])
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     let inferred: String = std::str::from_utf8(name)

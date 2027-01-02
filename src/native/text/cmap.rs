@@ -52,13 +52,32 @@ fn utf16(raw: &[u8]) -> Result<String> {
 /// Las entradas posteriores (incluido un CMap derivado) tienen prioridad.
 #[derive(Debug, Default)]
 pub(super) struct Unicode {
-    pub explicit: HashMap<u32, String>,
-    linear: Option<(std::ops::RangeInclusive<u32>, u16)>,
+    pub explicit: HashMap<u64, String>,
+    mixed: bool,
+    linear: Option<(std::ops::RangeInclusive<u64>, u16)>,
 }
 impl Unicode {
+    pub fn new(mixed: bool) -> Self {
+        Self {
+            mixed,
+            ..Self::default()
+        }
+    }
+
+    // Con longitud fija se toleran los ceros de relleno de algunos productores.
+    // Con varias longitudes, <01> y <0001> pueden ser dos letras distintas.
+    fn key(&self, source: u32, width: usize) -> u64 {
+        let prefix = if self.mixed { (width as u64) << 32 } else { 0 };
+        prefix | u64::from(source)
+    }
+
+    pub fn get<'a>(&'a self, code: &Code, buf: &'a mut [u8; 4]) -> Option<&'a str> {
+        self.lookup(self.key(code.source, code.width), buf)
+    }
+
     // Los productores suelen dividir un tramo consecutivo en grupos de
     // 256 códigos. Conservarlo compacto también entre bloques beginbfrange.
-    fn consecutive(&mut self, first: u32, last: u32, unit: u16) -> bool {
+    fn consecutive(&mut self, first: u64, last: u64, unit: u16) -> bool {
         if !self.explicit.is_empty() {
             return false;
         }
@@ -80,12 +99,12 @@ impl Unicode {
         self.linear.is_none() && self.explicit.is_empty()
     }
 
-    fn scalar(first: u16, offset: u32) -> char {
+    fn scalar(first: u16, offset: u64) -> char {
         let unit = first.wrapping_add(offset as u16);
         char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER)
     }
 
-    pub fn lookup<'a>(&'a self, code: u32, buf: &'a mut [u8; 4]) -> Option<&'a str> {
+    pub fn lookup<'a>(&'a self, code: u64, buf: &'a mut [u8; 4]) -> Option<&'a str> {
         if let Some(text) = self.explicit.get(&code) {
             return Some(text);
         }
@@ -103,7 +122,7 @@ impl Unicode {
             for (i, code) in range.enumerate() {
                 self.explicit
                     .entry(code)
-                    .or_insert_with(|| Self::scalar(first, i as u32).to_string());
+                    .or_insert_with(|| Self::scalar(first, i as u64).to_string());
             }
         }
     }
@@ -163,6 +182,8 @@ pub(super) fn parse(data: &[u8], mut map: Unicode) -> Result<Unicode> {
                     if total > 65536 {
                         return Err(Error::Limit("entradas CMap"));
                     }
+                    let first = map.key(first, width);
+                    let last = map.key(last, width);
                     let v = c.operand()?;
                     if let Value::Array(values) = v {
                         if values.len() > len {
@@ -253,7 +274,7 @@ impl Cid {
                 let entry = list.next().ok_or(Error::Pdf("anchuras CID"))?;
                 // Un rango completamente fuera de los CID de 16 bits no
                 // representa ningún glifo. Consumirlo sin expandirlo.
-                if doc.0.preview
+                if doc.preview()
                     && start.number()? > 65535.
                     && entry.number().is_ok_and(|v| v > 65535.)
                 {
@@ -325,7 +346,7 @@ impl Vertical {
                 let triple = |v: &[Value; 3]| -> Result<[f64; 3]> {
                     Ok([v[0].number()?, v[1].number()?, v[2].number()?].map(|x| x / 1000.))
                 };
-                if doc.0.preview
+                if doc.preview()
                     && first.number()? > 65535.
                     && item.number().is_ok_and(|v| v > 65535.)
                 {
@@ -395,6 +416,31 @@ mod tests {
             assert_eq!(error.to_string(), expected.to_string());
         }
     }
+    #[test]
+    fn mixed_linear_range_keeps_its_width_when_expanded() {
+        let map = parse(
+            b"1 beginbfrange <0000> <00ff> <0041> endbfrange",
+            Unicode::new(true),
+        )
+        .unwrap();
+        let mut map = parse(b"2 beginbfchar <01> <0058> <0002> <> endbfchar", map).unwrap();
+        for _ in 0..2 {
+            let lookup = |source, width| {
+                let code = Code {
+                    source,
+                    width,
+                    cid: 0,
+                };
+                map.get(&code, &mut [0; 4]).map(str::to_owned)
+            };
+            assert_eq!(lookup(1, 1).as_deref(), Some("X"));
+            assert_eq!(lookup(1, 2).as_deref(), Some("B"));
+            assert_eq!(lookup(2, 2).as_deref(), Some(""));
+            assert_eq!(lookup(1, 3), None);
+            map.expand();
+        }
+    }
+
     #[test]
     fn consecutive_ranges_keep_their_offsets_and_inherited_exceptions() {
         let base = parse(

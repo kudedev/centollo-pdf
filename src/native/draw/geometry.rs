@@ -10,7 +10,7 @@ struct Chunk {
     count: u64,
     /// Rellenos anteriores al primer color del fragmento. Usan el vigente.
     inherited: usize,
-    intent: Option<colors::Intent>,
+    intent: Option<color::Intent>,
     color: Option<Color>,
     used: usize,
 }
@@ -95,7 +95,7 @@ fn read(
                     // El espacio nuevo empieza en negro.
                     ink = Some([0.; 3]);
                 }
-                (b"ri", false) => intent = Some(colors::Intent::parse(&name)),
+                (b"ri", false) => intent = Some(color::Intent::parse(&name)),
                 (b"BMC", false) | (b"BDC", true) if name != b"OC" && cur.word().ok()? == b"EMC" => {
                     count += 1;
                 }
@@ -346,8 +346,7 @@ impl Draw<'_> {
                 if count
                     > self
                         .doc
-                        .0
-                        .options
+                        .options()
                         .operations
                         .saturating_sub(self.stats.operations)
                 {
@@ -381,7 +380,7 @@ impl Draw<'_> {
             || self.visibility.len() >= 256
             || self.extracting()
             || !self.visible()
-            || !self.active.is_empty()
+            || !self.can_batch()
             || self.recording.is_some()
             || self.recorded.is_some()
             || self.pattern_depth != 0
@@ -403,8 +402,10 @@ impl Draw<'_> {
     ) -> Option<Sheet> {
         let bytes = &data[start..];
         let long = bytes.len() >= LONG;
-        let share = if long { 48 << 10 } else { SHARE };
-        if ahead && !(long && self.plain_fills()) || !long && !curved(bytes) {
+        let share = if long { limits::DENSE_SHARE } else { SHARE };
+        // El padre aún conserva su lote mientras se ejecuta un formulario.
+        // Limitar las colas secundarias al lote en curso.
+        if ahead && (self.handoff.form || !long || !self.plain_fills()) || !long && !curved(bytes) {
             return None;
         }
         // El indicio solo determina el reparto. parse valida todos los
@@ -415,6 +416,7 @@ impl Draw<'_> {
         let threads = self
             .lanes()
             .min(match (long, clips) {
+                _ if self.handoff.form => 2,
                 (false, _) => 4,
                 (true, true) => 12,
                 (true, false) => 10,
@@ -424,10 +426,15 @@ impl Draw<'_> {
         let minimum = if long { TAIL } else { SHORT - 2048 };
         // Los recortes conservan todos sus puntos hasta que se aplica el lote, y
         // ocupan muchas veces su texto. El lote anterior indica cuántas.
-        let options = &self.doc.0.options;
+        let options = self.doc.options();
         let budget = options
             .surface_bytes
-            .min(if clips { 128 << 20 } else { 48 << 20 });
+            .min(if clips { limits::CLIPS } else { limits::APART });
+        let budget = if self.handoff.form {
+            budget.min(limits::FORM_BATCH)
+        } else {
+            budget
+        };
         let budget = if ahead {
             budget / (flow::depth(clips) + 1)
         } else {
@@ -435,20 +442,27 @@ impl Draw<'_> {
         };
         // Pintar recortes ocupa a todos los hilos. Solo se adelantan otros si
         // cada uno pide su puesto.
-        if clips && ahead && !self.share.as_ref().is_some_and(|share| share.shared()) {
+        if clips
+            && ahead
+            && !self
+                .handoff
+                .share
+                .as_ref()
+                .is_some_and(|share| share.shared())
+        {
             return None;
         }
         let most = if clips {
-            (budget as f64 * 0.8 / self.spread) as usize
+            (budget as f64 * 0.8 / self.handoff.spread) as usize
         } else if ahead {
             usize::MAX
         } else {
-            2 << 20
+            limits::FILLS
         };
         // Los planos pueden alternar series largas de rellenos con trazos.
         // Si un corte cae en una zona sin rellenos, intentar repartir solo
         // el prefijo. Cada intento reduce a la mitad los bytes candidatos.
-        let mut size = bytes.len().min(most.max(minimum)).min(5 << 20);
+        let mut size = bytes.len().min(most.max(minimum)).min(limits::SERIES);
         let parts = loop {
             // Más fragmentos que hilos, para que uno lento no retrase al resto.
             let lanes = (3 * threads).min(size * 2 / share).max(1);
@@ -468,8 +482,8 @@ impl Draw<'_> {
         let cut = std::sync::Arc::new(Cut(usize::MAX.into()));
         let shared = pool.scratch();
         let limit = cut.clone();
-        let turn = match &self.share {
-            Some(share) if ahead && self.flow.clipping() => share.hold(),
+        let turn = match &self.handoff.share {
+            Some(share) if ahead && self.handoff.flow.clipping() => share.hold(),
             _ => 0,
         };
         let work = pool.start_at(data, parts.clone(), threads, turn, move |i, p| {
@@ -531,7 +545,7 @@ impl Draw<'_> {
                     .state
                     .fill_space
                     .as_ref()
-                    .is_some_and(colors::Space::non_marking);
+                    .is_some_and(color::Space::non_marking);
             if chunk.used == 0
                 || hidden
                 || groups
@@ -541,7 +555,7 @@ impl Draw<'_> {
                 break;
             }
             self.stats.operations += chunk.count;
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             chunk.marks.tint(chunk.inherited, self.state.fill);
@@ -569,16 +583,16 @@ impl Draw<'_> {
             }
         }
         if clips {
-            self.spread = widest;
+            self.handoff.spread = widest;
         }
         // El primer fragmento lo analiza el propio intérprete. Si no se llega al
         // segundo, el reparto solo ha costado tiempo: espaciar los siguientes.
-        self.lost = match groups.len() {
-            0 | 1 => (self.lost + 1).min(6),
+        self.handoff.lost = match groups.len() {
+            0 | 1 => (self.handoff.lost + 1).min(6),
             _ => 0,
         };
         if batch.wait != 0 {
-            batch.wait = share << self.lost;
+            batch.wait = share << self.handoff.lost;
         }
         if groups.is_empty() {
             return Ok(batch);
@@ -587,7 +601,7 @@ impl Draw<'_> {
         // para el barrido.
         {
             let _stage = stage(Stage::Fill);
-            let share = self.share.as_ref().filter(|share| share.shared());
+            let share = self.handoff.share.as_ref().filter(|share| share.shared());
             let workers = self.canvas.workers();
             // Los hilos de unos recortes toman puesto según queda libre.
             let (seat, crew) = match share {

@@ -133,6 +133,46 @@ impl Draw<'_> {
     fn points(&self, v: &Value) -> Result<Vec<Point>> {
         Ok(self.values(v)?.as_chunks::<2>().0.to_vec())
     }
+    // Cada par de coordenadas genera un operador m o l. Comprobar el
+    // presupuesto antes de expandir referencias que repiten la misma lista.
+    fn ink_list(&self, out: &mut String, list: &Value) -> Result<()> {
+        let list = self.memory.resolve(self.doc, list)?;
+        let paths = list.array()?;
+        let mut left = self
+            .doc
+            .options()
+            .operations
+            .saturating_sub(self.stats.operations);
+        for (i, path) in paths.iter().enumerate() {
+            if i.is_multiple_of(64) && (self.cancelled)() {
+                return Err(Error::Cancelled);
+            }
+            let values = self.memory.resolve(self.doc, path)?;
+            let n = values.array()?.len() / 2;
+            left = left
+                .checked_sub(n as u64)
+                .ok_or(Error::Limit("operaciones"))?;
+        }
+        for path in paths {
+            if (self.cancelled)() {
+                return Err(Error::Cancelled);
+            }
+            let values = self.memory.resolve(self.doc, path)?;
+            let (pairs, rest) = values.array()?.as_chunks::<2>();
+            for (i, point) in pairs.iter().enumerate() {
+                if i.is_multiple_of(4096) && (self.cancelled)() {
+                    return Err(Error::Cancelled);
+                }
+                let x = self.doc.resolve(&point[0])?.number()?;
+                let y = self.doc.resolve(&point[1])?.number()?;
+                draw(out, if i == 0 { "m" } else { "l" }, &[[x, y]]);
+            }
+            if let [odd] = rest {
+                self.doc.resolve(odd)?.number()?;
+            }
+        }
+        Ok(())
+    }
     // Ausente: el valor predeterminado. Una matriz vacía: transparente.
     fn tint(&self, d: &Dict, key: &str, default: Option<&[f64]>) -> Result<Option<Vec<f64>>> {
         let Some(v) = d.opt(key) else {
@@ -259,9 +299,7 @@ impl Draw<'_> {
                     }
                 } else if kind == b"Ink" {
                     if let Some(list) = d.opt("InkList") {
-                        for part in self.doc.resolve(list)?.array()? {
-                            polyline(&mut out, &self.points(part)?);
-                        }
+                        self.ink_list(&mut out, list)?;
                     }
                 } else if let Some(points) = array("Vertices")? {
                     polyline(&mut out, &points);

@@ -165,6 +165,128 @@ fn table_before_empty_revision(data: &[u8], trailer: usize, end: usize, root: Id
     Ok(table)
 }
 
+/// El cierre de un archivo que empieza por la cabecera de un PDF: desde el
+/// último `startxref` de sus últimos 64 KiB.
+fn closing(data: &[u8]) -> Result<&[u8]> {
+    if !data
+        .get(..data.len().min(1024))
+        .unwrap_or_default()
+        .windows(5)
+        .any(|s| s == b"%PDF-")
+    {
+        return Err(Invalid("cabecera"));
+    }
+    let tail = &data[data.len().saturating_sub(65536)..];
+    let last = tail
+        .windows(9)
+        .rposition(|s| s == b"startxref")
+        .ok_or(Invalid("startxref"))?;
+    Ok(&tail[last..])
+}
+/// Filas de una tabla clásica, hasta su `trailer`: el número de cada objeto y
+/// lo que la tabla dice de él.
+fn rows(
+    cur: &mut Cursor<'_>,
+    limit: usize,
+    expected_trailer: &mut Option<usize>,
+) -> Result<Vec<(usize, Entry)>> {
+    cur.expect(b"xref")?;
+    let mut entries = Vec::new();
+    loop {
+        cur.skip();
+        if cur.rest().starts_with(b"trailer") {
+            if expected_trailer.take().is_some_and(|pos| pos != cur.pos) {
+                return Err(Invalid("posición del trailer anterior"));
+            }
+            cur.expect(b"trailer")?;
+            break;
+        }
+        let start = cur.uint()?;
+        let len = cur.uint()?;
+        if start.saturating_add(len) > limit || entries.len() + len > limit {
+            return Err(Limit("referencias"));
+        }
+        for i in start..start + len {
+            let offset = cur.uint()?;
+            let generation = cur.uint()?;
+            let ent = match cur.word()? {
+                b"n" => Entry::Plain(
+                    offset,
+                    generation.try_into().map_err(|_| Invalid("generación"))?,
+                ),
+                b"f" => Entry::Free,
+                _ => return Err(Invalid("entrada de referencias")),
+            };
+            entries.push((i, ent))
+        }
+    }
+    Ok(entries)
+}
+/// Comprueba que una revisión declara el mismo cifrado que la última, que es
+/// quien lo fija, y lo anota al verlo en ella.
+#[cfg(feature = "passwords")]
+fn same_cipher(
+    t: &Dict,
+    _entry: &Value,
+    encrypted: &mut Option<(Value, Vec<u8>)>,
+    last: bool,
+) -> Result<()> {
+    let identifier = match t.opt("ID") {
+        Some(Value::Array(a)) if let Some(Value::Bytes(b)) = a.first() => b.as_slice(),
+        None => &[],
+        _ => return Err(Invalid("ID de documento")),
+    };
+    if let Some((entry, first)) = &encrypted {
+        if entry != _entry || first != identifier {
+            return Err(Invalid("cambio de cifrado entre revisiones"));
+        }
+    } else if last {
+        *encrypted = Some((_entry.clone(), identifier.to_vec()));
+    } else {
+        return Err(Invalid("falta Encrypt en la última revisión"));
+    }
+    Ok(())
+}
+#[cfg(feature = "write")]
+impl Revision {
+    /// Anota lo que el tráiler de una revisión, la que hace `depth` desde la
+    /// última, deja para escribir otra: el tamaño y las claves propias.
+    fn carry(&mut self, t: &Dict, depth: usize) {
+        self.depth = depth;
+        let size = t.opt("Size").and_then(|v| v.uint().ok());
+        let size = size.unwrap_or_default();
+        // El último Size decide qué objetos existen.
+        self.exact &= self.depth == 1 || size <= self.size;
+        self.size = self.size.max(size);
+        // Nunca trasladar parámetros del flujo de referencias a una tabla clásica.
+        for (key, value) in t {
+            if matches!(
+                key.as_slice(),
+                b"Size"
+                    | b"Prev"
+                    | b"Root"
+                    | b"Info"
+                    | b"Encrypt"
+                    | b"XRefStm"
+                    | b"Type"
+                    | b"W"
+                    | b"Index"
+                    | b"Length"
+                    | b"Filter"
+                    | b"DecodeParms"
+                    | b"DL"
+                    | b"F"
+                    | b"FFilter"
+                    | b"FDecodeParms"
+            ) {
+                continue;
+            }
+            if !self.trailer.contains_key(key) {
+                self.trailer.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
 fn header(cur: &mut Cursor<'_>) -> Result<Id> {
     let id = Id(
         cur.uint()?.try_into().map_err(|_| Invalid("objeto"))?,
@@ -388,20 +510,8 @@ impl Index {
         _password: &str,
         preview: bool,
     ) -> Result<Self> {
-        if !data
-            .get(..data.len().min(1024))
-            .unwrap_or_default()
-            .windows(5)
-            .any(|s| s == b"%PDF-")
-        {
-            return Err(Invalid("cabecera"));
-        }
-        let tail = &data[data.len().saturating_sub(65536)..];
-        let last = tail
-            .windows(9)
-            .rposition(|s| s == b"startxref")
-            .ok_or(Invalid("startxref"))?;
-        let startxref = Cursor::new(&tail[last + 9..]).uint()?;
+        let closing = closing(data)?;
+        let startxref = Cursor::new(&closing[9..]).uint()?;
         let mut next = Some(startxref);
         let mut me = Self {
             root: Id::default(),
@@ -414,8 +524,8 @@ impl Index {
                 startxref,
                 // El índice puede ser legible aun cuando se haya perdido
                 // el cierre. En ese caso no se puede ampliar esta revisión.
-                repaired: preview || !tail[last + 9..].windows(5).any(|s| s == b"%%EOF"),
-                exact: tail.len() - last <= 1024 && strict::ends(&tail[last..]),
+                repaired: preview || !closing[9..].windows(5).any(|s| s == b"%%EOF"),
+                exact: closing.len() <= 1024 && strict::ends(closing),
                 ..Default::default()
             },
             decode,
@@ -437,36 +547,7 @@ impl Index {
             cur.skip();
             let mut empty_table = false;
             let trailer = if cur.rest().starts_with(b"xref") {
-                cur.expect(b"xref")?;
-                let mut entries = Vec::new();
-                loop {
-                    cur.skip();
-                    if cur.rest().starts_with(b"trailer") {
-                        if expected_trailer.take().is_some_and(|pos| pos != cur.pos) {
-                            return Err(Invalid("posición del trailer anterior"));
-                        }
-                        cur.expect(b"trailer")?;
-                        break;
-                    }
-                    let start = cur.uint()?;
-                    let len = cur.uint()?;
-                    if start.saturating_add(len) > limit || entries.len() + len > limit {
-                        return Err(Limit("referencias"));
-                    }
-                    for i in start..start + len {
-                        let offset = cur.uint()?;
-                        let generation = cur.uint()?;
-                        let ent = match cur.word()? {
-                            b"n" => Entry::Plain(
-                                offset,
-                                generation.try_into().map_err(|_| Invalid("generación"))?,
-                            ),
-                            b"f" => Entry::Free,
-                            _ => return Err(Invalid("entrada de referencias")),
-                        };
-                        entries.push((i, ent))
-                    }
-                }
+                let mut entries = rows(&mut cur, limit, &mut expected_trailer)?;
                 #[cfg(feature = "write")]
                 {
                     me.revision.exact &= strict::closes(data, cur.pos, visited.len() == 1);
@@ -486,16 +567,7 @@ impl Index {
                 for (i, e) in used {
                     me.put(i, e, limit)?
                 }
-                if let Some(hybrid) = trailer.dict()?.opt("XRefStm") {
-                    me.single_classic = false;
-                    let mut extra = at(data, hybrid.uint()?)?;
-                    let size = if preview {
-                        trailer.dict()?.opt("Size").and_then(|v| v.uint().ok())
-                    } else {
-                        None
-                    };
-                    me.xref_stream(&mut extra, limit, &xref, read, size)?;
-                }
+                me.supplement(data, trailer.dict()?, limit, preview, &xref, read)?;
                 for (i, e) in free {
                     me.put(i, e, limit)?
                 }
@@ -513,64 +585,12 @@ impl Index {
             };
             let t = trailer.dict()?;
             #[cfg(feature = "write")]
-            {
-                let rev = &mut me.revision;
-                rev.depth = visited.len();
-                let size = t.opt("Size").and_then(|v| v.uint().ok());
-                let size = size.unwrap_or_default();
-                // El último Size decide qué objetos existen.
-                rev.exact &= rev.depth == 1 || size <= rev.size;
-                rev.size = rev.size.max(size);
-                // Nunca trasladar parámetros del flujo de referencias a una tabla clásica.
-                for (key, value) in t {
-                    if matches!(
-                        key.as_slice(),
-                        b"Size"
-                            | b"Prev"
-                            | b"Root"
-                            | b"Info"
-                            | b"Encrypt"
-                            | b"XRefStm"
-                            | b"Type"
-                            | b"W"
-                            | b"Index"
-                            | b"Length"
-                            | b"Filter"
-                            | b"DecodeParms"
-                            | b"DL"
-                            | b"F"
-                            | b"FFilter"
-                            | b"FDecodeParms"
-                    ) {
-                        continue;
-                    }
-                    if !rev.trailer.contains_key(key) {
-                        rev.trailer.insert(key.clone(), value.clone());
-                    }
-                }
-            }
+            me.revision.carry(t, visited.len());
             if let Some(_entry) = t.opt("Encrypt") {
                 #[cfg(not(feature = "passwords"))]
                 return Err(Unsupported("cifrado"));
                 #[cfg(feature = "passwords")]
-                {
-                    let identifier = match t.opt("ID") {
-                        Some(Value::Array(a)) if let Some(Value::Bytes(b)) = a.first() => {
-                            b.as_slice()
-                        }
-                        None => &[],
-                        _ => return Err(Invalid("ID de documento")),
-                    };
-                    if let Some((entry, first)) = &encrypted {
-                        if entry != _entry || first != identifier {
-                            return Err(Invalid("cambio de cifrado entre revisiones"));
-                        }
-                    } else if visited.len() == 1 {
-                        encrypted = Some((_entry.clone(), identifier.to_vec()));
-                    } else {
-                        return Err(Invalid("falta Encrypt en la última revisión"));
-                    }
-                }
+                same_cipher(t, _entry, &mut encrypted, visited.len() == 1)?;
             }
             if me.info.is_none() {
                 me.info = t.get(b"Info".as_slice()).cloned()
@@ -641,6 +661,28 @@ impl Index {
         Ok(data.into())
     }
 
+    /// Lee el suplemento de una tabla clásica, si su tráiler lo declara.
+    fn supplement(
+        &mut self,
+        data: &[u8],
+        trailer: &Dict,
+        limit: usize,
+        preview: bool,
+        xref: &impl Fn(&Dict, &[u8], usize, usize) -> Result<Vec<u8>>,
+        read: &StreamTable<'_>,
+    ) -> Result<()> {
+        if let Some(hybrid) = trailer.opt("XRefStm") {
+            self.single_classic = false;
+            let mut extra = at(data, hybrid.uint()?)?;
+            let size = if preview {
+                trailer.opt("Size").and_then(|v| v.uint().ok())
+            } else {
+                None
+            };
+            self.xref_stream(&mut extra, limit, xref, read, size)?;
+        }
+        Ok(())
+    }
     fn put(&mut self, i: usize, e: Entry, limit: usize) -> Result<()> {
         if i >= limit {
             return Err(Limit("referencias"));

@@ -677,6 +677,17 @@ fn preview_can_skip_a_stray_word_without_consuming_arguments() {
     assert_eq!(image[(4, 4)].0, [0, 255, 0]);
 }
 
+/// Sin fuentes nadie usa un array de `TJ`: el operando ilegible y el operador
+/// se omiten por separado, y no se repara como con ellas.
+#[cfg(not(feature = "fonts"))]
+#[test]
+fn without_fonts_a_damaged_text_array_is_skipped_instead_of_repaired() {
+    let bytes = scene(&[b"[(a) - (b)] TJ 1 0 0 rg 0 0 16 8 re f"], false);
+    let mut renderer = view(bytes).unwrap().renderer();
+    assert_eq!(renderer.render(1, 16).unwrap()[(4, 4)].0, [255, 0, 0]);
+    assert_eq!(renderer.stats().recovered, 2);
+}
+
 #[cfg(feature = "fonts")]
 #[test]
 fn preview_keeps_the_selected_font_after_a_missing_name() {

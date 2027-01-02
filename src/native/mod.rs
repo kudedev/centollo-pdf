@@ -11,6 +11,7 @@ mod calc;
     feature = "jbig2"
 ))]
 mod codecs;
+mod color;
 mod draw;
 mod filters;
 mod images;
@@ -34,6 +35,7 @@ mod offload {
 pub use centollo_gpu as gpu;
 #[cfg(feature = "offload")]
 pub use offload::{Acceleration, AccelerationStats, Fallback};
+mod operands;
 mod optional;
 pub use optional::{Layer, LayerId};
 mod pages;
@@ -51,7 +53,7 @@ pub use tiles::{Direction, Request, Tile, Viewport};
 #[cfg(feature = "fonts")]
 mod text;
 use crate::{
-    MAX_FILE, MAX_PAGES, MAX_SIDE,
+    MAX_FILE, MAX_PAGES, MAX_SIDE, limits,
     source::{self, Bytes},
     trace::{Stage, stage},
 };
@@ -63,7 +65,7 @@ use std::sync::{
 };
 use std::{fmt, io, path::Path};
 #[cfg(feature = "fonts")]
-pub use text::{SearchIndex, SearchOptions, TextPage, TextReader, TextSpan};
+pub use text::{SearchIndex, SearchOptions, TextPage, TextSpan};
 // Los códecs pueden conservar la comprobación durante la decodificación.
 // Solo se retienen la generación y su contador, nunca el documento.
 type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -142,16 +144,16 @@ pub struct Options {
 }
 impl Options {
     fn form_capacity(&self) -> usize {
-        (self.cache_bytes / 8).min(8 << 20)
+        (self.cache_bytes / 8).min(limits::FORMS)
     }
     /// Funciones analizadas. Se descuenta de los píxeles solo lo que se usa.
     fn program_capacity(&self) -> usize {
-        (self.cache_bytes / 16).min(2 << 20)
+        (self.cache_bytes / 16).min(limits::PROGRAMS)
     }
     fn pixel_capacity(&self) -> usize {
         self.cache_bytes
             - self.cache_bytes / 3
-            - (self.cache_bytes / 8).min(1 << 20)
+            - (self.cache_bytes / 8).min(limits::LIST)
             - self.form_capacity()
     }
 }
@@ -188,16 +190,20 @@ struct Inner {
     tree: Mutex<pages::Tree>,
     groups: std::sync::OnceLock<optional::Groups>,
     #[cfg(feature = "icc")]
-    profiles: images::icc::Profiles,
+    profiles: color::icc::Profiles,
     allocation: Option<budget::Reservation>,
 }
 #[derive(Clone)]
-pub struct Document(
-    Arc<Inner>,
-    Arc<std::collections::BTreeMap<Id, bool>>,
-    Arc<shared::Shared>,
-    Arc<std::collections::BTreeMap<Id, interactive::fields::Edit>>,
-);
+pub struct Document {
+    /// El archivo abierto. Lo comparten todas las vistas del documento.
+    inner: Arc<Inner>,
+    /// Capas cuya visibilidad ha cambiado esta vista.
+    visible: Arc<std::collections::BTreeMap<Id, bool>>,
+    /// Superficies ya dibujadas que comparten los renderizadores de esta vista.
+    shared: Arc<shared::Shared>,
+    /// Valores de formulario que ha cambiado esta vista.
+    edits: Arc<std::collections::BTreeMap<Id, interactive::fields::Edit>>,
+}
 impl Document {
     /// Abre una instantánea compartida sin copiarla. El propietario debe
     /// devolver siempre los mismos bytes durante la vida del documento.
@@ -273,7 +279,7 @@ impl Document {
 
     /// Permisos efectivos, o None cuando el documento no está cifrado.
     pub fn access(&self) -> Option<Access> {
-        self.0.index.access()
+        self.index().access()
     }
 
     fn funded(
@@ -294,7 +300,7 @@ impl Document {
     ) -> Result<Self> {
         let _stage = stage(Stage::Index);
         let read_index = |bytes: &Bytes| {
-            let recover = preview && bytes.len() <= 16 << 20;
+            let recover = preview && bytes.len() <= limits::REPAIR;
             let open = if recover {
                 Index::open_for_rendering
             } else {
@@ -306,14 +312,16 @@ impl Document {
                 options.objects,
                 |d: &centollo_syntax::Dict, src: &[u8], limit, _expected| {
                     #[cfg(feature = "flate")]
-                    if _expected >= 16 << 20
+                    if _expected >= limits::INDEX
                         && _expected <= options.surface_bytes / 2
                         && options.threads >= 4
                         && filters::flate_only(d)
                         && d.opt("F").is_none()
                     {
                         let quota = crate::workers::Workers::reserve(
-                            options.threads.min(options.surface_bytes / (6 << 20)),
+                            options
+                                .threads
+                                .min(options.surface_bytes / limits::INFLATER),
                         );
                         let mut out = Vec::new();
                         if out.try_reserve_exact(_expected).is_ok()
@@ -342,14 +350,16 @@ impl Document {
                 },
                 &|_dict, _range, _size, _emit| {
                     #[cfg(feature = "flate")]
-                    if _size >= 16 << 20
+                    if _size >= limits::INDEX
                         && _size <= options.surface_bytes / 2
                         && options.threads >= 8
                         && filters::flate_only(_dict)
                         && _dict.opt("F").is_none()
                     {
                         let quota = crate::workers::Workers::reserve(
-                            options.threads.min(options.surface_bytes / (6 << 20)),
+                            options
+                                .threads
+                                .min(options.surface_bytes / limits::INFLATER),
                         );
                         let start = _range.start;
                         return scan_inflate::fold_at(
@@ -414,8 +424,8 @@ impl Document {
         if count == 0 || count > options.pages.min(MAX_PAGES) {
             return Err(Error::Limit("páginas"));
         }
-        Ok(Self(
-            Arc::new(Inner {
+        Ok(Self {
+            inner: Arc::new(Inner {
                 preview: matches!(opening, Opening::Reconstructed),
                 #[cfg(feature = "write")]
                 repaired: !matches!(opening, Opening::Original),
@@ -429,15 +439,32 @@ impl Document {
                 profiles: Default::default(),
                 allocation,
             }),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        ))
+            visible: Default::default(),
+            shared: Default::default(),
+            edits: Default::default(),
+        })
+    }
+    /// Límites y ajustes con los que se abrió el documento.
+    fn options(&self) -> &Options {
+        &self.inner.options
+    }
+    /// Tabla de objetos de la revisión abierta.
+    fn index(&self) -> &Index {
+        &self.inner.index
+    }
+    /// Bytes de la revisión abierta.
+    fn bytes(&self) -> &Arc<Bytes> {
+        &self.inner.bytes
+    }
+    /// Cierto si el archivo se reconstruyó o se reparó para mostrarlo. Entonces
+    /// se lee con tolerancia.
+    fn preview(&self) -> bool {
+        self.inner.preview
     }
     fn object(&self, id: Id) -> Result<Object> {
         let _stage = stage(Stage::Objects);
-        let mut object = self.0.index.get(&self.0.bytes, id)?;
-        self.0.index.inline(&self.0.bytes, &mut object.value);
+        let mut object = self.index().get(self.bytes(), id)?;
+        self.index().inline(self.bytes(), &mut object.value);
         Ok(object)
     }
     fn stream(
@@ -447,32 +474,36 @@ impl Document {
         what: &'static str,
     ) -> Result<std::borrow::Cow<'_, [u8]>> {
         let range = obj.stream.clone().ok_or(Error::Pdf(what))?;
-        Ok(self.0.index.stream_data(
-            &self.0.bytes,
+        Ok(self.index().stream_data(
+            self.bytes(),
             id,
             obj.value.dict()?,
             range,
-            self.0.options.surface_bytes,
+            self.options().surface_bytes,
         )?)
     }
     /// Decodifica un flujo de datos. Al mostrar, uno dañado da lo que se pueda
     /// leer de él.
     fn decode(&self, d: &centollo_syntax::Dict, src: &[u8], limit: usize) -> Result<Vec<u8>> {
-        Ok(if self.0.preview {
+        Ok(if self.preview() {
             filters::decode_view(d, src, limit)?
         } else {
             filters::decode(d, src, limit)?
         })
     }
     fn resolve(&self, v: &Value) -> Result<Value> {
-        let mut value = self.0.index.resolve(&self.0.bytes, v.clone())?;
+        let mut value = self.index().resolve(self.bytes(), v.clone())?;
         if matches!(v, Value::Ref(_)) {
-            self.0.index.inline(&self.0.bytes, &mut value);
+            self.index().inline(self.bytes(), &mut value);
         }
         Ok(value)
     }
     fn page(&self, n: usize) -> Result<pages::Page> {
-        self.0.tree.lock().map_err(|_| Error::Render)?.page(self, n)
+        self.inner
+            .tree
+            .lock()
+            .map_err(|_| Error::Render)?
+            .page(self, n)
     }
     /// Texto de fuentes simples y CID, en orden de contenido y sin reconstruir el diseño.
     #[cfg(feature = "fonts")]
@@ -482,30 +513,37 @@ impl Document {
     #[cfg(feature = "fonts")]
     pub fn is_scan(&self, n: usize) -> Result<bool> {
         let page = self.page(n)?;
-        let (text, area) = draw::extract_with_images(self, &page, false)?;
+        let (text, area) = draw::fonts::extract_with_images(self, &page, false)?;
         Ok(text.glyphs.is_empty() && area >= page.size[0] * page.size[1] * 0.45)
     }
     #[cfg(feature = "fonts")]
     pub fn text_page(&self, n: usize) -> Result<TextPage> {
-        draw::extract(self, &self.page(n)?, false)
+        draw::fonts::extract(self, &self.page(n)?, false)
     }
     /// Reconstruye líneas y espacios a partir de las posiciones en la página.
     /// Conserva los cuadriláteros para búsqueda y selección. Para obtener el
     /// orden original del flujo, utilice `text_page`.
     #[cfg(feature = "fonts")]
     pub fn reading_page(&self, n: usize) -> Result<TextPage> {
-        draw::extract(self, &self.page(n)?, true)
+        draw::fonts::extract(self, &self.page(n)?, true)
+    }
+    #[cfg(feature = "fonts")]
+    pub fn text_reader(&self) -> TextReader {
+        TextReader {
+            doc: self.clone(),
+            cache: text::Reuse::default(),
+        }
     }
     /// Tamaño de la revisión abierta. Se mantiene al modificar o borrar el original.
     pub fn source_len(&self) -> u64 {
-        self.0.bytes.len() as u64
+        self.bytes().len() as u64
     }
     /// Copia exactamente el intervalo pedido de la revisión inmutable.
     pub fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<()> {
-        Ok(self.0.bytes.read_exact_at(out, offset)?)
+        Ok(self.bytes().read_exact_at(out, offset)?)
     }
     pub fn page_count(&self) -> usize {
-        self.0.count
+        self.inner.count
     }
     /// Coordenadas sin redondear en puntos de la página visible.
     pub fn geometry(&self, n: usize) -> Result<Geometry> {
@@ -527,6 +565,21 @@ impl Document {
             epoch: Arc::default(),
             current: Arc::default(),
         }
+    }
+}
+/// Extracción secuencial con un máximo de cuatro fuentes simples reutilizadas.
+#[cfg(feature = "fonts")]
+pub struct TextReader {
+    doc: Document,
+    cache: text::Reuse,
+}
+#[cfg(feature = "fonts")]
+impl TextReader {
+    /// Número de página desde uno, tamaño en puntos y glifos en orden de contenido.
+    pub fn page(&mut self, n: usize) -> Result<([f32; 2], TextPage)> {
+        let page = self.doc.page(n)?;
+        let text = draw::fonts::extract_cached(&self.doc, &page, false, Some(&mut self.cache))?.0;
+        Ok((page.size.map(|x| x as f32), text))
     }
 }
 /// Conversión entre coordenadas PDF y la página recortada y rotada.
@@ -562,10 +615,7 @@ impl Session {
             cache: Default::default(),
             used: 0,
             cache_funds: None,
-            images: Default::default(),
-            list: None,
-            forms: Default::default(),
-            parsers: Default::default(),
+            retained: Default::default(),
             stats: Default::default(),
             memory: Default::default(),
             isolated: Default::default(),
@@ -688,6 +738,24 @@ pub struct Stats {
     /// cero, a la página le puede faltar algo.
     pub recovered: u64,
 }
+impl Stats {
+    /// Suma lo que contó el dibujo de una página. Los dibujos, los hilos y los
+    /// aciertos de las cachés de superficies los anota el renderizador.
+    fn add(&mut self, page: &Stats) {
+        self.layer_hits += page.layer_hits;
+        self.culled += page.culled;
+        self.image_hits += page.image_hits;
+        self.window_hits += page.window_hits;
+        self.list_hits += page.list_hits;
+        self.form_hits += page.form_hits;
+        self.font_hits += page.font_hits;
+        self.geometry_batches += page.geometry_batches;
+        self.operations += page.operations;
+        self.calculations += page.calculations;
+        self.bytes_decoded += page.bytes_decoded;
+        self.recovered += page.recovered;
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     annotations: bool,
@@ -695,16 +763,58 @@ struct Key {
     scale: u64,
     region: Region,
 }
+impl Document {
+    /// La página `n` encuadrada en un cuadrado de `side` píxeles: la escala a
+    /// la que su lado mayor mide `side` y su tamaño en píxeles. Lo comparten
+    /// `Renderer::render` y `spot_plate`.
+    fn fitted(&self, n: usize, side: u32) -> Result<(pages::Page, f64, [u32; 2])> {
+        if !(1..=MAX_SIDE).contains(&side) {
+            return Err(Error::Size);
+        }
+        let page = self.page(n)?;
+        let [w, h] = page.size;
+        let scale = side as f64 / w.max(h);
+        let dim = |v: f64| ((v * scale).round() as u32).clamp(1, side);
+        Ok((page, scale, [dim(w), dim(h)]))
+    }
+    /// Separa una tinta directa en vectores, texto, imágenes y formas compatibles.
+    /// El nombre se indica en bytes PDF sin la barra. Negro representa
+    /// cobertura total. Se rechazan contenidos que requieren otra separación.
+    pub fn spot_plate(&self, page: usize, side: u32, ink: &[u8]) -> Result<RgbImage> {
+        draw::plate::check(ink)?;
+        let (page, scale, [width, height]) = self.fitted(page, side)?;
+        let options = self.options();
+        let _budget = self.reserve(options.surface_bytes)?;
+        let _worker =
+            crate::workers::Workers::reserve_until(1, &|| false).ok_or(Error::Cancelled)?;
+        let mut canvas = Canvas::new(
+            width as usize,
+            height as usize,
+            options.samples,
+            options.surface_bytes,
+        )?;
+        let matrix = Matrix([scale, 0., 0., scale, 0., 0.]).concat(page.matrix);
+        draw::plate::separate(self, &page, matrix, &mut canvas, ink)?;
+        let data = canvas
+            .finish()
+            .into_iter()
+            .map(Rgb)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Ok(RgbImage {
+            width,
+            height,
+            data: Arc::new(data),
+        })
+    }
+}
 pub struct Renderer {
     annotations: bool,
     session: Session,
     cache: std::collections::VecDeque<(Key, RgbImage)>,
     used: usize,
     cache_funds: Option<budget::Reservation>,
-    images: images::Cache,
-    list: Option<draw::list::List>,
-    forms: draw::forms::Forms,
-    parsers: draw::parallel::Pool,
+    retained: draw::Retained,
     stats: Stats,
     memory: shade::Memory,
     /// Si cada página vista se dibuja aislada del papel por sus modos de mezcla.
@@ -725,15 +835,20 @@ impl Renderer {
         self.memory.hits()
     }
     pub fn cached_list_bytes(&self) -> usize {
-        self.forms.bytes + self.list.as_ref().map_or(0, draw::list::List::bytes)
+        self.retained.forms.bytes
+            + self
+                .retained
+                .list
+                .as_ref()
+                .map_or(0, draw::list::List::bytes)
     }
     pub fn clear(&mut self) {
-        self.list = None;
-        self.forms = Default::default();
-        self.parsers.clear();
+        self.retained.list = None;
+        self.retained.forms = Default::default();
+        self.retained.parsers.clear();
         self.memory.clear();
         self.cache.clear();
-        self.images = Default::default();
+        self.retained.images = Default::default();
         self.used = 0;
         self.cache_funds = None;
     }
@@ -744,19 +859,13 @@ impl Renderer {
     /// incluido el giro. Reutiliza los recursos y las anotaciones resueltos
     /// al determinar la escala.
     pub fn render_with_size(&mut self, n: usize, side: u32) -> Result<([f32; 2], RgbImage)> {
-        if !(1..=MAX_SIDE).contains(&side) {
-            return Err(Error::Size);
-        }
-        let page = self.session.document.page(n)?;
-        let [w, h] = page.size;
+        let (page, scale, [width, height]) = self.session.document.fitted(n, side)?;
         let size = page.size.map(|v| v as f32);
-        let scale = side as f64 / w.max(h);
-        let dim = |v: f64| ((v * scale).round() as u32).clamp(1, side);
         let region = Region {
             x: 0,
             y: 0,
-            width: dim(w),
-            height: dim(h),
+            width,
+            height,
         };
         let image = self.draw_prepared(n, page, scale, region)?;
         Ok((size, image))
@@ -774,7 +883,7 @@ impl Renderer {
             n,
             scale,
             region,
-            self.session.document.0.options.threads,
+            self.session.document.options().threads,
             Arc::new(move || current.load(Ordering::Acquire) != epoch),
             Some(page),
         )
@@ -816,7 +925,7 @@ impl Renderer {
             scale,
             region,
             epoch,
-            self.session.document.0.options.threads,
+            self.session.document.options().threads,
         )
     }
     /// Dibuja una región con cancelación cooperativa adicional a la de la sesión.
@@ -835,7 +944,7 @@ impl Renderer {
             n,
             scale,
             region,
-            self.session.document.0.options.threads,
+            self.session.document.options().threads,
             Arc::new(move || current.load(Ordering::Acquire) != epoch || stop()),
             None,
         )
@@ -858,6 +967,11 @@ impl Renderer {
             None,
         )
     }
+    /// Dibuja una región de una página, o la toma de una caché. Las etapas van
+    /// en este orden: caché propia, sitio en la cuota, reserva de la caché,
+    /// caché compartida, página, reserva de superficie e hilos, dibujo,
+    /// exportación y guardado. Las reservas y el turno de la caché compartida
+    /// duran hasta el final. Una región cancelada no se publica ni se guarda.
     fn draw_until(
         &mut self,
         n: usize,
@@ -878,14 +992,83 @@ impl Renderer {
             scale: scale.to_bits(),
             region,
         };
-        if let Some(i) = self.cache.iter().position(|(k, _)| *k == key) {
-            let hit = self.cache.remove(i).ok_or(Error::Render)?;
-            self.cache.push_front(hit.clone());
-            self.stats.cache_hits += 1;
-            return Ok(hit.1);
+        if let Some(image) = self.recall(key)? {
+            return Ok(image);
         }
-        let limit = self.session.document.0.options.pixel_capacity();
-        let capacity = limit.saturating_sub(self.memory.bytes());
+        let (capacity, zoom) = self.make_room(key);
+        let doc = &self.session.document;
+        // La caché queda reservada al conservar las primeras entradas.
+        let cache = if self.cache_funds.is_none() {
+            doc.reserve(doc.options().cache_bytes)?
+        } else {
+            None
+        };
+        let ticket = match self.acquire(key, capacity, &cancelled)? {
+            Some(shared::Access::Hit(image)) => {
+                self.stats.shared_hits += 1;
+                if cache.is_some() {
+                    self.cache_funds = cache;
+                }
+                self.remember(key, &image, capacity, zoom);
+                return Ok(image);
+            }
+            Some(shared::Access::Draw(ticket)) => Some(ticket),
+            None => None,
+        };
+        let page = self.prepare(n, scale, region, prepared)?;
+        let doc = &self.session.document;
+        let _surface = doc.reserve(doc.options().surface_bytes)?;
+        let workers =
+            crate::workers::Workers::reserve_until(threads, &cancelled).ok_or(Error::Cancelled)?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let [w, h] = page.size;
+        let mut border = centollo_raster::Path::default();
+        let tile = Matrix([scale, 0., 0., scale, -(region.x as f64), -(region.y as f64)]);
+        border.rect(tile, [0., 0., w, h])?;
+        if cache.is_some() {
+            self.cache_funds = cache;
+        }
+        self.retained.images.lent = self.used.saturating_sub(capacity);
+        let (canvas, stats) = self.paint(key, &page, tile, &border, workers.0, &stop)?;
+        let (data, capacity) = self.export(canvas, key.region, workers.0, zoom);
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let image = RgbImage {
+            width: region.width,
+            height: region.height,
+            data: Arc::new(data),
+        };
+        self.stats.draws += 1;
+        self.stats.max_workers = self.stats.max_workers.max(workers.0);
+        self.stats.add(&stats);
+        if let Some(ticket) = ticket {
+            ticket.publish(&image);
+        }
+        self.remember(key, &image, capacity, zoom);
+        Ok(image)
+    }
+    /// Imagen de la caché propia, que pasa a ser la más reciente.
+    fn recall(&mut self, key: Key) -> Result<Option<RgbImage>> {
+        let Some(i) = self.cache.iter().position(|(k, _)| *k == key) else {
+            return Ok(None);
+        };
+        let hit = self.cache.remove(i).ok_or(Error::Render)?;
+        self.cache.push_front(hit.clone());
+        self.stats.cache_hits += 1;
+        Ok(Some(hit.1))
+    }
+    /// Cuota de píxeles que queda fuera de la memoria de los sombreados.
+    fn capacity(&self) -> usize {
+        let limit = self.session.document.options().pixel_capacity();
+        limit.saturating_sub(self.memory.bytes())
+    }
+    /// Hace sitio en la cuota para una imagen nueva. Devuelve la cuota y si
+    /// solo cambia la escala respecto a la imagen más reciente.
+    fn make_room(&mut self, key: Key) -> (usize, bool) {
+        let capacity = self.capacity();
         // Al cambiar de escala, una página sin imágenes decodificadas
         // puede conservar las vistas anteriores con el espacio libre. Al
         // cambiar de página se devuelve la cuota antes de decodificar.
@@ -897,33 +1080,36 @@ impl Renderer {
         if !zoom && self.used > capacity {
             self.evict_to(capacity);
         }
-        let doc = &self.session.document;
-        // La caché queda reservada al conservar las primeras entradas.
-        let cache = if self.cache_funds.is_none() {
-            doc.reserve(doc.0.options.cache_bytes)?
+        (capacity, zoom)
+    }
+    /// Consulta la caché compartida si la imagen cabe en un tercio de la
+    /// cuota. Espera si otra sesión ya la dibuja.
+    fn acquire(
+        &self,
+        key: Key,
+        capacity: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<shared::Access>> {
+        let Region { width, height, .. } = key.region;
+        if width as u64 * height as u64 <= (capacity / 3) as u64 && capacity > 0 {
+            let doc = &self.session.document;
+            doc.shared.acquire(key, cancelled).map(Some)
         } else {
-            None
-        };
-        let ticket = if region.width as u64 * region.height as u64 <= (capacity / 3) as u64
-            && capacity > 0
-        {
-            match doc.2.acquire(key, &cancelled)? {
-                shared::Access::Hit(image) => {
-                    self.stats.shared_hits += 1;
-                    if cache.is_some() {
-                        self.cache_funds = cache;
-                    }
-                    self.remember(key, &image, capacity, zoom);
-                    return Ok(image);
-                }
-                shared::Access::Draw(ticket) => Some(ticket),
-            }
-        } else {
-            None
-        };
+            Ok(None)
+        }
+    }
+    /// La página que se va a dibujar, sin anotaciones si están desactivadas.
+    /// Rechaza una escala o una región fuera de los límites.
+    fn prepare(
+        &self,
+        n: usize,
+        scale: f64,
+        region: Region,
+        prepared: Option<pages::Page>,
+    ) -> Result<pages::Page> {
         let mut page = match prepared {
             Some(page) => page,
-            None => doc.page(n)?,
+            None => self.session.document.page(n)?,
         };
         if !self.annotations {
             page.annotations.clear();
@@ -945,27 +1131,30 @@ impl Renderer {
         {
             return Err(Error::Size);
         }
-        let options = &doc.0.options;
-        let _surface = doc.reserve(options.surface_bytes)?;
-        let workers =
-            crate::workers::Workers::reserve_until(threads, &cancelled).ok_or(Error::Cancelled)?;
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let mut border = centollo_raster::Path::default();
-        let tile = Matrix([scale, 0., 0., scale, -(x as f64), -(y as f64)]);
-        border.rect(tile, [0., 0., w, h])?;
-        if cache.is_some() {
-            self.cache_funds = cache;
-        }
-        self.images.lent = self.used.saturating_sub(capacity);
-        let (mut canvas, stats) = loop {
+        Ok(page)
+    }
+    /// Dibuja la página en una superficie nueva y devuelve lo que contó. Si
+    /// sobre el papel no puede quedar bien, la repite en una superficie
+    /// aislada y lo recuerda para la próxima vez.
+    fn paint(
+        &mut self,
+        key: Key,
+        page: &pages::Page,
+        tile: Matrix,
+        border: &centollo_raster::Path,
+        workers: usize,
+        stop: &Cancel,
+    ) -> Result<(Canvas, Stats)> {
+        let doc = &self.session.document;
+        let options = doc.options();
+        let Region { width, height, .. } = key.region;
+        let (canvas, stats) = loop {
             let size = (width as usize, height as usize);
             let bytes = options.surface_bytes;
             // Una superficie aislada ocupa más. Si no cabe, se mezcla con el papel.
             let isolated = *self
                 .isolated
-                .entry(n)
+                .entry(key.page)
                 .or_insert_with(|| draw::layers::announces_blending(doc, &page.resources));
             let surface = isolated
                 .then(|| Canvas::isolated(size.0, size.1, options.samples, bytes).ok())
@@ -974,44 +1163,55 @@ impl Renderer {
                 Some(canvas) => canvas,
                 None => Canvas::new(size.0, size.1, options.samples, bytes)?,
             };
-            canvas.set_threads(workers.0);
-            canvas.clip(&border, false)?;
+            canvas.set_threads(workers);
+            canvas.clip(border, false)?;
             canvas.set_frame();
             canvas.expect_work();
             let mut stats = Stats {
-                max_workers: workers.0,
+                max_workers: workers,
                 ..Stats::default()
             };
             let done = draw::page(
                 doc,
-                &page,
+                page,
                 tile.concat(page.matrix),
-                (&mut canvas, !isolated),
-                &stop,
-                (&mut stats, &self.memory),
-                (
-                    &mut self.images,
-                    &mut self.list,
-                    &mut self.forms,
-                    &mut self.parsers,
-                ),
+                draw::Target {
+                    canvas: &mut canvas,
+                    paper: !isolated,
+                    cancelled: stop,
+                    stats: &mut stats,
+                    memory: &self.memory,
+                },
+                &mut self.retained,
             )?;
             if done {
                 break (canvas, stats);
             }
-            self.isolated.insert(n, true);
+            self.isolated.insert(key.page, true);
         };
         self.memory.release();
+        Ok((canvas, stats))
+    }
+    /// Convierte la superficie en los píxeles de la imagen. Devuelve también
+    /// la cuota de píxeles, que ha cambiado al soltar la memoria del dibujo.
+    fn export(
+        &mut self,
+        mut canvas: Canvas,
+        region: Region,
+        workers: usize,
+        zoom: bool,
+    ) -> (Box<[Rgb]>, usize) {
         // Los analizadores retenidos también cuentan para el límite de hilos.
         // Con pocos puestos dejarían la salida en uno solo, así que se sueltan
         // cuando hay trabajo para más. Crearlos de nuevo cuesta menos.
-        if canvas.finish_lanes().min(workers.0) > workers.0.saturating_sub(self.parsers.len()) {
-            self.parsers.clear();
+        if canvas.finish_lanes().min(workers) > workers.saturating_sub(self.retained.parsers.len())
+        {
+            self.retained.parsers.clear();
         }
-        canvas.set_threads(workers.0.saturating_sub(self.parsers.len()));
+        canvas.set_threads(workers.saturating_sub(self.retained.parsers.len()));
         let export = stage(Stage::Export);
-        let capacity = limit.saturating_sub(self.memory.bytes());
-        let pixels = width as usize * height as usize;
+        let capacity = self.capacity();
+        let pixels = region.width as usize * region.height as usize;
         let mut recycled = Vec::new();
         // En lectura secuencial se expulsaría la imagen más antigua al guardar
         // la nueva. Solo tomarla si cabe el resultado y nadie más la utiliza.
@@ -1036,33 +1236,7 @@ impl Renderer {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         export.end();
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let image = RgbImage {
-            width,
-            height,
-            data: Arc::new(data),
-        };
-        self.stats.draws += 1;
-        self.stats.max_workers = self.stats.max_workers.max(workers.0);
-        self.stats.layer_hits += stats.layer_hits;
-        self.stats.culled += stats.culled;
-        self.stats.image_hits += stats.image_hits;
-        self.stats.window_hits += stats.window_hits;
-        self.stats.list_hits += stats.list_hits;
-        self.stats.form_hits += stats.form_hits;
-        self.stats.font_hits += stats.font_hits;
-        self.stats.geometry_batches += stats.geometry_batches;
-        self.stats.operations += stats.operations;
-        self.stats.calculations += stats.calculations;
-        self.stats.bytes_decoded += stats.bytes_decoded;
-        self.stats.recovered += stats.recovered;
-        if let Some(ticket) = ticket {
-            ticket.publish(&image);
-        }
-        self.remember(key, &image, capacity, zoom);
-        Ok(image)
+        (data, capacity)
     }
     fn evict_to(&mut self, limit: usize) {
         while self.used > limit {
@@ -1073,8 +1247,8 @@ impl Renderer {
         }
     }
     fn remember(&mut self, key: Key, image: &RgbImage, capacity: usize, zoom: bool) {
-        let capacity = if zoom && self.images.bytes == 0 {
-            capacity + self.session.document.0.options.cache_bytes / 3
+        let capacity = if zoom && self.retained.images.bytes == 0 {
+            capacity + self.session.document.options().cache_bytes / 3
         } else {
             capacity
         };

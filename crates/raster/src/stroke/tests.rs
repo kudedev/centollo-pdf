@@ -615,6 +615,44 @@ fn mixed_short_strokes_match_individual_paths() {
 }
 
 #[test]
+fn short_strokes_keep_holes_in_the_clip_and_subpixel_edges() {
+    let mut clip = Path::default();
+    for x in [0.25, 4.875, 9.5] {
+        clip.rect(Matrix::default(), [x, 0.5, 3.75, 15.]).unwrap();
+    }
+    let marks = [
+        [[5., 8.], [5., 8.]],
+        [[3.5, 7.], [3.5, 7.]],
+        [[6., 8.], [1., 8.]],
+        [[11., 8.], [6., 8.]],
+        [[1., 7.25], [8., 7.25]],
+        [[4., 7.25], [4., 2.75]],
+        [[9.5, 7.25], [9.5, 2.75]],
+        [[10., 4.], [10., 4.125]],
+        [[10., 4.], [10.125, 4.]],
+    ];
+    for samples in [1, 2, 4, 8] {
+        for width in [0.25, 1., 1.75] {
+            let paint = |batch| {
+                let mut canvas = Canvas::new(16, 16, samples, 1 << 20).unwrap();
+                canvas.clip(&clip, false).unwrap();
+                assert!(!canvas.clip.2);
+                let style = stroke(width, 1, 1);
+                if batch {
+                    assert!(canvas.stroke_marks(&marks, [0.; 3], &style));
+                } else {
+                    for points in marks {
+                        canvas.stroke(&line(&points), [0.; 3], &style).unwrap();
+                    }
+                }
+                canvas.finish()
+            };
+            assert_eq!(paint(true), paint(false), "{samples} {width}");
+        }
+    }
+}
+
+#[test]
 fn small_rectangles_preserve_clipping_and_winding() {
     let mut batch = Canvas::new(16, 16, 4, 1 << 20).unwrap();
     let mut single = Canvas::new(16, 16, 4, 1 << 20).unwrap();

@@ -145,7 +145,7 @@ impl Control {
                     return Err(Error::Pdf("selección de campo"));
                 }
                 let mut values = BTreeSet::new();
-                let mut budget = 1usize << 20;
+                let mut budget = limits::CHOICES;
                 for choice in choices {
                     budget = budget
                         .checked_sub(choice.value.len() + choice.label.len())
@@ -166,7 +166,7 @@ impl Control {
 }
 
 fn roots(doc: &Document) -> Result<Vec<Value>> {
-    let catalog = doc.object(doc.0.index.root)?;
+    let catalog = doc.object(doc.index().root)?;
     if let Some(v) = catalog.value.dict()?.opt("AcroForm")
         && let Some(fields) = doc.resolve(v)?.dict()?.opt("Fields")
     {
@@ -309,9 +309,9 @@ impl Editor {
         let doc = &self.view;
         let p = doc.page(page)?;
         let (owner, id, _) = self.target_field(&p, annotation)?;
-        let root = doc.object(doc.0.index.root)?;
+        let root = doc.object(doc.index().root)?;
         let form = doc.resolve(root.value.dict()?.req("AcroForm")?)?;
-        if doc.3.contains_key(&owner)
+        if doc.edits.contains_key(&owner)
             || form.dict()?.opt("CO").is_some()
             || root.value.dict()?.opt("StructTreeRoot").is_some()
         {

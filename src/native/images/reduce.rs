@@ -12,12 +12,12 @@ pub(super) fn preview(
     workers: usize,
     cache: &mut Cache,
 ) -> Option<Image> {
-    let opts = &doc.0.options;
+    let opts = doc.options();
     let plain = (w * 3).checked_mul(h)?;
     let expected = predictor.map_or(Some(plain), |p| p.input_len(plain).ok())?;
     let stride = w * 3;
     let encoded = input.data(doc);
-    if expected < 64 << 20
+    if expected < limits::HUGE
         || tw > w / 2
         || th > h / 2
         || w.div_ceil(tw) > 128
@@ -26,14 +26,14 @@ pub(super) fn preview(
         return None;
     }
     let object = matches!(input, Input::Object(..));
-    let overhead = tw * th * 4 + stride * 2 + (12 << 20);
+    let overhead = tw * th * 4 + stride * 2 + limits::REDUCTION;
     // Para muchas franjas los segmentos se acortan. Reservar este
     // reparto solo cuando la superficie cubre toda la cola acotada.
     let available = opts.surface_bytes.saturating_sub(overhead);
-    let threads = if expected >= 512 << 20 && available >= 232 << 20 && object {
+    let threads = if expected >= limits::COLOSSAL && available >= limits::QUEUE && object {
         workers.min(27)
     } else {
-        workers.min(24).min(available / (10 << 20))
+        workers.min(24).min(available / limits::REDUCER)
     };
     // Sin predictor la caché guarda puntos de acceso y las demás escalas salen
     // de ellos con celdas uniformes. Mantener aquí las mismas.
@@ -52,14 +52,13 @@ pub(super) fn preview(
         let Input::Object(_, range) = input else {
             return None;
         };
-        doc.0
-            .bytes
+        doc.bytes()
             .read_exact_at(buf, (range.start + offset) as u64)
             .ok()
     };
-    if expected >= 256 << 20 && object && (threads >= 8 || frame.is_some()) {
+    if expected >= limits::GIANT && object && (threads >= 8 || frame.is_some()) {
         // Sumas de 16 bits por columna y costuras de cada parte.
-        let extra = threads * (stride * 6 + (2 << 20)) + (tw + 1) * (th + 1) * 16;
+        let extra = threads * (stride * 6 + limits::FOLDER) + (tw + 1) * (th + 1) * 16;
         if extra > available {
             return None;
         }
@@ -73,34 +72,37 @@ pub(super) fn preview(
         if grid.widest() > 256 {
             return None;
         }
-        let parts = predictor.map_or(0, |_| threads * (10 << 20));
+        let parts = predictor.map_or(0, |_| threads * limits::REDUCER);
         let _reservation = doc.reserve(extra + parts).ok()?;
         let mut fold = fold::Fold::new(&grid, predictor);
-        let points = scan_inflate::fold_at(encoded, expected, threads, &read, &|at, bytes| {
+        let ordered = frame.is_some()
+            && (threads < 4 || scan_inflate::sparse(encoded.len(), expected, &read)?);
+        let finish = |at, bytes: &mut [u8]| {
             if cancelled() {
                 return None;
             }
             fold.part(at, bytes)
-        });
+        };
+        let points = if ordered {
+            None
+        } else if predictor.is_some() {
+            scan_inflate::fold_once_at(encoded, expected, threads, &read, &finish)
+                .map(|_| Vec::new())
+        } else {
+            scan_inflate::fold_at(encoded, expected, threads, &read, &finish)
+        };
         let points = match points {
             Some(points) => points,
             None if cancelled() => return None,
-            // Con pocos hilos, o sin fronteras que encontrar, en serie.
             None => {
                 let Input::Object(_, range) = input else {
                     return None;
                 };
                 frame?;
-                fold = fold::Fold::new(&grid, predictor);
-                let mut at = 0;
-                filters::window(doc, range.clone(), expected, |part| {
-                    let start = at;
-                    at += part.len();
-                    (!cancelled() && fold.part(start, part).is_some())
-                        .then_some(())
-                        .ok_or(centollo_syntax::Error::Incomplete)
-                })
-                .ok()?;
+                if !ordered {
+                    fold = fold::Fold::new(&grid, predictor);
+                }
+                fold.ordered(doc, range.clone(), expected, threads > 1, cancelled)?;
                 Vec::new()
             }
         };
@@ -129,7 +131,7 @@ pub(super) fn preview(
         rows.push(offset, data)
     };
     #[cfg(all(feature = "mapped", any(target_os = "linux", target_os = "macos")))]
-    let mapped = matches!(&*doc.0.bytes, crate::source::Bytes::Mapped(..));
+    let mapped = matches!(&**doc.bytes(), crate::source::Bytes::Mapped(..));
     #[cfg(not(all(feature = "mapped", any(target_os = "linux", target_os = "macos"))))]
     let mapped = false;
     let points = if mapped && matches!(input, Input::Object(..)) {
@@ -158,7 +160,7 @@ impl Rows {
     fn new([w, h, tw, th]: [usize; 4], threads: usize) -> Option<Self> {
         let data = centollo_raster::zeroed(tw * th).ok()?;
         let stride = w * 3;
-        let lanes = threads.min(6).min(1 + (4 << 20) / (stride * 2));
+        let lanes = threads.min(6).min(1 + limits::SUMS / (stride * 2));
         let mut scratch = Vec::new();
         scratch.try_reserve_exact(stride * lanes).ok()?;
         scratch.resize(stride * lanes, 0);

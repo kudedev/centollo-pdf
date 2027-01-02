@@ -120,6 +120,8 @@ def execute(command, timeout=90, cpus=None, env=None):
         rss = usage.ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
     clock.cancel()
     reader.join()
+    process.stdout.close()
+    process.stderr.close()
     return dict(status=process.returncode, expired=expired.is_set(), real_s=elapsed,
                 cpu_s=cpu, rss_mib=rss, stdout=output.decode(), stderr=errors[0].decode(errors="replace"))
 

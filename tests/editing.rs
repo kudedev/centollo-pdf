@@ -811,3 +811,6 @@ fn protected_selection_edits_are_authorized_and_revision_bound() {
     assert_eq!(after[1].bounds()[0], content[1].bounds()[0] + 10.);
     assert_eq!(doc.text(1).unwrap().trim(), "Before");
 }
+
+#[path = "editing/repository.rs"]
+mod repository;

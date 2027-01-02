@@ -1,11 +1,16 @@
 """Verifica ediciones de contenido con QPDF, Poppler y Ghostscript en un PDF sintético."""
 import argparse
+from functools import partial
 from pathlib import Path
 import subprocess
 import tempfile
 
 import pikepdf as q
 from PIL import Image, ImageChops, ImageDraw
+
+from common import run as execute
+
+run = partial(execute, timeout=180)
 
 
 def fixture(path, packed):
@@ -110,10 +115,6 @@ def check(binary, work, packed):
             both = render(shared, reader, n)
             assert both.getpixel((85, 112)) == both.getpixel((280, 110)) == (36, 102, 220)
     print("OK", mode, "QPDF, Poppler, Ghostscript")
-
-
-def run(*args):
-    return subprocess.run(args, check=True, capture_output=True, timeout=180).stdout
 
 
 def selected(binary, path, page):

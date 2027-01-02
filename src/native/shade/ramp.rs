@@ -6,7 +6,7 @@
 //! el intervalo tiene el mismo color. Los intervalos con un corte o con dos
 //! colores se siguen evaluando en cada píxel, así que el resultado es el mismo
 //! que sin la tabla.
-use super::{CHANNELS, Curve, Function, Tone};
+use super::{CHANNELS, Function, Tone};
 use centollo_raster::Point;
 
 /// Con menos píxeles la tabla cuesta más de lo que ahorra.
@@ -84,22 +84,6 @@ impl Ramp {
         (color[3] != 0).then_some(color)
     }
 }
-impl Function {
-    /// Parámetros entre los que cada componente solo crece o solo decrece. Nada
-    /// si no se conocen o si son más de `most`.
-    pub(super) fn cuts(&self, out: &mut Vec<f64>, most: usize) -> Option<()> {
-        match &self.curve {
-            Curve::Power { exponent, .. } => {
-                (self.domain[0][0] >= 0. && *exponent > 0. && exponent.is_finite()).then_some(())?
-            }
-            Curve::Table(table) => table.cuts(self.domain[0], out, most)?,
-            Curve::Segments(segments) => segments.cuts(out, most)?,
-            Curve::Joined(parts) => parts.iter().try_for_each(|part| part.cuts(out, most))?,
-            Curve::Code(..) => return None,
-        }
-        (out.len() <= most).then_some(())
-    }
-}
 
 #[cfg(all(test, feature = "icc"))]
 mod tests {
@@ -119,15 +103,7 @@ mod tests {
         let mut hits = 0;
         for (first, last) in ends {
             for exponent in [0.4, 1., 2.7] {
-                let function = Function {
-                    domain: vec![[0., 1.]],
-                    range: vec![[0., 1.]; 4],
-                    curve: Curve::Power {
-                        first: first.to_vec(),
-                        last: last.to_vec(),
-                        exponent,
-                    },
-                };
+                let function = Function::power(&first, &last, exponent);
                 let ramp = Ramp::new(&function, tone, [0., 1.], 1 << 18).unwrap();
                 for i in 0..40_000 {
                     let at = f64::from(i) / 39_999.;

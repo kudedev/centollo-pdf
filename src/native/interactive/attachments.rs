@@ -22,7 +22,7 @@ impl Document {
             return Err(Error::CopyRestricted);
         }
         let mut files = BTreeMap::new();
-        let catalog = self.object(self.0.index.root)?;
+        let catalog = self.object(self.index().root)?;
         let Some(names) = catalog.value.dict()?.opt("Names") else {
             return Ok(files);
         };
@@ -55,7 +55,7 @@ impl Document {
     /// Enumera el índice EmbeddedFiles sin descomprimir los archivos.
     pub fn attachments(&self) -> Result<Vec<Attachment>> {
         let mut result = Vec::new();
-        let mut remaining = self.0.options.surface_bytes.min(16 << 20);
+        let mut remaining = self.options().surface_bytes.min(limits::ATTACHMENTS);
         for (key, spec) in self.embedded_files(&|| false)? {
             let raw = self.resolve(&spec)?;
             let spec = raw.dict()?;
@@ -112,7 +112,7 @@ impl Document {
         Ok(crate::native::filters::decode(
             file.value.dict()?,
             &data,
-            self.0.options.surface_bytes,
+            self.options().surface_bytes,
         )?)
     }
 }

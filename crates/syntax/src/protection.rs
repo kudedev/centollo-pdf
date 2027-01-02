@@ -13,6 +13,7 @@ pub(super) struct Protection {
     strings: Method,
     streams: Method,
     dictionary: Option<Id>,
+    #[cfg(feature = "write")]
     shared_file_filter: bool,
     /// Filtro de los adjuntos que no indican el suyo.
     files: Method,
@@ -151,6 +152,7 @@ impl Protection {
         let fields = fields(&value)?;
         // El adjunto hereda StmF salvo que EFF indique otro filtro.
         let eff = value.opt("EFF").map(Value::name).transpose()?;
+        #[cfg(feature = "write")]
         let shared_file_filter = eff.is_none_or(|eff| Some(eff) == fields.stm_f.as_deref());
         let identity = |name: &Option<Vec<u8>>| name.as_deref().is_none_or(|n| n == b"Identity");
         let handler = match Handler::open(&fields, file_id, &Password(password).encodings()) {
@@ -182,6 +184,7 @@ impl Protection {
                 strings: Method::Identity,
                 streams: Method::Identity,
                 dictionary,
+                #[cfg(feature = "write")]
                 shared_file_filter,
                 files: Method::Identity,
             });
@@ -202,6 +205,7 @@ impl Protection {
             streams: handler.streams().clone(),
             handler: Some(handler),
             dictionary,
+            #[cfg(feature = "write")]
             shared_file_filter,
             files,
         })

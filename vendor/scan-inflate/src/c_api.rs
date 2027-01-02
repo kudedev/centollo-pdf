@@ -96,8 +96,17 @@ impl Decoder {
     /// Decode from a sliding input window starting at the first unread
     /// byte. Returns consumed input, written output and end-of-stream.
     pub fn read_window(&mut self, input: &[u8], out: &mut [u8]) -> Option<(usize, usize, bool)> {
+        self.pump_window(input, out, Flush::NoFlush)
+    }
+
+    pub(crate) fn pump_window(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        flush: Flush,
+    ) -> Option<(usize, usize, bool)> {
         let start = std::mem::take(&mut self.consumed);
-        let result = self.read(input, out);
+        let result = self.pump(input, out, flush);
         let used = self.consumed;
         self.consumed = start.checked_add(used)?;
         result.map(|(written, end)| (used, written, end))

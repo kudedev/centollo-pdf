@@ -3,7 +3,11 @@
 use centollo_pdf::native::{Document, RgbImage};
 #[allow(dead_code)]
 mod support;
-use support::{pdf, stream};
+use support::stream;
+#[allow(dead_code)]
+#[path = "support/drawing.rs"]
+mod drawing;
+use drawing::{at, page};
 
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
@@ -13,20 +17,8 @@ const WHITE: [u8; 3] = [255; 3];
 const HALVES: &str = "<< /ShadingType 2 /Coords [0 0 16 0] /ColorSpace /DeviceRGB /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] /Functions [<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0] /C1 [1 0 0] >> << /FunctionType 2 /Domain [0 1] /N 1 /C0 [0 1 0] /C1 [0 1 0] >>] >> >>";
 
 fn render(resources: &str, content: &str, extra: &[Vec<u8>]) -> RgbImage {
-    let mut objects = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
-        format!("<< /Type /Page /Parent 2 0 R /Resources << {resources} >> /Contents 4 0 R >>")
-            .into_bytes(),
-        stream("", content.as_bytes()),
-    ];
-    objects.extend_from_slice(extra);
-    let doc = Document::from_bytes(pdf(&objects)).unwrap();
+    let doc = Document::from_bytes(page([16, 16], resources, content.as_bytes(), extra)).unwrap();
     doc.renderer().render(1, 16).unwrap()
-}
-// Píxel en coordenadas del PDF, con el origen abajo.
-fn at(image: &RgbImage, x: u32, y: u32) -> [u8; 3] {
-    image[(x, 15 - y)].0
 }
 fn cell(entries: &str, content: &str) -> Vec<u8> {
     let entries = format!("/PatternType 1 /TilingType 1 /Resources << >> {entries}");
@@ -261,4 +253,57 @@ fn a_colored_tile_ignores_the_underlying_color_space() {
     let resources = "/Pattern << /T 5 0 R >> /ColorSpace << /C [/Pattern /DeviceRGB] >>";
     let image = render(resources, "/C cs /T scn 0 0 16 16 re f", &[tile]);
     assert_eq!((at(&image, 4, 8), at(&image, 12, 8)), (RED, GREEN));
+}
+
+#[path = "patterns/tiles.rs"]
+mod tiles;
+
+#[test]
+fn repeated_nested_tiles_apply_the_limit_only_when_the_child_is_repainted() {
+    use centollo_pdf::native::{Error, Options};
+    let draw = |depth: usize, leaf: &str, operations| {
+        let repeats = "/Pattern cs /P scn 0 0 16 16 re f /P scn 0 0 16 16 re f";
+        let entries =
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 16 16] /XStep 16 /YStep 16";
+        let mut tiles = Vec::new();
+        for i in 0..depth {
+            tiles.push(stream(
+                &format!("{entries} /Resources << /Pattern << /P {} 0 R >> >>", 6 + i),
+                repeats.as_bytes(),
+            ));
+        }
+        tiles.push(stream(
+            &format!("{entries} /Resources << >>"),
+            leaf.as_bytes(),
+        ));
+        let bytes = page(
+            [16, 16],
+            "/Pattern << /P 5 0 R >>",
+            repeats.as_bytes(),
+            &tiles,
+        );
+        let doc = Document::from_bytes_with(
+            bytes,
+            Options {
+                operations,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut r = doc.renderer();
+        let image = r.render(1, 672)?;
+        Ok::<_, Error>((image, r.stats().operations))
+    };
+    let part = "1 0 0 rg 0 0 8 16 re f";
+    let (a, n) = draw(3, part, 10_000).unwrap();
+    let (b, _) = draw(3, part, n).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(at(&a, 100, 100), RED);
+    assert_eq!(at(&a, 600, 100), WHITE);
+    assert!(matches!(
+        draw(24, part, 100_000),
+        Err(Error::Limit("operaciones"))
+    ));
+    // La vía rectangular resuelve la misma cadena sin repetir las visitas.
+    assert!(draw(24, "1 0 0 rg 0 0 16 16 re f", 100_000).is_ok());
 }

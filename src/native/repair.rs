@@ -1,5 +1,6 @@
 //! Recuperación de lectura. Las rutas de edición conservan la apertura estricta.
 use super::{Bytes, Document, Error, Index, Opening, Options, Result, filters, source};
+use crate::limits;
 use std::{path::Path, sync::Arc};
 
 impl Document {
@@ -40,7 +41,7 @@ impl Document {
             }
             Err(error) => return Err(error),
         };
-        let inner = Arc::get_mut(&mut doc.0).ok_or(Error::Render)?;
+        let inner = Arc::get_mut(&mut doc.inner).ok_or(Error::Render)?;
         inner
             .index
             .allow_stream_recovery(inner.bytes.len(), options.objects);
@@ -69,8 +70,13 @@ impl Document {
     }
     fn reconstructed(bytes: Arc<Bytes>, index: Index, options: Options) -> Result<Self> {
         let mut doc = Self::from_index(bytes, index, options, None, Opening::Reconstructed)?;
-        let count = doc.0.tree.lock().map_err(|_| Error::Render)?.survey(&doc)?;
-        Arc::get_mut(&mut doc.0).ok_or(Error::Render)?.count = count;
+        let count = doc
+            .inner
+            .tree
+            .lock()
+            .map_err(|_| Error::Render)?
+            .survey(&doc)?;
+        Arc::get_mut(&mut doc.inner).ok_or(Error::Render)?.count = count;
         Ok(doc)
     }
 
@@ -85,7 +91,7 @@ impl Document {
     /// Recupera solo para lectura un archivo pequeño con una tabla única
     /// clásica o en un flujo final. No sigue cadenas incrementales ni híbridas.
     pub fn from_unique_xref(bytes: Vec<u8>, options: Options) -> Result<Self> {
-        if bytes.len() > 16 << 20 {
+        if bytes.len() > limits::REPAIR {
             return Err(Error::TooLarge);
         }
         Self::correct_xref(bytes, options, None)
@@ -236,7 +242,8 @@ impl Document {
         let classic = table.starts_with(b"xref")
             && table.get(4).is_some_and(u8::is_ascii_whitespace)
             && table.windows(7).any(|s| s == b"trailer");
-        if !classic && (bytes.len() > 16 << 20 || Self::final_xref_stream(&tail[..marker])? != off)
+        if !classic
+            && (bytes.len() > limits::REPAIR || Self::final_xref_stream(&tail[..marker])? != off)
         {
             return Err(invalid());
         }
@@ -252,7 +259,7 @@ impl Document {
         #[cfg(feature = "write")]
         let doc = {
             let mut doc = doc;
-            std::sync::Arc::get_mut(&mut doc.0)
+            std::sync::Arc::get_mut(&mut doc.inner)
                 .ok_or(Error::Render)?
                 .repaired = true;
             doc
@@ -269,7 +276,7 @@ impl Document {
         options: Options,
     ) -> Result<Self> {
         let mut doc = Self::from_snapshot(data, options)?;
-        let inner = std::sync::Arc::get_mut(&mut doc.0).ok_or(Error::Render)?;
+        let inner = std::sync::Arc::get_mut(&mut doc.inner).ok_or(Error::Render)?;
         inner
             .tree
             .get_mut()

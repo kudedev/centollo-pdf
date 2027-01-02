@@ -1,4 +1,6 @@
-use super::*;
+use super::space;
+use crate::native::{Document, Error, Result, Stats};
+use centollo_syntax::{Dict, Keys, Value};
 
 /// Prepara la tabla para los 256 posibles valores normalizados de entrada.
 /// Decode se aplica a los índices antes de combinar las muestras de color.
@@ -8,7 +10,7 @@ pub(in crate::native) fn indexed(
     space: &[Value],
     bits: usize,
     stats: &mut Stats,
-    last: &mut colors::LastProfile,
+    last: &mut space::LastProfile,
 ) -> Result<Vec<[u8; 3]>> {
     let [kind, base, high, lookup] = space else {
         return Err(Error::Unsupported("espacio de color de imagen"));
@@ -16,7 +18,7 @@ pub(in crate::native) fn indexed(
     if kind.name()? != b"Indexed" || bits > 8 {
         return Err(Error::Unsupported("espacio de color de imagen"));
     }
-    let (channels, base) = colors::sampled(doc, base, stats, last)?;
+    let (channels, base) = space::sampled(doc, base, stats, last)?;
     let high = doc.resolve(high)?.uint()?;
     if high > 255 {
         return Err(Error::Pdf("límite de paleta"));
@@ -35,7 +37,7 @@ pub(in crate::native) fn indexed(
     }
     if let Some(base) = &base {
         let cost = base.cost().saturating_mul(high as u64 + 1);
-        colors::charge(cost, stats, doc.0.options.calculations)?;
+        space::charge(cost, stats, doc.options().calculations)?;
     }
     // Convertir la tabla una sola vez. Cada byte recorre el intervalo de su
     // componente en el espacio de base (ISO 32000-2, 8.6.6.3).
@@ -52,10 +54,7 @@ pub(in crate::native) fn indexed(
             Ok(match channels {
                 1 => [values[0]; 3],
                 3 => [values[0], values[1], values[2]],
-                #[cfg(feature = "icc")]
-                _ => super::icc::Profile::print()?.single(values)?,
-                #[cfg(not(feature = "icc"))]
-                _ => [values[0], values[1], values[2]].map(|v| 255 - v.saturating_add(values[3])),
+                _ => super::icc::Profile::bytes(values)?,
             })
         })
         .collect::<Result<Vec<[u8; 3]>>>()?;

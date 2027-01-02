@@ -160,8 +160,8 @@ impl Document {
         let obj = self.object(id)?;
         let dict = obj.value.dict()?;
         let limit = remaining
-            .min(self.0.options.surface_bytes)
-            .min(self.0.options.decoded_bytes as usize);
+            .min(self.options().surface_bytes)
+            .min(self.options().decoded_bytes as usize);
         if obj.stream.as_ref().is_some_and(|r| r.len() > limit) {
             return Err(LIMIT);
         }
@@ -172,7 +172,7 @@ impl Document {
         decode(super::super::filters::decode(dict, &raw, limit)?)
     }
     fn data_packet(&self) -> Result<Option<Packet>> {
-        let root = self.object(self.0.index.root)?;
+        let root = self.object(self.index().root)?;
         let Some(form) = root.value.dict()?.opt("AcroForm") else {
             return Ok(None);
         };
@@ -250,7 +250,7 @@ impl Document {
 impl Document {
     /// Indica si el catálogo exige regenerar el documento desde XFA.
     pub fn needs_rendering(&self) -> Result<bool> {
-        let root = self.object(self.0.index.root)?;
+        let root = self.object(self.index().root)?;
         Ok(match root.value.dict()?.opt("NeedsRendering") {
             Some(flag) => self.resolve(flag)? != Value::Bool(false),
             None => false,
@@ -261,10 +261,10 @@ impl Document {
     /// una única aparición. No intenta deducir enlaces de plantillas dinámicas.
     pub fn xfa_text_copy(&self, path: &str, value: &str) -> Result<Vec<u8>> {
         revision::check_form(self, true)?;
-        if !self.3.is_empty() {
+        if !self.edits.is_empty() {
             return Err(Error::Unsupported("vista con campos modificados"));
         }
-        let root = self.object(self.0.index.root)?;
+        let root = self.object(self.index().root)?;
         let catalog = root.value.dict()?;
         if self.needs_rendering()? {
             return Err(Error::Unsupported("XFA dinámico"));
@@ -395,7 +395,7 @@ impl Document {
         } else {
             put(&mut form, "XFA", replacement);
             put(
-                rev.update(self.0.index.root)?,
+                rev.update(self.index().root)?,
                 "AcroForm",
                 Value::Dict(form),
             )

@@ -147,7 +147,7 @@ impl Draw<'_> {
             return None;
         }
         let marking =
-            |space: &Option<colors::Space>| !space.as_ref().is_some_and(colors::Space::non_marking);
+            |space: &Option<color::Space>| !space.as_ref().is_some_and(color::Space::non_marking);
         let strokes = s.stroke_pattern.is_none()
             && marking(&s.stroke_space)
             && s.dash.is_empty()
@@ -174,7 +174,7 @@ impl Draw<'_> {
     ) -> Result<usize> {
         let m = self.state.matrix;
         let bytes = &data[start..];
-        let mut series = match self.series.take() {
+        let mut series = match self.handoff.series.take() {
             Some(series) => series,
             None => {
                 let Some(kinds) = self.speck_kinds(stroke) else {
@@ -186,7 +186,7 @@ impl Draw<'_> {
                 }
                 let disk = (kinds.strokes && !kinds.silent).then_some((m, self.state.width));
                 // La máscara de la zona anterior ya está vacía.
-                let mask = match self.mask.take() {
+                let mask = match self.handoff.mask.take() {
                     Some((mask, other)) if other == disk && self.canvas.accepts(&mask) => mask,
                     _ => match self.canvas.specks(disk) {
                         Some(mask) => Arc::new(mask),
@@ -222,7 +222,7 @@ impl Draw<'_> {
             whole = bytes.len() - used < 512;
         }
         if whole && !end {
-            self.series = Some(series);
+            self.handoff.series = Some(series);
         } else {
             self.end_series(series)?;
         }
@@ -234,7 +234,7 @@ impl Draw<'_> {
         let _stage = stage(Stage::Fill);
         self.canvas.set_composite(self.state.composite.clone())?;
         self.canvas.emit_specks(&series.mask, series.ink)?;
-        self.mask = Some((series.mask, series.disk));
+        self.handoff.mask = Some((series.mask, series.disk));
         Ok(())
     }
     /// Reparte un bloque de la serie sin esperarlo.
@@ -299,7 +299,7 @@ impl Draw<'_> {
         data: &Arc<Vec<u8>>,
         start: usize,
     ) -> Option<Marks> {
-        let series = self.series.as_ref()?;
+        let series = self.handoff.series.as_ref()?;
         (data.len() - start >= LONG && self.lanes() > 1)
             .then(|| self.read_marks(pool, series, data, start))?
     }
@@ -310,12 +310,12 @@ impl Draw<'_> {
         pool: &mut parallel::Pool,
         marks: &mut Marks,
     ) -> Result<usize> {
-        let Some(mut series) = self.series.take() else {
+        let Some(mut series) = self.handoff.series.take() else {
             return Ok(0);
         };
         let (used, whole) = self.place_marks(pool, &mut series, marks)?;
         if whole {
-            self.series = Some(series);
+            self.handoff.series = Some(series);
         } else {
             self.end_series(series)?;
         }
@@ -323,7 +323,7 @@ impl Draw<'_> {
     }
     fn count(&mut self, operations: u64) -> Result<()> {
         self.stats.operations += operations;
-        if self.stats.operations > self.doc.0.options.operations {
+        if self.stats.operations > self.doc.options().operations {
             return Err(Error::Limit("operaciones"));
         }
         Ok(())

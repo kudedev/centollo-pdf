@@ -7,7 +7,7 @@ impl Document {
         if page == 0 || page > self.page_count() {
             return Err(Error::Page(page));
         }
-        let root = self.object(self.0.index.root)?;
+        let root = self.object(self.index().root)?;
         let Some(tree) = root.value.dict()?.opt("PageLabels") else {
             return Ok(page.to_string());
         };
@@ -36,7 +36,7 @@ impl Document {
 
     /// Resuelve nombres de destinos locales. Los enlaces externos nunca se siguen.
     pub fn named_destination(&self, name: &str) -> Result<Option<PageRef>> {
-        let root = self.object(self.0.index.root)?;
+        let root = self.object(self.index().root)?;
         let catalog = root.value.dict()?;
         if let Some(names) = catalog.opt("Names")
             && let Some(tree) = self.resolve(names)?.dict()?.opt("Dests")
@@ -80,7 +80,7 @@ impl Document {
         // decodificados y no admiten poda por orden Unicode.
         let mut stack = vec![root.clone()];
         let mut visited = BTreeSet::new();
-        let mut budget = self.0.options.objects.min(100_000);
+        let mut budget = self.options().objects.min(100_000);
         while let Some(node) = stack.pop() {
             if let Value::Ref(id) = node
                 && !visited.insert(id)

@@ -38,7 +38,7 @@ impl Editor {
     ) -> Result<()> {
         if !(0.01..=4096.).contains(&size)
             || !(1..=16384).contains(&glyphs.len())
-            || font.len() > 32 << 20
+            || font.len() > limits::FONT
             || !(8..=127).contains(&font_name.len())
             || !font_name.is_ascii()
             || !font_name.as_bytes()[..6].iter().all(u8::is_ascii_uppercase)

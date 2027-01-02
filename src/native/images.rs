@@ -1,5 +1,7 @@
-use super::draw::colors::{self, Space};
+use super::color::icc;
+use super::color::{self, INKS, Space, palette};
 use super::{Document, Error, Result, Stats, filters};
+use crate::limits;
 use crate::trace::{Stage, stage};
 use centollo_raster::{Canvas, Matrix, byte64};
 use centollo_syntax::{Dict, Error as Syntax, Keys, Value};
@@ -8,11 +10,6 @@ mod cells;
 #[cfg(feature = "flate")]
 mod fold;
 mod frame;
-#[cfg(feature = "icc")]
-pub(super) mod icc;
-#[cfg(feature = "icc")]
-mod inks;
-pub(super) mod palette;
 #[cfg(feature = "flate")]
 mod reduce;
 mod smooth;
@@ -20,10 +17,6 @@ mod viewport;
 #[cfg(feature = "flate")]
 mod window;
 use frame::Frame;
-/// Componentes de color por muestra, como máximo.
-/// Componentes de un color. La norma no pone límite a DeviceN. El modelo de
-/// Adobe, y con él los documentos reales, no pasa de 32.
-pub(super) const INKS: usize = 32;
 pub(super) enum Input<'a> {
     Object(centollo_syntax::Id, std::ops::Range<usize>),
     Inline(&'a [u8]),
@@ -31,7 +24,7 @@ pub(super) enum Input<'a> {
 impl Input<'_> {
     fn data<'a>(&'a self, doc: &'a Document) -> &'a [u8] {
         match self {
-            Self::Object(_, range) => &doc.0.bytes[range.clone()],
+            Self::Object(_, range) => &doc.bytes()[range.clone()],
             Self::Inline(bytes) => bytes,
         }
     }
@@ -43,7 +36,7 @@ enum Usage {
 }
 #[derive(PartialEq)]
 struct Key {
-    intent: colors::Intent,
+    intent: color::Intent,
     offset: usize,
     size: [usize; 2],
     usage: Usage,
@@ -325,9 +318,9 @@ pub(super) fn draw(
     target: &mut Canvas,
     d: &Dict,
     raw: Input,
-    (matrix, fill, inherited): (Matrix, centollo_raster::Ink, colors::Intent),
+    (matrix, fill, inherited): (Matrix, centollo_raster::Ink, color::Intent),
     cancelled: &super::Cancel,
-    (stats, cache, last): (&mut Stats, &mut Cache, &mut colors::LastProfile),
+    (stats, cache, last): (&mut Stats, &mut Cache, &mut color::LastProfile),
 ) -> Result<()> {
     let _stage = stage(Stage::Image);
     if target.outside(matrix, [0., 0., 1., 1.]) {
@@ -335,7 +328,7 @@ pub(super) fn draw(
         return Ok(());
     }
     if let Some(space) = d.opt("ColorSpace")
-        && colors::blank(doc, space)?
+        && color::blank(doc, space)?
     {
         return Ok(());
     }
@@ -345,7 +338,7 @@ pub(super) fn draw(
     };
     let size = extent(matrix);
     let intent = match d.opt("Intent") {
-        Some(v) => colors::Intent::parse(doc.resolve(v)?.name()?),
+        Some(v) => color::Intent::parse(doc.resolve(v)?.name()?),
         None => inherited,
     };
     let masked = d.opt("Mask").is_some() || d.opt("SMask").is_some();
@@ -386,7 +379,7 @@ pub(super) fn draw(
             return Ok(());
         }
         if let Some(key) = &key
-            && key.size[0].saturating_mul(key.size[1]) > doc.0.options.surface_bytes / 4
+            && key.size[0].saturating_mul(key.size[1]) > doc.options().surface_bytes / 4
             && (size == key.size || d.opt("Interpolate") != Some(&Value::Bool(true)))
             && match viewport::draw(
                 doc,
@@ -398,7 +391,7 @@ pub(super) fn draw(
                 stats,
             ) {
                 // La lectura completa sí admite datos de más o de menos.
-                Err(Error::Pdf(_) | Error::Limit("bytes decodificados")) if doc.0.preview => false,
+                Err(Error::Pdf(_) | Error::Limit("bytes decodificados")) if doc.preview() => false,
                 drawn => drawn?,
             }
         {
@@ -430,15 +423,15 @@ pub(super) fn draw(
             let dict = mask.value.dict()?;
             let matte = if let Some(v) = dict.opt("Matte") {
                 // Está en el espacio de color de la imagen (11.6.5.2).
-                let (space, ..) = colors::load(doc, d.req("ColorSpace")?, stats, &mut None)?;
-                let limit = doc.0.options.calculations;
-                Some(colors::paint(&space, v.array()?, stats, limit)?.map(f64::from))
+                let (space, ..) = color::load(doc, d.req("ColorSpace")?, stats, &mut None)?;
+                let limit = doc.options().calculations;
+                Some(color::paint(&space, v.array()?, stats, limit)?.map(f64::from))
             } else {
                 None
             };
             // Algunos generadores guardan un canal gris en Mask en lugar
             // de SMask. Solo una máscara de esténcil invierte la cobertura.
-            let gray = doc.0.preview
+            let gray = doc.preview()
                 && dict.opt("ImageMask").is_none()
                 && dict.opt("ColorSpace").and_then(|v| v.name().ok()) == Some(b"DeviceGray")
                 && dict.opt("BitsPerComponent") == Some(&Value::Num(1.));
@@ -500,7 +493,7 @@ pub(super) fn draw(
                         }
                     }
                 }
-                cache.put(mask_key, alpha, doc.0.options.cache_bytes / 3);
+                cache.put(mask_key, alpha, doc.options().cache_bytes / 3);
                 break 'mask;
             };
             for (i, p) in image.data.iter_mut().enumerate() {
@@ -514,14 +507,14 @@ pub(super) fn draw(
                     }
                 }
             }
-            cache.put(mask_key, alpha, doc.0.options.cache_bytes / 3);
+            cache.put(mask_key, alpha, doc.options().cache_bytes / 3);
         }
         image
     };
     let cells = aligned.and_then(|(_, cells)| cells.inverse());
     paint(target, &image, [inverse, cells.unwrap_or(inverse)], d, size);
     if let Some(k) = key {
-        cache.put(k, image, doc.0.options.cache_bytes / 3)
+        cache.put(k, image, doc.options().cache_bytes / 3)
     }
     Ok(())
 }
@@ -577,7 +570,7 @@ pub(super) fn prepare(
     id: centollo_syntax::Id,
     object: &centollo_syntax::Object,
     matrix: Matrix,
-    intent: colors::Intent,
+    intent: color::Intent,
     cancelled: &super::Cancel,
 ) -> Option<Prepared> {
     let d = object.value.dict().ok()?;
@@ -631,10 +624,10 @@ impl Prepared {
         stats.bytes_decoded = stats
             .bytes_decoded
             .checked_add(self.bytes)
-            .filter(|n| *n <= doc.0.options.decoded_bytes)
+            .filter(|n| *n <= doc.options().decoded_bytes)
             .ok_or(Error::Limit("imagen decodificada"))?;
         paint(target, &self.image, self.inverses, d, self.size);
-        cache.put(self.key, self.image, doc.0.options.cache_bytes / 3);
+        cache.put(self.key, self.image, doc.options().cache_bytes / 3);
         Ok(())
     }
 }
@@ -644,35 +637,119 @@ impl Prepared {
 fn resumable(d: &Dict, predictor: Option<filters::Predictor>, [w, h]: [usize; 2]) -> bool {
     predictor.is_none()
         && filters::flate_only(d)
-        && w.saturating_mul(h).saturating_mul(3) >= 64 << 20
+        && w.saturating_mul(h).saturating_mul(3) >= limits::HUGE
 }
 
-fn read(
+/// Lo que dice de una imagen su diccionario y, con JPEG 2000, sus datos,
+/// antes de leer las muestras.
+struct Described<'a> {
+    /// Ancho y alto de la imagen y de la rejilla en la que se deja.
+    size: [usize; 4],
+    channels: usize,
+    bits: usize,
+    /// Bits de las muestras de JPEG 2000, que llegan ya en bytes.
+    depth: Option<usize>,
+    pred: Option<filters::Predictor>,
+    /// Nada si la imagen se lee por puntos de acceso.
+    frame: Option<&'a Frame>,
+    grid: Option<[Vec<usize>; 2]>,
+    palette: Option<Vec<[u8; 3]>>,
+    conversion: Option<icc::Conversion>,
+    tones: Option<Space>,
+    /// Rango de color transparente, en las unidades de las muestras leídas.
+    transparent: Option<[[usize; 2]; INKS]>,
+    ranges: [[f64; 2]; INKS],
+    #[cfg(feature = "jpeg2000")]
+    jpx: Option<super::codecs::Jpx>,
+}
+
+/// Decodifica los datos de JPEG 2000, que pueden traer su propio color,
+/// profundidad y opacidad. Nada si la imagen tiene otro filtro.
+#[cfg(feature = "jpeg2000")]
+fn own(
     doc: &Document,
     d: &Dict,
-    raw: Input,
-    (size, frame, _intent): ([usize; 2], Option<&Frame>, colors::Intent),
-    cancelled: &super::Cancel,
+    raw: &Input,
+    (space, stencil): (Option<&Value>, bool),
+    sizes: [usize; 4],
     stats: &mut Stats,
-    (cache, last): (&mut Cache, &mut colors::LastProfile),
-) -> Result<Image> {
-    // Tras autenticar el flujo, las rutas de lectura posicional sobre el
-    // archivo todavía cifrado no son aplicables.
-    let clear;
-    let raw = if let Input::Object(id, range) = &raw
-        && doc.access().is_some()
-    {
-        clear = doc.0.index.stream_data(
-            &doc.0.bytes,
-            *id,
-            d,
-            range.clone(),
-            doc.0.options.surface_bytes,
-        )?;
-        Input::Inline(&clear)
-    } else {
-        raw
+    cancelled: &super::Cancel,
+) -> Result<Option<super::codecs::Jpx>> {
+    if super::codecs::last(d) != Some(b"JPXDecode") {
+        return Ok(None);
+    }
+    let indexed = matches!(space, Some(Value::Array(a)) if a.first().is_some_and(|v| v.name().ok() == Some(b"Indexed")));
+    let wanted = match space {
+        Some(space) => Some(color::count(doc, space)?),
+        None => stencil.then_some(1),
     };
+    let source = raw.data(doc);
+    let details = (wanted, indexed);
+    super::codecs::jpx(doc, d, source, sizes, details, stats, cancelled).map(Some)
+}
+
+/// El rango de color transparente de `Mask`, en las unidades de las muestras
+/// leídas. Con una máscara suave no cuenta.
+fn color_key(d: &Dict, channels: usize, bits: usize) -> Result<Option<[[usize; 2]; INKS]>> {
+    if !matches!(d.opt("SMask"), Some(Value::Ref(_)))
+        && let Some(Value::Array(a)) = d.opt("Mask")
+    {
+        if a.len() != 2 * channels {
+            return Err(Error::Pdf("rango de máscara"));
+        }
+        let unit = if bits < 8 { 255 / ((1 << bits) - 1) } else { 1 };
+        let mut bounds = [[0; 2]; INKS];
+        for (p, [lo, hi]) in bounds.iter_mut().zip(a.as_chunks::<2>().0) {
+            *p = [lo.uint()? * unit, hi.uint()? * unit]
+        }
+        Ok(Some(bounds))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Los intervalos de `Decode`, con cada componente de 0 a 1. Solo cuentan en
+/// una máscara o si el diccionario dice el espacio de color.
+fn intervals(
+    d: &Dict,
+    stencil: bool,
+    channels: usize,
+    tones: Option<&Space>,
+) -> Result<[[f64; 2]; INKS]> {
+    let mut ranges = [[0., 1.]; INKS];
+    if let Some(v) = d.opt("Decode")
+        && (stencil || d.opt("ColorSpace").is_some())
+    {
+        let a = v.array()?;
+        if a.len() != channels * 2 {
+            return Err(Error::Pdf("Decode"));
+        }
+        for (dest, [lo, hi]) in ranges.iter_mut().zip(a.as_chunks::<2>().0) {
+            *dest = [lo.number()?, hi.number()?]
+        }
+        // Decode usa las unidades del espacio. Aquí las muestras van de 0 a 1.
+        if let Some(space) = tones {
+            for (i, range) in ranges[..channels].iter_mut().enumerate() {
+                let [lo, hi] = space.range(i);
+                *range = range.map(|v| if hi > lo { (v - lo) / (hi - lo) } else { 0. });
+            }
+        }
+    }
+    Ok(ranges)
+}
+
+/// Lee la descripción de una imagen. Mira, en este orden, el tamaño, los datos
+/// de JPEG 2000, la profundidad, el predictor, el espacio de color, el color
+/// transparente y `Decode`.
+fn describe<'a>(
+    doc: &Document,
+    d: &Dict,
+    _raw: &Input,
+    (size, frame, intent): ([usize; 2], Option<&'a Frame>, color::Intent),
+    _cancelled: &super::Cancel,
+    stats: &mut Stats,
+    last: &mut color::LastProfile,
+) -> Result<Described<'a>> {
     let stencil = d.opt("ImageMask") == Some(&Value::Bool(true));
     let w = doc.resolve(d.req("Width")?)?.uint()?;
     let h = doc.resolve(d.req("Height")?)?.uint()?;
@@ -683,28 +760,16 @@ fn read(
         Some(space) if !stencil => Some(doc.resolve(space)?),
         _ => None,
     };
-    // JPEG 2000 puede traer su propio color, profundidad y opacidad.
     #[cfg(feature = "jpeg2000")]
-    let jpx = if super::codecs::last(d) == Some(b"JPXDecode") {
-        let indexed = matches!(&space, Some(Value::Array(a)) if a.first().is_some_and(|v| v.name().ok() == Some(b"Indexed")));
-        let wanted = match &space {
-            Some(space) => Some(colors::count(doc, space)?),
-            None => stencil.then_some(1),
-        };
-        let source = raw.data(doc);
-        let details = (wanted, indexed);
-        Some(super::codecs::jpx(
-            doc,
-            d,
-            source,
-            [w, h, size[0], size[1]],
-            details,
-            stats,
-            cancelled,
-        )?)
-    } else {
-        None
-    };
+    let jpx = own(
+        doc,
+        d,
+        _raw,
+        (space.as_ref(), stencil),
+        [w, h, size[0], size[1]],
+        stats,
+        _cancelled,
+    )?;
     #[cfg(feature = "jpeg2000")]
     let [w, h] = jpx.as_ref().map_or([w, h], |j| j.size);
     #[cfg(feature = "jpeg2000")]
@@ -721,7 +786,6 @@ fn read(
         return Err(Error::Unsupported("profundidad de imagen"));
     }
     let mut palette = None;
-    #[cfg(feature = "icc")]
     let mut conversion = None;
     let mut tones = None;
     let pred = filters::Predictor::image(d)?;
@@ -753,22 +817,14 @@ fn read(
             if let [_, profile] = values.as_slice()
                 && kind.name()? == b"ICCBased"
             {
-                #[cfg(feature = "icc")]
-                {
-                    let profile = icc::Profile::load(doc, profile, stats)?;
-                    conversion = Some(profile.row(doc, tw, _intent)?);
-                    profile.channels()
-                }
-                #[cfg(not(feature = "icc"))]
-                {
-                    let _ = profile;
-                    return Err(Error::Unsupported("ICC"));
-                }
+                let profile = icc::Profile::load(doc, profile, stats)?;
+                conversion = Some(profile.row(doc, tw, intent)?);
+                profile.channels()
             } else if kind.name()? == b"Indexed" {
                 palette = Some(palette::indexed(doc, d, values, bits, stats, last)?);
                 1
             } else {
-                let (channels, space) = colors::sampled(doc, &space, stats, last)?;
+                let (channels, space) = color::sampled(doc, &space, stats, last)?;
                 tones = space;
                 channels
             }
@@ -777,242 +833,376 @@ fn read(
                 b"DeviceGray" => 1,
                 b"DeviceRGB" => 3,
                 b"DeviceCMYK" => {
-                    #[cfg(feature = "icc")]
-                    {
-                        conversion = Some(icc::Profile::print()?.row(doc, tw, _intent)?);
-                    }
+                    conversion = icc::Profile::print_row(doc, tw, intent)?;
                     4
                 }
                 _ => return Err(Error::Unsupported("color de imagen")),
             }
         }
     };
-    #[cfg(all(feature = "jpeg2000", feature = "icc"))]
+    #[cfg(feature = "jpeg2000")]
     if let Some(profile) = jpx.as_ref().and_then(|j| j.profile.as_ref())
         && !stencil
         && d.opt("ColorSpace").is_none()
         && let Ok(profile) = icc::Profile::parse(profile, channels)
     {
         // Un perfil no compatible deja el espacio de dispositivo (7.4.9).
-        conversion = Some(profile.row(doc, tw, _intent)?);
+        conversion = Some(profile.row(doc, tw, intent)?);
     }
-    // Rango de color transparente, en las unidades de las muestras leídas.
-    let transparent = if !matches!(d.opt("SMask"), Some(Value::Ref(_)))
-        && let Some(Value::Array(a)) = d.opt("Mask")
-    {
-        if a.len() != 2 * channels {
-            return Err(Error::Pdf("rango de máscara"));
-        }
-        let unit = if bits < 8 { 255 / ((1 << bits) - 1) } else { 1 };
-        let mut bounds = [[0; 2]; INKS];
-        for (p, [lo, hi]) in bounds.iter_mut().zip(a.as_chunks::<2>().0) {
-            *p = [lo.uint()? * unit, hi.uint()? * unit]
-        }
-        Some(bounds)
+    let transparent = color_key(d, channels, bits)?;
+    // Con una paleta, `Decode` ya se ha aplicado a sus índices.
+    let ranges = if palette.is_none() {
+        intervals(d, stencil, channels, tones.as_ref())?
     } else {
-        None
+        [[0., 1.]; INKS]
     };
-    let mut ranges = [[0., 1.]; INKS];
-    if palette.is_none()
-        && let Some(v) = d.opt("Decode")
-        && (stencil || d.opt("ColorSpace").is_some())
-    {
-        let a = v.array()?;
-        if a.len() != channels * 2 {
-            return Err(Error::Pdf("Decode"));
+    Ok(Described {
+        size: [w, h, tw, th],
+        channels,
+        bits,
+        depth,
+        pred,
+        frame,
+        grid,
+        palette,
+        conversion,
+        tones,
+        transparent,
+        ranges,
+        #[cfg(feature = "jpeg2000")]
+        jpx,
+    })
+}
+
+/// Lo que ocupan las muestras de una imagen y sus datos.
+struct Extent {
+    /// Con un byte por muestra.
+    len: usize,
+    /// Como vienen en las filas, con sus bits.
+    packed: usize,
+    /// Lo que sale del filtro: con un predictor de PNG, un byte más por fila.
+    input: usize,
+    /// Dónde empiezan los datos en el archivo, si sus muestras se pueden guardar.
+    offset: Option<usize>,
+    /// Las muestras guardadas en una lectura anterior.
+    kept: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+impl Described<'_> {
+    /// Mide la imagen y la carga al presupuesto de bytes decodificados, salvo
+    /// que sus muestras ya estén guardadas.
+    fn admit(
+        &self,
+        doc: &Document,
+        raw: &Input,
+        stats: &mut Stats,
+        cache: &mut Cache,
+    ) -> Result<Extent> {
+        let [w, h, ..] = self.size;
+        let stride = w * self.channels;
+        let len = stride.checked_mul(h).ok_or(Error::TooLarge)?;
+        let row_bytes = (stride * self.bits).div_ceil(8);
+        let packed = row_bytes.checked_mul(h).ok_or(Error::TooLarge)?;
+        let input = self.pred.map_or(Ok(packed), |p| p.input_len(packed))?;
+        let offset = match raw {
+            Input::Object(_, range) if self.grid.is_some() && self.depth.is_none() => {
+                Some(range.start)
+            }
+            _ => None,
+        };
+        let kept = offset.and_then(|at| cache.kept(at, packed));
+        // Incluir los selectores de PNG y las dos mitades de las muestras de 16 bits.
+        if kept.is_none() {
+            stats.bytes_decoded = stats
+                .bytes_decoded
+                .checked_add(len.max(input) as u64)
+                .filter(|n| *n <= doc.options().decoded_bytes)
+                .ok_or(Error::Limit("imagen decodificada"))?;
         }
-        for (dest, [lo, hi]) in ranges.iter_mut().zip(a.as_chunks::<2>().0) {
-            *dest = [lo.number()?, hi.number()?]
-        }
-        // Decode usa las unidades del espacio. Aquí las muestras van de 0 a 1.
-        if let Some(space) = &tones {
-            for (i, range) in ranges[..channels].iter_mut().enumerate() {
-                let [lo, hi] = space.range(i);
-                *range = range.map(|v| if hi > lo { (v - lo) / (hi - lo) } else { 0. });
+        Ok(Extent {
+            len,
+            packed,
+            input,
+            offset,
+            kept,
+        })
+    }
+
+    /// Comprueba que la rejilla cabe en la superficie y carga los cálculos de
+    /// un espacio con función de tinta. De un solo componente deja la tabla
+    /// con todos sus colores en lugar del espacio.
+    fn tabulate(&mut self, doc: &Document, stats: &mut Stats) -> Result<()> {
+        let [_, _, tw, th] = self.size;
+        let opts = doc.options();
+        let count = tw
+            .checked_mul(th)
+            .filter(|&v| {
+                v <= opts
+                    .surface_bytes
+                    .saturating_sub(self.pred.map_or(0, |p| p.scratch()))
+                    / 4
+            })
+            .ok_or(Error::Limit("superficie de imagen"))?;
+        if let Some(space) = &self.tones {
+            let single = self.channels == 1;
+            let colors = if single { 256 } else { count };
+            let cost = space.cost().saturating_mul(colors as u64);
+            color::charge(cost, stats, opts.calculations)?;
+            if single {
+                // Un solo componente admite una tabla con todos sus colores.
+                let [lo, hi] = std::mem::replace(&mut self.ranges[0], [0., 1.]);
+                let table = (0..256).map(|v| {
+                    let v = lo + (hi - lo) * f64::from(v) / 255.;
+                    space.scaled(&[v.clamp(0., 1.)])
+                });
+                self.palette = Some(table.collect::<Result<_>>()?);
+                self.tones = None;
             }
         }
+        Ok(())
     }
-    let stride = w * channels;
-    let len = stride.checked_mul(h).ok_or(Error::TooLarge)?;
-    let opts = &doc.0.options;
-    let row_bytes = (stride * bits).div_ceil(8);
-    let packed = row_bytes.checked_mul(h).ok_or(Error::TooLarge)?;
-    let input = pred.map_or(Ok(packed), |p| p.input_len(packed))?;
-    let offset = match &raw {
-        Input::Object(_, range) if grid.is_some() && depth.is_none() => Some(range.start),
-        _ => None,
+}
+
+impl Described<'_> {
+    /// La rejilla que recibe las muestras y las deja en celdas del color final.
+    fn cells<'a>(
+        &'a self,
+        limits: (usize, usize),
+        cancelled: &'a super::Cancel,
+    ) -> Result<cells::Cells<'a>> {
+        let reading = cells::Reading {
+            size: self.size,
+            channels: self.channels,
+            // Solo JPX normaliza a ocho bits muestras de otra profundidad.
+            bits: if self.depth.is_some() { 8 } else { self.bits },
+            palette: self.palette.as_deref(),
+            space: self.tones.as_ref(),
+            profile: self.conversion.as_ref(),
+            ranges: &self.ranges,
+            transparent: self.transparent.as_ref(),
+        };
+        let cells = cells::Cells::new(reading, limits, cancelled)?;
+        Ok(match &self.grid {
+            Some(cuts) => cells.along(cuts.clone()),
+            None => cells,
+        })
+    }
+
+    /// La imagen con sus celdas. Lleva su posición si se leyó alineada.
+    fn finished(&self, data: Vec<[u8; 4]>) -> Image {
+        let [_, _, tw, th] = self.size;
+        Image {
+            frame: self.grid.as_ref().and(self.frame).copied(),
+            ..Image::new(tw, th, data)
+        }
+    }
+
+    /// La reducción directa de una imagen RGB de ocho bits comprimida solo con
+    /// Flate, sin pasar por las celdas. Nada si la imagen no es así o si la
+    /// reducción no se puede hacer.
+    #[cfg(feature = "flate")]
+    fn reduced(
+        &self,
+        doc: &Document,
+        d: &Dict,
+        raw: &Input,
+        cancelled: &super::Cancel,
+        workers: usize,
+        cache: &mut Cache,
+    ) -> Option<Image> {
+        let [w, ..] = self.size;
+        if self.channels == 3
+            && matches!(d.opt("ColorSpace"), Some(Value::Name(n)) if n == b"DeviceRGB")
+            && self.bits == 8
+            && self.transparent.is_none()
+            && self.ranges == [[0., 1.]; INKS]
+            && (filters::flate_only(d) || self.pred.is_some_and(|p| p.png_rgb8(w)))
+            && d.opt("F").is_none()
+        {
+            reduce::preview(
+                doc,
+                raw,
+                self.pred,
+                (self.size, self.frame),
+                cancelled.as_ref(),
+                workers,
+                cache,
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Un JPEG grande cuyas muestras no se van a guardar se decodifica por
+    /// filas, sin tenerlas nunca todas. Nada si la imagen no es así o si el
+    /// decodificador la deja para la lectura general.
+    #[cfg(feature = "jpeg")]
+    fn by_rows(
+        &self,
+        doc: &Document,
+        d: &Dict,
+        raw: &Input,
+        (len, kept): (usize, bool),
+        limits: (usize, usize),
+        cancelled: &super::Cancel,
+    ) -> Result<Option<Image>> {
+        let [w, h, ..] = self.size;
+        if len >= limits::ROWS
+            && !kept
+            && len <= limits.1
+            && matches!(self.channels, 1 | 3)
+            && self.bits == 8
+            && matches!(
+                d.opt("Filter").and_then(|v| v.name().ok()),
+                Some(b"DCTDecode" | b"DCT")
+            )
+            && ["F", "DecodeParms", "DP"]
+                .iter()
+                .all(|key| d.opt(key).is_none())
+            && raw.data(doc).ends_with(b"\xff\xd9")
+        {
+            let mut cells = self.cells(limits, cancelled)?;
+            let result = super::codecs::jpeg_rows(
+                raw.data(doc),
+                [w, h, self.channels],
+                limits.0,
+                cancelled,
+                |rows| cells.run(rows).map_err(Error::from),
+            );
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if result? {
+                return Ok(Some(self.finished(cells.finish()?)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Las muestras que un códec da de una vez: las de JPEG 2000, que ya se
+    /// decodificaron con la descripción, o las de JPEG, CCITT y JBIG2. Nada si
+    /// la imagen se lee por trozos.
+    #[cfg_attr(
+        not(any(feature = "jpeg", feature = "ccitt", feature = "jbig2")),
+        allow(unused_variables)
+    )]
+    fn expanded(
+        &self,
+        doc: &Document,
+        d: &Dict,
+        raw: &Input,
+        len: usize,
+        stats: &mut Stats,
+        cancelled: &super::Cancel,
+    ) -> Result<Option<std::borrow::Cow<'_, [u8]>>> {
+        #[cfg(feature = "jpeg2000")]
+        let samples = self
+            .jpx
+            .as_ref()
+            .map(|j| std::borrow::Cow::Borrowed(&j.samples[..]));
+        #[cfg(not(feature = "jpeg2000"))]
+        let samples: Option<std::borrow::Cow<[u8]>> = None;
+        Ok(match samples {
+            Some(samples) => Some(samples),
+            #[cfg(not(any(feature = "jpeg", feature = "ccitt", feature = "jbig2")))]
+            None => None,
+            #[cfg(any(feature = "jpeg", feature = "ccitt", feature = "jbig2"))]
+            None => {
+                let [w, h, ..] = self.size;
+                super::codecs::expand(
+                    doc,
+                    d,
+                    raw.data(doc),
+                    [w, h, self.channels, self.bits],
+                    len,
+                    stats,
+                    cancelled,
+                )
+                .map_err(|e| if cancelled() { Error::Cancelled } else { e })?
+                .map(std::borrow::Cow::Owned)
+            }
+        })
+    }
+}
+
+fn read(
+    doc: &Document,
+    d: &Dict,
+    raw: Input,
+    (size, frame, intent): ([usize; 2], Option<&Frame>, color::Intent),
+    cancelled: &super::Cancel,
+    stats: &mut Stats,
+    (cache, last): (&mut Cache, &mut color::LastProfile),
+) -> Result<Image> {
+    // Tras autenticar el flujo, las rutas de lectura posicional sobre el
+    // archivo todavía cifrado no son aplicables.
+    let clear;
+    let raw = if let Input::Object(id, range) = &raw
+        && doc.access().is_some()
+    {
+        clear = doc.index().stream_data(
+            doc.bytes(),
+            *id,
+            d,
+            range.clone(),
+            doc.options().surface_bytes,
+        )?;
+        Input::Inline(&clear)
+    } else {
+        raw
     };
-    let kept = offset.and_then(|at| cache.kept(at, packed));
-    // Incluir los selectores de PNG y las dos mitades de las muestras de 16 bits.
-    if kept.is_none() {
-        stats.bytes_decoded = stats
-            .bytes_decoded
-            .checked_add(len.max(input) as u64)
-            .filter(|n| *n <= opts.decoded_bytes)
-            .ok_or(Error::Limit("imagen decodificada"))?;
-    }
+    let mut seen = describe(doc, d, &raw, (size, frame, intent), cancelled, stats, last)?;
+    let room = seen.admit(doc, &raw, stats, cache)?;
+    let Extent {
+        packed,
+        input,
+        offset,
+        ..
+    } = room;
     if d.opt("Filter").is_none() && raw.data(doc).len() != packed {
-        if doc.0.preview {
-            let view = (size, frame, _intent);
+        if doc.preview() {
+            let view = (size, seen.frame, intent);
             return trimmed(doc, d, &raw, packed, view, cancelled, stats, (cache, last));
         }
         return Err(Error::Pdf("longitud de imagen"));
     }
-
-    let count = tw
-        .checked_mul(th)
-        .filter(|&v| {
-            v <= opts
-                .surface_bytes
-                .saturating_sub(pred.map_or(0, |p| p.scratch()))
-                / 4
-        })
-        .ok_or(Error::Limit("superficie de imagen"))?;
-    if let Some(space) = &tones {
-        let single = channels == 1;
-        let colors = if single { 256 } else { count };
-        let cost = space.cost().saturating_mul(colors as u64);
-        colors::charge(cost, stats, doc.0.options.calculations)?;
-        if single {
-            // Un solo componente admite una tabla con todos sus colores.
-            let [lo, hi] = std::mem::replace(&mut ranges[0], [0., 1.]);
-            let table = (0..256).map(|v| {
-                let v = lo + (hi - lo) * f64::from(v) / 255.;
-                space.scaled(&[v.clamp(0., 1.)])
-            });
-            palette = Some(table.collect::<Result<_>>()?);
-            tones = None;
-        }
-    }
+    seen.tabulate(doc, stats)?;
+    let opts = doc.options();
+    let limits = (stats.max_workers, opts.surface_bytes);
     #[cfg(feature = "flate")]
-    if channels == 3
-        && matches!(d.opt("ColorSpace"), Some(Value::Name(n)) if n == b"DeviceRGB")
-        && bits == 8
-        && transparent.is_none()
-        && ranges == [[0., 1.]; INKS]
-        && (filters::flate_only(d) || pred.is_some_and(|p| p.png_rgb8(w)))
-        && d.opt("F").is_none()
-        && let Some(image) = reduce::preview(
-            doc,
-            &raw,
-            pred,
-            ([w, h, tw, th], frame),
-            cancelled.as_ref(),
-            stats.max_workers,
-            cache,
-        )
-    {
+    if let Some(image) = seen.reduced(doc, d, &raw, cancelled, limits.0, cache) {
         return Ok(image);
     }
     if cancelled() {
         return Err(Error::Cancelled);
     }
-    let reading = cells::Reading {
-        size: [w, h, tw, th],
-        channels,
-        // Solo JPX normaliza a ocho bits muestras de otra profundidad.
-        bits: if depth.is_some() { 8 } else { bits },
-        palette: palette.as_deref(),
-        space: tones.as_ref(),
-        #[cfg(feature = "icc")]
-        profile: conversion.as_ref(),
-        ranges: &ranges,
-        transparent: transparent.as_ref(),
-    };
-    let limits = (stats.max_workers, opts.surface_bytes);
-    let cells = || -> Result<_> {
-        let cells = cells::Cells::new(reading, limits, cancelled)?;
-        Ok(match &grid {
-            Some(cuts) => cells.along(cuts.clone()),
-            None => cells,
-        })
-    };
-    let finished = |data| Image {
-        frame: grid.as_ref().and(frame).copied(),
-        ..Image::new(tw, th, data)
-    };
-    if let Some(samples) = kept {
-        let mut cells = cells()?;
+    if let Some(samples) = room.kept {
+        let mut cells = seen.cells(limits, cancelled)?;
         cells.push(&samples)?;
-        return Ok(finished(cells.finish()?));
+        return Ok(seen.finished(cells.finish()?));
     }
     // Las que han llegado hasta aquí dentro de su tamaño y pueden repetirse.
+    let [w, h, ..] = seen.size;
     let wanted = [w.min(size[0]), h.min(size[1])];
     let offset = offset.filter(|&at| cache.repeats(at, wanted, packed));
     #[cfg(feature = "jpeg")]
-    if len >= 4 << 20
-        && offset.is_none()
-        && len <= opts.surface_bytes
-        && matches!(channels, 1 | 3)
-        && bits == 8
-        && matches!(
-            d.opt("Filter").and_then(|v| v.name().ok()),
-            Some(b"DCTDecode" | b"DCT")
-        )
-        && ["F", "DecodeParms", "DP"]
-            .iter()
-            .all(|key| d.opt(key).is_none())
-        && raw.data(doc).ends_with(b"\xff\xd9")
-    {
-        let mut cells = cells()?;
-        let result = super::codecs::jpeg_rows(
-            raw.data(doc),
-            [w, h, channels],
-            stats.max_workers,
-            cancelled,
-            |rows| cells.run(rows).map_err(Error::from),
-        );
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if result? {
-            return Ok(finished(cells.finish()?));
-        }
+    if let Some(image) = seen.by_rows(
+        doc,
+        d,
+        &raw,
+        (room.len, offset.is_some()),
+        limits,
+        cancelled,
+    )? {
+        return Ok(image);
     }
-    #[cfg(any(
-        feature = "jpeg",
-        feature = "jpeg2000",
-        feature = "ccitt",
-        feature = "jbig2"
-    ))]
-    let decoded = {
-        #[cfg(feature = "jpeg2000")]
-        let samples = jpx
-            .as_ref()
-            .map(|j| std::borrow::Cow::Borrowed(&j.samples[..]));
-        #[cfg(not(feature = "jpeg2000"))]
-        let samples: Option<std::borrow::Cow<[u8]>> = None;
-        match samples {
-            Some(samples) => Some(samples),
-            #[cfg(not(any(feature = "jpeg", feature = "ccitt", feature = "jbig2")))]
-            None => None,
-            #[cfg(any(feature = "jpeg", feature = "ccitt", feature = "jbig2"))]
-            None => super::codecs::expand(
-                doc,
-                d,
-                raw.data(doc),
-                [w, h, channels, bits],
-                len,
-                stats,
-                cancelled,
-            )
-            .map_err(|e| if cancelled() { Error::Cancelled } else { e })?
-            .map(std::borrow::Cow::Owned),
-        }
-    };
-    #[cfg(not(any(
-        feature = "jpeg",
-        feature = "jpeg2000",
-        feature = "ccitt",
-        feature = "jbig2"
-    )))]
-    let decoded: Option<Vec<u8>> = None;
-    let mut cells = cells()?;
+    let decoded = seen.expanded(doc, d, &raw, room.len, stats, cancelled)?;
+    let mut cells = seen.cells(limits, cancelled)?;
     let mut copy = Vec::new();
     let result = if let Some(buf) = &decoded {
         cells.push(buf).map_err(Error::from)
     } else {
-        visit_image(doc, d, &raw, input, pred, &mut |part| {
+        visit_image(doc, d, &raw, input, seen.pred, &mut |part| {
             if offset.is_some() && copy.len() + part.len() <= packed {
                 copy.extend_from_slice(part);
             }
@@ -1025,8 +1215,8 @@ fn read(
     let result = result.and_then(|()| cells.finish());
     // Si ya eran las muestras justas, volver a leerlas daría el mismo error.
     let exact = d.opt("Filter").is_none() && raw.data(doc).len() == packed;
-    if result.is_err() && doc.0.preview && !exact && filters::is_plain(d) {
-        let view = (size, frame, _intent);
+    if result.is_err() && doc.preview() && !exact && filters::is_plain(d) {
+        let view = (size, seen.frame, intent);
         return trimmed(doc, d, &raw, packed, view, cancelled, stats, (cache, last));
     }
     #[cfg_attr(not(feature = "jpeg2000"), allow(unused_mut))]
@@ -1038,16 +1228,16 @@ fn read(
         }
     }
     #[cfg(feature = "jpeg2000")]
-    if let Some(alpha) = jpx.as_ref().and_then(|j| j.alpha.as_ref()) {
+    if let Some(alpha) = seen.jpx.as_ref().and_then(|j| j.alpha.as_ref()) {
         opacity(
             &mut data,
             &alpha.samples,
-            [w, h, tw, th],
-            grid.as_ref(),
+            seen.size,
+            seen.grid.as_ref(),
             alpha.premultiplied,
         );
     }
-    Ok(finished(data))
+    Ok(seen.finished(data))
 }
 
 /// Dibuja una imagen a la que le sobran o le faltan datos, solo para mostrarla.
@@ -1058,12 +1248,12 @@ fn trimmed(
     d: &Dict,
     raw: &Input,
     packed: usize,
-    view: ([usize; 2], Option<&Frame>, colors::Intent),
+    view: ([usize; 2], Option<&Frame>, color::Intent),
     cancelled: &super::Cancel,
     stats: &mut Stats,
-    cache: (&mut Cache, &mut colors::LastProfile),
+    cache: (&mut Cache, &mut color::LastProfile),
 ) -> Result<Image> {
-    if packed > doc.0.options.surface_bytes {
+    if packed > doc.options().surface_bytes {
         return Err(Error::Limit("imagen decodificada"));
     }
     let mut data = filters::decode_prefix(d, raw.data(doc), packed)?;
@@ -1137,9 +1327,9 @@ fn visit_image(
                 feature = "mapped",
                 any(target_os = "linux", target_os = "macos")
             ))]
-            if let crate::source::Bytes::Mapped(..) = &*doc.0.bytes
+            if let crate::source::Bytes::Mapped(..) = &**doc.bytes()
                 && let Input::Object(_, range) = source
-                && range.len() >= 8 << 20
+                && range.len() >= limits::MAPPED
             {
                 return filters::window(doc, range.clone(), len, |part| push(part));
             }
@@ -1153,7 +1343,7 @@ fn visit_image(
         return Ok(());
     }
     let limit = if d.opt("DecodeParms").is_some() {
-        len.saturating_mul(2).min(doc.0.options.surface_bytes)
+        len.saturating_mul(2).min(doc.options().surface_bytes)
     } else {
         len
     };
@@ -1230,7 +1420,7 @@ pub(super) fn inline<'a>(
         let (channels, bits) = if stencil {
             (1, 1)
         } else {
-            let n = colors::count(doc, d.req("ColorSpace")?)?;
+            let n = color::count(doc, d.req("ColorSpace")?)?;
             (n, d.req("BitsPerComponent")?.uint()?)
         };
         let w = d.req("Width")?.uint()?;
@@ -1242,7 +1432,7 @@ pub(super) fn inline<'a>(
     // Solo al final del contenido. Una frontera del descompresor podría
     // coincidir con una secuencia EI dentro del propio mapa de bits.
     } else if end
-        && doc.0.preview
+        && doc.preview()
         && matches!(
             d.opt("Filter").and_then(|v| v.name().ok()),
             Some(b"CCF" | b"CCITTFaxDecode")

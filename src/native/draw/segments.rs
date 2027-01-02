@@ -162,7 +162,7 @@ impl Draw<'_> {
         /// Puntos y rectángulos que se conservan en fragmentos.
         const HELD: usize = 128 << 20;
         let bytes = &data[start..];
-        let workers = self.lanes().min(bytes.len() / (64 << 10));
+        let workers = self.lanes().min(bytes.len() / limits::SHARE);
         if workers < 3 || !self.plain_path() || self.clip.is_some() {
             return Ok(0);
         }
@@ -198,32 +198,33 @@ impl Draw<'_> {
                 break;
             }
             self.stats.operations += piece.count;
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             // El contorno anterior ya no se puede prolongar.
             let mut path = piece.path;
             let last = path.split_last();
             let previous = std::mem::replace(&mut self.path, last);
-            self.pieces
+            self.handoff
+                .pieces
                 .extend([previous, path].into_iter().filter(|p| !p.is_empty()));
             used = range.start - start + piece.used;
             if piece.used < range.len() {
                 break;
             }
         }
-        if self.pieces.iter().map(Path::bytes).sum::<usize>() > HELD {
+        if self.handoff.pieces.iter().map(Path::bytes).sum::<usize>() > HELD {
             self.join_pieces()?;
         }
         Ok(used)
     }
     /// Une los fragmentos y el contorno actual en un solo trazado.
     pub(super) fn join_pieces(&mut self) -> Result<()> {
-        if self.pieces.is_empty() {
+        if self.handoff.pieces.is_empty() {
             return Ok(());
         }
         let last = std::mem::take(&mut self.path);
-        for piece in self.pieces.drain(..).chain([last]) {
+        for piece in self.handoff.pieces.drain(..).chain([last]) {
             self.path.append(&piece)?;
         }
         Ok(())
@@ -235,17 +236,18 @@ impl Draw<'_> {
         let marking = !state
             .stroke_space
             .as_ref()
-            .is_some_and(colors::Space::non_marking);
+            .is_some_and(color::Space::non_marking);
         if marking && state.stroke_pattern.is_none() {
             let _stage = stage(Stage::Stroke);
-            self.pieces.push(std::mem::take(&mut self.path));
+            self.handoff.pieces.push(std::mem::take(&mut self.path));
             self.stroke_composite()?;
             let s = &self.state;
             let ink = s.overprint.ink(s.stroke, s.composite.blend, true);
             // Un trazo así tarda más que varios bloques, y el descompresor no
             // puede adelantar tantos.
-            let size: usize = self.pieces.iter().map(Path::bytes).sum();
+            let size: usize = self.handoff.pieces.iter().map(Path::bytes).sum();
             let share = self
+                .handoff
                 .share
                 .as_ref()
                 .filter(|share| share.shared() && size >= HEAVY);
@@ -255,13 +257,13 @@ impl Draw<'_> {
                 self.canvas.set_threads((1 + seat.1).max(workers));
             }
             let style = s.stroke_style();
-            let done = self.canvas.stroke_pieces(&self.pieces, ink, &style);
+            let done = self.canvas.stroke_pieces(&self.handoff.pieces, ink, &style);
             if seat.is_some() {
                 self.canvas.set_threads(workers);
             }
             drop(seat);
             if done? {
-                self.pieces.clear();
+                self.handoff.pieces.clear();
                 return Ok(true);
             }
         }
@@ -276,7 +278,7 @@ impl Draw<'_> {
             && self.recording.is_none()
             && self.recorded.is_none()
             && self.pattern_depth == 0
-            && self.doc.0.options.surface_bytes >= 8 << 20
+            && self.doc.options().surface_bytes >= limits::PARSERS
     }
     pub(super) fn segments(
         &mut self,
@@ -285,7 +287,7 @@ impl Draw<'_> {
         start: usize,
     ) -> Result<usize> {
         let bytes = &data[start..];
-        let workers = self.lanes().min(10).min(bytes.len() / (64 << 10));
+        let workers = self.lanes().min(10).min(bytes.len() / limits::SHARE);
         if workers < 3 || !self.plain_path() {
             return Ok(0);
         }
@@ -321,7 +323,7 @@ impl Draw<'_> {
                 return Err(Error::Cancelled);
             }
             self.stats.operations += group.len() as u64;
-            if self.stats.operations > self.doc.0.options.operations {
+            if self.stats.operations > self.doc.options().operations {
                 return Err(Error::Limit("operaciones"));
             }
             for cmd in group {
@@ -349,7 +351,7 @@ pub(super) fn prefix(
     boundary: impl Fn(&[u8]) -> usize,
 ) -> Vec<std::ops::Range<usize>> {
     const WINDOW: usize = 512;
-    let end = bytes.len().min(4 << 20).saturating_sub(WINDOW);
+    let end = bytes.len().min(limits::SPREAD).saturating_sub(WINDOW);
     // Más fragmentos que hilos, para que uno lento no retrase a los demás.
     let count = (3 * workers).min(end >> 15).max(workers);
     let mut parts = Vec::with_capacity(count);
@@ -380,7 +382,7 @@ pub(super) fn partition<T: Send + 'static>(
     parse: impl Fn(&[u8]) -> Option<T> + Send + Clone + 'static,
 ) -> Option<(Vec<T>, usize)> {
     let bytes = &data[base..];
-    let end = bytes.len().min(4 << 20).checked_sub(256)?;
+    let end = bytes.len().min(limits::SPREAD).checked_sub(256)?;
     let mut start = 0;
     // Más fragmentos que hilos, para que uno lento no retrase a los demás.
     let count = (3 * workers).min(end >> 15).max(workers);

@@ -70,7 +70,7 @@ impl Document {
         let mut walk = Walk::new(self)?;
         let d = dictionary(
             self,
-            self.object(self.0.index.root)?.value.dict()?,
+            self.object(self.index().root)?.value.dict()?,
             "StructTreeRoot",
         )?;
         let mut tree = Tree {
@@ -88,7 +88,7 @@ impl Document {
         let mut walk = Walk::new(self)?;
         let d = dictionary(
             self,
-            self.object(self.0.index.root)?.value.dict()?,
+            self.object(self.index().root)?.value.dict()?,
             "DPartRoot",
         )?;
         let mut parts = Vec::new();

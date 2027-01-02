@@ -10,7 +10,7 @@ impl Draw<'_> {
     /// Si una parte ilegible se omite en vez de dejar la página sin imagen. El
     /// texto extraído, las planchas y los mosaicos vectoriales deben ser exactos.
     pub(super) fn tolerant(&self) -> bool {
-        self.doc.0.preview && !self.extracting() && self.recorded.is_none() && self.plate.is_none()
+        self.doc.preview() && !self.extracting() && self.recorded.is_none() && self.plate.is_none()
     }
     /// Pasa por alto un error del contenido en una vista tolerante. Los límites
     /// y las funciones que faltan siguen siendo errores.
@@ -53,7 +53,7 @@ impl Draw<'_> {
         id: Option<Id>,
         draw: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        let id = id.filter(|_| self.doc.0.preview);
+        let id = id.filter(|_| self.doc.preview());
         if id.is_some_and(|id| self.memory.is_broken(id)) && self.tolerant() {
             self.stats.recovered += 1;
             return Ok(());
@@ -102,10 +102,8 @@ pub(super) fn after_image(bytes: &[u8], start: usize) -> usize {
     mark.map_or(bytes.len(), |i| start + i + 3)
 }
 
-#[cfg(feature = "fonts")]
 pub(super) const MAX_TJ: usize = 64 << 10;
 
-#[cfg(feature = "fonts")]
 /// Recuperar solo un array plano que termina en TJ. Un signo suelto entre
 /// cadenas no desplaza el texto. Algunos productores repiten el espaciado
 /// dentro del array. Se puede omitir si conserva exactamente el valor activo.
@@ -149,7 +147,6 @@ pub(super) fn text_array(input: &[u8], spacing: f64, end: bool) -> Result<(Value
     }
 }
 
-#[cfg(feature = "fonts")]
 /// Algunos generadores no inicializan la caja de un glifo sin contornos.
 /// Exigir un programa vacío antes de sustituir la caja. El avance se conserva.
 pub(super) fn empty_glyph(cur: &mut Cursor<'_>, args: &mut Vec<Value>, end: bool) -> Result<()> {

@@ -9,7 +9,7 @@ mod fields;
 #[cfg(feature = "fonts")]
 mod styled;
 #[cfg(feature = "fonts")]
-pub use styled::RichRun;
+pub use super::interactive::fields::RichRun;
 #[cfg(feature = "fonts")]
 mod glyphs;
 mod graphics;
@@ -37,9 +37,11 @@ pub use signature::{Certificate, Obstacle, PendingSignature, SignatureOptions};
 #[cfg(feature = "verification")]
 pub use signature::{PendingDocumentTimestamp, PendingTimestamp, verify};
 mod xfa;
+use super::structure::output::{name, number, numbers, put};
 use super::{
     Document, Error, FieldKind, Id, Keys, Matrix, Result, Value, interactive::fields::Edit,
 };
+use crate::limits;
 use centollo_syntax::Dict;
 use marks::Mark;
 pub use marks::{Image, Style};
@@ -61,18 +63,6 @@ pub enum SaveMode {
     Optimized,
 }
 
-fn number(n: usize) -> Value {
-    Value::Num(n as f64)
-}
-fn numbers<const N: usize>(v: [f64; N]) -> Value {
-    Value::Array(v.map(Value::Num).into())
-}
-fn name(s: &str) -> Value {
-    Value::Name(s.as_bytes().to_vec())
-}
-fn put(d: &mut Dict, k: &str, v: Value) {
-    d.insert(k.as_bytes().to_vec(), v);
-}
 fn dict<const N: usize>(pairs: [(&str, Value); N]) -> Dict {
     pairs
         .into_iter()
@@ -168,9 +158,9 @@ impl Editor {
         self.check_active_field(key)?;
         self.push(Change::Form {
             key,
-            before: self.view.3.get(&key).cloned(),
+            before: self.view.edits.get(&key).cloned(),
             after: after
-                .3
+                .edits
                 .get(&key)
                 .ok_or(Error::Pdf("cambio de campo"))?
                 .clone(),
@@ -207,13 +197,13 @@ impl Editor {
         }
         self.cursor -= 1;
         if let Change::Form { key, before, .. } = &self.history[self.cursor] {
-            let fields = Arc::make_mut(&mut self.view.3);
+            let fields = Arc::make_mut(&mut self.view.edits);
             if let Some(old) = before {
                 fields.insert(*key, old.clone());
             } else {
                 fields.remove(key);
             }
-            self.view.2 = Default::default();
+            self.view.shared = Default::default();
         }
         true
     }
@@ -222,8 +212,8 @@ impl Editor {
             return false;
         }
         if let Change::Form { key, after, .. } = &self.history[self.cursor] {
-            Arc::make_mut(&mut self.view.3).insert(*key, after.clone());
-            self.view.2 = Default::default();
+            Arc::make_mut(&mut self.view.edits).insert(*key, after.clone());
+            self.view.shared = Default::default();
         }
         self.cursor += 1;
         true
@@ -258,7 +248,7 @@ impl Editor {
         if !rev.objects.is_empty()
             && encode::header_version(&self.view).is_some_and(|v| v < minimum.as_bytes())
         {
-            let catalog = rev.update(self.view.0.index.root)?;
+            let catalog = rev.update(self.view.index().root)?;
             if catalog
                 .opt("Version")
                 .is_none_or(|v| matches!(v,Value::Name(n) if n.as_slice() < minimum.as_bytes()))
@@ -277,7 +267,7 @@ impl Editor {
     pub fn preview(&self) -> Result<Document> {
         Document::from_bytes_with(
             self.to_bytes(SaveMode::Incremental)?,
-            self.view.0.options.clone(),
+            self.view.options().clone(),
         )
     }
     pub fn save_copy(&self, path: impl AsRef<Path>, mode: SaveMode) -> Result<()> {
@@ -325,7 +315,7 @@ impl Revision<'_> {
         let owned = Arc::new(bytes);
         let reopened = Document::from_snapshot(
             SharedBytes(owned.clone()),
-            revision.document.0.options.clone(),
+            revision.document.options().clone(),
         )?;
         revision.validate(&reopened, &|| false)?;
         drop(reopened);
@@ -365,7 +355,7 @@ fn publish_if<'a>(
         .prefix(".centollo-")
         .tempfile_in(parent)?;
     revision.write(
-        std::io::BufWriter::with_capacity(128 << 10, &mut temp),
+        std::io::BufWriter::with_capacity(limits::OUTPUT, &mut temp),
         mode,
         &cancel,
     )?;
@@ -382,7 +372,7 @@ fn publish_if<'a>(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let reopened = Document::open_with(&tmp, revision.document.0.options.clone())?;
+    let reopened = Document::open_with(&tmp, revision.document.options().clone())?;
     revision.validate(&reopened, &cancel)?;
     drop(reopened);
     if cancel() {

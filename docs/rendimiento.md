@@ -2,6 +2,8 @@
 
 El perfil `release` de este espacio de trabajo usa ThinLTO y una unidad de generación de código. Este ajuste aumenta el tiempo de compilación. Conserva las instrucciones estándar de cada plataforma. Al integrar la biblioteca se aplica el perfil del proyecto consumidor.
 
+Las [mediciones de la rama 2.2](../arena/optimizacion-2.2.md) comparan los tiempos y la memoria con 2.1.0 y distinguen los tres PDF de Gigapixel.
+
 ## JPEG y JPEG 2000
 
 Al activar `jpeg` y `simd`, `zune-jpeg` puede usar sus rutas x86 y NEON. El perfil `jpeg` aislado conserva la ruta escalar. Las imágenes se reducen por área a medida que las entrega el códec, con cualquier número de bits, paleta, perfil ICC o transformación de color. Las sumas se redondean una vez y las franjas se reparten entre un máximo de dieciséis hilos, que también convierten el color de su parte.
@@ -106,13 +108,21 @@ La expansión simbólica y la doble lectura de respaldo usan el mismo espacio re
 
 En la primera reducción de imágenes RGB grandes, el motor reparte la expansión y la corrección del historial entre trabajadores. A partir de 256 MiB de datos descomprimidos y con al menos ocho puestos disponibles, los flujos de imagen indirectos pueden mantener hasta 22 segmentos en curso. A partir de 512 MiB de salida y con suficiente espacio y paralelismo, el límite sube a 27 segmentos. La reducción acumula cuatro filas RGB completas por pasada y trata aparte los extremos parciales de cada segmento. En x86-64 puede usar AVX2 tras comprobar su disponibilidad. La memoria de salida se mantiene dentro de la reserva de cada segmento. El hilo que hace la solicitud cuenta dentro del cupo. Este hilo verifica las fronteras y reconstruye el historial en orden mientras el resto trabaja en otros segmentos. Al cancelar, el motor deja de enviar trabajo y espera a que terminen las tareas iniciadas. La longitud y la suma de control se comprueban antes de publicar la imagen o los puntos de reanudación. Si falla la expansión especulativa se conserva la vía secuencial.
 
-Con predictor PNG, estas imágenes se reducen directamente sobre los píxeles de la página. Una muestra que cae entre dos píxeles se reparte en dieciseisavos, así que no hace falta volver a muestrear el resultado. Cada hilo deshace el filtro de sus propias filas a partir de la primera que no depende de la anterior. Con menos de cuatro hilos se recorre el flujo en orden sobre la misma cuadrícula, y la imagen es la misma.
+Con predictor PNG, estas imágenes se reducen directamente sobre los píxeles de la página. Una muestra que cae entre dos píxeles se reparte en dieciseisavos, así que no hace falta volver a muestrear el resultado. Cada hilo deshace el filtro de sus propias filas a partir de la primera que no depende de la anterior. Cuando falta un punto de corte, el coordinador continúa desde la última frontera verificada con los 32 KiB de historial. Si un bloque produce más bytes de los que caben en un segmento, lo entrega por ventanas. Antes de que el predictor modifique las filas se conservan el historial y la suma de control.
+
+Con menos de cuatro puestos o cuando el muestreo inicial encuentra zonas sin cortes fiables, la reducción con predictor recorre las filas en orden sobre la misma cuadrícula. Con dos puestos disponibles, uno descomprime y otro restaura y reduce las filas. Intercambian dos búferes y conservan la última fila reconstruida. El consumo secuencial con un solo puesto usa la misma rutina. Los índices de DEFLATE se conservan para imágenes sin predictor. Las demás necesitarían también el estado del predictor para reanudar la lectura.
 
 En el resto de las imágenes se mantienen los lotes de hasta 21 segmentos cuando el tamaño y los recursos permiten el paralelismo. Los índices de documentos con muchos objetos comprimidos pueden guardar pares de hijos y atributos directos de ramas dispersas. El recorrido sigue el orden de referencias del PDF y comprueba los ciclos.
 
 Los rellenos vectoriales opacos con cuatro muestras se pueden resolver por filas. La mezcla de subfilas emplea hasta ocho puestos y, a partir de 2.097.152 píxeles, hasta dieciséis dentro del cupo de la vista. La primera reserva de píxeles cubre una imagen final, con espacio temporal para las subfilas de cada trabajador. El presupuesto se comprueba para la superficie completa. Si la página necesita composición, el búfer se amplía al materializar las muestras. Se conserva el orden de las marcas y se vuelve a la superficie completa cuando hace falta componer, integrar recortes sucesivos o superar el presupuesto de intervalos. Este presupuesto es de 16 MiB, o de un byte por muestra de la superficie si suma más, siempre dentro del límite de la superficie. La reducción final usa la misma media entera en ambos casos.
 
 ## Flujos de dibujo e índices grandes
+
+Los formularios de primer nivel que superan 1 MiB de contenido codificado pueden repartir los rellenos y los trazos cortos. Mantienen su propio estado de trabajo y conservan la pila de objetos activos para detectar ciclos. El análisis de su geometría usa hasta dos puestos y limita los lotes a 6 MiB mientras el padre sigue abierto. Las cadenas de filtros que ya tienen todo el flujo en memoria pueden entregarlo en bloques de 1 o 4 MiB. El estado del recorte, los recursos y la matriz vuelven al padre al terminar.
+
+Un trazo corto puede cruzar varios intervalos visibles en la misma subfila. El motor calcula sus intersecciones en orden. Los bloques de página con máscaras de marcas diminutas conservan los límites de agrupación de la máscara, que redondea una vez por serie.
+
+Los presupuestos también se aplican al contenido repetido. Una referencia de `InkList` se cuenta cada vez que aparece antes de generar la apariencia. En formularios sencillos que repiten un único hijo se calcula una cota inferior de las operaciones, incluso si se llama al mismo objeto por varios nombres. En mosaicos que repiten una celda completa, la cota solo se propaga al volver a pintarla. Si el cálculo no basta para decidir, el intérprete sigue contando cada operación durante el dibujo.
 
 Las series de segmentos poligonales y curvas cúbicas se dividen en fragmentos de análisis dentro de una ventana de hasta 1 MiB. Se usan como máximo diez trabajadores del cupo disponible. Los fragmentos deben terminar en operadores completos y pasar la validación antes de modificar el trazado. El hilo de dibujo conserva el orden de los operadores, los límites del trazado y la composición.
 
@@ -172,5 +182,25 @@ Para comparar dos compilaciones o dos configuraciones se usa `checks/variants.py
 python3 -B checks/variants.py --help
 python3 -B checks/regressions.py antes.json después.json
 ```
+
+Para comprobar que un cambio interno no altera el motor se comparan dos compilaciones de `centollo-arena` y del ejemplo `text_pages`: la base y la candidata. `checks/identity.py` exige los mismos píxeles, textos, errores y códigos de salida sobre un manifiesto de PDF. `checks/performance.py` decide si la velocidad o la memoria empeoran más que el ruido del equipo, que se mide una vez comparando la base con una copia de sí misma.
+
+```sh
+python3 -B checks/identity.py run --arena base/centollo-arena --text base/text_pages \
+  --manifest checks/identity.json --corpus corpus --output base.json
+python3 -B checks/identity.py run --arena cand/centollo-arena --text cand/text_pages \
+  --manifest checks/identity.json --corpus corpus --output cand.json
+python3 -B checks/identity.py compare checks/identity.json base.json cand.json
+
+cp base/centollo-arena base/copia
+python3 -B checks/variants.py --variant base=base/centollo-arena --variant copia=base/copia \
+  --corpus corpus --documents enigma abismo --cpus 4 0-7 --blocks 5 --output ruido.json
+python3 -B checks/variants.py --variant base=base/centollo-arena --variant cand=cand/centollo-arena \
+  --corpus corpus --documents enigma abismo --cpus 4 0-7 --blocks 3 --output medición.json
+python3 -B checks/performance.py --base base/centollo-arena --candidate cand/centollo-arena \
+  --flags avisos.json medición.json ruido.json
+```
+
+`performance.py` sale con 0 si no hay regresión, con 1 si la hay, con 2 si el informe no está entero y con 3 si solo hay avisos en sesiones sueltas. En ese caso se repiten esas sesiones con más bloques y la repetición se juzga con `--confirm avisos.json`. El manifiesto `checks/identity.json` describe un corpus que no está en el repositorio, y `identity.py manifest` crea uno para cualquier carpeta de PDF. Las pruebas de los dos controles están en `checks/test_identity.py` y `checks/test_performance.py`.
 
 En cada carpeta de `reading.py`, `summary.csv` recoge la mediana y el percentil 95 de la vista previa y el detalle. `requests.csv` conserva cada solicitud. Para comparar equipos, registra también la arquitectura, la versión de Rust, la configuración de compilación y el número de CPU disponibles.

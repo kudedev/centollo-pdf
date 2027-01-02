@@ -1,5 +1,6 @@
 //! Búsqueda en Unicode y selección sobre los cuadriláteros del documento.
 use super::{Error, Point, Result, TextPage, TextSpan};
+use crate::limits;
 use std::ops::Range;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use unicode_segmentation::UnicodeSegmentation;
@@ -10,8 +11,6 @@ pub struct SearchOptions {
     pub ignore_accents: bool,
     pub whole_words: bool,
 }
-
-const LIMIT: usize = 32 << 20;
 
 // Solo se guardan las excepciones al desplazamiento lineal de bytes.
 // Un acento descompuesto, una ligadura o un espacio de varias líneas se
@@ -30,7 +29,7 @@ pub struct SearchIndex {
 
 impl SearchIndex {
     fn build(src: &str, options: SearchOptions) -> Result<Self> {
-        if src.len() > LIMIT {
+        if src.len() > limits::TEXT {
             return Err(Error::Limit("texto de búsqueda"));
         }
         let mut out = Self {
@@ -79,7 +78,7 @@ impl SearchIndex {
             }
             space = blank;
             let to = out.text.len();
-            if to > LIMIT {
+            if to > limits::TEXT {
                 return Err(Error::Limit("texto normalizado"));
             }
             if blank || cluster.len() > 1 {

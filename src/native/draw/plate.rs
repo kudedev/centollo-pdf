@@ -1,5 +1,4 @@
 //! Separación de una tinta plana sin inferir su cobertura desde el RGB.
-use super::super::{MAX_SIDE, Rgb, RgbImage};
 use super::*;
 use std::sync::Arc;
 
@@ -17,71 +16,51 @@ pub(super) struct Plate {
     found: bool,
 }
 
-impl Document {
-    /// Separa una tinta directa en vectores, texto, imágenes y formas compatibles.
-    /// El nombre se indica en bytes PDF sin la barra. Negro representa
-    /// cobertura total. Se rechazan contenidos que requieren otra separación.
-    pub fn spot_plate(&self, page: usize, side: u32, ink: &[u8]) -> Result<RgbImage> {
-        if ink.is_empty()
-            || ink.len() > 127
-            || matches!(
-                ink,
-                b"All" | b"None" | b"Cyan" | b"Magenta" | b"Yellow" | b"Black"
-            )
-        {
-            return Err(Error::Unsupported("nombre de tinta directa"));
-        }
-        if !(1..=MAX_SIDE).contains(&side) {
-            return Err(Error::Size);
-        }
-        let page = self.page(page)?;
-        let [w, h] = page.size;
-        let scale = side as f64 / w.max(h);
-        let dim = |v: f64| ((v * scale).round() as u32).clamp(1, side);
-        let (width, height) = (dim(w), dim(h));
-        let options = &self.0.options;
-        let _budget = self.reserve(options.surface_bytes)?;
-        let _worker =
-            crate::workers::Workers::reserve_until(1, &|| false).ok_or(Error::Cancelled)?;
-        let mut canvas = Canvas::new(
-            width as usize,
-            height as usize,
-            options.samples,
-            options.surface_bytes,
-        )?;
-        let matrix = Matrix([scale, 0., 0., scale, 0., 0.]).concat(page.matrix);
-        let mut stats = Stats {
-            max_workers: 1,
-            ..Default::default()
-        };
-        let cancel: super::super::Cancel = Arc::new(|| false);
-        let memory = super::Memory::default();
-        let mut draw = setup(self, matrix, &mut canvas, &cancel, &mut stats, &memory);
-        draw.plate = Some(Box::new(Plate {
-            name: ink.to_vec(),
-            inks: Default::default(),
-            stack: vec![],
-            found: false,
-        }));
-        draw.state.fill = [255.; 3];
-        draw.state.stroke = [255.; 3];
-        draw.execute(&page.contents, &page.resources)?;
-        if !draw.plate.as_ref().is_some_and(|p| p.found) {
-            return Err(Error::Unsupported("tinta directa ausente"));
-        }
-        drop(draw);
-        let data = canvas
-            .finish()
-            .into_iter()
-            .map(Rgb)
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Ok(RgbImage {
-            width,
-            height,
-            data: Arc::new(data),
-        })
+/// Rechaza lo que no puede ser el nombre de una tinta directa: el vacío, los
+/// de más de 127 bytes, las cuatro tintas de proceso y los reservados `All` y
+/// `None`.
+pub(in crate::native) fn check(ink: &[u8]) -> Result<()> {
+    if ink.is_empty()
+        || ink.len() > 127
+        || matches!(
+            ink,
+            b"All" | b"None" | b"Cyan" | b"Magenta" | b"Yellow" | b"Black"
+        )
+    {
+        return Err(Error::Unsupported("nombre de tinta directa"));
     }
+    Ok(())
+}
+
+/// Dibuja en el lienzo la cobertura de una tinta directa en la página. Negro
+/// representa cobertura total. Falla si la página no usa la tinta.
+pub(in crate::native) fn separate(
+    doc: &Document,
+    page: &Page,
+    matrix: Matrix,
+    canvas: &mut Canvas,
+    ink: &[u8],
+) -> Result<()> {
+    let mut stats = Stats {
+        max_workers: 1,
+        ..Default::default()
+    };
+    let cancel: super::super::Cancel = Arc::new(|| false);
+    let memory = super::Memory::default();
+    let mut draw = setup(doc, matrix, canvas, &cancel, &mut stats, &memory);
+    draw.plate = Some(Box::new(Plate {
+        name: ink.to_vec(),
+        inks: Default::default(),
+        stack: vec![],
+        found: false,
+    }));
+    draw.state.fill = [255.; 3];
+    draw.state.stroke = [255.; 3];
+    draw.execute(&page.contents, &page.resources)?;
+    if !draw.plate.as_ref().is_some_and(|p| p.found) {
+        return Err(Error::Unsupported("tinta directa ausente"));
+    }
+    Ok(())
 }
 impl Plate {
     // Cada formulario y celda tiene su propia pila q/Q. Solo el indicador
@@ -290,7 +269,7 @@ impl Draw<'_> {
         }
         let w = self.doc.resolve(d.req("Width")?)?.uint()?;
         let h = self.doc.resolve(d.req("Height")?)?.uint()?;
-        let limit = self.doc.0.options.surface_bytes;
+        let limit = self.doc.options().surface_bytes;
         let pixels = w
             .checked_mul(h)
             .filter(|n| *n > 0 && *n <= limit / 5 && w.max(h) <= 262144)
@@ -319,9 +298,8 @@ impl Draw<'_> {
             let data = match raw {
                 images::Input::Object(id, range) => {
                     self.doc
-                        .0
-                        .index
-                        .stream_data(&self.doc.0.bytes, id, d, range, limit)?
+                        .index()
+                        .stream_data(self.doc.bytes(), id, d, range, limit)?
                 }
                 images::Input::Inline(bytes) => std::borrow::Cow::Borrowed(bytes),
             };

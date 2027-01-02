@@ -1,15 +1,11 @@
 """Contrasta páginas reorganizadas con QPDF, Poppler y Ghostscript."""
 import argparse
 from pathlib import Path
-import subprocess
 import tempfile
 
 import pikepdf as q
-from PIL import Image
 
-
-def run(*args):
-    return subprocess.run(args, check=True, capture_output=True, timeout=300).stdout
+from common import render, run
 
 
 def fixture(path, imported):
@@ -56,21 +52,6 @@ def fixture(path, imported):
             outline.root.append(q.OutlineItem("Detalle " + prefix, 1))
         mode = q.ObjectStreamMode.generate if imported else q.ObjectStreamMode.disable
         pdf.save(path, object_stream_mode=mode)
-
-
-def render(doc, directory, engine):
-    prefix = directory / engine
-    if engine == "gs":
-        run("gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=ppmraw", "-r72", "-dUseCropBox",
-            f"-sOutputFile={prefix}-%d.ppm", doc)
-    else:
-        run("pdftoppm", "-cropbox", "-r", "72", doc, prefix)
-    result = []
-    for path in sorted(directory.glob(engine + "-*.ppm")):
-        with Image.open(path) as im:
-            result.append(im.copy())
-        path.unlink()
-    return result
 
 
 def demo(binary, work):
@@ -120,17 +101,17 @@ def demo(binary, work):
         del page.Annots
         doc.save(reference_crop)
     for engine in ("poppler", "gs"):
-        first = render(a, work, engine)
-        second = render(b, work, engine)
+        first = render(a, work, engine, crop=True)
+        second = render(b, work, engine, crop=True)
         expected = [first[1], first[0], second[0], second[1], second[1]]
-        actual = render(merged, work, engine)
+        actual = render(merged, work, engine, crop=True)
         assert len(actual) == 5
         for n, (image, reference) in enumerate(zip(actual, expected)):
             assert image.tobytes() == reference.tobytes(), (engine, n)
-        subset = render(single, work, engine)
+        subset = render(single, work, engine, crop=True)
         assert [p.tobytes() for p in subset] == [p.tobytes() for p in (second[0], first[0])]
-        rotated, blank = render(cropped, work, engine)
-        reference = render(reference_crop, work, engine)[0]
+        rotated, blank = render(cropped, work, engine, crop=True)
+        reference = render(reference_crop, work, engine, crop=True)[0]
         assert rotated.size == reference.size == (210, 380)
         assert rotated.tobytes() == reference.tobytes(), engine
         assert blank.size == (100, 160) and blank.getextrema() == ((255, 255),) * 3

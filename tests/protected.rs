@@ -1,5 +1,10 @@
 //! Los documentos se generan con un escritor independiente en checks/protected.py.
 use centollo_pdf::{Document, Error};
+#[cfg(all(feature = "passwords", feature = "flate"))]
+#[allow(dead_code)]
+mod support;
+#[cfg(all(feature = "passwords", feature = "flate"))]
+use support::stream;
 
 const OPEN: &[u8] = include_bytes!("data/standard-r4.pdf");
 const LOCKED: &[u8] = include_bytes!("data/standard-r6.pdf");
@@ -247,13 +252,6 @@ fn revised(objects: &[(usize, Vec<u8>)]) -> Vec<u8> {
         format!("{table}{trailer} /Prev {previous} >>\nstartxref\n{start}\n%%EOF\n").bytes(),
     );
     bytes
-}
-#[cfg(all(feature = "passwords", feature = "flate"))]
-fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
-    let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
-    body.extend(data);
-    body.extend(b"\nendstream");
-    body
 }
 
 // ISO 32000-2, 7.4.10 y 7.6.6.

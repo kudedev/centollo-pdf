@@ -28,7 +28,7 @@ impl Document {
 impl Editor {
     /// Importa las filas de palabras de una sola página en TSV de Tesseract.
     pub fn add_ocr_tsv(&mut self, n: usize, tsv: &str) -> Result<()> {
-        if tsv.len() > 16 << 20 {
+        if tsv.len() > limits::OCR {
             return Err(Error::Limit("TSV de OCR"));
         }
         let page = self.view.page(n)?;

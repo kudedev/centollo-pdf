@@ -7,6 +7,9 @@
 //! produces equal bytes and a reference produces a unique pair of unequal
 //! bytes. Resolve the last window in order, then all other bytes in parallel.
 //! Fall back to the normal decoder on any mismatch.
+#[cfg(test)]
+mod cases;
+mod recover;
 pub(crate) mod symbols;
 use super::{Decoder, InflateFlush, adler32, adler32_combine};
 use crate::blocks::{Blocks, Filler, Targets};
@@ -49,6 +52,8 @@ pub struct Part {
     /// Position in the uncompressed stream, known once connected.
     offset: usize,
     rejected: bool,
+    /// Checksum and length already consumed when a fold crossed a gap.
+    folded: Option<(u32, usize)>,
     /// Where the final bytes go, if the output is assembled in blocks.
     pub(super) targets: Targets,
 }
@@ -244,7 +249,10 @@ impl Part {
                     .try_reserve_exact(len.saturating_sub(window.len()))
                     .ok()?;
                 window.resize(len, 0);
-                load(origin + available, &mut window[available..])?;
+                if load(origin + available, &mut window[available..]).is_none() {
+                    self.rejected = true;
+                    return None;
+                }
                 available = len;
                 window.as_slice()
             } else {
@@ -512,6 +520,26 @@ pub fn pipeline_at(
     )
 }
 
+/// Sample a few possible restart windows before scheduling a large image.
+/// This only selects the schedule. Every actual restart must still be verified.
+pub fn sparse(input: usize, expected: usize, read: ReadAt<'_>) -> Option<bool> {
+    let count = expected.div_ceil(TARGET);
+    if count < 8 || input < MAX_SEARCH + VALIDATION || input > u32::MAX as usize {
+        return Some(true);
+    }
+    let mut sample = vec![0; MAX_SEARCH + VALIDATION];
+    for i in [1, 2, count / 8, count / 4, count / 2, count * 3 / 4] {
+        let at = (input as u128 * i as u128 / count as u128) as usize;
+        let size = (input - at).min(sample.len());
+        let bytes = &mut sample[..size];
+        read(at, bytes)?;
+        if locate(bytes, 0).is_none() {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// As in pipeline_at, but the workers also consume their own parts. Results
 /// stay provisional until this returns, as the trailer is checked last.
 pub fn fold_at(
@@ -530,6 +558,27 @@ pub fn fold_at(
         Runner::Own(Some(finish), None),
         |_, _| Some(()),
     )
+}
+
+/// Like fold_at for consumers that cannot reuse a DEFLATE dictionary alone
+/// to seek (e.g. PNG predictors also require the preceding unfiltered row).
+pub fn fold_once_at(
+    data: &[u8],
+    expected: usize,
+    threads: usize,
+    read_at: ReadAt<'_>,
+    finish: Finish<'_>,
+) -> Option<()> {
+    decode_batches(
+        data,
+        expected,
+        Stream::Once,
+        threads,
+        Some(read_at),
+        Runner::Own(Some(finish), None),
+        |_, _| Some(()),
+    )
+    .map(|_| ())
 }
 
 /// As in dense_at, but the workers consume their own parts, in any order. The
@@ -616,6 +665,7 @@ impl<F: FnMut(&mut Vec<u8>) -> Option<()>> Output for Blocked<'_, F> {
 #[derive(Clone, Copy, PartialEq)]
 enum Stream {
     Exact,
+    Once,
     Dense,
     Content,
 }
@@ -656,7 +706,7 @@ fn decode_into<O: Output>(
         Runner::Own(finish, _) => finish.is_none() && O::ORDERED,
     };
     let dense = kind == Stream::Dense;
-    let exact = kind == Stream::Exact;
+    let exact = matches!(kind, Stream::Exact | Stream::Once);
     let small = dense || exact && expected <= 64 * MIB;
     let per_lane = if small { 2 * MIB } else { 24 * MIB };
     let wide = exact && expected >= 512 * MIB && own && threads >= 25;
@@ -776,6 +826,8 @@ fn decode_into<O: Output>(
             p.len = 0;
             return;
         }
+        p.folded = None;
+        p.rejected = false;
         let mut window = std::mem::take(&mut p.window);
         p.len = p
             .expand_range(
@@ -792,18 +844,39 @@ fn decode_into<O: Output>(
     // These two operations are ordered in both scheduling strategies. The
     // coordinator runs them one at a time.
     let output = std::cell::RefCell::new(output);
+    let mut index = 0;
     let mut connect = |part: &mut Part| {
-        if part.len < WINDOW || bit != part.start {
+        index += 1;
+        if part.rejected || part.history.is_empty() {
             return None;
+        }
+        if part.len < WINDOW || bit != part.start {
+            // Ordered consumers and unknown lengths keep the existing fallback.
+            let (true, Runner::Own(Some(finish), _)) = (exact, &run) else {
+                return None;
+            };
+            let end = found[index]
+                .get()
+                .copied()
+                .unwrap_or_else(|| offset(index) * 8);
+            return recover::Prefix {
+                bit: &mut bit,
+                placed: &mut placed,
+                history: &mut prev,
+            }
+            .bridge(part, end, data.len(), expected, read_at?, *finish);
         }
         bit = part.end;
         part.history[256..256 + WINDOW].copy_from_slice(&prev);
-        if exact && placed >= next {
+        if kind == Stream::Exact && placed >= next {
             next = placed.saturating_add(interval);
             points.push((placed, Decoder::raw(data, part.start, &prev)?));
         }
         part.offset = placed;
         placed = placed.checked_add(part.len)?;
+        if exact && placed > expected {
+            return None;
+        }
         output.borrow_mut().place(part)?;
         // Once bytes are final, so is the last window.
         if part.symbolic.is_some_and(|output| output.symbols.is_some()) {
@@ -829,8 +902,9 @@ fn decode_into<O: Output>(
     let mut emit = |index: usize, batch: &[Part]| {
         if !ordered {
             let part = &batch[0];
-            checksums[index] = (part.checksum, part.len as u64);
-            done += part.len;
+            let (sum, len) = part.folded.unwrap_or((part.checksum, part.len));
+            checksums[index] = (sum, len as u64);
+            done = done.checked_add(len)?;
             if part.rejected || exact && done > expected {
                 return None;
             }
@@ -862,6 +936,9 @@ fn decode_into<O: Output>(
         }
         Runner::Own(finish, gate) => {
             let repair = |part: &mut Part| {
+                if part.folded.is_some() {
+                    return;
+                }
                 part.settle();
                 if let Some(finish) = finish {
                     let (offset, range) = (part.offset, part.base..part.base + part.len);
@@ -876,7 +953,8 @@ fn decode_into<O: Output>(
     for (part, len) in checksums {
         checksum = adler32_combine(checksum, part, len);
     }
-    ((!exact || done == expected) && checksum.to_be_bytes() == data[data.len() - 4..])
+    ((!exact || done == expected && bit == data.len() * 8)
+        && checksum.to_be_bytes() == data[data.len() - 4..])
         .then_some(points)
 }
 

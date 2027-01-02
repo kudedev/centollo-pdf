@@ -218,7 +218,7 @@ pub(super) struct Parts<'a> {
 }
 impl<'a> Parts<'a> {
     pub fn read(bytes: &'a [u8]) -> Result<Self> {
-        if bytes.len() > 64 << 10 {
+        if bytes.len() > limits::CERTIFICATE {
             return Err(Error::Limit("certificado"));
         }
         let mut file = Reader(bytes);

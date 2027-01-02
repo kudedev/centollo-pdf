@@ -35,7 +35,11 @@ impl Document {
             .groups()?
             .values()
             .map(|layer| Layer {
-                visible: self.1.get(&layer.id.0).copied().unwrap_or(layer.visible),
+                visible: self
+                    .visible
+                    .get(&layer.id.0)
+                    .copied()
+                    .unwrap_or(layer.visible),
                 ..layer.clone()
             })
             .collect())
@@ -48,18 +52,18 @@ impl Document {
             return Err(Error::Pdf("grupo de otra revisión"));
         }
         let mut view = self.clone();
-        view.2 = Default::default();
-        std::sync::Arc::make_mut(&mut view.1).insert(layer.0, visible);
+        view.shared = Default::default();
+        std::sync::Arc::make_mut(&mut view.visible).insert(layer.0, visible);
         Ok(view)
     }
 
     fn groups(&self) -> Result<&Groups> {
-        let cell = &self.0.groups;
+        let cell = &self.inner.groups;
         if let Some(groups) = cell.get() {
             return Ok(groups);
         }
         let mut groups = Groups::new();
-        let root = self.object(self.0.index.root)?;
+        let root = self.object(self.index().root)?;
         if let Some(value) = root.value.dict()?.opt("OCProperties") {
             let properties = self.resolve(value)?;
             let properties = properties.dict()?;
@@ -71,7 +75,7 @@ impl Document {
                 _ => return Err(Error::Pdf("BaseState de capas")),
             };
             let ids = self.resolve(properties.req("OCGs")?)?;
-            if ids.array()?.len() > self.0.options.objects.min(16_384) {
+            if ids.array()?.len() > self.options().objects.min(16_384) {
                 return Err(Error::Limit("capas"));
             }
             for value in ids.array()? {
@@ -104,7 +108,7 @@ impl Document {
             let mut view = std::collections::HashSet::new();
             let mut all = false;
             if let Some(as_list) = config.opt("AS") {
-                let mut left = self.0.options.objects;
+                let mut left = self.options().objects;
                 for setting in self.resolve(as_list)?.array()? {
                     let setting = self.resolve(setting)?;
                     let setting = setting.dict()?;
@@ -175,7 +179,7 @@ impl Document {
             return Ok(None);
         };
         let group = self.groups()?.get(id);
-        Ok(group.map(|g| self.1.get(id).copied().unwrap_or(g.visible)))
+        Ok(group.map(|g| self.visible.get(id).copied().unwrap_or(g.visible)))
     }
 
     pub(super) fn object_visible(&self, d: &Dict) -> Result<bool> {

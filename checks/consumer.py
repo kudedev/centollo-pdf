@@ -1,6 +1,7 @@
 """Compila un consumidor externo que solo depende de centollo-pdf."""
 from pathlib import Path
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -21,14 +22,19 @@ with tempfile.TemporaryDirectory(prefix="centollo-client-") as temp:
         file.write("[features]\nread_text=[]\nwrite_copy=[]\n")
     args = ["cargo", "run", "--release", "--quiet"]
     features = {"codecs"} if profile == "default" else set(profile.split(","))
+    env = os.environ.copy()
+    if features <= {"minimal", "ccitt", "jbig2", "jpeg2000"}:
+        # El consumidor debe resolver la biblioteca desde cero, incluso sin
+        # acceso al índice de paquetes ni a la caché del desarrollador.
+        env.update(CARGO_HOME=str(client / "cargo"), CARGO_NET_OFFLINE="true")
     if features & {"write", "codecs"}:
         args += ["--features", "write_copy"]
     if features & {"habitual", "codecs"}:
         args += ["--features","read_text"]
         args += ["--", str(root / "vendor/tests/pdfs/custom/text_with_rise.pdf")]
-    subprocess.run(args, cwd=client, check=True)
-    tree = subprocess.check_output(["cargo", "tree", "-e", "normal", "--prefix", "none"],
-                                   cwd=client, text=True)
+    subprocess.run(args, cwd=client, env=env, check=True)
+    tree = subprocess.check_output(["cargo", "tree", "-e", "normal,build", "--prefix", "none"],
+                                   cwd=client, env=env, text=True)
     for line in tree.splitlines():
         if line.startswith(("hayro ", "hayro-", "vello_", "vello ", "image ", "pdfium-render ", "mupdf ", "poppler ")):
             raise SystemExit("Dependencia inesperada: " + line)
