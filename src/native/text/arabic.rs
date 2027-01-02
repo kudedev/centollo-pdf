@@ -134,8 +134,9 @@ impl Fallback {
 }
 
 impl Font {
-    pub(super) fn arabic_width(&self, code: u32) -> Option<f64> {
-        let s = self.mapping.explicit.get(&code).filter(|s| mapped(s))?;
+    pub(super) fn arabic_width(&self, code: &cmap::Code) -> Option<f64> {
+        let mut buf = [0; 4];
+        let s = self.mapping.get(code, &mut buf).filter(|s| mapped(s))?;
         Some(self.arabic.as_ref()?.width(s))
     }
 
@@ -157,12 +158,8 @@ impl Font {
         while !bytes.is_empty() {
             let mut rest = *bytes;
             let code = self.next(&mut rest)?;
-            let Some(s) = self
-                .mapping
-                .explicit
-                .get(&code.source)
-                .filter(|s| mapped(s))
-            else {
+            let mut buf = [0; 4];
+            let Some(s) = self.mapping.get(&code, &mut buf).filter(|s| mapped(s)) else {
                 break;
             };
             if visual.len() + s.len() > 16384 {
@@ -170,7 +167,7 @@ impl Font {
             }
             let w = self
                 .width(code.cid)
-                .or_else(|| self.arabic_width(code.source))
+                .or_else(|| self.arabic_width(&code))
                 .ok_or(Error::Render)?;
             width += w;
             advance += (w * t.size

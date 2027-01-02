@@ -115,7 +115,7 @@ pub(super) fn simple(
     d: &Dict,
     face: &skrifa::Font,
     embedded: bool,
-    unicode_map: &mut HashMap<u32, String>,
+    unicode_map: &mut HashMap<u64, String>,
 ) -> Result<Simple> {
     let mut ids = Simple::default();
     let enc = d.opt("Encoding").map(|v| doc.resolve(v)).transpose()?;

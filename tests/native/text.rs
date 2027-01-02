@@ -106,6 +106,30 @@ fn type3_colored_and_stencil_glyphs_keep_state_across_tiles() {
     assert_eq!(tile[(4, 0)].0, [255; 3]);
 }
 #[test]
+fn type3_adjacent_colors_cover_the_glyph_across_tiles() {
+    let doc = resources(
+        "/Font << /F 5 0 R >>",
+        b"BT /F 8 Tf (A) Tj ET",
+        &[
+            b"<</Type/Font/Subtype/Type3/FontBBox[0 0 8 8]/FontMatrix[.125 0 0 .125 0 0]/FirstChar 65/LastChar 65/Widths[8]/Encoding<</Differences[65/A]>>/CharProcs<</A 6 0 R>>>>".to_vec(),
+            stream("", b"8 0 d0
+                q 0 0 4.25 8 re W n 1 0 0 rg 1 1 m 7 1 l 6 7 l 2 7 l h f Q
+                q 4.25 0 4 8 re W n 0 0 1 rg 1 1 m 7 1 l 6 7 l 2 7 l h f Q"),
+        ],
+    );
+    let mut renderer = doc.renderer();
+    let page = renderer.render(1, 16).unwrap();
+    let tile = renderer.render_region(1, 1., [3, 2, 3, 3]).unwrap();
+    for (x, expected) in [[255, 0, 0], [64, 0, 191], [0, 0, 255]]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(page[(3 + x as u32, 3)].0, expected);
+        assert_eq!(tile[(x as u32, 1)].0, expected);
+    }
+}
+
+#[test]
 #[cfg(feature = "fonts")]
 fn identity_v_uses_vertical_origins_and_tj_displacements() {
     let doc=resources("/Font << /F 5 0 R >>",b"BT /F 2 Tf 8 8 Td [<0001> 250 <0002>] TJ <00030004> Tj ET",&[
@@ -141,6 +165,33 @@ fn unmapped_control_in_unembedded_font_is_replaced() {
     );
     assert_eq!(doc.text(1).unwrap(), "A�B\n");
     doc.renderer().render(1, 32).unwrap();
+}
+
+#[test]
+#[cfg(feature = "fonts")]
+fn state_fonts_do_not_share_a_resource_name() {
+    let fonts = ["A", "B"].map(|letter| {
+        format!("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[65 /{letter}]>>>>").into_bytes()
+    });
+    let draw = |ops: &str| {
+        let doc = resources(
+            "/Font <</F 5 0 R /M 6 0 R>> /ExtGState <</X <</Font [5 0 R 5]>> /Y <</Font [6 0 R 5]>>>>",
+            format!("BT 1 1 Td {ops} ET").as_bytes(),
+            &fonts,
+        );
+        (doc.renderer().render(1, 128).unwrap(), doc.text(1).unwrap())
+    };
+    let reference = draw("/F 5 Tf (A) Tj /M 5 Tf (A) Tj /F 5 Tf (A) Tj");
+    assert_eq!(reference.1, "ABA\n");
+    for ops in [
+        "/X gs (A) Tj /Y gs (A) Tj /X gs (A) Tj",
+        "/F 5 Tf (A) Tj /Y gs (A) Tj /F 5 Tf (A) Tj",
+        "/X gs (A) Tj /Y gs (A) Tj /F 5 Tf (A) Tj",
+    ] {
+        let (image, text) = draw(ops);
+        assert_eq!(text, reference.1, "{ops}");
+        assert!(image == reference.0, "{ops}");
+    }
 }
 
 #[test]
@@ -614,6 +665,31 @@ fn pattern_is_clipped_to_glyphs_and_text_advance_is_preserved() {
     assert_eq!(doc.text_page(1).unwrap().content, "HH\n");
 }
 
+#[test]
+fn mixed_cmap_preserves_leading_zeroes_in_unicode_keys() {
+    // Mismo valor numérico, cuatro códigos válidos y cuatro CID distintos.
+    let encoding = stream(
+        "",
+        b"4 begincodespacerange
+        <01> <FF> <0001> <00FF> <000001> <0000FF> <00000001> <000000FF>
+        endcodespacerange 4 begincidchar <01> 1 <0001> 2 <000001> 3 <00000001> 4 endcidchar",
+    );
+    for entries in [
+        "2 beginbfchar <01> <0041> <0001> <0042> endbfchar",
+        "2 beginbfchar <0001> <0042> <01> <0041> endbfchar",
+    ] {
+        let doc = resources("/Font << /F 5 0 R >>", b"BT /F 4 Tf 0 2 Td <01000100000100000001> Tj ET", &[
+            b"<< /Subtype /Type0 /Encoding 8 0 R /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>".to_vec(),
+            b"<< /Subtype /CIDFontType2 /BaseFont /Helvetica /DW 500 >>".to_vec(),
+            stream("/UseCMap 9 0 R",entries.as_bytes()),
+            encoding.clone(),
+            stream("",b"2 beginbfrange <000001> <000002> <0043> <00000001> <00000002> [<0044> <0045>] endbfrange"),
+        ]);
+        assert_eq!(doc.text(1).unwrap(), "ABCD\n");
+        assert_eq!(doc.reading_page(1).unwrap().content, "ABCD\n");
+    }
+}
+
 #[cfg(feature = "fonts")]
 #[test]
 fn mixed_custom_cmap_respects_boundaries_and_rejects_truncation() {
@@ -653,4 +729,98 @@ fn base_times_roman_keeps_the_metrics_of_the_embedded_equivalent() {
     let expected = embedded.renderer().render(1, 256).unwrap();
     assert!(expected.enumerate_pixels().any(|(_, _, p)| p.0 == [0; 3]));
     assert_eq!(fallback.renderer().render(1, 256).unwrap(), expected);
+}
+
+#[test]
+fn type1_flex_retains_the_accent_origin() {
+    // Letra mínima con la misma marca dibujada con dos curvas o con flex.
+    // El segmento recto que sigue a las curvas sigue en el espacio del acento.
+    fn face(flex: bool) -> Vec<u8> {
+        let mut private =
+            b"0000dup /Private 8 dict dup begin /lenIV -1 def /Subrs 3 array\n".to_vec();
+        let mut entry = |name: &str, data: &[u8], end: &str| {
+            private.extend(format!("{name} {} RD ", data.len()).bytes());
+            private.extend(data);
+            private.extend(format!(" {end}\n").bytes());
+        };
+        entry(
+            "dup 0",
+            &[142, 139, 12, 16, 12, 17, 12, 17, 12, 33, 11],
+            "NP",
+        );
+        entry("dup 1", &[139, 140, 12, 16, 11], "NP");
+        entry("dup 2", &[139, 141, 12, 16, 11], "NP");
+        entry(
+            "ND /CharStrings 4 dict dup begin /.notdef",
+            &[139, 239, 13, 14],
+            "ND",
+        );
+        entry(
+            "/A",
+            &[139, 239, 13, 139, 139, 21, 239, 139, 5, 39, 239, 5, 9, 14],
+            "ND",
+        );
+        // asb = 0, desplazamiento = (200, 400), base = A, acento = acute.
+        entry(
+            "/Aacute",
+            &[139, 239, 13, 139, 247, 92, 248, 36, 204, 247, 86, 12, 6],
+            "ND",
+        );
+        let mut accent = vec![139, 239, 13, 149, 149, 21];
+        let vectors = [(10, 40), (20, 10), (20, 0), (20, 0), (20, -10), (10, -40)];
+        if flex {
+            accent.extend([140, 10]);
+            for (dx, dy) in [(50, 0), (-40, 40)]
+                .into_iter()
+                .chain(vectors[1..].iter().copied())
+            {
+                accent.extend([(139 + dx) as u8, (139 + dy) as u8, 21, 141, 10]);
+            }
+            accent.extend([189, 247, 2, 149, 139, 10]);
+        } else {
+            for cubic in vectors.chunks_exact(3) {
+                for (dx, dy) in cubic {
+                    accent.extend([(139 + dx) as u8, (139 + dy) as u8]);
+                }
+                accent.push(8);
+            }
+        }
+        accent.extend([139, 119, 5, 39, 139, 5, 9, 14]);
+        entry("/acute", &accent, "ND");
+        private.extend(b"end end readonly put noaccess put mark currentfile closefile\n");
+        let header = b"%!PS-AdobeFont-1.0: Test 1.0\n/FontName /Test def /FontType 1 def /FontMatrix [0.001 0 0 0.001 0 0] def /Encoding StandardEncoding def\ncurrentfile eexec\n";
+        let mut data = header.to_vec();
+        // Codificación eexec del diccionario privado de la fuente de prueba.
+        let mut r = 55665u16;
+        for b in &private {
+            let byte = *b ^ (r >> 8) as u8;
+            data.push(byte);
+            r = r
+                .wrapping_add(u16::from(byte))
+                .wrapping_mul(52845)
+                .wrapping_add(22719);
+        }
+        stream(
+            &format!(
+                "/Length1 {} /Length2 {} /Length3 0",
+                header.len(),
+                private.len()
+            ),
+            &data,
+        )
+    }
+    let render = |flex| {
+        let doc = resources("/Font << /F 5 0 R >>", b"BT /F 12 Tf 1 1 Td (A) Tj ET", &[
+            b"<</Type/Font/Subtype/Type1/BaseFont/Test/Encoding<</Differences [65 /Aacute]>>/FontDescriptor 6 0 R>>".to_vec(),
+            b"<</Type/FontDescriptor/FontName/Test/FontFile 7 0 R>>".to_vec(), face(flex)
+        ]);
+        doc.renderer().render(1, 512).unwrap()
+    };
+    let expected = render(false);
+    assert!(
+        expected
+            .enumerate_pixels()
+            .any(|(x, y, p)| x > 100 && y < 80 && p.0 == [0; 3])
+    );
+    assert!(render(true) == expected);
 }

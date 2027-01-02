@@ -11,6 +11,7 @@ mod search;
 pub use search::{SearchIndex, SearchOptions};
 mod substitute;
 mod symbols;
+mod type1;
 pub(super) mod type3;
 use super::{Document, Error, Result, filters};
 use crate::limits;
@@ -160,7 +161,7 @@ struct Font {
     implicit_encoding: bool,
     mapping: cmap::Unicode,
 }
-fn unicode_mapping(doc: &Document, d: &Dict) -> Result<cmap::Unicode> {
+fn unicode_mapping(doc: &Document, d: &Dict, mixed: bool) -> Result<cmap::Unicode> {
     // Cada mapa puede partir de otro. El más general se lee primero.
     let mut chain = Vec::new();
     let mut next = d.opt("ToUnicode").cloned();
@@ -176,7 +177,9 @@ fn unicode_mapping(doc: &Document, d: &Dict) -> Result<cmap::Unicode> {
     chain
         .iter()
         .rev()
-        .try_fold(cmap::Unicode::default(), |map, data| cmap::parse(data, map))
+        .try_fold(cmap::Unicode::new(mixed), |map, data| {
+            cmap::parse(data, map)
+        })
 }
 /// Lo que una fuente compuesta dice antes de leer su descendiente.
 struct Composite {
@@ -190,9 +193,7 @@ struct Composite {
     lost: bool,
 }
 impl Composite {
-    /// `mapped` dice si la fuente trae ToUnicode: sin él no se puede seguir
-    /// sin el descendiente.
-    fn read(doc: &Document, d: &Dict, mapped: bool) -> Result<Self> {
+    fn read(doc: &Document, d: &Dict) -> Result<Self> {
         let encoding = doc.resolve(d.req("Encoding")?)?;
         let mut custom = None;
         let vertical = if matches!(encoding, Value::Dict(_)) {
@@ -212,7 +213,6 @@ impl Composite {
         let child = doc.resolve(v)?;
         let lost = doc.preview()
             && matches!(child, Value::Null)
-            && mapped
             && encoding.name().ok() == Some(b"Identity-H");
         Ok(Self {
             custom,
@@ -360,10 +360,19 @@ fn declared_widths(doc: &Document, d: &Dict) -> Result<(usize, Vec<f64>)> {
 }
 impl Font {
     fn load(doc: &Document, d: &Dict, fonts: &Fonts) -> Result<Self> {
+        let composite = match d.req("Subtype")?.name()? {
+            b"Type0" => Some(Composite::read(doc, d)?),
+            b"Type1" | b"TrueType" | b"MMType1" => None,
+            _ => return Err(Error::Unsupported("tipo de fuente")),
+        };
+        let mixed = composite
+            .as_ref()
+            .and_then(|c| c.custom.as_ref())
+            .is_some_and(|m| m.stride.is_none());
         // ToUnicode es independiente de los códigos que seleccionan los
         // contornos. Si está dañado, la vista aún puede usar la codificación
         // propia de la fuente. Los límites de lectura se propagan siempre.
-        let mut mapping = match unicode_mapping(doc, d) {
+        let mut mapping = match unicode_mapping(doc, d, mixed) {
             Err(Error::Pdf(_)) if doc.preview() => cmap::Unicode::default(),
             result => result?,
         };
@@ -372,12 +381,11 @@ impl Font {
         let child;
         #[cfg(feature = "cjk")]
         let mut collection = None;
-        let (d, mut cid) = match d.req("Subtype")?.name()? {
-            b"Type0" => {
-                let composite = Composite::read(doc, d, !mapping.is_empty())?;
+        let (d, mut cid) = match composite {
+            Some(composite) => {
                 custom = composite.custom;
                 child = composite.child;
-                if composite.lost {
+                if composite.lost && !mapping.is_empty() {
                     // Se perdió el descendiente. ToUnicode conserva los códigos
                     // de dos bytes para la sustituta, sin métricas específicas.
                     (
@@ -399,8 +407,7 @@ impl Font {
                     )
                 }
             }
-            b"Type1" | b"TrueType" | b"MMType1" => (d, None),
-            _ => return Err(Error::Unsupported("tipo de fuente")),
+            None => (d, None),
         };
         let mut sfnt = false;
         let mut missing = d.opt("Widths").map(|_| 0.);
@@ -569,7 +576,7 @@ impl Font {
             return Ok(width);
         }
         #[cfg(feature = "arabic")]
-        if let Some(width) = self.arabic_width(item.source) {
+        if let Some(width) = self.arabic_width(item) {
             return Ok(width);
         }
         Ok(self.glyph(item.cid, None)?.advance)
@@ -584,7 +591,7 @@ impl Font {
         invisible: bool,
         [buf, mapped]: &'a mut [[u8; 4]; 2],
     ) -> &'a str {
-        match self.mapping.lookup(item.source, mapped) {
+        match self.mapping.get(item, mapped) {
             Some(text) => text,
             None if self.cid.is_some() => self.unmapped(item, buf).unwrap_or("\u{fffd}"),
             None => {
@@ -646,7 +653,7 @@ impl Font {
         let mut mapped = [0; 4];
         let Some(text) = self
             .mapping
-            .lookup(code.source, &mut mapped)
+            .get(code, &mut mapped)
             .or_else(|| self.unmapped(code, &mut buf))
         else {
             return self.windows_character(code.cid);
@@ -762,17 +769,24 @@ impl Font {
             // Algunas fuentes simbólicas empiezan el subconjunto en GID 0.
             // Exigir carácter explícito y coincidencia de la anchura.
             && !(self.symbolic_subset && !self.widths.is_empty() && usize::from(code) == self.first
-                && self.mapping.explicit.get(&u32::from(code)).is_some_and(|s| !s.trim().is_empty())
+                && self.mapping.explicit.get(&u64::from(code)).is_some_and(|s| !s.trim().is_empty())
                 && (advance - metric()).abs() <= 0.0005);
         if hidden {
         } else if let Some(shape) = scaler.outline(id) {
-            let drawn = shape.draw(DrawMemory::Scratch, &mut outline);
-            if self.spare.is_none() {
-                drawn.map_err(|_| Error::Pdf("contorno"))?;
+            let drawn = match font.kind() {
+                skrifa::font::Kind::Type1(face)
+                    if !face.is_cid_keyed() && face.multiple_master().is_none() =>
+                {
+                    type1::draw(face, id, scaler.ppem(), &mut outline).is_ok()
+                }
+                _ => shape.draw(DrawMemory::Scratch, &mut outline).is_ok(),
+            };
+            if !drawn && self.spare.is_none() {
+                return Err(Error::Pdf("contorno"));
             }
         }
         let mut mapped = [0; 4];
-        let text = self.mapping.lookup(u32::from(code), &mut mapped);
+        let text = self.mapping.lookup(u64::from(code), &mut mapped);
         let ch = text.and_then(|s| s.chars().next()).unwrap_or(ch);
         if let Some(spare) = &self.spare
             && outline.ops.is_empty()
@@ -1312,7 +1326,7 @@ impl Fonts {
             .get_mut(&key)
             .ok_or(Error::Pdf("fuente de edición"))?;
         let code = font.next(bytes)?;
-        let ch = match font.mapping.lookup(code.source, &mut [0; 4]) {
+        let ch = match font.mapping.get(&code, &mut [0; 4]) {
             Some(s) => {
                 let mut chars = s.chars();
                 chars.next().filter(|_| chars.next().is_none())
@@ -1389,6 +1403,12 @@ impl Fonts {
             }
         };
         let source = dict.get(name).ok_or(Error::Pdf("fuente ausente"))?;
+        self.select_source(doc, source)
+    }
+
+    /// Una entrada Font de ExtGState designa la fuente directamente, sin
+    /// pasar por la tabla de nombres de los recursos del flujo.
+    pub fn select_source(&mut self, doc: &Document, source: &Value) -> Result<FontKey> {
         let id = match source {
             Value::Ref(id) => FontKey::Indirect(*id),
             Value::Dict(desc) => {

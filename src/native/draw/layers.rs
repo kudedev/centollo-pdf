@@ -655,10 +655,9 @@ impl Draw<'_> {
         let [font, size] = v.array()? else {
             return Err(Error::Pdf("Font"));
         };
-        let name = Value::Name(b"F".to_vec());
-        let fonts = Dict::from([(b"F".to_vec(), font.clone())]);
-        let res = Dict::from([(b"Font".to_vec(), Value::Dict(fonts))]);
-        self.operator(b"Tf", &[name, self.doc.resolve(size)?], &res)
+        self.state.text.size = self.doc.resolve(size)?.number()?;
+        self.state.text.font = Some(self.fonts.select_source(self.doc, font)?);
+        Ok(())
     }
     // El texto extraído necesita la fuente, pero no los efectos de la pintura.
     #[cfg(feature = "fonts")]

@@ -114,7 +114,7 @@ impl Clip {
         Self::even([0., width as f64], 0..count, count)
     }
     /// El mismo intervalo en todas las filas de `lines`.
-    fn even(span: Span, lines: Range<usize>, count: usize) -> Self {
+    pub(super) fn even(span: Span, lines: Range<usize>, count: usize) -> Self {
         let band = match span[0] < span[1] {
             true => lines.clone(),
             false => lines.start..lines.start,

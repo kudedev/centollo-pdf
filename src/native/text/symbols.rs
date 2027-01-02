@@ -23,7 +23,7 @@ pub(super) fn apply(
     d: &Dict,
     face: &skrifa::Font,
     widths: &mut Vec<f64>,
-    mapping: &mut HashMap<u32, String>,
+    mapping: &mut HashMap<u64, String>,
     ids: &mut encoding::Simple,
 ) -> Result<()> {
     let Some(table) = family(d.req("BaseFont")?.name()?) else {
