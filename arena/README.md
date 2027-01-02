@@ -1,6 +1,23 @@
 # Centollo PDF en PDF Arena
 
-[Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/revision/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
+[Rendimiento durante el desarrollo de 2.2.0](optimizacion-2.2.md) · [Centollo 1.0.0](lectura-1.0.md) · [Sesiones](lectura-1.0/revision/sesiones.csv) · [Lectura y zoom de planos](planos.md) · [Fidelidad de texto y dibujo](fidelidad.md)
+
+## Texto en Centollo PDF 2.2.0
+
+El 2 de enero de 2027 se probaron localmente cinco rondas de Texto con `centollo-arena` 2.2.0, compilado en modo `release` con las opciones predeterminadas. Se usaron el generador `letras.py` y el evaluador `medir/texto.py` de PDF Arena (`ef7b0551c`). Solo se adaptó la llamada al ejecutable. El evaluador mantuvo sus tolerancias de forma, posición y color.
+
+| Semilla | Lado mayor | Páginas superadas | Letras correctas | De ellas, en el grupo Unicode |
+|---|---:|---:|---:|---:|
+| 980886247 | 808 px | 177/177 | 73.444/73.444 | 10.377/10.377 |
+| 261626800 | 800 px | 177/177 | 72.775/72.775 | 10.302/10.302 |
+| 202701002 | 792 px | 177/177 | 71.721/71.721 | 10.143/10.143 |
+| 584385312 | 808 px | 177/177 | 73.256/73.256 | 10.336/10.336 |
+| 793120861 | 800 px | 177/177 | 72.404/72.404 | 10.293/10.293 |
+| **Total** | | **885/885** | **363.600/363.600** | **51.451/51.451** |
+
+Cada ronda incluye 31 páginas del grupo Unicode. El recuento incluye letras repetidas y combinaciones de caracteres. Estos resultados describen el dibujo de las muestras del banco y no garantizan la representación de todos los caracteres con cualquier fuente.
+
+En una prueba independiente de extracción, un PDF de 272 páginas asignó los 1.112.064 valores escalares de Unicode mediante entradas `bfchar` de `ToUnicode`. El ejemplo [`text_pages`](../examples/text_pages.rs) con `--raw` recuperó la secuencia completa sin diferencias.
 
 ## Motor nativo
 

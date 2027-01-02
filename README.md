@@ -1,6 +1,6 @@
 # CENTOLLO PDF
 
-**2.1.0 experimental** · [Pruebas ISO 32000-2](checks/iso/README.md) · [Medir la lectura y el zoom](docs/rendimiento.md#medir-la-lectura-y-el-zoom)
+**2.2.0 final** · [Novedades](#novedades-de-220) · [Pruebas ISO 32000-2](checks/iso/README.md) · [Medir la lectura y el zoom](docs/rendimiento.md#medir-la-lectura-y-el-zoom)
 
 Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página completa o una región en una imagen RGB de 8 bits por canal, sobre fondo blanco. Trabaja en CPU y se puede usar como biblioteca o desde la línea de comandos. De forma opcional, reparte con la GPU los sombreados con miles de operaciones por píxel, con el mismo resultado byte a byte.
 
@@ -11,6 +11,18 @@ Motor de lectura, escritura y renderizado de PDF en Rust. Convierte una página 
 ## Motor nativo
 
 El lector de objetos, el escritor, el intérprete gráfico y el rasterizador se implementan en Rust en este repositorio. La biblioteca y el adaptador de Arena usan el mismo motor. El perfil predeterminado activa `codecs,arena`. El perfil mínimo usa solo la biblioteca estándar y los dos paquetes locales de sintaxis y rasterización. Elige el perfil según los [formatos admitidos](docs/formatos.md#alcance-actual).
+
+## Novedades de 2.2.0
+
+- **Dibujo de texto.** El motor respeta la fuente que selecciona `ExtGState` aunque coincidan nombres de recursos. Corrige la posición de los acentos en glifos compuestos Type 1 y el color en la unión de dos rellenos contiguos en letras Type 3.
+- **Extracción de texto.** En los [mapas de caracteres](docs/formatos.md#mapas-de-caracteres) de longitud variable, `ToUnicode` distingue códigos como `<01>` y `<0001>`. Al extraer texto, el intérprete evita preparar operaciones de dibujo.
+- **Caché de fuentes.** El motor lee los nombres de los glifos TrueType solo cuando los necesita y libera espacio sobrante de las fuentes descomprimidas. Así puede [reutilizar más fuentes entre páginas](docs/rendimiento.md#reutilización-entre-páginas) sin ampliar la caché.
+- **Imágenes y planos.** La descompresión Flate y la reducción de imágenes grandes pueden avanzar en paralelo incluso cuando faltan puntos de corte fiables. También se acelera la lectura de flujos LZW y se reparte entre hilos el dibujo de formularios vectoriales grandes.
+- **Contenido repetido.** El motor detecta antes cuándo un formulario, un mosaico o una anotación de tinta va a superar el [límite de operaciones](docs/rendimiento.md#flujos-de-dibujo-e-índices-grandes). Así evita procesar miles de repeticiones antes de devolver el error.
+
+En [cinco rondas locales de PDF Arena Texto](arena/README.md#texto-en-centollo-pdf-220), la versión final superó las 177 páginas de cada ronda, incluidas las 31 de Unicode.
+
+Las [mediciones durante el desarrollo](arena/optimizacion-2.2.md) comparan la revisión `6ea9e3f` con 2.1.0. En la ronda 261626800, el tiempo de apertura y dibujo de Gigapixel a 992 px con ocho núcleos pasó de 9,66 a 8,28 s. En 1.100 PDF con extracción completa de texto, el tiempo de CPU bajó un 6,68 %.
 
 ## Novedades de 2.1.0 experimental
 
