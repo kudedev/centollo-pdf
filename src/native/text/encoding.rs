@@ -51,9 +51,17 @@ pub(super) struct Simple {
     // Códigos sin nombre explícito ni entrada en cmap, en orden creciente.
     // Hasta consultar post, ids contiene la alternativa de cada uno.
     post: Vec<(u8, char)>,
+    /// La primera llamada a `glyph_by_name` crea un índice en la cara,
+    /// incluso si no encuentra el nombre. Recorrer `glyph_names` no lo crea.
+    pub(super) name_index: bool,
 }
 
 impl Simple {
+    fn by_name(&mut self, face: &skrifa::Font, name: &str) -> Option<GlyphId> {
+        self.name_index = true;
+        face.glyph_by_name(name)
+    }
+
     pub fn insert(&mut self, code: u8, id: GlyphId) {
         if self.ids.is_empty() {
             self.ids.resize(256, None);
@@ -243,8 +251,8 @@ pub(super) fn simple(
                 .or_insert_with(|| chars.clone());
         }
         if sfnt.is_none() {
-            let id = face
-                .glyph_by_name(name)
+            let id = ids
+                .by_name(face, name)
                 .or_else(|| chars.chars().next().and_then(|ch| cmap.map_unicode(ch)));
             ids.insert(code, id.unwrap_or(GlyphId::NOTDEF));
         }
@@ -363,7 +371,7 @@ fn truetype(
             Some(name) => agl::name_to_chars(name)
                 .next()
                 .and_then(by_char)
-                .or_else(|| face.glyph_by_name(name))
+                .or_else(|| ids.by_name(face, name))
                 .or_else(|| numbered(name, face))
                 // Un espacio que la fuente no trae no es otro carácter.
                 .or_else(|| (name == "space").then_some(GlyphId::NOTDEF)),
@@ -403,8 +411,23 @@ fn post_is_read_only_when_a_missing_code_is_requested() {
     let key = u16::from(codes.post[0].0);
     let glyph = codes.glyph(&face, key);
     assert!(codes.post.is_empty());
+    assert!(!codes.name_index);
     assert!(codes.bytes() < pending);
     assert_eq!(codes.glyph(&face, key), glyph);
+}
+
+#[test]
+fn only_a_name_lookup_builds_the_index_even_if_the_name_is_missing() {
+    let face =
+        skrifa::Font::new(substitute::lookup(b"Helvetica", None, false).unwrap(), 0).unwrap();
+    let win = Value::Name(b"WinAnsiEncoding".to_vec());
+    let mut names = HashMap::from([(65, "A".to_owned())]);
+    // La tabla Unicode ya tiene la A. No hace falta buscarla por nombre.
+    let mapped = truetype(&face, Some(&win), &names, 32).unwrap();
+    assert!(!mapped.name_index);
+    names.insert(65, "NombreInexistente".to_owned());
+    let missing = truetype(&face, Some(&win), &names, 32).unwrap();
+    assert!(missing.name_index);
 }
 
 #[test]

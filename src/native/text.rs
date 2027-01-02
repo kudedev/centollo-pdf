@@ -275,18 +275,23 @@ impl<'a> Program<'a> {
                 result => result?,
             });
         }
-        if doc.preview()
-            && let Some(bytes) = program.data.as_mut()
-            && matches!(d.req("Subtype")?.name()?, b"CIDFontType2" | b"TrueType")
-        {
-            locations::restore(doc, bytes);
+        if let Some(bytes) = program.data.as_mut() {
+            if doc.preview() && matches!(d.req("Subtype")?.name()?, b"CIDFontType2" | b"TrueType") {
+                locations::restore(doc, bytes);
+            }
+            // Soltar el sobrante de la reserva inicial de Flate antes de
+            // compartir el programa. Realojar búferes mayores puede encarecer
+            // la primera página. Su capacidad completa cuenta para la caché.
+            if bytes.capacity() <= limits::GUESS {
+                bytes.shrink_to_fit();
+            }
         }
         Ok(program)
     }
     /// La cara del programa, legible o no, y los bytes que ocupa. Dos
     /// diccionarios pueden usar el mismo FontFile2 con distintos mapas,
     /// anchuras o índices CID. Solo se comparten los bytes.
-    fn face(self) -> (usize, Option<Option<skrifa::Font>>) {
+    fn face(self, cid0: Option<&mut cmap::Cid>) -> (usize, Option<Option<skrifa::Font>>) {
         match self.shared {
             Some(font) => (
                 font.program_bytes,
@@ -294,7 +299,21 @@ impl<'a> Program<'a> {
             ),
             None => (
                 self.data.as_ref().map_or(0, Vec::capacity),
-                self.data.map(|bytes| skrifa::Font::new(bytes, 0)),
+                self.data.map(|bytes| {
+                    let Some(cid) = cid0 else {
+                        return skrifa::Font::new(bytes, 0);
+                    };
+                    let data = skrifa::font::Blob::from(bytes);
+                    let face = skrifa::Font::new(data.clone(), 0);
+                    // En un CFF suelto el escalador ya resuelve los CID.
+                    // Dentro de OpenType necesitamos nuestro propio mapa.
+                    if !face.as_ref().is_some_and(skrifa::Font::is_cid_keyed)
+                        && let Some(ids) = charset(&data)
+                    {
+                        cid.ids = Some(ids);
+                    }
+                    face
+                }),
             ),
         }
     }
@@ -398,15 +417,14 @@ impl Font {
             }
             program = Program::read(doc, d, fd, fonts)?;
         }
-        if let (Some(cid), Some(bytes)) = (&mut cid, program.data.as_deref())
-            && d.req("Subtype")?.name()? == b"CIDFontType0"
-            && let Some(ids) = charset(bytes)
-        {
-            cid.ids = Some(ids);
-        }
         let (mut first, mut widths) = declared_widths(doc, d)?;
         let (program_id, damaged) = (program.id, program.damaged);
-        let (program_bytes, mut face) = program.face();
+        let cid0 = if cid.is_some() && d.req("Subtype")?.name()? == b"CIDFontType0" {
+            cid.as_mut()
+        } else {
+            None
+        };
+        let (program_bytes, mut face) = program.face(cid0);
         // Sin un programa legible quedan la codificación y las anchuras.
         if doc.preview() && matches!(face, Some(None)) {
             face = None;
@@ -1030,11 +1048,10 @@ impl Font {
         fn cost<K, V>(m: &HashMap<K, V>) -> usize {
             m.capacity() * 2 * (size_of::<(K, V)>() + 1)
         }
-        // Reservar margen para las tablas internas del escalador. Una fuente
-        // simple puede crear además un índice de nombres por glifo. Las CID
-        // horizontales se consultan directamente por número.
+        // Reservar margen para las tablas internas del escalador. Solo las
+        // búsquedas por nombre durante la carga crean el índice de glifos.
         const SCALER: usize = 16 << 10;
-        let names = if self.cid.is_none() {
+        let names = if self.encoding.name_index {
             let per_name = if self.embedded { 255 } else { 63 };
             self.scaler.font().num_glyphs() as usize * (per_name + size_of::<[u32; 3]>())
         } else {
@@ -1065,6 +1082,13 @@ impl Font {
                 return None;
             }
             bytes += cost(&cid.widths) + cid.ids.as_ref().map_or(0, Vec::capacity);
+            // La tabla interna del CFF llega hasta el último CID, incluso
+            // si hay huecos. Consultarla antes del primer glifo la crearía.
+            if !self.glyphs.is_empty()
+                && let Some(last) = self.scaler.font().max_cid()
+            {
+                bytes += (last as usize + 1) * size_of::<u16>();
+            }
         }
         Some(bytes)
     }

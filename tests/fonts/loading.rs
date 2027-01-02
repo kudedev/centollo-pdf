@@ -642,6 +642,80 @@ fn a_font_is_kept_for_the_next_page_only_while_its_program_fits() {
     assert_eq!(reused(7 << 19), 0);
 }
 
+/// Dos páginas iguales con /F en el objeto 6. ¿La segunda recibe la fuente entera?
+fn font_hits(content: &str, objects: &[Vec<u8>], cache_bytes: usize) -> u64 {
+    let sheet =
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 6 0 R >> >> /Contents 5 0 R >>";
+    let mut parts = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 16 16] >>".to_vec(),
+        sheet.to_vec(),
+        sheet.to_vec(),
+        stream("", content.as_bytes()),
+    ];
+    parts.extend_from_slice(objects);
+    let options = Options {
+        cache_bytes,
+        ..Default::default()
+    };
+    let mut r = Document::from_bytes_with(pdf(&parts), options)
+        .unwrap()
+        .renderer();
+    let first = r.render(1, 64).unwrap();
+    assert_eq!(first, r.render(2, 64).unwrap());
+    assert!(r.cached_list_bytes() + r.cached_pixel_bytes() + r.cached_image_bytes() <= cache_bytes);
+    r.stats().font_hits
+}
+
+#[test]
+fn simple_fonts_pay_for_the_name_index_only_when_built() {
+    let reused = |font: &str, program: &[u8], cache_bytes| {
+        font_hits(
+            SHOW,
+            &[font.into(), DESCRIPTOR.into(), stream("", program)],
+            cache_bytes,
+        )
+    };
+    // Con 128 KiB para fuentes y formularios cabe la sustituta WinAnsi.
+    // Una diferencia por nombre crea el índice aunque pida la misma A.
+    let named = HELVETICA.replace(
+        "/WinAnsiEncoding",
+        "<< /BaseEncoding /WinAnsiEncoding /Differences [65 /A] >>",
+    );
+    assert_eq!(reused(HELVETICA, &[], 1 << 20), 1);
+    assert_eq!(reused(&named, &[], 1 << 20), 0);
+    assert_eq!(reused(&named, &[], 4 << 20), 1);
+
+    // El programa incrustado sigue contando aunque no necesite el índice.
+    let data = include_bytes!("../../assets/liberation/LiberationSans-Regular.ttf");
+    assert_eq!(reused(&boxes(""), data, 2 << 20), 0);
+    assert_eq!(reused(&boxes(""), data, 6 << 20), 1);
+}
+
+#[cfg(feature = "flate")]
+#[test]
+fn a_font_can_fit_after_releasing_the_unused_decode_buffer() {
+    let program = |length| {
+        let mut data = letters();
+        data.resize(length, 0);
+        [
+            boxes("").into_bytes(),
+            DESCRIPTOR.into(),
+            stream("/Filter /FlateDecode", &support::stored(&data)),
+        ]
+    };
+    // La reserva inicial de Flate supera los 256 KiB. El programa y
+    // sus glifos caben en esa cuota, pero no en 64 KiB.
+    let objects = program(96 << 10);
+    assert_eq!(font_hits(SHOW, &objects, 2 << 20), 1);
+    assert_eq!(font_hits(SHOW, &objects, 512 << 10), 0);
+    // Al superar 1 MiB, el búfer crece a 2 MiB y se conserva entero.
+    // Aunque los datos cabrían en 1,5 MiB, la reserva no cabe.
+    let large = program((1 << 20) + 1);
+    assert_eq!(font_hits(SHOW, &large, 12 << 20), 0);
+    assert_eq!(font_hits(SHOW, &large, 24 << 20), 1);
+}
+
 #[test]
 fn only_a_whole_page_without_replaced_fonts_keeps_them_for_the_next() {
     // Dos páginas que usan la misma fuente simple.
@@ -1022,6 +1096,9 @@ fn index(items: &[&[u8]]) -> Vec<u8> {
 /// caja entera, el número 2, y al glifo 2, la mitad de arriba, el 1. Con
 /// `keyed` la fuente es de CID y esos números son sus CID; sin él, son nombres.
 fn cff(keyed: bool) -> Vec<u8> {
+    cff_with_charset(keyed, [0, 0, 2, 0, 1])
+}
+fn cff_with_charset(keyed: bool, charset: [u8; 5]) -> Vec<u8> {
     let operand = |n: usize| [&[29][..], &(n as u32).to_be_bytes()].concat();
     let number = |n: i16| [&[28][..], &n.to_be_bytes()].concat();
     // Mover, tres lados y cerrar.
@@ -1038,7 +1115,6 @@ fn cff(keyed: bool) -> Vec<u8> {
     };
     let name = index(&[b"Box"]);
     let strings = index(&[b"Adobe", b"Identity"]);
-    let charset = [0, 0, 2, 0, 1];
     let select = if keyed { vec![0; 4] } else { vec![] };
     let glyphs = index(&[&[14], &shape(0), &shape(500)]);
     let private = [operand(1000), vec![20]].concat();
@@ -1108,6 +1184,22 @@ fn opentype(cff: &[u8]) -> Vec<u8> {
     }
     font.extend(data);
     font
+}
+
+#[test]
+fn a_sparse_cff_counts_the_cid_table_once() {
+    // Solo tres glifos, pero llegar al CID 65535 ocupa 128 KiB.
+    let program = cff_with_charset(true, [0, 255, 255, 0, 1]);
+    let objects = [
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /Box /Encoding /Identity-H /DescendantFonts [7 0 R] >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Box /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R /DW 1000 >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /Box /Flags 4 /FontFile3 9 0 R >>".to_vec(),
+        stream("/Subtype /CIDFontType0C", &program),
+    ];
+    let content = "BT /F 4 Tf 0 12 Td <0001FFFF> Tj ET";
+    // Con 128 KiB no cabe. Con 192 KiB cabe una tabla, pero no dos.
+    assert_eq!(font_hits(content, &objects, 1 << 20), 0);
+    assert_eq!(font_hits(content, &objects, 3 << 19), 1);
 }
 
 #[test]
