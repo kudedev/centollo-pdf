@@ -383,13 +383,20 @@ pub(super) fn inflate(
 /// Descomprime sobre el propio resultado, sin pasar por un bloque intermedio.
 #[cfg(feature = "flate")]
 fn inflate_whole(src: &[u8], limit: usize) -> Result<Vec<u8>> {
+    const SMALL: usize = 4 << 10;
     const FIRST: usize = 64 << 10;
     let _stage = stage(Stage::Inflate);
     let mut decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
     let mut out = Vec::new();
     let mut filled = 0;
-    // El texto de un documento suele ocupar menos de cuatro veces más.
-    let mut size = src.len().saturating_mul(4).clamp(FIRST, limits::GUESS);
+    // El texto suele ocupar menos de cuatro veces su tamaño comprimido.
+    // Evita que cada flujo corto conserve un bloque de 64 KiB.
+    let estimate = src.len().saturating_mul(4);
+    let mut size = if estimate <= SMALL {
+        SMALL
+    } else {
+        estimate.clamp(FIRST, limits::GUESS)
+    };
     loop {
         // Un byte de más distingue un flujo que llega justo al límite.
         size = size.min(limit.saturating_add(1));
@@ -412,7 +419,15 @@ fn inflate_whole(src: &[u8], limit: usize) -> Result<Vec<u8>> {
             return Err(Incomplete);
         }
         if filled == size {
-            size = size.saturating_mul(2);
+            // Si el primer bloque se llena justo al agotarse la entrada,
+            // otra lectura sin datos puede convertir un corte en Invalid.
+            // Resuelve ese caso ambiguo con el tamaño original.
+            if size == SMALL && decoder.input_offset() == src.len() {
+                decoder = scan_inflate::Decoder::new().ok_or(Limit("Flate"))?;
+                out.clear();
+                filled = 0;
+            }
+            size = size.saturating_mul(2).max(FIRST);
         }
     }
 }
@@ -1382,6 +1397,39 @@ pub(super) fn content(
 mod tests {
     use super::*;
     use centollo_syntax::Cursor;
+
+    #[cfg(feature = "flate")]
+    #[test]
+    fn short_flate_streams_keep_limits_and_errors_at_the_buffer_boundary() {
+        use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
+        for len in [0, 1, 4095, 4096, 4097, 8192, 131072] {
+            let raw = vec![b'x'; len];
+            let mut storage = vec![0; compress_bound(len)];
+            let (src, status) = compress_slice(&mut storage, &raw, DeflateConfig::new(6));
+            assert_eq!(status, ReturnCode::Ok);
+            assert!(src.len() <= 1024);
+            let result = inflate_whole(src, usize::MAX).unwrap();
+            assert_eq!(result, raw);
+            if len <= 4096 {
+                assert!(result.capacity() <= 4096);
+            }
+            assert_eq!(inflate_whole(src, len).unwrap(), raw);
+            if len != 0 {
+                assert_eq!(
+                    inflate_whole(src, len - 1),
+                    Err(Limit("bytes decodificados"))
+                );
+            }
+            if len <= 8192 {
+                assert_eq!(
+                    inflate_whole(&src[..src.len() - 2], usize::MAX),
+                    Err(Incomplete)
+                );
+            }
+            *src.last_mut().unwrap() ^= 1;
+            assert_eq!(inflate_whole(src, usize::MAX), Err(Invalid("Flate")));
+        }
+    }
 
     #[test]
     fn lzw_reuses_output_and_preserves_partial_words() {
