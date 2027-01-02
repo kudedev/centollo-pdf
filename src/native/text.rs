@@ -145,7 +145,7 @@ struct Font {
     missing: Option<f64>,
     #[cfg(feature = "arabic")]
     arabic: Option<arabic::Fallback>,
-    ids: HashMap<u16, GlyphId>,
+    encoding: encoding::Simple,
     widths: Vec<f64>,
     first: usize,
     glyphs: HashMap<(u16, Option<char>), Glyph>,
@@ -431,8 +431,8 @@ impl Font {
             None => substitute()?,
         }
         .ok_or(Error::Unsupported("formato de fuente"))?;
-        let ids = if cid.is_none() {
-            let mut ids = encoding::simple(doc, d, &face, embedded, &mut mapping.explicit)?;
+        let encoding = if cid.is_none() {
+            let mut simple = encoding::simple(doc, d, &face, embedded, &mut mapping.explicit)?;
             if !embedded
                 && d.opt("Encoding").is_none_or(
                     |v| matches!(v,Value::Dict(data) if data.opt("BaseEncoding").is_none()),
@@ -441,11 +441,11 @@ impl Font {
                 if widths.is_empty() {
                     first = 0;
                 }
-                symbols::apply(d, &face, &mut widths, &mut mapping.explicit, &mut ids)?;
+                symbols::apply(d, &face, &mut widths, &mut mapping.explicit, &mut simple)?;
             }
-            ids
+            simple
         } else {
-            HashMap::new()
+            encoding::Simple::default()
         };
         let name = d.opt("BaseFont").and_then(|v| v.name().ok());
         Ok(Self {
@@ -472,7 +472,7 @@ impl Font {
             missing,
             #[cfg(feature = "arabic")]
             arabic,
-            ids,
+            encoding,
             first,
             widths,
             glyphs: HashMap::new(),
@@ -661,7 +661,7 @@ impl Font {
         }
         self.glyphs.get(&key).ok_or(Error::Render)
     }
-    fn load_glyph(&self, code: u16, scalar: Option<char>) -> Result<Glyph> {
+    fn load_glyph(&mut self, code: u16, scalar: Option<char>) -> Result<Glyph> {
         let width = self.width(code);
         let ch = if let Some(ch) = scalar {
             ch
@@ -697,7 +697,7 @@ impl Font {
                 let id = cid.glyph(code);
                 scaler.outline(id).map_or_else(|| cid.glyph(0), |_| id)
             }
-        } else if let Some(&id) = self.ids.get(&code) {
+        } else if let Some(id) = self.encoding.glyph(font, code) {
             id
         } else if !self.embedded && ch == char::REPLACEMENT_CHARACTER {
             // Liberation carece de U+FFFD. El glifo .notdef mantiene el
@@ -1046,7 +1046,7 @@ impl Font {
             + self.program_bytes
             + outlines
             + self.widths.capacity() * size_of::<f64>()
-            + cost(&self.ids)
+            + self.encoding.bytes()
             + cost(&self.mapping.explicit)
             + self
                 .mapping
@@ -1246,7 +1246,6 @@ impl Fonts {
                 && !font.embedded
                 && font.cid.is_none()
                 && font.widths.len() <= 256
-                && font.ids.len() <= 256
                 && font.mapping.explicit.len() <= 256
                 && font.mapping.explicit.values().all(|v| v.len() <= 32)
             {

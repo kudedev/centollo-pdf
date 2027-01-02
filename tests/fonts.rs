@@ -171,6 +171,21 @@ fn names_reach_unicode_roman_and_post_tables_in_that_order() {
 }
 
 #[test]
+fn post_fills_only_missing_codes_before_symbol_fallback() {
+    let font = truetype(
+        &[(3, 0, &[(0xf042, 1), (0xf043, 1)]), (3, 1, &[(0x41, 2)])],
+        ["A", "B"],
+    );
+    // A viene de cmap, B de post y C de la tabla de símbolos.
+    assert_eq!(simple(&font, NONSYMBOLIC, WIN, b'A'), Shape::Top);
+    assert_eq!(simple(&font, NONSYMBOLIC, WIN, b'B'), Shape::Top);
+    assert_eq!(simple(&font, NONSYMBOLIC, WIN, b'C'), Shape::Full);
+    // Con dos nombres iguales sigue prevaleciendo el último glifo.
+    let repeated = truetype(&[], ["B", "B"]);
+    assert_eq!(simple(&repeated, NONSYMBOLIC, WIN, b'B'), Shape::Top);
+}
+
+#[test]
 fn undefined_codes_of_a_dictionary_come_from_the_standard_encoding() {
     // El código 0x27 es quoteright en StandardEncoding y quotesingle en WinAnsi.
     let font = truetype(&[(3, 1, &[(0x27, 1), (0x2019, 2)])], ["x", "y"]);
